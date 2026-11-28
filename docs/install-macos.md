@@ -6,10 +6,12 @@ installation and authorized automatic N-to-N+1 restart still need release eviden
 Use the [clean-user verification procedure](update-verification.md) to record that evidence
 without substituting local payload fixtures or publisher credentials.
 
-The newest published preview is **0.1.0-preview.8** (Chromium 158.0.8127.37).
+The newest published preview is **0.1.0-preview.11** (Chromium 159.0.8154.34); see
+[project status](status.md#published-previews) for what each preview adds.
 **Google Safe Browsing, phishing/download reputation and password-leak checks are removed.**
-Published previews have no replacements; current source adds on-device
-[threat lists and opt-in breach checks](threat-protection.md). Translation, cloud push and other Google-backed features are
+Preview.9 and later replace phishing and malware checks with on-device
+[threat lists and opt-in breach checks](threat-protection.md); preview.8 and earlier have no
+replacement, and no preview replaces download reputation. Translation, cloud push and other Google-backed features are
 unavailable. Read [feature availability and replacement gaps](degoogling.md); previews older
 than preview.4 do not have this configuration. Ordinary TLS checks and sandboxing must remain
 enabled.

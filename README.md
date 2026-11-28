@@ -172,23 +172,29 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
 
 ## Features
 
-**In published previews** (newest: 0.1.0-preview.8):
+**In published previews** (newest: 0.1.0-preview.11):
 
 - Everyday Chromium browsing: tabs and windows, bookmarks, history, find and zoom, downloads,
   print and PDF, settings, Incognito and DevTools.
-- Built-in Google services removed, with the [gaps documented](docs/degoogling.md).
+- Built-in Google services removed, with the [gaps documented](docs/degoogling.md), and
+  on-device [threat-list blocking and opt-in password breach checks](docs/threat-protection.md).
 - A separate Stainless profile and Keychain identity.
 - Opt-in automatic updates with hash verification and failed-launch rollback.
 - A [command palette](docs/build-macos.md#browser-command-palette) (**Command+Shift+P**), a
   [keyboard shortcut editor](docs/build-macos.md#profile-keyboard-shortcuts) and
   [portable keymaps](docs/keymaps.md).
-- [Managed Standard and Incognito profiles](docs/profile-isolation.md) with a native chooser,
-  cold backup and restore, and startup Safe Mode.
-- A [resource overview](docs/resource-overview.md) with safe hibernate and end-process controls,
+- [Managed Standard and Incognito profiles](docs/profile-isolation.md) and a memory-only
+  Guest, with a native chooser, cold backup and restore, and Safe Mode (also automatic after
+  failed startups) that can [review the previous session](docs/session-restore.md).
+- Optional [first-run setup](docs/first-run-setup.md), [settings transfer](docs/settings-transfer.md)
+  and per-site [compatibility overrides](docs/site-compatibility.md).
+- A [resource overview](docs/resource-overview.md) with safe hibernate, pause and end-process
+  controls and an opt-in background tab memory limit,
   [local-only saved history](docs/history-privacy.md) and
   [`stainless://` addresses](docs/internal-urls.md).
 - Experimental, opt-in [self-hosted Web Push](docs/web-push-self-hosting.md) and
-  [local services](docs/local-services.md) for translation, speech, captions and OCR.
+  [local services](docs/local-services.md) for translation, speech, captions, OCR, image
+  descriptions and cited page or search-result summaries.
 
 Planned work, from identities and a vault to clean search, Tor, agents and local AI, is in
 the [roadmap](docs/roadmap.md). [Project status](docs/status.md) tracks what is verified.

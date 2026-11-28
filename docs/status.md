@@ -8,12 +8,38 @@ truth for published versions; the linked docs hold the detailed evidence.
 
 ## Published previews
 
-- The newest published download is **0.1.0-preview.9, build 9**, an unsigned, unnotarized
+- The newest published download is **0.1.0-preview.11, build 11**, an unsigned, unnotarized
   Apple Silicon prerelease built on official Mac Stable Chromium **159.0.8154.34**
-  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.9),
-  2026-11-25, source `b6fdeea`). Release CI re-verified its checksums, source tag,
+  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.11),
+  2026-11-28, source `1e77d86`). Release CI re-verified its checksums, source tag,
   license/security policy, current Chromium Stable and dependency advisories before publishing.
-  Beyond preview.8 it adds on-device
+  Beyond preview.10 it adds:
+  - A fix for the New Tab page's "Aw, Snap! Error code: 6" crash in preview.9 and preview.10.
+    Builds no longer turn DCHECKs into crashes or apply Chromium's bot-only field-trial
+    testing config ([release arguments](build-macos.md#sources-caches-and-pins)).
+  - The Stainless version and build first on the About and `chrome://version` pages.
+  - [Automatic Safe Mode](profile-isolation.md#automatic-safe-mode-after-repeated-failed-startups)
+    after two failed startups, Safe Mode
+    [review of the previous session](session-restore.md#review-the-previous-session-in-safe-mode),
+    and restored tabs that [load only when selected](session-restore.md).
+  - Optional account-free [first-run setup](first-run-setup.md), a distinct Stainless user
+    agent with expiring per-site [Google Chrome identity overrides](site-compatibility.md) and
+    [settings transfer](settings-transfer.md) of an allowlist of settings after a preview.
+  - Resource overview [manual controls](resource-overview.md#manual-controls) to hibernate,
+    wake or end this window's tabs and renderers, [pause](resource-overview.md#pause-and-resume)
+    and an opt-in [background tab memory limit](resource-overview.md#background-tab-memory-limit).
+  - A separate [Safe Storage Keychain item](profile-isolation.md#per-root-safe-storage-keys)
+    for each new profile root.
+  - Opt-in [local summaries](local-services.md#local-page-and-search-result-summaries) of the
+    current page or a search results page, with numbered citations and nothing sent off the
+    Mac. The fifteen optional [local model packs](local-services.md#published-model-packs) are
+    downloadable after consent.
+  - llama.cpp v1.1.0, Tesseract 5.5.5 and a fixed Leptonica commit for CVE-2026-137057,
+    CVE-2026-137567, nine Tesseract advisories and CVE-2026-137063
+    ([local services](local-services.md#image-description-feasibility)).
+- **0.1.0-preview.10** (2026-11-25, source `618cace`) is preview.9 with the repository's links
+  and model downloads pointed at `stainless-browser/stainless`.
+- **0.1.0-preview.9** (2026-11-25, source `b6fdeea`) added on-device
   [threat-list blocking and opt-in password breach checks](threat-protection.md), token-free
   updates from public releases, a [memory-only managed Guest](profile-isolation.md#memory-only-guest),
   a one-color S in the menu bar and llama.cpp b12603 for CVE-2026-133710. Its updater lists
@@ -36,9 +62,9 @@ truth for published versions; the linked docs hold the detailed evidence.
 - **Preview.8 and earlier have no replacement for Google-backed threat/reputation and
   password-leak checks**, and no preview replaces download reputation. Read
   [removed services, compatibility and replacement gaps](degoogling.md) before using them.
-- Preview.9 passed built-app browser smoke checks in an isolated macOS VM. Its published
-  `release-status.json` marks clean-host install, installed N-to-N+1 update and installed
-  failure recovery as not recorded.
+- Preview.11 passed the built-app browser smoke during packaging in an isolated macOS VM. Its
+  published `release-status.json` marks clean-host install, installed N-to-N+1 update and
+  installed failure recovery as not recorded.
 - **0.1.0-preview.4** (Chromium 156.0.8078.80) also remains published.
   It lacks later Chromium security fixes; use it only as the N build of an update test.
   Local preview.5 to preview.7 candidates were never published.
@@ -48,40 +74,13 @@ A Homebrew cask is planned but not available yet; install from Releases.
 
 ## Current source
 
-The default branch is versioned **0.1.0-preview.10, build 10**
-([`chromium/manifest.json`](../chromium/manifest.json)). The repository moved from
-`mbianchidev/stainless` to the `stainless-browser` organization; current source publishes
-there and points model downloads and links at the new owner. Developers can opt in to a
-loopback [compile cache](compile-cache.md). The About and `chrome://version` pages show the
-Stainless version and build first, then the Chromium version it is built on, and the
-[resource overview](resource-overview.md#manual-controls) can hibernate, wake or end this
-window's tabs and renderers when no unsaved state is at risk. These do not change installed
-previews. Current source also pins llama.cpp v1.1.0, Tesseract 5.5.5 and a fixed Leptonica
-commit for CVE-2026-137057, CVE-2026-137567, nine Tesseract advisories and CVE-2026-137063
-([local services](local-services.md#image-description-feasibility)).
-The fifteen optional [local model packs](local-services.md#published-model-packs) are published
-as an opt-in prerelease. Speech, PDF OCR and [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage)
-lifecycle coverage now passes in an isolated VM.
-
-Current source also fixes the New Tab page's "Aw, Snap! Error code: 6" crash in preview.9.
-Builds no longer turn DCHECKs into crashes or apply Chromium's bot-only field-trial testing
-config ([release arguments](build-macos.md#sources-caches-and-pins)). It adds
-[automatic Safe Mode](profile-isolation.md#automatic-safe-mode-after-repeated-failed-startups)
-after two failed startups, optional account-free [first-run setup](first-run-setup.md), a
-distinct Stainless user agent with expiring per-site
-[Google Chrome identity overrides](site-compatibility.md), and a versioned
-[architecture and threat model](architecture-threat-model.md). Safe Mode can
-[review the previous session](session-restore.md#review-the-previous-session-in-safe-mode) and
-reopen chosen tabs, restored tabs can [load only when selected](session-restore.md), the
-resource overview can [pause tabs](resource-overview.md#pause-and-resume) and enforce an opt-in
-[background tab memory limit](resource-overview.md#background-tab-memory-limit), and
-[settings transfer](settings-transfer.md) exports and imports an allowlist of settings after a
-preview. Each new profile root gets its own
-[Safe Storage Keychain item](profile-isolation.md#per-root-safe-storage-keys), and browser tests
-enforce the [managed mode policy matrix](profile-isolation.md#managed-browsing-modes).
-Opt-in [local summaries](local-services.md#local-page-and-search-result-summaries) summarize
-the current page or a search results page with the published local model, with numbered
-citations and nothing sent off the Mac.
+The default branch is versioned **0.1.0-preview.11, build 11**
+([`chromium/manifest.json`](../chromium/manifest.json)), the source of the newest release.
+Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
+[Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
+isolated VM, and browser tests enforce the
+[managed mode policy matrix](profile-isolation.md#managed-browsing-modes). The versioned
+[architecture and threat model](architecture-threat-model.md) maps the current source.
 A newer preview needs a fresh version and the [release process](releasing.md).
 
 ## Open release gates
