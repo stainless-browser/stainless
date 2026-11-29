@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import struct
 import sys
@@ -400,6 +401,35 @@ class InputPreparationTest(unittest.TestCase):
 
 
 class RuntimeBoundaryTest(unittest.TestCase):
+    def test_runtime_builds_configure_from_a_checkout_independent_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = root / "checkout-one/runtime"
+            first.mkdir(parents=True)
+            (first / "CMakeLists.txt").write_text("project(synthetic)\n")
+            second = root / "checkout-two/runtime"
+            shutil.copytree(first, second)
+            runtime_root = root / "cache/runtime-0123456789abcdef"
+            staged = services.stage_runtime_source(first, runtime_root)
+            self.assertEqual(runtime_root / "source", staged)
+            self.assertEqual(services.tree_digest(first), services.tree_digest(staged))
+            self.assertEqual(staged, services.stage_runtime_source(second, runtime_root))
+            (staged / "CMakeLists.txt").write_text("changed\n")
+            services.stage_runtime_source(second, runtime_root)
+            self.assertEqual("project(synthetic)\n", (staged / "CMakeLists.txt").read_text())
+            self.assertEqual(["source"], [path.name for path in runtime_root.iterdir()])
+
+            build = runtime_root / "vision"
+            build.mkdir()
+            cache = build / "CMakeCache.txt"
+            cache.write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={staged}\n")
+            self.assertFalse(services.discard_foreign_build(build, staged))
+            self.assertTrue(cache.exists())
+            cache.write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={first}\n")
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertTrue(services.discard_foreign_build(build, staged))
+            self.assertFalse(build.exists())
+
     def test_neural_voice_pcm_retains_reference_normalization_and_rejects_bad_audio(self):
         quiet = speech.normalized_voice_pcm([-0.2, 0.1, 0.0, 0.2])
         loud = speech.normalized_voice_pcm([-2.0, 1.0, 0.0, 2.0])

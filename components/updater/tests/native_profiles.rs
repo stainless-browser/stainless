@@ -809,8 +809,10 @@ fn native_safe_mode_keeps_standard_identity_owned_until_exit_and_allows_explicit
     let registry = fs::read(fixture.root().join("registry.json")).unwrap();
     let arguments = fixture.home.path().join("safe-arguments");
     fixture.browser(&format!(
-        "#!/bin/sh\nset -eu\ndata=\"${{1#--user-data-dir=}}\"\nprintf '%s\\n' \"$@\" > '{}'\ni=0\nwhile [ ! -f \"$data/stop\" ] && [ \"$i\" -lt 600 ]; do i=$((i + 1)); /bin/sleep 0.02; done\n",
-        arguments.display()
+        // Publish the arguments with a rename: the test reads them while
+        // this fake browser is still running.
+        "#!/bin/sh\nset -eu\ndata=\"${{1#--user-data-dir=}}\"\nprintf '%s\\n' \"$@\" > '{arguments}.partial'\n/bin/mv '{arguments}.partial' '{arguments}'\ni=0\nwhile [ ! -f \"$data/stop\" ] && [ \"$i\" -lt 600 ]; do i=$((i + 1)); /bin/sleep 0.02; done\n",
+        arguments = arguments.display()
     ));
     let request = json!({"protocol_version":1,"profile_id":id,"mode":"standard","safe_mode":true});
     let (mut owner, mut output) = fixture.start_request(&request);

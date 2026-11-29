@@ -200,6 +200,49 @@ def cmake_values(path):
     return values
 
 
+def stage_runtime_source(source, runtime_root):
+    """Copy the runtime sources into their content-addressed build root.
+
+    CMake records the source directory in each build cache and refuses another
+    one, while release worktrees use a new checkout path every run. Configuring
+    from this stable copy keeps runtime builds reusable across checkouts.
+    """
+    staged = runtime_root / "source"
+    expected = tree_digest(source)
+    if staged.is_dir() and not staged.is_symlink() and tree_digest(staged) == expected:
+        return staged
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=".source-", dir=runtime_root))
+    try:
+        shutil.copytree(source, temporary / "source", symlinks=True)
+        if tree_digest(temporary / "source") != expected:
+            raise ValueError("Native runtime sources changed while they were staged")
+        if staged.is_symlink() or staged.is_file():
+            staged.unlink()
+        elif staged.exists():
+            shutil.rmtree(staged)
+        (temporary / "source").rename(staged)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+    return staged
+
+
+def discard_foreign_build(build, source):
+    """Remove a build configured from another source directory; CMake can't reuse it."""
+    cache = build / "CMakeCache.txt"
+    if not cache.is_file():
+        return False
+    home = cmake_values(cache).get("CMAKE_HOME_DIRECTORY", "")
+    if home and Path(home).resolve() == source.resolve():
+        return False
+    print(
+        f"Discarding the native {build.name} build configured from {home or 'an unknown source'}",
+        file=sys.stderr,
+    )
+    shutil.rmtree(build)
+    return True
+
+
 def verify_runtime_configuration(build, engine, compiler):
     expected = {
         "BUILD_SHARED_LIBS": "OFF",
@@ -738,6 +781,7 @@ def prepare(args):
             (digest(MANIFEST) + digest(Path(__file__)) + tree_digest(runtime_source)).encode()
         ).hexdigest()[:16]
         runtime_root = builds / ("runtime-" + key)
+        staged_source = stage_runtime_source(runtime_source, runtime_root)
         composed, composed_digest = translation_sources(
             manifest, result["sources"], cache
         )
@@ -759,8 +803,9 @@ def prepare(args):
             ("vision", vision_composed),
         ):
             build = runtime_root / engine
+            discard_foreign_build(build, staged_source)
             command = [
-                cmake, "-S", str(runtime_source), "-B", str(build), *common,
+                cmake, "-S", str(staged_source), "-B", str(build), *common,
                 f"-DSTAINLESS_ENGINE={engine}",
                 f"-DSTAINLESS_ENGINE_SOURCE={source}",
             ]
