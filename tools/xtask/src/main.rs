@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use stainless_release::{Product, is_hex, macos_version, sha256};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -325,18 +326,57 @@ impl Workspace {
         fs::create_dir_all(&self.cache)?;
         self.prepare_depot_tools()?;
         self.configure_checkout()?;
-        if self.source().join(".git").exists() {
+        let patched = if self.source().join(".git").exists() {
             self.check_source_revision()?;
-            self.check_patch_state()?;
+            self.check_patch_state()?
+        } else {
+            false
+        };
+        if patched {
+            // gclient refuses to sync a checkout with local edits, and the applied patch
+            // stack is one. The earlier sync finished before the stack was applied, so
+            // confirm its result instead of repeating it.
+            println!(
+                "Chromium is already at the pinned revision with the complete patch stack; \
+                 checking dependency checkouts instead of syncing"
+            );
+            self.check_dependency_revisions()?;
+        } else {
+            run(self
+                .chromium_command("gclient")?
+                .current_dir(self.checkout())
+                .args(["sync", "--no-history", "--nohooks", "--revision"])
+                .arg(format!("src@{}", self.manifest.chromium.revision))
+                .arg(format!("--jobs={jobs}")))?;
+            self.check_source_revision()?;
         }
-        run(self
-            .chromium_command("gclient")?
-            .current_dir(self.checkout())
-            .args(["sync", "--no-history", "--nohooks", "--revision"])
-            .arg(format!("src@{}", self.manifest.chromium.revision))
-            .arg(format!("--jobs={jobs}")))?;
-        self.check_source_revision()?;
         self.apply_patches()
+    }
+
+    fn check_dependency_revisions(&self) -> Result<()> {
+        let revisions = |actual: bool| -> Result<String> {
+            let mut command = self.chromium_command("gclient")?;
+            command.current_dir(self.checkout()).arg("revinfo");
+            if actual {
+                command.arg("--actual");
+            }
+            output(&mut command)
+        };
+        let (count, mismatches) = dependency_mismatches(&revisions(false)?, &revisions(true)?);
+        ensure!(
+            count > 0,
+            "The pinned DEPS lists no Git dependency; the checkout in {} is incomplete",
+            self.checkout().display()
+        );
+        ensure!(
+            mismatches.is_empty(),
+            "{} Chromium dependency checkouts differ from the pinned DEPS:\n{}\nRestore them, or move {} aside and run bootstrap again",
+            mismatches.len(),
+            mismatches.join("\n"),
+            self.checkout().display()
+        );
+        println!("{count} Git dependency checkouts match the pinned DEPS");
+        Ok(())
     }
 
     fn prepare_depot_tools(&self) -> Result<()> {
@@ -708,6 +748,34 @@ fn choose_developer_directory(
     }
 }
 
+/// Compares `gclient revinfo` with `gclient revinfo --actual`. Returns how many Git
+/// dependencies DEPS pins and a line for each whose checkout is missing or elsewhere.
+/// Package-store entries print differently in the two listings and are not Git checkouts.
+fn dependency_mismatches(expected: &str, actual: &str) -> (usize, Vec<String>) {
+    fn git_pins(text: &str) -> BTreeMap<&str, &str> {
+        text.lines()
+            .filter_map(|line| line.split_once(": "))
+            .filter(|(_, address)| {
+                address.starts_with("https://")
+                    && !address.contains("chrome-infra-packages.appspot.com")
+                    && address.rsplit_once('@').is_some()
+            })
+            .collect()
+    }
+    let expected = git_pins(expected);
+    let actual = git_pins(actual);
+    let mismatches = expected
+        .iter()
+        .filter(|(path, _)| **path != "src")
+        .filter_map(|(path, pinned)| match actual.get(path) {
+            Some(found) if found == pinned => None,
+            Some(found) => Some(format!("  {path}: expected {pinned}, found {found}")),
+            None => Some(format!("  {path}: expected {pinned}, found no checkout")),
+        })
+        .collect();
+    (expected.len(), mismatches)
+}
+
 /// Git configuration, as environment variables, that turns the host's Git LFS filter off for
 /// a child process. The Chromium checkout is built from LFS pointers, never LFS content: a
 /// host filter would either download unused prebuilt libraries or, when `git-lfs` is not on
@@ -991,6 +1059,38 @@ mod tests {
                 "/synthetic/Selected-Xcode.app/Contents/Developer"
             ))
         );
+    }
+
+    #[test]
+    fn dependency_check_compares_git_pins_and_ignores_package_stores() {
+        let expected = "src: https://source.example/src.git\n\
+            src/third_party/alpha: https://source.example/alpha.git@1111\n\
+            src/third_party/beta: https://source.example/beta.git@2222\n\
+            src/third_party/gamma: https://source.example/gamma.git@3333\n\
+            src/tools:pkg/${arch}: https://chrome-infra-packages.appspot.com/pkg/${arch}@version:1\n\
+            src/data:blob-aa: gs://bucket/blob-aa\n";
+        let matching = "src: https://source.example/src.git@0000\n\
+            src/third_party/alpha: https://source.example/alpha.git@1111\n\
+            src/third_party/beta: https://source.example/beta.git@2222\n\
+            src/third_party/gamma: https://source.example/gamma.git@3333\n\
+            src/tools:pkg/${arch}: https://chrome-infra-packages.appspot.com/p/pkg/mac-arm64/+/abc\n\
+            src/data:blob-aa: gs://bucket/blob-aa\n";
+        assert_eq!(dependency_mismatches(expected, matching), (3, Vec::new()));
+
+        let drifted = "src: https://source.example/src.git@0000\n\
+            src/third_party/alpha: https://source.example/alpha.git@1111\n\
+            src/third_party/beta: https://source.example/beta.git@9999\n\
+            src/third_party/gamma: None\n";
+        let (count, mismatches) = dependency_mismatches(expected, drifted);
+        assert_eq!(count, 3);
+        assert_eq!(
+            mismatches,
+            [
+                "  src/third_party/beta: expected https://source.example/beta.git@2222, found https://source.example/beta.git@9999",
+                "  src/third_party/gamma: expected https://source.example/gamma.git@3333, found no checkout",
+            ]
+        );
+        assert_eq!(dependency_mismatches("", "").0, 0);
     }
 
     #[test]
