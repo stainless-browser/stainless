@@ -436,6 +436,15 @@ def translation_sources(manifest, sources, cache):
     return destination, expected
 
 
+def developer_directory(environment):
+    """The Xcode developer directory the coordinator selected, else the standard one.
+
+    The version checks in toolchain() pin the Xcode and SDK inputs, not where that
+    Xcode is installed.
+    """
+    return environment.get("DEVELOPER_DIR") or "/Applications/Xcode.app/Contents/Developer"
+
+
 def toolchain(manifest, chromium_cache):
     source = chromium_cache / "chromium" / manifest["chromium_revision"] / "src"
     depot = chromium_cache / "depot_tools" / manifest["depot_tools_revision"]
@@ -454,11 +463,17 @@ def toolchain(manifest, chromium_cache):
     if Path(sys.executable).resolve() != python.resolve():
         raise ValueError(f"Run this script with the pinned depot_tools Python: {python}")
     environment = os.environ.copy()
-    environment["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
-    xcode = subprocess.check_output(
-        ["/usr/bin/xcodebuild", "-version"], env=environment, text=True
-    ).strip()
+    environment["DEVELOPER_DIR"] = developer_directory(environment)
     expected = manifest["tools"]["xcode"]
+    try:
+        xcode = subprocess.check_output(
+            ["/usr/bin/xcodebuild", "-version"], env=environment, text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(
+            f"Xcode at {environment['DEVELOPER_DIR']} could not be used; point "
+            f"DEVELOPER_DIR at Xcode {expected['version']}: {error}"
+        ) from error
     if xcode != f"Xcode {expected['version']}\nBuild version {expected['build']}":
         raise ValueError(f"Xcode input differs: {xcode}")
     sdk = subprocess.check_output(

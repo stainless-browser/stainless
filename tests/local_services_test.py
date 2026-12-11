@@ -510,6 +510,17 @@ class RuntimeBoundaryTest(unittest.TestCase):
                 command, os.environ.copy(), dict(limits, maximum_rss_bytes=1)
             )
 
+    def test_native_builds_use_the_selected_xcode_location(self):
+        selected = "/synthetic/Xcode_27.2.app/Contents/Developer"
+        self.assertEqual(
+            services.developer_directory({"DEVELOPER_DIR": selected}), selected
+        )
+        for unset in ({}, {"DEVELOPER_DIR": ""}):
+            self.assertEqual(
+                services.developer_directory(unset),
+                "/Applications/Xcode.app/Contents/Developer",
+            )
+
     def test_owned_runtime_deadline_is_not_an_empty_success(self):
         with self.assertRaisesRegex(TimeoutError, "deadline"):
             services.run_bounded(
