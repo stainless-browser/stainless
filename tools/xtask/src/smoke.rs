@@ -580,6 +580,56 @@ fn requests_to_host(log: &Value, expected: &str) -> Result<Vec<String>> {
 
 /// Seeds a fresh synthetic HaGeZi cache listing only the loopback test host, so
 /// the browser does not download that provider's real list during the smoke.
+const SYNTHETIC_BOOKMARK: &str = "Stainless synthetic bookmark";
+
+/// The addresses saved under the synthetic bookmark's title, read through the bookmark
+/// manager's own API. With `create`, first saves that address on the bookmarks bar.
+fn synthetic_bookmarks(
+    driver: &Driver,
+    session: &str,
+    create: Option<&str>,
+) -> Result<Vec<String>> {
+    driver.post(session, "/url", json!({"url": "chrome://bookmarks/"}))?;
+    let result = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+                const [title, address, done] = arguments;
+                const failed = () => chrome.runtime.lastError && (done({error: chrome.runtime.lastError.message}), true);
+                const search = () => chrome.bookmarks.search({title}, found =>
+                    failed() || done({addresses: found.map(node => node.url)}));
+                if (!globalThis.chrome?.bookmarks) {
+                    done({error: 'The bookmark manager has no bookmarks API'});
+                } else if (address) {
+                    chrome.bookmarks.create({parentId: '1', title, url: address}, () => failed() || search());
+                } else {
+                    search();
+                }
+            "#,
+            "args": [SYNTHETIC_BOOKMARK, create]
+        }),
+    )?;
+    ensure!(
+        result["error"].is_null(),
+        "Cannot use the bookmark manager: {}",
+        result["error"]
+    );
+    serde_json::from_value(result["addresses"].clone())
+        .with_context(|| format!("Unexpected bookmark search result: {result}"))
+}
+
+/// The addresses saved under `title` on the bookmarks bar of a profile's `Bookmarks` file.
+fn bookmarks_bar_addresses(file: &Value, title: &str) -> Vec<String> {
+    file["roots"]["bookmark_bar"]["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|node| node["type"] == "url" && node["name"] == title)
+        .filter_map(|node| node["url"].as_str().map(str::to_owned))
+        .collect()
+}
+
 fn seed_threat_list(profile: &Path) -> Result<()> {
     let directory = profile.join("Stainless Threat Lists");
     fs::create_dir_all(&directory)?;
@@ -1674,8 +1724,21 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         "Print/PDF did not return a PDF"
     );
     let threat_protection = check_threat_protection(&driver, &session, &fixture)?;
+    let bookmarked = fixture.url("/second");
+    ensure!(
+        synthetic_bookmarks(&driver, &session, Some(&bookmarked))? == [bookmarked.as_str()],
+        "The bookmark manager did not save the synthetic bookmark"
+    );
     session.close()?;
     check_network_log(&profile)?;
+    let saved: Value = serde_json::from_slice(
+        &fs::read(profile.join("Default/Bookmarks"))
+            .context("The normal profile has no Bookmarks file after the browser quit")?,
+    )?;
+    ensure!(
+        bookmarks_bar_addresses(&saved, SYNTHETIC_BOOKMARK) == [bookmarked.as_str()],
+        "The synthetic bookmark was not written to the normal profile"
+    );
 
     let session =
         driver.start_session(app, &profile, &downloads, BrowserMode::InheritedIncognito)?;
@@ -1785,6 +1848,10 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         restored_cookie == "fixture=normal",
         "Normal-profile cookie did not survive restart or Incognito isolation"
     );
+    ensure!(
+        synthetic_bookmarks(&driver, &session, None)? == [bookmarked.as_str()],
+        "The synthetic bookmark did not survive the browser restarts"
+    );
     let response: Value = driver
         .client
         .post(format!("{}/session/{}/url", driver.endpoint, session.id))
@@ -1834,6 +1901,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
             "download_contents":true,
             "devtools_protocol_and_pdf":true,
             "history_restart_and_incognito_cookie_history_isolation":true,
+            "bookmark_saved_to_profile_and_kept_across_restarts":true,
             "self_signed_tls_rejected":true,
             "trusted_https_example_domain":true,
             "stainless_version_about_and_builtin_policy_source":true,
@@ -1998,6 +2066,26 @@ mod tests {
             ]
         );
         assert!(google_service_requests(&json!({})).is_err());
+    }
+
+    #[test]
+    fn reads_only_matching_addresses_from_the_bookmarks_bar() {
+        let file = json!({"roots": {
+            "bookmark_bar": {"children": [
+                {"type": "url", "name": SYNTHETIC_BOOKMARK, "url": "http://127.0.0.1:1/second"},
+                {"type": "url", "name": "Another title", "url": "http://127.0.0.1:1/other"},
+                {"type": "folder", "name": SYNTHETIC_BOOKMARK, "children": []},
+                {"type": "url", "name": SYNTHETIC_BOOKMARK}
+            ]},
+            "other": {"children": [
+                {"type": "url", "name": SYNTHETIC_BOOKMARK, "url": "http://127.0.0.1:1/elsewhere"}
+            ]}
+        }});
+        assert_eq!(
+            bookmarks_bar_addresses(&file, SYNTHETIC_BOOKMARK),
+            ["http://127.0.0.1:1/second"]
+        );
+        assert!(bookmarks_bar_addresses(&json!({}), SYNTHETIC_BOOKMARK).is_empty());
     }
 
     #[test]
