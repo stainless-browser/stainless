@@ -250,13 +250,17 @@ they do not produce or validate a new browser installer.
 `./tools/stainless smoke /exact/path/to/Stainless.app` uses the matching locally built ChromeDriver
 and disposable profiles to exercise HTTP navigation/find, tabs, downloads, DevTools/PDF,
 restart/history and Incognito isolation, and rejection of a synthetic self-signed HTTPS site.
+It opens a second window beside the existing tabs, reads from the search settings page that a
+new profile's address-bar engine is DuckDuckGo without sending a search, and saves one
+synthetic bookmark, which must be in the profile's `Bookmarks` file after the browser quits
+and still listed by the bookmark manager after the later restarts.
 The synthetic browser uses Chromium's mock Keychain and never imports the user's profile.
 It never uses `--no-sandbox` or disables TLS validation. Browser-command automation
 is not proof of desktop-input isolation; native GUI execution must follow the
 [separate-host/session requirement](#native-macos-gui-test-isolation).
 The extended smoke also checks an actual cross-origin out-of-process iframe and native
-`sandbox_check` status for its own renderer children. Native UI, bookmarks/session restoration
-and clean-host checks remain separate release gates. The synthetic TLS fixture needs the macOS `openssl` command.
+`sandbox_check` status for its own renderer children. Native UI, session restoration
+and clean-host install checks remain separate release gates. The synthetic TLS fixture needs the macOS `openssl` command.
 Its HTTPS server uses the pinned Python standard library and binds only to loopback,
 including on Macs whose bundled LibreSSL cannot bind `s_server` to a specific host.
 The smoke also loads IANA's public `https://example.com/` fixture to verify normal trusted
