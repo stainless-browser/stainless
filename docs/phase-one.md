@@ -7,8 +7,9 @@ The repository now has a Rust coordinator, focused pinned Chromium patches, a Ru
 native Swift update menu, local packaging/publication commands and synthetic tests.
 The full Chromium `chrome` target and matching ChromeDriver now compile on arm64 macOS 26.6
 with Xcode/SDK 27.2, pinned Rust 1.99.1 and Metal Toolchain 27B47. Isolated actual-browser
-checks pass for HTTP navigation/find/tabs, downloads, DevTools/PDF, history and cookie
-persistence, Incognito isolation, and rejection of an untrusted HTTPS certificate.
+checks pass for HTTP navigation/find/tabs, a second window, downloads, DevTools/PDF, history,
+cookie and bookmark persistence, Incognito isolation, the DuckDuckGo default, and rejection of
+an untrusted HTTPS certificate. See [browser baseline evidence](#browser-baseline-evidence).
 
 The first private preview candidate includes a downloadable DMG, update ZIP/feed, final hashes,
 build/source manifests and third-party notices. The DMG is installed and ejected locally before
@@ -155,6 +156,26 @@ or proves an installed automatic update.
 The [installation guide](install-macos.md) documents restart, recovery and trust limitations.
 The [clean-user update procedure](update-verification.md) defines safe provisioning,
 automatic N-to-N+1 observations and the evidence to record without credentials or personal data.
+
+## Browser baseline evidence
+
+Checked on **2026-12-11** against current source (Chromium 159.0.8154.34, 50 patches) built
+from source on a clean macOS 26.6.2 VM with Xcode 27.2, using only the documented commands.
+All data was synthetic. This covers the browser baseline only; the installed-release boxes
+under [Release evidence](#release-evidence) stay open.
+
+| Baseline requirement | Evidence | Not covered |
+| --- | --- | --- |
+| A clean Mac can fetch, compile and launch the full browser | `doctor`, `bootstrap`, `build` and `package` pass on the clean VM. The built `Stainless.app` then launched as an ordinary app, created its profile and quit | One host image and one Xcode. The clean-host fixes are a separate change to the build commands |
+| Browse HTTP and HTTPS, tabs and windows, download, inspect a page | `smoke` record: navigation and find, a second tab, a second window, a downloaded fixture with checked contents, DevTools protocol and PDF, and a trusted public HTTPS page | Driven through ChromeDriver, not by hand |
+| Search | A new profile's address-bar engine reads DuckDuckGo on the search settings page | No search is sent, so provider results are not checked |
+| Bookmarks and normal-session state survive a restart | History, a cookie and a bookmark survive browser restarts; the bookmark is also read from the profile's `Bookmarks` file | Reopening the previous windows and tabs has its own tests; see [session restore](session-restore.md) |
+| Incognito leaves no normal-profile history | The Incognito visit is absent from the normal profile's History database afterwards, and Incognito does not see the normal profile's cookie | Inherited Chromium behavior only; no stronger claim is made |
+| Chrome and Chromium data stay untouched | With synthetic `Google/Chrome` and `Chromium` folders planted in Application Support, a normal launch and quit left every name, size, timestamp and content hash unchanged. Stainless wrote only to its own `Application Support/Stainless`, `Caches/Stainless` and `dev.stainless.browser` preferences | Keychain items were not inspected: the launch used Chromium's mock Keychain |
+| No Google services or API keys needed | The build has no API keys; the smoke's network log shows 0 requests to Google service hosts, with ChromeDriver's background-network suppression turned off | The log covers the smoke's own sessions and a 30 second first-run idle period, not long idle time |
+| No `--no-sandbox`, no disabled TLS validation, no mandatory cloud call, no telemetry in the smoke | The smoke passes none of those switches, reports native-sandboxed renderers, a cross-origin out-of-process iframe and a rejected self-signed certificate. Its fixtures are on loopback | The one public request is the IANA `example.com` HTTPS check |
+| Limitations are visible in the preview notes | This page ships in every candidate as `PREVIEW-LIMITATIONS.md` | |
+| The output is a real relocatable `.app` | `package` staged the app into a DMG and an update ZIP and repeated the smoke against the staged copy | The candidate was not published, downloaded or installed |
 
 ## Release evidence
 
