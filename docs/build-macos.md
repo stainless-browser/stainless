@@ -698,7 +698,7 @@ including Google New Tab page and Lens studies. The smoke now requires that
 and `chrome://version` pages show that release first, then the Chromium version, for example
 `Version 0.1.0-preview.10 (build 10) powered by Chromium 159.0.8154.34 (arm64)`. A version
 change rebuilds only the files that read it; packaging checks the generated arguments.
-The [fifty patches](../chromium/patches/) separate identity, browsing defaults/telemetry,
+The [fifty-one patches](../chromium/patches/) separate identity, browsing defaults/telemetry,
 macOS updater integration, translated/native branding, Google-service removal and managed
 mode/local-settings integration, temporary managed startup Safe Mode, the native command palette
 profile-local shortcut customization, previewed portable keymaps and a
@@ -735,8 +735,9 @@ opt-in [lazy tab restoration](session-restore.md), resource-overview
 [pause and the background tab memory limit](resource-overview.md#pause-and-resume),
 [settings transfer](settings-transfer.md),
 [per-root Safe Storage keys](profile-isolation.md#per-root-safe-storage-keys), the
-managed mode policy-matrix browser tests and user-invoked
-[local page and search-result summaries](local-services.md#local-page-and-search-result-summaries).
+managed mode policy-matrix browser tests, user-invoked
+[local page and search-result summaries](local-services.md#local-page-and-search-result-summaries)
+and the optional [Stainless Search](search-aggregator.md) page.
 The first fourteen patch files are unchanged by the service slice.
 The Safe Mode shared startup selector is
 declared in the existing GN constants target. The generated product-version arguments and
@@ -1028,6 +1029,43 @@ way and checked on **2026-11-28**:
 
 This is source and browser evidence, not a package, release, installed feature or clean-host
 check.
+
+### Stainless Search source evidence
+
+Patch 0051 ([Stainless Search](search-aggregator.md)) was built the same way and checked on
+**2026-12-11**:
+
+- `patch-check` verifies the complete 51-patch stack, and `compile --native-tests` builds it.
+- On the build host, which launches no GUI, `stainless_privacy_unittests
+  --gtest_filter='StainlessSearch*'` passes all **23** tests.
+- In an isolated Tart macOS 26.6 VM with its own console session, no viewer and no forwarded
+  input, the documented `--gtest_filter='Stainless*-*.MANUAL_*'` run passes all **166** tests,
+  eight of them new. The VM ran the host's build tree from a read-only share. A share that
+  stays mounted across a rebuild can keep serving the previous executable: remount it, or
+  compare the executable's hash, before trusting a result.
+- First runs found three defects, fixed before the result above: the page's resource filter
+  did not expect the query in its request path, so every address with `?q=` loaded an error
+  page; the shared unit-test runner does not start Mojo, which the loader tests need; and the
+  address bar test compared the tab's `stainless:` address with the `chrome:` form.
+- The built browser, driven by its matching ChromeDriver in the same VM, showed the
+  confirmation gate before sending anything and then returned live results; see the
+  [live check](search-aggregator.md#live-check). The complete `./tools/stainless smoke` was
+  not run for this patch.
+- `security-status` at 2026-12-11T18:36Z reports the pin **159.0.8154.34** /
+  `4deb883708d3d25100c5aac2148aafc95dae95ac` superseded by official Mac Stable
+  **160.0.8195.19**. This patch does not change the pin.
+
+| Built executable | SHA-256 |
+| --- | --- |
+| Browser launcher | `4b5d3376a71cf7815e1b3232ac2443514649ca5ec77f4da0149d32585cadcfed` |
+| Stainless Framework | `862ba1849abffc95a59a988e7f09db5e508367ab11871aa317197455b968823f` |
+| `stainless_privacy_unittests` | `4c447d441d9187ae937fbf1f123b429d8f4399c78dd7991e2d14df10a508b31d` |
+| `stainless_command_palette_tests` | `6aa6861f6c10c437e0527a24cd6b358618106ac860016a3bb484535163a7da06` |
+| Matching ChromeDriver | `e83e2cf14f2d364867406a8a01d456323155864fe045817f5e22df9226d921f7` |
+
+The launcher and framework hashes are from the final coordinator build, which re-signs the
+bundle after the test run; the two test executables are the ones that ran. This is source and
+browser evidence, not a package, release, installed feature or clean-host check.
 
 ## Publication
 

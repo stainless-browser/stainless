@@ -81,6 +81,8 @@ Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, P
 isolated VM, and browser tests enforce the
 [managed mode policy matrix](profile-isolation.md#managed-browsing-modes). The versioned
 [architecture and threat model](architecture-threat-model.md) maps the current source.
+An experimental, optional [Stainless Search](search-aggregator.md) page merges results from
+sources the user confirms; DuckDuckGo stays the default engine.
 A newer preview needs a fresh version and the [release process](releasing.md).
 
 ## Open release gates

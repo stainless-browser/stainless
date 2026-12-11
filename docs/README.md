@@ -17,6 +17,7 @@ Start with the [project README](../README.md) for an overview and quickstart. Pa
 | [Site compatibility](site-compatibility.md) | The Stainless user agent and expiring per-site Google Chrome identity overrides (*current source*) |
 | [Saved-history privacy](history-privacy.md) | How saved history stays local (*current source*) |
 | [Internal addresses](internal-urls.md) | `stainless://` pages and compatibility (*current source*) |
+| [Stainless Search](search-aggregator.md) | Optional search page that merges results from sources you choose, sent straight from your Mac (*current source*, *experimental*) |
 | [Resource overview](resource-overview.md) | Tab and process resources with safe hibernate, wake, end-process, pause and resume controls and an opt-in background tab memory limit (*current source*) |
 | [Settings transfer](settings-transfer.md) | Exporting and importing an allowlist of settings with a preview (*current source*) |
 | [Portable keymaps](keymaps.md) | Keyboard shortcut export, import and format (*current source*) |
