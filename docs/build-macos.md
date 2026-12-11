@@ -136,7 +136,8 @@ It initializes the pinned tool programs with `ensure_bootstrap` without updating
 checkout, and verifies the Python shim needed by GN/Ninja.
 Running `bootstrap` again is safe. Once the source is at the pinned revision with the complete
 patch stack, it does not sync again, because `gclient` refuses a checkout with local edits and
-the applied stack is one. It checks the Rust toolchain archive hash, the `depot_tools` revision,
+the applied stack is one. It checks the installed Rust toolchain version (the archive's SHA-256 is checked when it is
+downloaded, not on later runs), the `depot_tools` revision and that it has no local edits,
 the Chromium revision, every Git dependency checkout against the revision `DEPS` pins, and the
 complete patch stack, and changes nothing. A dependency at another revision, a missing one or
 an edit outside the patch stack stops it with the path named. Credits generation uses that same
