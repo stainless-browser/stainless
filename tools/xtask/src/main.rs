@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use stainless_release::{Product, is_hex, macos_version, sha256};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -227,8 +228,33 @@ impl Workspace {
             .env("DEPOT_TOOLS_UPDATE", "0")
             .env("DEPOT_TOOLS_METRICS", "0")
             .env("DEPOT_TOOLS_WIN_TOOLCHAIN", "0");
+        command.envs(lfs_passthrough(
+            std::env::var("GIT_CONFIG_COUNT").ok().as_deref(),
+        )?);
         reapi::scrub_environment(&mut command);
         Ok(command)
+    }
+
+    /// The interpreter for the script fixtures: the pinned depot_tools Python once
+    /// bootstrap has installed it, else `python3` from PATH when it is new enough. The
+    /// `python3` that ships with Xcode is too old for them.
+    fn fixture_python(&self) -> Result<Command> {
+        if self.depot().join("python3_bin_reldir.txt").is_file() {
+            return self.chromium_command("python-bin/python3");
+        }
+        let found = output(self.command("python3").args([
+            "-c",
+            "import sys; print('%d.%d' % sys.version_info[:2])",
+        ]))
+        .context(
+            "The script fixtures need Python. Run ./tools/stainless bootstrap for the pinned interpreter, or put python3 3.11 or newer on PATH",
+        )?;
+        ensure!(
+            python_runs_fixtures(found.trim()),
+            "The script fixtures need Python 3.11 or newer; python3 on PATH is {}. Run ./tools/stainless bootstrap for the pinned interpreter, or put a newer python3 first on PATH",
+            found.trim()
+        );
+        Ok(self.command("python3"))
     }
 
     fn command(&self, program: impl AsRef<OsStr>) -> Command {
@@ -263,6 +289,13 @@ impl Workspace {
             self.manifest.platform.minimum_sdk,
             sdk.trim()
         );
+        let service_inputs: serde_json::Value = serde_json::from_slice(
+            &fs::read(self.root.join("chromium/services-inputs.json"))
+                .context("Cannot read chromium/services-inputs.json")?,
+        )?;
+        if let Some(note) = local_services::xcode_mismatch(&service_inputs, &xcode, &sdk)? {
+            eprintln!("Warning: {note}");
+        }
         output(self.command("xcrun").args(["metal", "--version"]))
             .context("The selected Xcode is missing its Metal compiler. Run DEVELOPER_DIR=/path/to/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain, then retry doctor")?;
         let rust = output(Command::new("rustc").arg("--version"))?;
@@ -322,18 +355,57 @@ impl Workspace {
         fs::create_dir_all(&self.cache)?;
         self.prepare_depot_tools()?;
         self.configure_checkout()?;
-        if self.source().join(".git").exists() {
+        let patched = if self.source().join(".git").exists() {
             self.check_source_revision()?;
-            self.check_patch_state()?;
+            self.check_patch_state()?
+        } else {
+            false
+        };
+        if patched {
+            // gclient refuses to sync a checkout with local edits, and the applied patch
+            // stack is one. The earlier sync finished before the stack was applied, so
+            // confirm its result instead of repeating it.
+            println!(
+                "Chromium is already at the pinned revision with the complete patch stack; \
+                 checking dependency checkouts instead of syncing"
+            );
+            self.check_dependency_revisions()?;
+        } else {
+            run(self
+                .chromium_command("gclient")?
+                .current_dir(self.checkout())
+                .args(["sync", "--no-history", "--nohooks", "--revision"])
+                .arg(format!("src@{}", self.manifest.chromium.revision))
+                .arg(format!("--jobs={jobs}")))?;
+            self.check_source_revision()?;
         }
-        run(self
-            .chromium_command("gclient")?
-            .current_dir(self.checkout())
-            .args(["sync", "--no-history", "--nohooks", "--revision"])
-            .arg(format!("src@{}", self.manifest.chromium.revision))
-            .arg(format!("--jobs={jobs}")))?;
-        self.check_source_revision()?;
         self.apply_patches()
+    }
+
+    fn check_dependency_revisions(&self) -> Result<()> {
+        let revisions = |actual: bool| -> Result<String> {
+            let mut command = self.chromium_command("gclient")?;
+            command.current_dir(self.checkout()).arg("revinfo");
+            if actual {
+                command.arg("--actual");
+            }
+            output(&mut command)
+        };
+        let (count, mismatches) = dependency_mismatches(&revisions(false)?, &revisions(true)?);
+        ensure!(
+            count > 0,
+            "The pinned DEPS lists no Git dependency; the checkout in {} is incomplete",
+            self.checkout().display()
+        );
+        ensure!(
+            mismatches.is_empty(),
+            "{} Chromium dependency checkouts differ from the pinned DEPS:\n{}\nRestore them, or move {} aside and run bootstrap again",
+            mismatches.len(),
+            mismatches.join("\n"),
+            self.checkout().display()
+        );
+        println!("{count} Git dependency checkouts match the pinned DEPS");
+        Ok(())
     }
 
     fn prepare_depot_tools(&self) -> Result<()> {
@@ -705,6 +777,77 @@ fn choose_developer_directory(
     }
 }
 
+/// Whether a `major.minor` Python version has what the script fixtures use
+/// (`hashlib.file_digest`, new in 3.11).
+fn python_runs_fixtures(version: &str) -> bool {
+    version
+        .split_once('.')
+        .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
+        .is_some_and(|version| version >= (3, 11))
+}
+
+/// Compares `gclient revinfo` with `gclient revinfo --actual`. Returns how many Git
+/// dependencies DEPS pins and a line for each whose checkout is missing or elsewhere.
+/// Package-store entries print differently in the two listings and are not Git checkouts.
+fn dependency_mismatches(expected: &str, actual: &str) -> (usize, Vec<String>) {
+    fn git_pins(text: &str) -> BTreeMap<&str, &str> {
+        text.lines()
+            .filter_map(|line| line.split_once(": "))
+            .filter(|(_, address)| {
+                address.starts_with("https://")
+                    && !address.contains("chrome-infra-packages.appspot.com")
+                    && address.rsplit_once('@').is_some()
+            })
+            .collect()
+    }
+    let expected = git_pins(expected);
+    let actual = git_pins(actual);
+    let mismatches = expected
+        .iter()
+        .filter(|(path, _)| **path != "src")
+        .filter_map(|(path, pinned)| match actual.get(path) {
+            Some(found) if found == pinned => None,
+            Some(found) => Some(format!("  {path}: expected {pinned}, found {found}")),
+            None => Some(format!("  {path}: expected {pinned}, found no checkout")),
+        })
+        .collect();
+    (expected.len(), mismatches)
+}
+
+/// Git configuration, as environment variables, that turns the host's Git LFS filter off for
+/// a child process. The Chromium checkout is built from LFS pointers, never LFS content: a
+/// host filter would either download unused prebuilt libraries or, when `git-lfs` is not on
+/// PATH, fail the sync. Entries are appended after any the caller already passes.
+fn lfs_passthrough(existing_count: Option<&str>) -> Result<Vec<(String, String)>> {
+    const SETTINGS: [(&str, &str); 4] = [
+        ("filter.lfs.process", ""),
+        ("filter.lfs.smudge", ""),
+        ("filter.lfs.clean", ""),
+        ("filter.lfs.required", "false"),
+    ];
+    let first: usize = match existing_count.map(str::trim) {
+        None | Some("") => 0,
+        Some(count) => count
+            .parse()
+            .with_context(|| format!("GIT_CONFIG_COUNT is not a number: {count}"))?,
+    };
+    let mut variables = vec![(
+        "GIT_CONFIG_COUNT".to_owned(),
+        (first + SETTINGS.len()).to_string(),
+    )];
+    for (offset, (key, value)) in SETTINGS.iter().enumerate() {
+        variables.push((
+            format!("GIT_CONFIG_KEY_{}", first + offset),
+            (*key).to_owned(),
+        ));
+        variables.push((
+            format!("GIT_CONFIG_VALUE_{}", first + offset),
+            (*value).to_owned(),
+        ));
+    }
+    Ok(variables)
+}
+
 fn parse_disk_usage(text: &str) -> Result<(String, u64)> {
     let row = text
         .lines()
@@ -848,15 +991,13 @@ fn execute() -> Result<()> {
                 .command("cargo")
                 .current_dir(&workspace.root)
                 .args(["test", "--locked", "--workspace"]))?;
-            run(workspace
-                .command("python3")
-                .arg(workspace.root.join("tests/local_services_test.py")))?;
-            run(workspace
-                .command("python3")
-                .arg(workspace.root.join("tools/push_fixture/test_fixture.py")))?;
-            run(workspace
-                .command("python3")
-                .arg(workspace.root.join("tests/release_script_test.py")))?;
+            for script in [
+                "tests/local_services_test.py",
+                "tools/push_fixture/test_fixture.py",
+                "tests/release_script_test.py",
+            ] {
+                run(workspace.fixture_python()?.arg(workspace.root.join(script)))?;
+            }
             package::build_ui(
                 &workspace,
                 &workspace.root.join("target/debug/stainless-update"),
@@ -953,6 +1094,148 @@ mod tests {
             Some(PathBuf::from(
                 "/synthetic/Selected-Xcode.app/Contents/Developer"
             ))
+        );
+    }
+
+    #[test]
+    fn script_fixtures_refuse_a_python_older_than_3_11() {
+        for supported in ["3.11", "3.13", "4.0"] {
+            assert!(python_runs_fixtures(supported), "{supported}");
+        }
+        for unsupported in ["3.9", "3.10", "2.7", "3", "", "three.eleven"] {
+            assert!(!python_runs_fixtures(unsupported), "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn doctor_names_the_xcode_that_local_services_pin() {
+        let inputs = serde_json::json!({"tools": {"xcode": {
+            "version": "27.2", "build": "27B52", "sdk": "27.2"
+        }}});
+        let pinned = "Xcode 27.2\nBuild version 27B52\n";
+        assert_eq!(
+            local_services::xcode_mismatch(&inputs, pinned, "27.2\n").unwrap(),
+            None
+        );
+        let note =
+            local_services::xcode_mismatch(&inputs, "Xcode 26.6\nBuild version 17G1\n", "26.5")
+                .unwrap()
+                .unwrap();
+        assert!(note.contains("need Xcode 27.2 (build 27B52) with SDK 27.2"));
+        assert!(note.contains("found Xcode 26.6, Build version 17G1 with SDK 26.5"));
+        assert!(
+            local_services::xcode_mismatch(&inputs, pinned, "27.1")
+                .unwrap()
+                .is_some()
+        );
+        assert!(local_services::xcode_mismatch(&serde_json::json!({}), pinned, "27.2").is_err());
+    }
+
+    #[test]
+    fn dependency_check_compares_git_pins_and_ignores_package_stores() {
+        let expected = "src: https://source.example/src.git\n\
+            src/third_party/alpha: https://source.example/alpha.git@1111\n\
+            src/third_party/beta: https://source.example/beta.git@2222\n\
+            src/third_party/gamma: https://source.example/gamma.git@3333\n\
+            src/tools:pkg/${arch}: https://chrome-infra-packages.appspot.com/pkg/${arch}@version:1\n\
+            src/data:blob-aa: gs://bucket/blob-aa\n";
+        let matching = "src: https://source.example/src.git@0000\n\
+            src/third_party/alpha: https://source.example/alpha.git@1111\n\
+            src/third_party/beta: https://source.example/beta.git@2222\n\
+            src/third_party/gamma: https://source.example/gamma.git@3333\n\
+            src/tools:pkg/${arch}: https://chrome-infra-packages.appspot.com/p/pkg/mac-arm64/+/abc\n\
+            src/data:blob-aa: gs://bucket/blob-aa\n";
+        assert_eq!(dependency_mismatches(expected, matching), (3, Vec::new()));
+
+        let drifted = "src: https://source.example/src.git@0000\n\
+            src/third_party/alpha: https://source.example/alpha.git@1111\n\
+            src/third_party/beta: https://source.example/beta.git@9999\n\
+            src/third_party/gamma: None\n";
+        let (count, mismatches) = dependency_mismatches(expected, drifted);
+        assert_eq!(count, 3);
+        assert_eq!(
+            mismatches,
+            [
+                "  src/third_party/beta: expected https://source.example/beta.git@2222, found https://source.example/beta.git@9999",
+                "  src/third_party/gamma: expected https://source.example/gamma.git@3333, found no checkout",
+            ]
+        );
+        assert_eq!(dependency_mismatches("", "").0, 0);
+    }
+
+    #[test]
+    fn lfs_passthrough_appends_after_entries_the_caller_already_passes() {
+        let fresh = lfs_passthrough(None).unwrap();
+        assert_eq!(fresh[0], ("GIT_CONFIG_COUNT".to_owned(), "4".to_owned()));
+        assert!(fresh.contains(&(
+            "GIT_CONFIG_KEY_0".to_owned(),
+            "filter.lfs.process".to_owned()
+        )));
+        assert!(fresh.contains(&("GIT_CONFIG_VALUE_3".to_owned(), "false".to_owned())));
+
+        let appended = lfs_passthrough(Some("2")).unwrap();
+        assert_eq!(appended[0].1, "6");
+        assert!(appended.iter().all(|(name, _)| {
+            name == "GIT_CONFIG_COUNT" || !(name.ends_with("_0") || name.ends_with("_1"))
+        }));
+        assert!(appended.contains(&(
+            "GIT_CONFIG_KEY_5".to_owned(),
+            "filter.lfs.required".to_owned()
+        )));
+        assert_eq!(lfs_passthrough(Some("")).unwrap()[0].1, "4");
+        assert!(lfs_passthrough(Some("many")).is_err());
+    }
+
+    #[test]
+    fn checkout_survives_a_host_lfs_filter_without_git_lfs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repository = fixture.path().join("repository");
+        let config = fixture.path().join("gitconfig");
+        fs::create_dir_all(&repository).unwrap();
+        fs::write(
+            &config,
+            "[filter \"lfs\"]\n\tprocess = stainless-absent-lfs filter-process\n\
+             \tsmudge = stainless-absent-lfs smudge -- %f\n\
+             \tclean = stainless-absent-lfs clean -- %f\n\trequired = true\n\
+             [user]\n\tname = Fixture\n\temail = fixture@example.invalid\n",
+        )
+        .unwrap();
+        let git = |arguments: &[&str], passthrough: bool| {
+            let mut command = Command::new("git");
+            command
+                .arg("-C")
+                .arg(&repository)
+                .args(arguments)
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_CONFIG_COUNT");
+            if passthrough {
+                command.envs(lfs_passthrough(None).unwrap());
+            }
+            command.output().unwrap().status.success()
+        };
+        let pointer = "version https://git-lfs.github.com/spec/v1\n\
+                       oid sha256:0000000000000000000000000000000000000000000000000000000000000000\n\
+                       size 1\n";
+        assert!(git(&["init", "--quiet"], true));
+        fs::write(
+            repository.join(".gitattributes"),
+            "*.bin filter=lfs -text\n",
+        )
+        .unwrap();
+        fs::write(repository.join("library.bin"), pointer).unwrap();
+        assert!(git(&["add", "."], true));
+        assert!(git(
+            &["commit", "--quiet", "--no-gpg-sign", "-m", "fixture"],
+            true
+        ));
+
+        fs::remove_file(repository.join("library.bin")).unwrap();
+        assert!(!git(&["checkout", "--", "library.bin"], false));
+        assert!(git(&["checkout", "--", "library.bin"], true));
+        assert_eq!(
+            fs::read_to_string(repository.join("library.bin")).unwrap(),
+            pointer
         );
     }
 
