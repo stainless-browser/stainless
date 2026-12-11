@@ -353,7 +353,7 @@ Results with those fixes:
 
 | Command | Result | Time |
 | --- | --- | --- |
-| `doctor` | Pass. Includes the one-time download and SHA-256 check of Rust 1.99.1 and the coordinator build | 61 s |
+| `doctor` | Pass. Includes the one-time download and SHA-256 check of Rust 1.99.1; the very first run, which also compiled the coordinator, took 87 s | 61 s |
 | `bootstrap --jobs 12`, empty cache | Pass. Pinned `depot_tools`, Chromium 159.0.8154.34 at `4deb883708d3d25100c5aac2148aafc95dae95ac`, 50 patches | 18 min |
 | `bootstrap --jobs 12`, twice more | Pass both times, no change: "151 Git dependency checkouts match the pinned DEPS", then the patch stack verified | 8 and 7 min |
 | `patch-check` | Pass | 3 min |
