@@ -84,6 +84,11 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
         .arg(
             workspace
                 .root
+                .join("components/updater/macos/launch_observation.swift"),
+        )
+        .arg(
+            workspace
+                .root
                 .join("components/updater/macos/managed_profiles.swift"),
         )
         .arg("-o")
@@ -147,6 +152,32 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
         .arg("-o")
         .arg(&tests))?;
     run(&mut Command::new(tests))?;
+    let launch_tests = destination.join("launch-observation-tests");
+    run(workspace
+        .command("xcrun")
+        .args([
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "6",
+            "-warnings-as-errors",
+            "-parse-as-library",
+            "-target",
+            "arm64-apple-macosx13.0",
+        ])
+        .arg(
+            workspace
+                .root
+                .join("components/updater/macos/launch_observation.swift"),
+        )
+        .arg(
+            workspace
+                .root
+                .join("components/updater/tests/launch_observation_tests.swift"),
+        )
+        .arg("-o")
+        .arg(&launch_tests))?;
+    run(&mut Command::new(launch_tests))?;
     let profile_tests = destination.join("managed-profiles-tests");
     run(workspace
         .command("xcrun")

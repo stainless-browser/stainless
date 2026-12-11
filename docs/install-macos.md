@@ -1,10 +1,11 @@
 # Installing and updating Stainless on macOS
 
 **Unsigned preview candidates are available. Phase 1 verification remains in progress.**
-The local DMG install/eject/browsing and update-archive checks pass. A separate clean-Mac
-installation and authorized automatic N-to-N+1 restart still need release evidence.
-Use the [clean-user verification procedure](update-verification.md) to record that evidence
-without substituting local payload fixtures or publisher credentials.
+A clean macOS VM has downloaded, verified and installed preview.9, and its updater found and
+staged preview.11 by itself. **The automatic restart into the update fails in preview.9 to
+preview.11**; see the [known issue](#known-issue-automatic-updates-from-preview9-to-preview11).
+The [clean-user verification procedure](update-verification.md) holds the recorded run and
+the gates that remain open.
 
 The newest published preview is **0.1.0-preview.11** (Chromium 159.0.8154.34); see
 [project status](status.md#published-previews) for what each preview adds.
@@ -18,9 +19,9 @@ enabled.
 
 ## Local development candidate
 
-Preview.8 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
+Preview.11 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
 see [project status](status.md) for what it adds. The default branch is still versioned
-0.1.0-preview.8, so a local package from it is a development build, not an update to an
+0.1.0-preview.11, so a local package from it is a development build, not an update to an
 installed copy. A newer preview needs a fresh version through the [release process](releasing.md).
 
 Local preview.5 to preview.7 candidates were built and checked locally but never published.
@@ -243,6 +244,34 @@ The updater is an unprivileged user process, not a root daemon. Installation err
 non-writable Applications folders, remain visible. It does not invoke `sudo` or silently
 elevate. Use `~/Applications` or arrange appropriate app-folder permissions.
 
+Every unsigned build has a new ad-hoc identity, so after an update or a manual install macOS
+can ask for your login Keychain password to let Stainless use **Stainless Safe Storage**.
+Check that the dialog names Stainless. If you deny it, bookmarks and tabs still load and
+Stainless asks you to relaunch so it can load encrypted profile data such as cookies.
+
+### Known issue: automatic updates from preview.9 to preview.11
+
+**Restart to Update** in preview.9, preview.10 and preview.11 installs the new preview, starts
+it and then rolls it back within a few seconds, before the new browser has finished starting.
+You see "Stainless quit unexpectedly", no browser stays open, and the menu reports that the
+new browser did not complete startup. The updater then refuses that preview: "This preview
+failed its previous launch and was rolled back."
+
+Your previous app, bookmarks, tabs and profile are intact: open Stainless again to keep
+using it. To get the newer preview:
+
+1. Quit Stainless, then choose **Quit Stainless Updates** in the S menu.
+2. [Install the newer preview](#install-a-preview) from its DMG, replacing the installed app.
+3. Launch it. Your profile is reused.
+
+The menu can keep showing the old rollback as "Update error" until a later update succeeds;
+checks still run. The retained `.Stainless.previous-TRANSACTION.app` and
+`.Stainless.failed-profile-TRANSACTION` are safe to delete once the new preview works.
+
+The fix is in current source: the helper now treats a start as failed only after a launched
+browser has exited. An installed helper performs its own update, so each installed copy needs
+one manual install of a preview that contains the fix.
+
 ## Backups and recovery
 
 Replacement uses an atomic macOS directory exchange: an interruption cannot create a gap
@@ -339,8 +368,8 @@ signatures are executable-integrity checks, not publisher identity.
 
 No signing key, notarization credential, telemetry or privileged always-on service is needed.
 Authenticated metadata/transparency and stronger rollback protection are later work.
-The packaged browser and archive integrity checks pass locally. Real private authorization
-and the complete automatic N-to-N+1/recovery path remain unverified until the
+The packaged browser and archive integrity checks pass locally. The complete automatic
+N-to-N+1/recovery path remains unverified for published previews until the
 [release evidence](phase-one.md#release-evidence) is recorded.
 
 ## Remove Stainless
@@ -351,5 +380,7 @@ move the installed app to Trash. Keep profile/backups if you want to reinstall.
 If deliberately removing local data too, review and remove only the Stainless-specific
 Application Support/cache/updater directories above, retained previous-app bundles and
 failed-profile directories. Do not remove Chrome/Chromium folders or unrelated cache roots.
+`~/Library/Preferences/dev.stainless.browser.plist` and any `Stainless-*.ips` crash reports
+under `~/Library/Logs/DiagnosticReports` are Stainless-specific too.
 The separate `Stainless Safe Storage` Keychain item can be removed after you no longer need
 encrypted cookies/passwords from the retained profile.

@@ -13,6 +13,29 @@ fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
         .with_context(|| format!("Missing native runtime provenance field: {name}"))
 }
 
+/// A note for `doctor` when the host's Xcode is not the one the pinned local-service
+/// inputs require: `compile` and `build` would otherwise first stop after their hooks.
+pub(super) fn xcode_mismatch(inputs: &Value, xcode: &str, sdk: &str) -> Result<Option<String>> {
+    let pinned = |name: &str| {
+        inputs["tools"]["xcode"][name]
+            .as_str()
+            .with_context(|| format!("chromium/services-inputs.json has no tools.xcode.{name}"))
+    };
+    let (version, build, pinned_sdk) = (pinned("version")?, pinned("build")?, pinned("sdk")?);
+    let found = xcode.lines().map(str::trim).collect::<Vec<_>>().join(", ");
+    Ok(
+        (xcode.trim() != format!("Xcode {version}\nBuild version {build}")
+            || sdk.trim() != pinned_sdk)
+            .then(|| {
+                format!(
+                    "compile and build need Xcode {version} (build {build}) with SDK {pinned_sdk} \
+                     for the pinned local-service inputs; found {found} with SDK {}",
+                    sdk.trim()
+                )
+            }),
+    )
+}
+
 pub(super) fn build(workspace: &Workspace) -> Result<Value> {
     let cache = std::env::var_os("STAINLESS_SERVICES_CACHE_DIR")
         .map(PathBuf::from)

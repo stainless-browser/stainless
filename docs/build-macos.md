@@ -39,8 +39,8 @@ focus or keyboard input. Neither `--headless=new`, a virtual-display assertion,
 background application behavior, a disposable HOME nor mock Keychain establishes
 desktop-input isolation. The same precaution applies to aggregate commands that
 launch AppKit GUI helpers: `./tools/stainless test`, `package`, and also `build`,
-which finishes by running the updater's offscreen Swift branding, token-template and
-managed-profile checks.
+which finishes by running the updater's offscreen Swift branding, token-template,
+launch-observation and managed-profile checks.
 
 Use a **dedicated macOS test VM or separate test host**, with its own logged-in
 GUI environment and no personal keyboard input forwarded into it. Close any VM
@@ -76,12 +76,12 @@ Treat unisolated fixture profiles and logs as potentially sensitive.
 | Requirement | Baseline |
 | --- | --- |
 | Build host | Apple Silicon Mac with an APFS source/cache volume |
-| Xcode | Full Xcode 26.6 or newer, license accepted |
-| macOS SDK | 26.5 or newer; record the actual SDK in every build manifest |
+| Xcode | Full Xcode 27.2 (build 27B52), license accepted, installed anywhere. `doctor`, `bootstrap`, `patch-check` and `test` accept 26.6 or newer; `compile` and `build` need exactly the version the [local-service inputs](local-services.md) pin, and `doctor` warns when the selected Xcode is another one |
+| macOS SDK | 27.2 for `compile` and `build`, 26.5 or newer otherwise; the actual SDK is recorded in every build manifest |
 | Metal compiler | Xcode's optional Metal Toolchain component, required by ANGLE's Metal shaders |
 | Memory | At least 16 GiB; 32 GiB or more recommended |
 | Disk | At least 100 GiB free before fetching; reserve 300 GiB or more for sources, outputs, packages and backups |
-| Initial tools | Git, curl, a working Apple developer-tool selection |
+| Initial tools | Git, curl, a working Apple developer-tool selection. Git LFS is not needed: the Chromium sync turns the host's LFS filter off for its own commands. No Python needs installing: after `bootstrap`, `test` runs its script fixtures with the pinned `depot_tools` interpreter. Before `bootstrap`, as on the hosted check, it uses `python3` from PATH and needs 3.11 or newer; the 3.9 that ships with Xcode is refused with that reason |
 | Coordinator | Rust 1.99.1; the entry point downloads a locally installed, SHA-256-pinned toolchain if needed |
 | Runtime target | arm64 macOS 13.0+, inherited from the pinned Chromium baseline; this is not yet a tested support matrix |
 
@@ -133,7 +133,14 @@ is upgraded automatically; user-edited checkout configurations are preserved and
 `bootstrap` verifies the host, fetches the pinned `depot_tools` and Chromium revisions,
 syncs Chromium's DEPS without running hooks, and applies the complete downstream patch stack.
 It initializes the pinned tool programs with `ensure_bootstrap` without updating their Git
-checkout, and verifies the Python shim needed by GN/Ninja. Credits generation uses that same
+checkout, and verifies the Python shim needed by GN/Ninja.
+Running `bootstrap` again is safe. Once the source is at the pinned revision with the complete
+patch stack, it does not sync again, because `gclient` refuses a checkout with local edits and
+the applied stack is one. It checks the installed Rust toolchain version (the archive's SHA-256 is checked when it is
+downloaded, not on later runs), the `depot_tools` revision and that it has no local edits,
+the Chromium revision, every Git dependency checkout against the revision `DEPS` pins, and the
+complete patch stack, and changes nothing. A dependency at another revision, a missing one or
+an edit outside the patch stack stops it with the path named. Credits generation uses that same
 pinned interpreter rather than assuming a `depot_tools/python3` executable exists.
 `build` runs Chromium's hooks, generates GN files and builds `chrome` and matching `chromedriver`,
 then compiles the Rust updater and native Swift menu. Eight jobs are the default to avoid
@@ -321,6 +328,65 @@ Output is under `dist/VERSION/`. Packaging refuses to overwrite a previous candi
 the prior usable app/package and profile snapshots; do not clean them as ordinary build output.
 After a verified release, [`scripts/release.sh`](../scripts/release.sh) removes older packages
 and other revision caches unless `--keep-artifacts` is given ([cleanup](releasing.md#cleanup)).
+
+## Clean-host source build evidence
+
+Checked on **2026-12-11** in a new Tart VM made from the public
+`ghcr.io/cirruslabs/macos-tahoe-xcode:27.2` image: Apple Silicon, macOS 26.6.2 (25G83),
+Xcode 27.2 (27B52) at `/Applications/Xcode_27.2.app`, SDK 27.2, 12 virtual CPUs, 48 GiB RAM,
+a 320 GB APFS disk. The VM had Git and curl, no Rust, no `depot_tools`, no Chromium source,
+no Stainless cache and only the Python 3.9 that ships with Xcode. Nothing was installed by
+hand. Every command below is the documented one, run over SSH from a fresh
+`git clone` of this repository; the VM's own console session ran the AppKit and browser checks.
+
+The first attempt at each stage found a defect that stopped a clean host. Each was fixed in
+the coordinator and the stage repeated:
+
+| Stage | What stopped a clean host | Fix |
+| --- | --- | --- |
+| `bootstrap` | The image's Git configuration enables the LFS filter, but `git-lfs` is not on the coordinator's PATH. The sync of `third_party/litert` failed with `git-lfs: command not found` | The sync turns the LFS filter off for its own commands. Chromium uses those files as pointers only |
+| `bootstrap`, second run | `gclient` refuses to sync a checkout with local edits, and the applied patch stack is one, so a repeat always failed | A repeat verifies the revision, every Git dependency and the patch stack instead of syncing |
+| `build` | The local-service build forced `/Applications/Xcode.app`, though `doctor` had accepted the Xcode installed elsewhere | It uses the developer directory the coordinator selected |
+| `test` | The script fixtures ran with `python3` from PATH, which is Xcode's 3.9; they need 3.11 | They run with the pinned `depot_tools` interpreter |
+
+Results with those fixes:
+
+| Command | Result | Time |
+| --- | --- | --- |
+| `doctor` | Pass. Includes the one-time download and SHA-256 check of Rust 1.99.1; the very first run, which also compiled the coordinator, took 87 s | 61 s |
+| `bootstrap --jobs 12`, empty cache | Pass. Pinned `depot_tools`, Chromium 159.0.8154.34 at `4deb883708d3d25100c5aac2148aafc95dae95ac`, 50 patches | 18 min |
+| `bootstrap --jobs 12`, twice more | Pass both times, no change: "151 Git dependency checkouts match the pinned DEPS", then the patch stack verified | 8 and 7 min |
+| `patch-check` | Pass | 3 min |
+| `build --jobs 12` | Pass: hooks, `chrome`, `chromedriver`, local-service libraries, updater, native menu and its offscreen checks | 85 min |
+| `test` | Pass: Rust workspace tests, three script fixtures, native chooser and recovery checks | 50 s |
+| `build --jobs 12`, again | Pass, nothing recompiled in Chromium | 5 min |
+| `package` | Pass, including the synthetic full-browser smoke against the staged app | 5 min |
+
+`package` wrote, without any hosted workflow, the candidate folder `dist/0.1.0-preview.11`:
+the DMG, the update ZIP, the `stainless-preview.json` feed, `SHA256SUMS`,
+`stainless-build.json`, `browser-smoke.json`, `release-status.json`, `Cargo.lock`, the
+Chromium, Rust and updater notices, the updater dependency sources and the install,
+limitation, isolation and removed-service notes.
+
+`stainless-build.json` records the product revision and that the tree was clean, the 50
+patches, Chromium's `DEPS` hash and all 241 resolved dependency revisions, the GN arguments
+hash, `Cargo.lock` hash, Xcode 27.2 (27B52), SDK 27.2, the Metal compiler, Swift 6.4.2,
+`rustc 1.99.1`, the pinned Python, macOS 26.6.2, the deployment target, the local-service
+input provenance and the hashes of the browser, updater and native menu executables.
+
+Limits of this evidence:
+
+- The stages ran at successive commits of one branch as each defect was fixed, not as one
+  uninterrupted pass: the empty-cache `bootstrap` at `c38ae6a`, the repeats at `bb8f230`,
+  the full `build` at `7987d31`, and `test`, the second `build` and `package` at `734d3e1`.
+  No later commit changed a step that had already passed.
+- One host image and one Xcode. A Mac with Xcode 26.6 passes `doctor` with a warning and
+  cannot `build`; see [Requirements](#requirements).
+- The candidate is unpublished and its `release-status.json` still marks clean-host
+  download and install, installed updates and failure recovery `not_recorded`. This is a
+  source-build check, not an installed-release gate; those are in
+  [update verification](update-verification.md).
+- The pinned Chromium was already superseded by Mac Stable 160.0.8195.19 on that date.
 
 ## Continuous integration
 
