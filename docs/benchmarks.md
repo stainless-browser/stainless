@@ -114,16 +114,16 @@ first site and the 10-tab scenario the first ten.
 
 | # | Site | # | Site |
 | --- | --- | --- | --- |
-| 1 | https://www.spotify.com/us/ | 11 | https://www.walmart.com/ |
-| 2 | https://www.youtube.com/ | 12 | https://www.w3.org/ |
-| 3 | https://www.reddit.com/ | 13 | https://www.mozilla.org/en-US/ |
-| 4 | https://www.npr.org/ | 14 | https://medium.com/ |
-| 5 | https://www.nationalgeographic.com/ | 15 | https://kubernetes.io/ |
-| 6 | https://www.target.com/ | 16 | https://www.weather.com/ |
-| 7 | https://gitlab.com/ | 17 | https://www.bloomberg.com/ |
-| 8 | https://www.bestbuy.com/ | 18 | https://www.netflix.com/ |
-| 9 | https://www.amazon.com/ | 19 | https://www.booking.com/ |
-| 10 | https://www.microsoft.com/en-us/ | 20 | https://www.bbc.com/ |
+| 1 | `https://www.spotify.com/us/` | 11 | `https://www.walmart.com/` |
+| 2 | `https://www.youtube.com/` | 12 | `https://www.w3.org/` |
+| 3 | `https://www.reddit.com/` | 13 | `https://www.mozilla.org/en-US/` |
+| 4 | `https://www.npr.org/` | 14 | `https://medium.com/` |
+| 5 | `https://www.nationalgeographic.com/` | 15 | `https://kubernetes.io/` |
+| 6 | `https://www.target.com/` | 16 | `https://www.weather.com/` |
+| 7 | `https://gitlab.com/` | 17 | `https://www.bloomberg.com/` |
+| 8 | `https://www.bestbuy.com/` | 18 | `https://www.netflix.com/` |
+| 9 | `https://www.amazon.com/` | 19 | `https://www.booking.com/` |
+| 10 | `https://www.microsoft.com/en-us/` | 20 | `https://www.bbc.com/` |
 
 No tab timed out or failed in any run. Best Buy reached its load event after about 29 s in
 every browser, which dominates the 10-tab load-phase wall time. One retail Chrome 20-tab
