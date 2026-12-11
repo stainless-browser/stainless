@@ -274,14 +274,14 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
 paths preserve user data; normal browsing remains usable with productivity UI hidden. Resource
 controls accurately label shared/approximate usage. Repackage and install the new DMG.
 
+#33 is bounded Zen UX research feeding #8, not permission to change the engine, copy assets, expand
+scope automatically, or delay Phase 1.
 The [Zen UX research](zen-ux-research.md) for #33 is recorded: spaces, split view and hideable
 panels stay with #7 and #8 as planned, with two added design rules for #8 (a keyboard path for
 every split action and a persistent keyboard toggle for every hidden surface). A default
 container per space, split view beyond Chromium's built-in one and a link preview overlay are
 unapproved proposals; hiding the address bar outside full screen and automatic previews are
 rejected.
-#33 is bounded Zen UX research feeding #8, not permission to change the engine, copy assets, expand
-scope automatically, or delay Phase 1.
 
 ### Phase 3: Privacy, audit, and vault
 
