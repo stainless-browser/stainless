@@ -86,6 +86,8 @@ isolated VM, and browser tests enforce the
 [architecture and threat model](architecture-threat-model.md) maps the current source.
 Current source also fixes the false update rollback above and disables **Restart to Update**
 until an update is staged. Installed previews get that fix only with a later preview.
+An experimental, optional [Stainless Search](search-aggregator.md) page merges results from
+sources the user confirms; DuckDuckGo stays the default engine.
 A newer preview needs a fresh version and the [release process](releasing.md).
 
 ## Open release gates

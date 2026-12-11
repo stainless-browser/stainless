@@ -13,7 +13,10 @@ queries and fragments:
 
 `settings`, `password-manager`, `history`, `downloads`, `bookmarks`,
 `extensions`, `version`, `policy`, `components`, `credits`,
-`certificate-manager`, `chrome-urls`, `about` and `help`.
+`certificate-manager`, `chrome-urls`, `about`, `help` and `search`.
+
+`stainless://search` is the optional [Stainless Search](search-aggregator.md) page. Unlike
+the other hosts it is a Stainless page, not a renamed Chromium one.
 
 Availability still follows the canonical native page; aliases do not enable
 disabled or unavailable features.

@@ -1,0 +1,223 @@
+# Stainless Search
+
+*Current source, experimental.* Installed previews do not have this page.
+
+Stainless Search is an optional search page built into the browser. It sends the query you
+submit to the sources you turned on, straight from your Mac, and shows one merged list with
+every result attributed to the sources that returned it. There is no Stainless server, no
+account, no search profile and no AI in the path. Tracking issue:
+[#61](https://github.com/stainless-browser/stainless/issues/61).
+
+It is a first slice, not a replacement for a general web search engine: the only source that
+works without setup is Wikipedia. General web results need a SearXNG instance that you run or
+trust.
+
+## Use it
+
+- Open **`stainless://search`**, or
+- choose **Stainless Search** under Settings, Search engine, Manage search engines and site
+  search, and make it the default, or
+- type the keyword `search.stainless`, press Tab, and type a query for a single search.
+
+DuckDuckGo stays the default search engine. Stainless Search is offered once per profile as an
+ordinary engine entry; if you delete it, it is not added again. Direct navigation, site
+searches and every other engine work as before.
+
+The first time, the page shows the source list and sends nothing until you choose **Use these
+sources**. The same list stays available under **Sources and privacy**.
+
+## Sources
+
+| Source | Default | Receives the query | Access | Attribution and terms | Key, cost |
+| --- | --- | --- | --- | --- | --- |
+| Wikipedia | On | `<language>.wikipedia.org` (Wikimedia Foundation) | MediaWiki Action API, `action=query&list=search`, 10 results | Each result names Wikipedia and links to the article; text is CC BY-SA 4.0. Follows the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette): one request per submitted query, an `Api-User-Agent` header naming the client | None |
+| Wiktionary | Off | `<language>.wiktionary.org` (Wikimedia Foundation) | Same API | Same | None |
+| Your SearXNG instance | On, but unused until you enter an address | The instance you entered, and whichever engines its operator enabled | [SearXNG Search API](https://docs.searxng.org/dev/search_api.html), `GET /search?q=...&format=json` | Each result names the instance and the engines it reported | Yours to run |
+
+Access methods were checked against the linked official pages on 2026-12-11. The language is a
+Wikimedia language code such as `en` or `it`. A SearXNG address must be `https://`, or
+`http://` on this computer only, with no sign-in details or query. The instance must have the
+JSON output format enabled; many public instances disable it and answer HTTP 403, which the
+page reports as a refusal.
+
+Adding a source means adding an adapter in
+`chrome/browser/stainless_search/adapters.cc` (request address, response parser) and an entry
+in `search_prefs.cc`. No source is added without a row in the table above.
+
+## What each source receives
+
+One `GET` request per enabled source per submitted query. Nothing is sent while you type.
+
+| Sent | Not sent |
+| --- | --- |
+| The query text and the fixed options shown above | Cookies and stored sign-ins (the request omits credentials) |
+| Your network address, as with any connection | A referrer |
+| The browser's ordinary `User-Agent` and `Accept-Language` headers | History, open tabs, other profiles' data, or any identifier made for search |
+| `Accept: application/json`; `Api-User-Agent` for Wikimedia | The query to any address a source redirects to: redirects are refused |
+
+Requests use the profile's network settings, including a configured proxy. Responses are not
+written to the HTTP cache. Stainless keeps no query log; the results page is an internal page
+and is not written to browsing history. A query can itself identify you, so this is data
+minimization, not anonymity.
+
+### Compared with a proxying search engine
+
+DuckDuckGo proxies partner requests through its own servers. A local aggregator cannot do
+that without a proxy, and Stainless does not operate one.
+
+| Technique | Local Stainless Search | With your own SearXNG instance | With Tor ([#14](https://github.com/stainless-browser/stainless/issues/14), not implemented) |
+| --- | --- | --- | --- |
+| Source sees the proxy, not you | No: each source sees your address | Engines see the instance; the instance operator sees you | Sources would see an exit relay |
+| No unique identifiers passed | Yes for cookies, sign-ins and referrer; the address remains | Same toward the instance | Not available yet |
+| Only generic browser information | The ordinary user agent and language headers are sent | The instance chooses what it forwards | Not available yet |
+| Random nearby location | No location is sent at all | No location is sent by Stainless | Not available yet |
+
+## Merging and ranking
+
+- **Deduplication.** Two results are the same document when they share host (ignoring a
+  leading `www.`), port, path (ignoring a trailing slash) and query after cleanup. Scheme and
+  fragment are ignored. A source that lists one document twice counts once.
+- **Ranking.** Reciprocal rank fusion: a result ranked `r` by a source scores
+  `1 / (60 + r)`, summed over the sources that returned it. Ties go to the better single
+  rank, then to the earlier source in the list, then to the address. Nothing about you, your
+  history or the time of day enters the order.
+- **Bounds.** At most 6 sources, 10 results per source, 30 merged results, a 512-byte query,
+  512 KiB per response and 8 seconds per source.
+- **Attribution.** Each result lists every source that returned it, its rank there, and the
+  SearXNG engines when reported.
+
+## Cleanup
+
+Titles and snippets are reduced to plain text. Results that are not `http` or `https`
+addresses, or that embed sign-in details, are dropped.
+
+Tracking parameters are removed from result addresses: every `utm_*` name and `_hsenc`,
+`_hsmi`, `dclid`, `fbclid`, `gbraid`, `gclid`, `gclsrc`, `igshid`, `mc_cid`, `mc_eid`,
+`mkt_tok`, `msclkid`, `oly_anon_id`, `oly_enc_id`, `s_cid`, `srsltid`, `twclid`, `vero_conv`,
+`vero_id`, `wbraid`, `wickedid` and `yclid`. Names match exactly, case-insensitively; every
+other parameter keeps its position and encoding. Each result states which parameters were
+removed, and each source has an **Open this search at** link to its own unmodified results.
+
+Known redirect links are replaced by their destination, so opening a result does not tell a
+redirect service which one was opened. A general web source such as SearXNG can pass these
+through from the engines it queries. Only fixed host, path and parameter combinations are
+recognized:
+
+| Link | Destination taken from |
+| --- | --- |
+| `google.com/url` | `q` or `url` |
+| `duckduckgo.com/l/` | `uddg` |
+| `bing.com/ck/a` | `u`, when it is `a1` followed by the base64url address |
+| `youtube.com/redirect` | `q` |
+| `l.facebook.com/l.php`, `lm.facebook.com/l.php` | `u` |
+
+The destination must be an `http` or `https` address without sign-in details; anything else
+leaves the link as the source returned it. Tracking parameters are then removed from the
+destination, and the result says **Opens directly instead of through** the redirect host.
+No request is made to resolve a redirect.
+
+Not done in this slice: AMP link rewriting, redirect links outside the table above (short
+links and unknown services would need a request to resolve), and per-site exceptions. DuckDuckGo's Apache-2.0
+[`tracking-parameters`](https://github.com/duckduckgo/privacy-configuration) rules were
+reviewed (2026-12-11) and overlap this list, but no file is vendored: vendoring adds an update
+and attribution duty and site exceptions that need their own tests. That decision, the wider
+clean view of provider pages and removal reports stay with
+[#13](https://github.com/stainless-browser/stainless/issues/13). The JSON sources used here
+return no ads or sponsored placements.
+
+## Failures
+
+A failure is never shown as an empty result, and the query is never sent somewhere else to
+make up for one.
+
+| Shown | Meaning |
+| --- | --- |
+| Results, with "Partial" | Some sources failed; each is listed with its reason |
+| No results | Every source answered and found nothing, or the ones that answered found nothing and the failed ones are listed |
+| Search failed | No source answered |
+| Nothing was sent | No source is on and set up, or the source list is not confirmed yet |
+| Search stopped | You pressed Stop; running requests were cancelled |
+
+Per-source reasons: no answer in 8 seconds, rate limit (HTTP 429 or the API's `ratelimited`
+error), refusal (HTTP 401, 403, 407, 451 or a denied API error), refused redirect, other HTTP
+error, network failure, and an unreadable response. A CAPTCHA or other challenge page is not
+JSON, so it is reported as unreadable or refused; Stainless does not try to pass it.
+
+## Local summaries
+
+The existing opt-in [local summary](local-services.md#local-page-and-search-result-summaries)
+accepts this page as a search results page. **Summarize search results** reads the visible
+titles and snippets, cites them by number and fetches nothing. It needs the summaries feature
+turned on and its model pack installed, runs only when asked, and is unavailable in Incognito
+and Guest. Search works the same without it.
+
+## Decisions
+
+| Question in #61 | Decision | Why |
+| --- | --- | --- |
+| Reuse SearXNG or a small local adapter core | Both, at different layers: a small in-browser adapter core, with SearXNG as one adapter | Embedding SearXNG would add a Python service to the app. The adapter core and its page are under 2,000 lines of browser code with fixed bounds, and reuses the browser's network stack, proxy settings and sandboxing. SearXNG keeps the job it is good at: scraping many engines behind an instance its user controls. |
+| Local only or user-configured self-hosting | Local by default, self-hosted SearXNG when the user enters an address | Matches the roadmap's direct-fetch rule. |
+| Stainless-hosted proxy | Not built, not proposed | It would conflict with the no-proxy contract in the [roadmap](roadmap.md). |
+| Separate repository | Not now | The interface is one C++ class and two adapter functions; a second repository would only add release coupling. Revisit if another client needs it. |
+| First provider set | Wikimedia projects and user-run SearXNG | Both have a documented, permitted JSON interface with no key. Bing's search APIs were retired in 2025, DuckDuckGo publishes no full-result API, and Brave's needs a key. Keyed providers need secret storage that is not built yet. |
+| Navigate-or-search classification | Chromium's omnibox logic, unchanged | The engine is an ordinary search engine entry, so URLs and site searches behave as before. `url_predictor` is not needed. |
+
+The browser interface is `stainless_search::SearchAggregator` (one query, a list of sources,
+one outcome with results and per-source reports). It ships inside the browser and is versioned
+with it; there is no separate compatibility surface.
+
+## Status against #61
+
+| Requirement | Status |
+| --- | --- |
+| R1 Stainless integration | Done for the in-browser page and engine entry. |
+| R2 Genuine aggregation | Done for two adapter kinds and three sources. General web coverage depends on a user-run SearXNG instance. |
+| R3 Clean, inspectable results | Partly: tracking parameters, known redirect links, plain-text results, original-source links and removal notes. AMP rewriting, other redirect services and provider-page cleaning remain in #13. |
+| R4 Explicit privacy boundaries | Done for this slice and tested against synthetic endpoints. |
+| R5 Optional local summaries | Works through the existing summary feature, from snippets only. |
+| R6 Honest failures | Done for the listed cases. |
+| R7 Sustainable access | Documented for the three sources. One small [live check](#live-check) recorded latency and source diversity for the two Wikimedia sources. Result quality was not measured, so no further default was selected. |
+
+## Stored settings
+
+Profile preferences: `stainless.search.sources`, `stainless.search.wiki_language`,
+`stainless.search.searxng_url`, `stainless.search.sources_reviewed` and
+`stainless.search.engine_installed`. They are not part of
+[settings transfer](settings-transfer.md).
+
+## Verification
+
+Checked on 2026-12-11 at Chromium 159.0.8154.34 with patch 0051; build details are in
+[the source evidence](build-macos.md#stainless-search-source-evidence). The automated tests
+use synthetic data only and contact no real source.
+
+- `stainless_privacy_unittests --gtest_filter='StainlessSearch*'`: cleanup, deduplication,
+  ranking, both adapters, settings validation, request contents, failures, redirects,
+  timeout, size limit and cancellation.
+- `stainless_command_palette_tests --gtest_filter='StainlessSearchBrowserTest.*'`, in an
+  [isolated VM](build-macos.md#native-macos-gui-test-isolation): the confirmation gate, request headers and
+  absence of cookies seen by local test servers, disabled and unconfigured sources, every
+  failure state, Stop, settings validation, the address bar flow and the summary evidence.
+  All 8 pass, and the complete `Stainless*` suite passes with them (166 tests).
+
+All 23 unit tests pass.
+
+### Live check
+
+One pass through the built browser in the same VM, driven by its matching ChromeDriver, on
+2026-12-11 from one network. Wikipedia and Wiktionary were on, in
+English. Ten fixed, neutral queries were sent once each, two seconds apart: one request per
+source per query, as the product sends them.
+
+| Measure | Result |
+| --- | --- |
+| Before confirming sources | State `needs_review`, nothing sent |
+| Time from opening the results address to the final state | 343 to 549 ms, median 393 ms, including page load |
+| Queries with results | 9 of 10, each with 20 merged results: 10 per source, from 2 hosts |
+| Results found by both sources | 0: the two sites do not share addresses |
+| Invented query | `no_results` from both sources, shown as no results, not as a failure |
+| Source failures, refusals, rate limits | None |
+
+This is one observation of availability and latency, not a benchmark, and it says nothing
+about result quality or about other networks. No SearXNG instance was contacted: none is
+operated or endorsed by this project.
