@@ -76,12 +76,12 @@ Treat unisolated fixture profiles and logs as potentially sensitive.
 | Requirement | Baseline |
 | --- | --- |
 | Build host | Apple Silicon Mac with an APFS source/cache volume |
-| Xcode | Full Xcode 26.6 or newer, license accepted |
-| macOS SDK | 26.5 or newer; record the actual SDK in every build manifest |
+| Xcode | Full Xcode 27.2 (build 27B52), license accepted, installed anywhere. `doctor`, `bootstrap`, `patch-check` and `test` accept 26.6 or newer; `compile` and `build` need exactly the version the [local-service inputs](local-services.md) pin, and `doctor` warns when the selected Xcode is another one |
+| macOS SDK | 27.2 for `compile` and `build`, 26.5 or newer otherwise; the actual SDK is recorded in every build manifest |
 | Metal compiler | Xcode's optional Metal Toolchain component, required by ANGLE's Metal shaders |
 | Memory | At least 16 GiB; 32 GiB or more recommended |
 | Disk | At least 100 GiB free before fetching; reserve 300 GiB or more for sources, outputs, packages and backups |
-| Initial tools | Git, curl, a working Apple developer-tool selection |
+| Initial tools | Git, curl, a working Apple developer-tool selection. Git LFS is not needed: the Chromium sync turns the host's LFS filter off for its own commands |
 | Coordinator | Rust 1.99.1; the entry point downloads a locally installed, SHA-256-pinned toolchain if needed |
 | Runtime target | arm64 macOS 13.0+, inherited from the pinned Chromium baseline; this is not yet a tested support matrix |
 
@@ -133,7 +133,13 @@ is upgraded automatically; user-edited checkout configurations are preserved and
 `bootstrap` verifies the host, fetches the pinned `depot_tools` and Chromium revisions,
 syncs Chromium's DEPS without running hooks, and applies the complete downstream patch stack.
 It initializes the pinned tool programs with `ensure_bootstrap` without updating their Git
-checkout, and verifies the Python shim needed by GN/Ninja. Credits generation uses that same
+checkout, and verifies the Python shim needed by GN/Ninja.
+Running `bootstrap` again is safe. Once the source is at the pinned revision with the complete
+patch stack, it does not sync again, because `gclient` refuses a checkout with local edits and
+the applied stack is one. It checks the Rust toolchain archive hash, the `depot_tools` revision,
+the Chromium revision, every Git dependency checkout against the revision `DEPS` pins, and the
+complete patch stack, and changes nothing. A dependency at another revision, a missing one or
+an edit outside the patch stack stops it with the path named. Credits generation uses that same
 pinned interpreter rather than assuming a `depot_tools/python3` executable exists.
 `build` runs Chromium's hooks, generates GN files and builds `chrome` and matching `chromedriver`,
 then compiles the Rust updater and native Swift menu. Eight jobs are the default to avoid

@@ -267,6 +267,13 @@ impl Workspace {
             self.manifest.platform.minimum_sdk,
             sdk.trim()
         );
+        let service_inputs: serde_json::Value = serde_json::from_slice(
+            &fs::read(self.root.join("chromium/services-inputs.json"))
+                .context("Cannot read chromium/services-inputs.json")?,
+        )?;
+        if let Some(note) = local_services::xcode_mismatch(&service_inputs, &xcode, &sdk)? {
+            eprintln!("Warning: {note}");
+        }
         output(self.command("xcrun").args(["metal", "--version"]))
             .context("The selected Xcode is missing its Metal compiler. Run DEVELOPER_DIR=/path/to/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain, then retry doctor")?;
         let rust = output(Command::new("rustc").arg("--version"))?;
@@ -1059,6 +1066,30 @@ mod tests {
                 "/synthetic/Selected-Xcode.app/Contents/Developer"
             ))
         );
+    }
+
+    #[test]
+    fn doctor_names_the_xcode_that_local_services_pin() {
+        let inputs = serde_json::json!({"tools": {"xcode": {
+            "version": "27.2", "build": "27B52", "sdk": "27.2"
+        }}});
+        let pinned = "Xcode 27.2\nBuild version 27B52\n";
+        assert_eq!(
+            local_services::xcode_mismatch(&inputs, pinned, "27.2\n").unwrap(),
+            None
+        );
+        let note =
+            local_services::xcode_mismatch(&inputs, "Xcode 26.6\nBuild version 17G1\n", "26.5")
+                .unwrap()
+                .unwrap();
+        assert!(note.contains("need Xcode 27.2 (build 27B52) with SDK 27.2"));
+        assert!(note.contains("found Xcode 26.6, Build version 17G1 with SDK 26.5"));
+        assert!(
+            local_services::xcode_mismatch(&inputs, pinned, "27.1")
+                .unwrap()
+                .is_some()
+        );
+        assert!(local_services::xcode_mismatch(&serde_json::json!({}), pinned, "27.2").is_err());
     }
 
     #[test]
