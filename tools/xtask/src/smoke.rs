@@ -620,12 +620,12 @@ fn check_second_window(driver: &Driver, session: &str, url: &str) -> Result<()> 
     let original = driver.request(
         reqwest::Method::GET,
         &format!("/session/{session}/window"),
-        Value::Null,
+        json!({}),
     )?;
     let before = driver.request(
         reqwest::Method::GET,
         &format!("/session/{session}/window/handles"),
-        Value::Null,
+        json!({}),
     )?;
     let window = driver.post(session, "/window/new", json!({"type": "window"}))?;
     ensure!(
@@ -639,7 +639,7 @@ fn check_second_window(driver: &Driver, session: &str, url: &str) -> Result<()> 
     let handles = driver.request(
         reqwest::Method::GET,
         &format!("/session/{session}/window/handles"),
-        Value::Null,
+        json!({}),
     )?;
     ensure!(
         title == "Stainless synthetic fixture"
@@ -650,7 +650,7 @@ fn check_second_window(driver: &Driver, session: &str, url: &str) -> Result<()> 
     driver.request(
         reqwest::Method::DELETE,
         &format!("/session/{session}/window"),
-        Value::Null,
+        json!({}),
     )?;
     driver.post(session, "/window", json!({"handle": original}))?;
     Ok(())
