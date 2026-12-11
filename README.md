@@ -196,6 +196,11 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
   [local services](docs/local-services.md) for translation, speech, captions, OCR, image
   descriptions and cited page or search-result summaries.
 
+**How it compares:** in a [headless benchmark](docs/benchmarks.md) against Chrome for Testing
+built on almost the same Chromium (same 1, 10 and 20 live sites), preview 11 used 16% to 22%
+less memory and started fewer processes. Page load times were the same, and CPU use was 14%
+to 15% higher while loading 10 or 20 tabs.
+
 Planned work, from identities and a vault to clean search, Tor, agents and local AI, is in
 the [roadmap](docs/roadmap.md). [Project status](docs/status.md) tracks what is verified.
 
@@ -204,7 +209,8 @@ the [roadmap](docs/roadmap.md). [Project status](docs/status.md) tracks what is 
 The [docs index](docs/README.md) links everything:
 
 - **Users:** [install and update](docs/install-macos.md), [status](docs/status.md),
-  [feature availability](docs/degoogling.md) and [profiles](docs/profile-isolation.md).
+  [feature availability](docs/degoogling.md), [profiles](docs/profile-isolation.md) and
+  [benchmarks](docs/benchmarks.md).
 - **Developers:** [contributing](CONTRIBUTING.md), [building](docs/build-macos.md),
   [releasing](docs/releasing.md) and [agent instructions](AGENTS.md).
 
