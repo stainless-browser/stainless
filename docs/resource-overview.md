@@ -151,6 +151,27 @@ With the limit off, nothing is sampled and nothing is hibernated automatically. 
 Chromium's approximate process footprint, so a renderer shared by several tabs is judged as a
 whole. Turning the limit off clears the last decision.
 
+### Automatic tab sleep
+
+**Sleep background tabs after** puts a background tab to sleep once it has been hidden for the
+chosen time: 5, 15 or 30 minutes, 1 hour (the default), 2 hours, 4 hours or **Never**. It is a
+per-profile, unsynced setting (`stainless.resources.tab_sleep_minutes`). Private windows show
+their profile's choice and follow it, but cannot change it.
+
+Sleeping is the same hibernation as **Hibernate tabs**: the tab stays in the tab strip with its
+title, address and history, its renderer is released, and it reloads when selected. Once a
+minute the browser looks for tabs of the profile that have been hidden for the whole time and
+sleeps only those that **Hibernate tabs** would allow. A tab keeps running while it is selected
+or visible, pinned, playing or capturing media, connected to a device, showing a PDF, open in
+DevTools, set to keep active, or holding possible unsaved input (a form field, a
+"Leave site?" handler). Nothing is sampled or measured for this; only the time since the tab
+was last shown counts.
+
+A sleeping tab loses in-page state that the site does not save itself: scroll position in some
+pages, a paused video's position, or a web app's unsaved in-memory state. Choose a longer time,
+or **Never**, for a profile where that matters. The memory this frees is measured in the
+[benchmark](benchmarks.md#tab-sleep).
+
 ## Navigation and limits
 
 The table receives initial focus. Arrow keys, Home/End and scrolling use

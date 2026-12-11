@@ -189,7 +189,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
 - Optional [first-run setup](docs/first-run-setup.md), [settings transfer](docs/settings-transfer.md)
   and per-site [compatibility overrides](docs/site-compatibility.md).
 - A [resource overview](docs/resource-overview.md) with safe hibernate, pause and end-process
-  controls and an opt-in background tab memory limit,
+  controls, automatic sleep for long-hidden tabs and an opt-in background tab memory limit,
   [local-only saved history](docs/history-privacy.md) and
   [`stainless://` addresses](docs/internal-urls.md).
 - Experimental, opt-in [self-hosted Web Push](docs/web-push-self-hosting.md) and

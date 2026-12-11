@@ -768,7 +768,7 @@ including Google New Tab page and Lens studies. The smoke now requires that
 and `chrome://version` pages show that release first, then the Chromium version, for example
 `Version 0.1.0-preview.10 (build 10) powered by Chromium 159.0.8154.34 (arm64)`. A version
 change rebuilds only the files that read it; packaging checks the generated arguments.
-The [fifty-one patches](../chromium/patches/) separate identity, browsing defaults/telemetry,
+The [fifty-two patches](../chromium/patches/) separate identity, browsing defaults/telemetry,
 macOS updater integration, translated/native branding, Google-service removal and managed
 mode/local-settings integration, temporary managed startup Safe Mode, the native command palette
 profile-local shortcut customization, previewed portable keymaps and a
@@ -806,8 +806,9 @@ opt-in [lazy tab restoration](session-restore.md), resource-overview
 [settings transfer](settings-transfer.md),
 [per-root Safe Storage keys](profile-isolation.md#per-root-safe-storage-keys), the
 managed mode policy-matrix browser tests, user-invoked
-[local page and search-result summaries](local-services.md#local-page-and-search-result-summaries)
-and the optional [Stainless Search](search-aggregator.md) page.
+[local page and search-result summaries](local-services.md#local-page-and-search-result-summaries),
+the optional [Stainless Search](search-aggregator.md) page and
+[automatic tab sleep](resource-overview.md#automatic-tab-sleep).
 The first fourteen patch files are unchanged by the service slice.
 The Safe Mode shared startup selector is
 declared in the existing GN constants target. The generated product-version arguments and

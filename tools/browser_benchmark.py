@@ -362,15 +362,21 @@ def free_port():
 
 
 class Browser:
-    def __init__(self, exe, profile_dir, port):
+    def __init__(self, exe, profile_dir, port, extra_flags=(), prefs=None):
         self.exe, self.profile_dir, self.port = exe, profile_dir, port
-        self.flags = COMMON_FLAGS + [f"--remote-debugging-port={port}",
-                                     f"--user-data-dir={profile_dir}"]
+        self.flags = COMMON_FLAGS + list(extra_flags) + [f"--remote-debugging-port={port}",
+                                                         f"--user-data-dir={profile_dir}"]
+        self.prefs = prefs
         self.proc = None
         self.known_pids = set()
 
     def launch(self, timeout=60):
         os.makedirs(self.profile_dir, exist_ok=False)
+        if self.prefs:
+            # Seed the new profile's settings before its first launch.
+            os.makedirs(os.path.join(self.profile_dir, "Default"))
+            with open(os.path.join(self.profile_dir, "Default", "Preferences"), "w") as f:
+                json.dump(self.prefs, f)
         log = open(os.path.join(self.profile_dir, "..", os.path.basename(self.profile_dir) + ".log"), "wb")
         t0 = time.monotonic()
         self.proc = subprocess.Popen([self.exe] + self.flags + ["about:blank"], stdout=log,
@@ -442,7 +448,7 @@ def wait_for_page(cdp, session_id, timeout):
     return last, "loaded" if loaded_at else "timeout"
 
 
-def open_tabs(cdp, sites, tab_timeout, sampler, stop_event):
+def open_tabs(cdp, sites, tab_timeout, sampler, stop_event, detach=False):
     tabs = []
     initial = [t["targetId"] for t in cdp.call("Target.getTargets")["targetInfos"] if t["type"] == "page"]
     for index, url in enumerate(sites):
@@ -454,6 +460,10 @@ def open_tabs(cdp, sites, tab_timeout, sampler, stop_event):
             metrics, status = wait_for_page(cdp, session_id, tab_timeout)
             entry.update(metrics or {})
             entry["status"] = status or "ok"
+            entry["target_id"] = target_id
+            if detach:
+                # An attached DevTools session keeps a tab from sleeping.
+                cdp.call("Target.detachFromTarget", {"sessionId": session_id})
         except (BenchmarkError, TimeoutError) as exc:
             entry.update(status="error", error=str(exc))
         entry["harness_load_s"] = round(time.monotonic() - t0, 3)
@@ -470,9 +480,33 @@ def open_tabs(cdp, sites, tab_timeout, sampler, stop_event):
     return tabs
 
 
+def tab_states(cdp, tabs):
+    """State of every opened tab after sampling.
+
+    A sleeping tab loses its DevTools target but stays in the tab strip, so it shows up as
+    ``target gone`` while ``page targets`` still counts it. A closed tab drops out of both.
+    """
+    infos = cdp.call("Target.getTargets")["targetInfos"]
+    live = {t["targetId"] for t in infos}
+    counts = {"page targets": sum(t.get("type") == "page" for t in infos)}
+    for tab in tabs:
+        state = "target gone"
+        if tab.get("target_id") in live:
+            try:
+                session_id = cdp.call("Target.attachToTarget",
+                                      {"targetId": tab["target_id"], "flatten": True})["sessionId"]
+                res = cdp.call("Runtime.evaluate", {"expression": "document.visibilityState",
+                                                    "returnByValue": True}, session_id=session_id, timeout=3)
+                state = res.get("result", {}).get("value") or "unknown"
+            except (BenchmarkError, TimeoutError):
+                state = "no answer"
+        counts[state] = counts.get(state, 0) + 1
+    return counts
+
+
 def run_once(name, exe, sites, args, run_dir):
     port = free_port()
-    browser = Browser(exe, run_dir, port)
+    browser = Browser(exe, run_dir, port, args.extra_flags.get(name, ()), args.extra_prefs.get(name))
     stats = ProcStats()
     result = {"browser": name, "tabs": len(sites), "flags": browser.flags, "port": port}
     cdp = None
@@ -496,7 +530,7 @@ def run_once(name, exe, sites, args, run_dir):
         thread = threading.Thread(target=load_loop, daemon=True)
         t_load = time.monotonic()
         thread.start()
-        result["tab_results"] = open_tabs(cdp, sites, args.tab_timeout, sampler, stop)
+        result["tab_results"] = open_tabs(cdp, sites, args.tab_timeout, sampler, stop, args.detach)
         thread.join()
         sampler.snapshot()
         result["load_wall_s"] = round(time.monotonic() - t_load, 3)
@@ -523,6 +557,12 @@ def run_once(name, exe, sites, args, run_dir):
         result["footprint_mb_peak"] = round(max(s["footprint"] for s in samples) / mb, 1)
         result["process_count"] = round(statistics.median(s["count"] for s in samples))
         result["process_inventory"] = process_inventory(stats, browser.proc.pid, run_dir)
+        # Footprint at fixed times after the last tab loaded, from the samples above.
+        result["checkpoints_mb"] = {
+            str(at): round(min(samples, key=lambda s: abs(s["t"] + args.settle - at))["footprint"] / mb, 1)
+            for at in args.checkpoint_times}
+        if args.detach:
+            result["tab_states"] = tab_states(cdp, result["tab_results"])
         result["status"] = "ok"
     except (BenchmarkError, TimeoutError, OSError) as exc:
         result.update(status="error", error=str(exc))
@@ -547,6 +587,9 @@ def per_run_aggregate(run):
                                    "idle_cpu_pct", "rss_mb_mean", "rss_mb_peak", "footprint_mb_mean",
                                    "footprint_mb_peak", "process_count")}
     agg["rep"] = run.get("rep")
+    for at, value in (run.get("checkpoints_mb") or {}).items():
+        agg[f"footprint_mb_at_{at}"] = value
+    agg["tab_states"] = run.get("tab_states")
     agg["tabs_ok"] = len(tabs)
     agg["tabs_failed"] = [{"url": t["url"], "status": t.get("status"), "error": t.get("error")}
                           for t in run.get("tab_results", []) if t.get("status") != "ok"]
@@ -572,8 +615,16 @@ SUMMARY_FIELDS = [
 ]
 
 
+def summary_fields(runs):
+    """The fixed fields, with one memory row per checkpoint after the mean and peak."""
+    times = sorted({int(k.rsplit("_", 1)[1]) for r in runs for k in r if k.startswith("footprint_mb_at_")})
+    checkpoints = [(f"footprint_mb_at_{t}", f"Memory, phys_footprint {t} s after loading (MiB)") for t in times]
+    return SUMMARY_FIELDS[:2] + checkpoints + SUMMARY_FIELDS[2:]
+
+
 def summarize(raw, baseline):
     runs = [dict(per_run_aggregate(r)) for r in raw["runs"]]
+    fields = summary_fields(runs)
     browsers = list(dict.fromkeys(r["browser"] for r in runs))
     scenarios = sorted({r["tabs"] for r in runs})
     table = {}
@@ -581,13 +632,13 @@ def summarize(raw, baseline):
         for browser in browsers:
             rs = [r for r in runs if r["browser"] == browser and r["tabs"] == tabs and r["status"] == "ok"]
             entry = {"runs_ok": len(rs)}
-            for key, _ in SUMMARY_FIELDS:
+            for key, _ in fields:
                 vals = [r[key] for r in rs if r.get(key) is not None]
                 entry[key] = {"median": round(statistics.median(vals), 2) if vals else None,
                               "min": min(vals) if vals else None, "max": max(vals) if vals else None}
             entry["tab_failures"] = sum(len(r["tabs_failed"]) for r in rs)
             table.setdefault(str(tabs), {})[browser] = entry
-    return {"browsers": browsers, "scenarios": scenarios, "baseline": baseline,
+    return {"browsers": browsers, "scenarios": scenarios, "baseline": baseline, "fields": fields,
             "per_scenario": table, "per_run": runs}
 
 
@@ -602,7 +653,7 @@ def markdown_tables(summary):
         header += "".join(f" | {c} vs {base}" for c in others) + " |"
         lines.append(header)
         lines.append("|" + " --- |" * (1 + len(cols) + len(others)))
-        for key, label in SUMMARY_FIELDS:
+        for key, label in summary["fields"]:
             row = f"| {label} |"
             for c in cols:
                 e = summary["per_scenario"][str(tabs)][c][key]
@@ -642,6 +693,16 @@ def parse_args(argv):
                    help="wait after CDP is ready before opening tabs, in s (default 2)")
     p.add_argument("--warmup", type=int, default=1,
                    help="unrecorded launches per browser before measuring (default 1)")
+    p.add_argument("--browser-flags", action="append", default=[], metavar="NAME=FLAGS",
+                   help="extra command-line flags for one browser label, space separated (repeat)")
+    p.add_argument("--browser-prefs", action="append", default=[], metavar="NAME=JSON",
+                   help="JSON object written as that browser's new profile Preferences before launch (repeat)")
+    p.add_argument("--detach", action="store_true",
+                   help="detach DevTools from each tab once it loaded, so tabs can sleep, and record "
+                        "each tab's state after sampling")
+    p.add_argument("--checkpoints", default="",
+                   help="comma-separated seconds after loading at which to report the memory footprint; "
+                        "each must fall inside the sampling window")
     p.add_argument("--work-dir", help="scratch directory for disposable profiles and browser logs")
     p.add_argument("--out", help="raw results JSON path (default <work-dir>/results-<timestamp>.json)")
     p.add_argument("--keep-profiles", action="store_true", help="do not delete profiles after each run")
@@ -649,6 +710,28 @@ def parse_args(argv):
     p.add_argument("--baseline", help="browser label to compare against in the summary")
     p.add_argument("--compact-out", help="with --summarize: write compact summary JSON here")
     args = p.parse_args(argv)
+    args.extra_flags, args.extra_prefs = {}, {}
+    for item in args.browser_flags:
+        label, sep, flags = item.partition("=")
+        if not sep:
+            p.error(f"--browser-flags must be NAME=FLAGS, got {item!r}")
+        args.extra_flags[label] = flags.split()
+    for item in args.browser_prefs:
+        label, sep, text = item.partition("=")
+        try:
+            args.extra_prefs[label] = json.loads(text) if sep else None
+        except ValueError as exc:
+            p.error(f"--browser-prefs {label}: {exc}")
+        if not isinstance(args.extra_prefs[label], dict):
+            p.error(f"--browser-prefs must be NAME=JSON object, got {item!r}")
+    try:
+        args.checkpoint_times = [int(t) for t in args.checkpoints.split(",") if t.strip()]
+    except ValueError:
+        p.error("--checkpoints must be comma-separated whole seconds")
+    for at in args.checkpoint_times:
+        if not args.settle < at <= args.settle + args.sample_seconds:
+            p.error(f"checkpoint {at} s is outside the sampling window "
+                    f"({args.settle:g} s to {args.settle + args.sample_seconds:g} s after loading)")
     if not args.summarize:
         if not args.browser or not args.work_dir:
             p.error("--browser and --work-dir are required unless --summarize is given")
@@ -708,7 +791,9 @@ def main(argv=None):
     raw = {"started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "machine": machine_info(), "seed": args.seed,
            "site_pool_size": len(SITE_POOL), "sites": sites, "flags_common": COMMON_FLAGS,
            "settings": {k: getattr(args, k) for k in ("tab_counts", "runs", "tab_timeout", "settle",
-                                                       "sample_seconds", "pre_load_wait", "warmup")},
+                                                       "sample_seconds", "pre_load_wait", "warmup",
+                                                       "detach", "checkpoint_times", "extra_flags",
+                                                       "extra_prefs")},
            "browsers": browsers, "runs": []}
     t_start = time.monotonic()
 

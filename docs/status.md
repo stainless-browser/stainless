@@ -26,8 +26,9 @@ truth for published versions; the linked docs hold the detailed evidence.
     agent with expiring per-site [Google Chrome identity overrides](site-compatibility.md) and
     [settings transfer](settings-transfer.md) of an allowlist of settings after a preview.
   - Resource overview [manual controls](resource-overview.md#manual-controls) to hibernate,
-    wake or end this window's tabs and renderers, [pause](resource-overview.md#pause-and-resume)
-    and an opt-in [background tab memory limit](resource-overview.md#background-tab-memory-limit).
+    wake or end this window's tabs and renderers, [pause](resource-overview.md#pause-and-resume),
+    an opt-in [background tab memory limit](resource-overview.md#background-tab-memory-limit)
+    and [automatic tab sleep](resource-overview.md#automatic-tab-sleep) after 1 hour hidden.
   - A separate [Safe Storage Keychain item](profile-isolation.md#per-root-safe-storage-keys)
     for each new profile root.
   - Opt-in [local summaries](local-services.md#local-page-and-search-result-summaries) of the
