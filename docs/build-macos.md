@@ -39,8 +39,8 @@ focus or keyboard input. Neither `--headless=new`, a virtual-display assertion,
 background application behavior, a disposable HOME nor mock Keychain establishes
 desktop-input isolation. The same precaution applies to aggregate commands that
 launch AppKit GUI helpers: `./tools/stainless test`, `package`, and also `build`,
-which finishes by running the updater's offscreen Swift branding, token-template and
-managed-profile checks.
+which finishes by running the updater's offscreen Swift branding, token-template,
+launch-observation and managed-profile checks.
 
 Use a **dedicated macOS test VM or separate test host**, with its own logged-in
 GUI environment and no personal keyboard input forwarded into it. Close any VM

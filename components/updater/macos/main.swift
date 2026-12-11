@@ -66,7 +66,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
     private var installationFailure: String?
     private var relaunchOnRecovery = false
     private var pendingHealth = false
-    private var observedNewLaunch = false
+    private var launch = LaunchObservation()
     private var restartRequested = false
     private var sawBrowser = false
     private var lastCheck = Date.distantPast
@@ -91,6 +91,8 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         showBranding("Starting Stainless preview updates...")
         let menu = NSMenu(title: "Stainless Updates")
+        // Otherwise AppKit enables every item with a target, staged update or not.
+        menu.autoenablesItems = false
         menu.addItem(headingItem)
         menu.addItem(.separator())
         profilesItem.target = self
@@ -132,14 +134,16 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in
                     guard let self else { return }
                     self.sawBrowser = true
-                    if self.pendingHealth { self.observedNewLaunch = true }
+                    if self.pendingHealth { self.launch.recordLaunch() }
                 }
             }
         }
         perform("status") { reply in
             self.staged = reply.state == "staged"
             self.pendingHealth = ["awaiting_launch", "awaiting_health", "recovering"].contains(reply.state)
-            self.perform("reconcile", observedStart: !self.browsers.isEmpty) { recovery in
+            let running = !self.browsers.isEmpty
+            if self.pendingHealth { self.launch.record(browserRunning: running) }
+            self.perform("reconcile", observedStart: self.launch.ended(browserRunning: running)) { recovery in
                 if !["awaiting_launch", "awaiting_health", "recovering", "rolled_back", "error"].contains(recovery.state) {
                     self.checkAutomatically()
                 }
@@ -214,9 +218,10 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
             pendingHealth = true
         case "idle":
             pendingHealth = false
+            launch.reset()
         case "healthy", "rolled_back":
             pendingHealth = false
-            observedNewLaunch = false
+            launch.reset()
             if reply.state == "rolled_back" {
                 staged = false
                 installationFailure = installationFailure ?? reply.message
@@ -390,8 +395,8 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
             updateControls()
         }
         if pendingHealth {
-            observedNewLaunch = observedNewLaunch || !running.isEmpty
-            perform("reconcile", observedStart: observedNewLaunch) { reply in
+            launch.record(browserRunning: !running.isEmpty)
+            perform("reconcile", observedStart: launch.ended(browserRunning: !running.isEmpty)) { reply in
                 if reply.state == "error" {
                     self.pendingHealth = false
                     self.installationFailure = reply.message
@@ -418,6 +423,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                     if requestedRestart { self.launchBrowser() }
                     return
                 }
+                self.launch.reset()
                 if requestedRestart { self.launchBrowser() }
                 self.restartRequested = false
             }
@@ -433,11 +439,12 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         guard let runner else { return }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.arguments = ["--restore-last-session"]
-        observedNewLaunch = true
-        NSWorkspace.shared.openApplication(at: runner.app, configuration: configuration) { _, error in
-            if let error {
-                let message = error.localizedDescription
-                Task { @MainActor in self.report("Browser restart failed: \(message)") }
+        NSWorkspace.shared.openApplication(at: runner.app, configuration: configuration) { application, error in
+            let launched = application != nil
+            let message = error?.localizedDescription
+            Task { @MainActor in
+                if launched && self.pendingHealth { self.launch.recordLaunch() }
+                if let message { self.report("Browser restart failed: \(message)") }
             }
         }
     }
