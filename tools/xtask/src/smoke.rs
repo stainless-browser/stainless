@@ -580,6 +580,82 @@ fn requests_to_host(log: &Value, expected: &str) -> Result<Vec<String>> {
 
 /// Seeds a fresh synthetic HaGeZi cache listing only the loopback test host, so
 /// the browser does not download that provider's real list during the smoke.
+/// The address-bar search engine the settings page shows as in use. No search is sent.
+fn default_search_engine(driver: &Driver, session: &str) -> Result<String> {
+    driver.post(session, "/url", json!({"url": "chrome://settings/search"}))?;
+    let result = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+                const done = arguments[arguments.length - 1];
+                const deadline = Date.now() + 15000;
+                function roots(root) {
+                    return [root, ...Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot).flatMap(e => roots(e.shadowRoot))];
+                }
+                function check() {
+                    const name = roots(document).map(r => r.querySelector('.search-engine-name')).find(Boolean)?.textContent.trim();
+                    if (name) {
+                        done({name});
+                    } else if (Date.now() > deadline) {
+                        done({error: 'Search settings did not show the engine in use'});
+                    } else {
+                        setTimeout(check, 100);
+                    }
+                }
+                check();
+            "#,
+            "args": []
+        }),
+    )?;
+    result["name"]
+        .as_str()
+        .map(str::to_owned)
+        .with_context(|| format!("Cannot read the default search engine: {result}"))
+}
+
+/// Opens a second browser window on `url`, checks it loaded beside the existing tabs, and
+/// closes it again, leaving the window that was current before as the current one.
+fn check_second_window(driver: &Driver, session: &str, url: &str) -> Result<()> {
+    let original = driver.request(
+        reqwest::Method::GET,
+        &format!("/session/{session}/window"),
+        Value::Null,
+    )?;
+    let before = driver.request(
+        reqwest::Method::GET,
+        &format!("/session/{session}/window/handles"),
+        Value::Null,
+    )?;
+    let window = driver.post(session, "/window/new", json!({"type": "window"}))?;
+    ensure!(
+        window["type"] == "window",
+        "The browser opened {} instead of a second window",
+        window["type"]
+    );
+    driver.post(session, "/window", json!({"handle": window["handle"]}))?;
+    driver.post(session, "/url", json!({"url": url}))?;
+    let title = current_title(driver, session);
+    let handles = driver.request(
+        reqwest::Method::GET,
+        &format!("/session/{session}/window/handles"),
+        Value::Null,
+    )?;
+    ensure!(
+        title == "Stainless synthetic fixture"
+            && handles.as_array().map(Vec::len)
+                == before.as_array().map(|handles| handles.len() + 1),
+        "The second window did not load the fixture beside the existing tabs: {title:?}, {handles}"
+    );
+    driver.request(
+        reqwest::Method::DELETE,
+        &format!("/session/{session}/window"),
+        Value::Null,
+    )?;
+    driver.post(session, "/window", json!({"handle": original}))?;
+    Ok(())
+}
+
 const SYNTHETIC_BOOKMARK: &str = "Stainless synthetic bookmark";
 
 /// The addresses saved under the synthetic bookmark's title, read through the bookmark
@@ -1724,6 +1800,12 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         "Print/PDF did not return a PDF"
     );
     let threat_protection = check_threat_protection(&driver, &session, &fixture)?;
+    check_second_window(&driver, &session, &fixture.url("/normal"))?;
+    let engine = default_search_engine(&driver, &session)?;
+    ensure!(
+        engine == "DuckDuckGo",
+        "A new profile's address-bar search engine is {engine}, not DuckDuckGo"
+    );
     let bookmarked = fixture.url("/second");
     ensure!(
         synthetic_bookmarks(&driver, &session, Some(&bookmarked))? == [bookmarked.as_str()],
@@ -1902,6 +1984,8 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
             "devtools_protocol_and_pdf":true,
             "history_restart_and_incognito_cookie_history_isolation":true,
             "bookmark_saved_to_profile_and_kept_across_restarts":true,
+            "second_window_loads_beside_existing_tabs":true,
+            "new_profile_default_search_engine":"DuckDuckGo",
             "self_signed_tls_rejected":true,
             "trusted_https_example_domain":true,
             "stainless_version_about_and_builtin_policy_source":true,
