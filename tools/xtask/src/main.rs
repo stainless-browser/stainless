@@ -235,6 +235,28 @@ impl Workspace {
         Ok(command)
     }
 
+    /// The interpreter for the script fixtures: the pinned depot_tools Python once
+    /// bootstrap has installed it, else `python3` from PATH when it is new enough. The
+    /// `python3` that ships with Xcode is too old for them.
+    fn fixture_python(&self) -> Result<Command> {
+        if self.depot().join("python3_bin_reldir.txt").is_file() {
+            return self.chromium_command("python-bin/python3");
+        }
+        let found = output(self.command("python3").args([
+            "-c",
+            "import sys; print('%d.%d' % sys.version_info[:2])",
+        ]))
+        .context(
+            "The script fixtures need Python. Run ./tools/stainless bootstrap for the pinned interpreter, or put python3 3.11 or newer on PATH",
+        )?;
+        ensure!(
+            python_runs_fixtures(found.trim()),
+            "The script fixtures need Python 3.11 or newer; python3 on PATH is {}. Run ./tools/stainless bootstrap for the pinned interpreter, or put a newer python3 first on PATH",
+            found.trim()
+        );
+        Ok(self.command("python3"))
+    }
+
     fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
         if let Some(directory) = &self.developer_dir {
@@ -755,6 +777,15 @@ fn choose_developer_directory(
     }
 }
 
+/// Whether a `major.minor` Python version has what the script fixtures use
+/// (`hashlib.file_digest`, new in 3.11).
+fn python_runs_fixtures(version: &str) -> bool {
+    version
+        .split_once('.')
+        .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
+        .is_some_and(|version| version >= (3, 11))
+}
+
 /// Compares `gclient revinfo` with `gclient revinfo --actual`. Returns how many Git
 /// dependencies DEPS pins and a line for each whose checkout is missing or elsewhere.
 /// Package-store entries print differently in the two listings and are not Git checkouts.
@@ -960,15 +991,13 @@ fn execute() -> Result<()> {
                 .command("cargo")
                 .current_dir(&workspace.root)
                 .args(["test", "--locked", "--workspace"]))?;
-            run(workspace
-                .command("python3")
-                .arg(workspace.root.join("tests/local_services_test.py")))?;
-            run(workspace
-                .command("python3")
-                .arg(workspace.root.join("tools/push_fixture/test_fixture.py")))?;
-            run(workspace
-                .command("python3")
-                .arg(workspace.root.join("tests/release_script_test.py")))?;
+            for script in [
+                "tests/local_services_test.py",
+                "tools/push_fixture/test_fixture.py",
+                "tests/release_script_test.py",
+            ] {
+                run(workspace.fixture_python()?.arg(workspace.root.join(script)))?;
+            }
             package::build_ui(
                 &workspace,
                 &workspace.root.join("target/debug/stainless-update"),
@@ -1066,6 +1095,16 @@ mod tests {
                 "/synthetic/Selected-Xcode.app/Contents/Developer"
             ))
         );
+    }
+
+    #[test]
+    fn script_fixtures_refuse_a_python_older_than_3_11() {
+        for supported in ["3.11", "3.13", "4.0"] {
+            assert!(python_runs_fixtures(supported), "{supported}");
+        }
+        for unsupported in ["3.9", "3.10", "2.7", "3", "", "three.eleven"] {
+            assert!(!python_runs_fixtures(unsupported), "{unsupported}");
+        }
     }
 
     #[test]
