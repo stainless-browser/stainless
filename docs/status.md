@@ -65,6 +65,9 @@ truth for published versions; the linked docs hold the detailed evidence.
 - Preview.11 passed the built-app browser smoke during packaging in an isolated macOS VM. Its
   published `release-status.json` marks clean-host install, installed N-to-N+1 update and
   installed failure recovery as not recorded.
+- **Known issue: automatic updates from preview.9, preview.10 and preview.11 fail.** Their
+  helper rolls a good update back while the new browser is still starting. Data is kept, but
+  the new preview is then refused. [Install the newer preview by hand](install-macos.md#known-issue-automatic-updates-from-preview9-to-preview11).
 - **0.1.0-preview.4** (Chromium 156.0.8078.80) also remains published.
   It lacks later Chromium security fixes; use it only as the N build of an update test.
   Local preview.5 to preview.7 candidates were never published.
@@ -81,16 +84,24 @@ Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, P
 isolated VM, and browser tests enforce the
 [managed mode policy matrix](profile-isolation.md#managed-browsing-modes). The versioned
 [architecture and threat model](architecture-threat-model.md) maps the current source.
+Current source also fixes the false update rollback above and disables **Restart to Update**
+until an update is staged. Installed previews get that fix only with a later preview.
 A newer preview needs a fresh version and the [release process](releasing.md).
 
 ## Open release gates
 
-Separate clean-account verification and an actual automatic N-to-N+1 update remain open
-([#46](https://github.com/stainless-browser/stainless/issues/46)). Preview.9 and later
-updaters follow the repository move, so preview.9 is the earliest eligible N build: install it
-in a separate macOS account, then let its updater discover, download and install a later
-preview. Preview.4 and preview.8 updaters can't reach releases after the move. Follow the
-[clean-user procedure](update-verification.md) and record results in
+An actual automatic N-to-N+1 update remains open
+([#46](https://github.com/stainless-browser/stainless/issues/46)). The
+[2026-12-11 run](update-verification.md#recorded-run-2026-12-11-preview9-to-preview11) on a
+clean macOS VM recorded download, install, offline and denied-permission behavior, startup
+discovery and staging for preview.9 to preview.11. The update itself failed twice with the
+false rollback above. With only the helper replaced by the fixed one it passed, which is
+development evidence, not release evidence.
+
+Closing the gate needs a published preview that contains the fix as N and a later published
+N+1, run through the [clean-user procedure](update-verification.md). Interrupted download, the
+periodic check, managed roots, encrypted-data preservation and a separate physical Mac are
+also unrecorded. Record results in
 [epic #1](https://github.com/stainless-browser/stainless/issues/1). Local checks are not a
 completed phase; see [the Phase 1 contract](phase-one.md#release-evidence).
 
