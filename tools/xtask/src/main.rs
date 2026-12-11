@@ -227,6 +227,9 @@ impl Workspace {
             .env("DEPOT_TOOLS_UPDATE", "0")
             .env("DEPOT_TOOLS_METRICS", "0")
             .env("DEPOT_TOOLS_WIN_TOOLCHAIN", "0");
+        command.envs(lfs_passthrough(
+            std::env::var("GIT_CONFIG_COUNT").ok().as_deref(),
+        )?);
         reapi::scrub_environment(&mut command);
         Ok(command)
     }
@@ -705,6 +708,40 @@ fn choose_developer_directory(
     }
 }
 
+/// Git configuration, as environment variables, that turns the host's Git LFS filter off for
+/// a child process. The Chromium checkout is built from LFS pointers, never LFS content: a
+/// host filter would either download unused prebuilt libraries or, when `git-lfs` is not on
+/// PATH, fail the sync. Entries are appended after any the caller already passes.
+fn lfs_passthrough(existing_count: Option<&str>) -> Result<Vec<(String, String)>> {
+    const SETTINGS: [(&str, &str); 4] = [
+        ("filter.lfs.process", ""),
+        ("filter.lfs.smudge", ""),
+        ("filter.lfs.clean", ""),
+        ("filter.lfs.required", "false"),
+    ];
+    let first: usize = match existing_count.map(str::trim) {
+        None | Some("") => 0,
+        Some(count) => count
+            .parse()
+            .with_context(|| format!("GIT_CONFIG_COUNT is not a number: {count}"))?,
+    };
+    let mut variables = vec![(
+        "GIT_CONFIG_COUNT".to_owned(),
+        (first + SETTINGS.len()).to_string(),
+    )];
+    for (offset, (key, value)) in SETTINGS.iter().enumerate() {
+        variables.push((
+            format!("GIT_CONFIG_KEY_{}", first + offset),
+            (*key).to_owned(),
+        ));
+        variables.push((
+            format!("GIT_CONFIG_VALUE_{}", first + offset),
+            (*value).to_owned(),
+        ));
+    }
+    Ok(variables)
+}
+
 fn parse_disk_usage(text: &str) -> Result<(String, u64)> {
     let row = text
         .lines()
@@ -953,6 +990,82 @@ mod tests {
             Some(PathBuf::from(
                 "/synthetic/Selected-Xcode.app/Contents/Developer"
             ))
+        );
+    }
+
+    #[test]
+    fn lfs_passthrough_appends_after_entries_the_caller_already_passes() {
+        let fresh = lfs_passthrough(None).unwrap();
+        assert_eq!(fresh[0], ("GIT_CONFIG_COUNT".to_owned(), "4".to_owned()));
+        assert!(fresh.contains(&(
+            "GIT_CONFIG_KEY_0".to_owned(),
+            "filter.lfs.process".to_owned()
+        )));
+        assert!(fresh.contains(&("GIT_CONFIG_VALUE_3".to_owned(), "false".to_owned())));
+
+        let appended = lfs_passthrough(Some("2")).unwrap();
+        assert_eq!(appended[0].1, "6");
+        assert!(appended.iter().all(|(name, _)| {
+            name == "GIT_CONFIG_COUNT" || !(name.ends_with("_0") || name.ends_with("_1"))
+        }));
+        assert!(appended.contains(&(
+            "GIT_CONFIG_KEY_5".to_owned(),
+            "filter.lfs.required".to_owned()
+        )));
+        assert_eq!(lfs_passthrough(Some("")).unwrap()[0].1, "4");
+        assert!(lfs_passthrough(Some("many")).is_err());
+    }
+
+    #[test]
+    fn checkout_survives_a_host_lfs_filter_without_git_lfs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repository = fixture.path().join("repository");
+        let config = fixture.path().join("gitconfig");
+        fs::create_dir_all(&repository).unwrap();
+        fs::write(
+            &config,
+            "[filter \"lfs\"]\n\tprocess = stainless-absent-lfs filter-process\n\
+             \tsmudge = stainless-absent-lfs smudge -- %f\n\
+             \tclean = stainless-absent-lfs clean -- %f\n\trequired = true\n\
+             [user]\n\tname = Fixture\n\temail = fixture@example.invalid\n",
+        )
+        .unwrap();
+        let git = |arguments: &[&str], passthrough: bool| {
+            let mut command = Command::new("git");
+            command
+                .arg("-C")
+                .arg(&repository)
+                .args(arguments)
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_CONFIG_COUNT");
+            if passthrough {
+                command.envs(lfs_passthrough(None).unwrap());
+            }
+            command.output().unwrap().status.success()
+        };
+        let pointer = "version https://git-lfs.github.com/spec/v1\n\
+                       oid sha256:0000000000000000000000000000000000000000000000000000000000000000\n\
+                       size 1\n";
+        assert!(git(&["init", "--quiet"], true));
+        fs::write(
+            repository.join(".gitattributes"),
+            "*.bin filter=lfs -text\n",
+        )
+        .unwrap();
+        fs::write(repository.join("library.bin"), pointer).unwrap();
+        assert!(git(&["add", "."], true));
+        assert!(git(
+            &["commit", "--quiet", "--no-gpg-sign", "-m", "fixture"],
+            true
+        ));
+
+        fs::remove_file(repository.join("library.bin")).unwrap();
+        assert!(!git(&["checkout", "--", "library.bin"], false));
+        assert!(git(&["checkout", "--", "library.bin"], true));
+        assert_eq!(
+            fs::read_to_string(repository.join("library.bin")).unwrap(),
+            pointer
         );
     }
 
