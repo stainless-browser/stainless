@@ -2059,9 +2059,9 @@ mod tests {
     #[test]
     fn release_identity_rejects_the_testing_config_and_foreign_identities() {
         let stainless =
-            "Mozilla/5.0 (Macintosh) Chrome/159.0.0.0 Safari/537.36 Stainless/159.0.0.0";
+            "Mozilla/5.0 (Macintosh) Chrome/160.0.0.0 Safari/537.36 Stainless/160.0.0.0";
         let release = |source: &str, agent: &str, brands: &[&str]| json!({"variationsSource": source, "userAgent": agent, "brands": brands});
-        let version = Some("159.0.8154.34");
+        let version = Some("160.0.8195.19");
         check_release_identity(&release("", stainless, &["Chromium", "Stainless"]), version)
             .unwrap();
         for invalid in [
