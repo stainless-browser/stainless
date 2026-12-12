@@ -1,0 +1,624 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 952bad75fad6213eb70ec114a7873d5af37559a9..13a6e739aceb9b1385d6a7fce714c3c104170b95 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4314,6 +4314,9 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_SETTINGS_MEMORY_LIMIT" desc="Setting name." translateable="false">
+         Background tab memory limit
+       </message>
++      <message name="IDS_STAINLESS_SETTINGS_TAB_SLEEP" desc="Setting name." translateable="false">
++        Sleep background tabs after
++      </message>
+       <message name="IDS_STAINLESS_COMMAND_PALETTE" desc="Title of the local browser command palette." translateable="false">
+         Command Palette
+       </message>
+@@ -4788,8 +4791,8 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_RESOURCES_REASON_VISIBLE" desc="Refusal reason: the tab is shown or active." translateable="false">
+         it is visible or the window's active tab
+       </message>
+-      <message name="IDS_STAINLESS_RESOURCES_REASON_MEDIA" desc="Refusal reason: the tab plays or recently played audio or shows picture-in-picture." translateable="false">
+-        it is playing or recently played audio, or shows picture-in-picture
++      <message name="IDS_STAINLESS_RESOURCES_REASON_MEDIA" desc="Refusal reason: the tab plays video or audio, recently played audio or shows picture-in-picture." translateable="false">
++        it is playing video or audio, recently played audio, or shows picture-in-picture
+       </message>
+       <message name="IDS_STAINLESS_RESOURCES_REASON_CAPTURE" desc="Refusal reason: the tab uses camera or microphone, or captures or shares a screen." translateable="false">
+         it is using the camera or microphone, or capturing or sharing a tab, window or screen
+@@ -4899,6 +4902,36 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_RESOURCE_LIMIT_4096" desc="Memory limit choice." translateable="false">
+         4 GB
+       </message>
++      <message name="IDS_STAINLESS_RESOURCES_SLEEP_LABEL" desc="Label of the choice of how long a background tab stays hidden before it sleeps." translateable="false">
++        Sleep background tabs after
++      </message>
++      <message name="IDS_STAINLESS_RESOURCES_SLEEP_ON" desc="Tab sleep is on." translateable="false">
++        A background tab of this profile that stays hidden this long is hibernated, but only when nothing could be lost. It keeps its title, history and position and reloads when you select it. Pinned tabs and tabs that play media, capture, hold unsaved input, use devices or can notify you keep running.
++      </message>
++      <message name="IDS_STAINLESS_RESOURCES_SLEEP_OFF" desc="Tab sleep is off." translateable="false">
++        Background tabs keep their memory until you close or hibernate them.
++      </message>
++      <message name="IDS_STAINLESS_TAB_SLEEP_NEVER" desc="Tab sleep choice." translateable="false">
++        Never
++      </message>
++      <message name="IDS_STAINLESS_TAB_SLEEP_5" desc="Tab sleep choice." translateable="false">
++        5 minutes
++      </message>
++      <message name="IDS_STAINLESS_TAB_SLEEP_15" desc="Tab sleep choice." translateable="false">
++        15 minutes
++      </message>
++      <message name="IDS_STAINLESS_TAB_SLEEP_30" desc="Tab sleep choice." translateable="false">
++        30 minutes
++      </message>
++      <message name="IDS_STAINLESS_TAB_SLEEP_60" desc="Tab sleep choice." translateable="false">
++        1 hour
++      </message>
++      <message name="IDS_STAINLESS_TAB_SLEEP_120" desc="Tab sleep choice." translateable="false">
++        2 hours
++      </message>
++      <message name="IDS_STAINLESS_TAB_SLEEP_240" desc="Tab sleep choice." translateable="false">
++        4 hours
++      </message>
+       <message name="IDS_STAINLESS_RESOURCES_WOKEN" desc="The selected tabs are loading again." translateable="false">
+         Loading <ph name="TABS">$1<ex>Fictional tab</ex></ph> again. Readings appear after it loads.
+       </message>
+diff --git a/chrome/browser/stainless_resources/resource_controls.cc b/chrome/browser/stainless_resources/resource_controls.cc
+index bdc769393c42448b90583298607e22c0b7732409..f991121b7daac7cdfb66b1641a7d3c6d9d76d313 100644
+--- a/chrome/browser/stainless_resources/resource_controls.cc
++++ b/chrome/browser/stainless_resources/resource_controls.cc
+@@ -15,6 +15,7 @@
+ #include "base/notreached.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/timer/timer.h"
+ #include "chrome/browser/performance_manager/policies/cannot_discard_reason.h"
+ #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -27,6 +28,7 @@
+ #include "chrome/grit/branded_strings.h"
+ #include "components/keyed_service/core/keyed_service.h"
+ #include "components/performance_manager/public/freezing/freezing.h"
++#include "components/performance_manager/public/graph/graph.h"
+ #include "components/performance_manager/public/graph/page_node.h"
+ #include "components/performance_manager/public/performance_manager.h"
+ #include "components/pref_registry/pref_registry_syncable.h"
+@@ -208,9 +210,11 @@ class ResourceLimiterImpl : public KeyedService,
+             task_manager::REFRESH_TYPE_MEMORY_FOOTPRINT),
+         profile_(profile) {
+     registrar_.Init(profile->GetPrefs());
+-    registrar_.Add(prefs::kStainlessBackgroundTabMemoryLimit,
+-                   base::BindRepeating(&ResourceLimiterImpl::Update,
+-                                       base::Unretained(this)));
++    for (const char* pref : {prefs::kStainlessBackgroundTabMemoryLimit,
++                             prefs::kStainlessTabSleepMinutes}) {
++      registrar_.Add(pref, base::BindRepeating(&ResourceLimiterImpl::Update,
++                                               base::Unretained(this)));
++    }
+     // Start sampling after profile creation, not during it.
+     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+         FROM_HERE, base::BindOnce(&ResourceLimiterImpl::Update,
+@@ -222,6 +226,7 @@ class ResourceLimiterImpl : public KeyedService,
+   // KeyedService:
+   void Shutdown() override {
+     registrar_.RemoveAll();
++    sleep_timer_.Stop();
+     if (auto* manager = observed_task_manager()) {
+       manager->RemoveObserver(this);
+     }
+@@ -239,6 +244,44 @@ class ResourceLimiterImpl : public KeyedService,
+   bool IsSampling() const override {
+     return observed_task_manager() != nullptr;
+   }
++  size_t SleepIdleTabs(base::TimeTicks now) override {
++    const int minutes = SleepMinutes();
++    if (minutes <= 0 || !PerformanceManager::IsAvailable()) {
++      return 0;
++    }
++    std::vector<base::WeakPtr<content::WebContents>> idle;
++    for (const performance_manager::PageNode* node :
++         PerformanceManager::GetGraph()->GetAllPageNodes()) {
++      content::WebContents* contents = node->GetWebContents().get();
++      if (node->GetType() != performance_manager::PageType::kTab ||
++          node->IsVisible() ||
++          now - node->GetLastVisibilityChangeTime() < base::Minutes(minutes) ||
++          !contents || contents->IsBeingDestroyed() ||
++          Profile::FromBrowserContext(contents->GetBrowserContext())
++                  ->GetOriginalProfile() != profile_ ||
++          !IsBackgroundTab(contents) ||
++          !DiscardRefusals(contents, /*ending=*/false).empty()) {
++        continue;
++      }
++      idle.push_back(contents->GetWeakPtr());
++    }
++    // Discarding replaces web contents and renderers, so act after the walk.
++    size_t slept = 0;
++    for (const auto& target : idle) {
++      auto* unit =
++          target ? resource_coordinator::TabLifecycleUnitExternal::
++                       FromWebContents(target.get())
++                 : nullptr;
++      if (unit &&
++          unit->DiscardTab(::mojom::LifecycleUnitDiscardReason::EXTERNAL)) {
++        ++slept;
++      }
++    }
++    VLOG_IF(1, slept) << "Tab sleep hibernated " << slept
++                      << " background tabs hidden for " << minutes
++                      << " minutes";
++    return slept;
++  }
+ 
+   // task_manager::TaskManagerObserver:
+   void OnTasksRefreshedWithBackgroundCalculations(
+@@ -252,7 +295,21 @@ class ResourceLimiterImpl : public KeyedService,
+         prefs::kStainlessBackgroundTabMemoryLimit);
+   }
+ 
++  int SleepMinutes() const {
++    return profile_->GetPrefs()->GetInteger(prefs::kStainlessTabSleepMinutes);
++  }
+   void Update() {
++    if (SleepMinutes() <= 0) {
++      sleep_timer_.Stop();
++    } else if (!sleep_timer_.IsRunning()) {
++      sleep_timer_.Start(
++          FROM_HERE, kTabSleepInterval,
++          base::BindRepeating(
++              [](ResourceLimiterImpl* self) {
++                self->SleepIdleTabs(base::TimeTicks::Now());
++              },
++              base::Unretained(this)));
++    }
+     auto* manager = observed_task_manager();
+     if (LimitMB() > 0 && !manager) {
+       task_manager::TaskManagerInterface::GetTaskManager()->AddObserver(this);
+@@ -357,6 +414,7 @@ class ResourceLimiterImpl : public KeyedService,
+ 
+   const raw_ptr<Profile> profile_;
+   PrefChangeRegistrar registrar_;
++  base::RepeatingTimer sleep_timer_;
+   std::optional<Outcome> last_outcome_;
+   base::RepeatingClosureList callbacks_;
+   base::WeakPtrFactory<ResourceLimiterImpl> weak_factory_{this};
+@@ -418,6 +476,12 @@ std::vector<int> DiscardRefusals(content::WebContents* contents, bool ending) {
+       add(ReasonMessage(reason));
+     }
+   }
++  // The policy above only knows about sound. A muted or silent video that is
++  // still playing counts as media too.
++  if (contents->IsCurrentlyAudible() ||
++      contents->GetCurrentlyPlayingVideoCount() > 0) {
++    add(IDS_STAINLESS_RESOURCES_REASON_MEDIA);
++  }
+   contents->GetPrimaryMainFrame()->ForEachRenderFrameHostWithAction(
+       [&add](content::RenderFrameHost* frame) {
+         if (frame->CouldDisplayBeforeUnloadDialog()) {
+@@ -478,6 +542,8 @@ std::vector<int> PauseWaitReasons(content::WebContents* contents) {
+ void RegisterResourceLimitProfilePrefs(
+     user_prefs::PrefRegistrySyncable* registry) {
+   registry->RegisterIntegerPref(prefs::kStainlessBackgroundTabMemoryLimit, 0);
++  registry->RegisterIntegerPref(prefs::kStainlessTabSleepMinutes,
++                                kDefaultTabSleepMinutes);
+ }
+ 
+ ResourceLimiter::Outcome::Outcome() = default;
+diff --git a/chrome/browser/stainless_resources/resource_controls.h b/chrome/browser/stainless_resources/resource_controls.h
+index cae940778781bf1ed4ee497d066296e0058581cf..422e22a2b6a6f3b142bb1ef8e18aa25a3df9cebd 100644
+--- a/chrome/browser/stainless_resources/resource_controls.h
++++ b/chrome/browser/stainless_resources/resource_controls.h
+@@ -47,6 +47,12 @@ std::vector<int> PauseWaitReasons(content::WebContents* contents);
+ inline constexpr std::array<int, 5> kBackgroundTabMemoryLimits = {0, 512, 1024,
+                                                               2048, 4096};
+ 
++// Values of prefs::kStainlessTabSleepMinutes offered in the UI. 0 is never.
++inline constexpr std::array<int, 7> kTabSleepMinutes = {0,  5,   15, 30,
++                                                        60, 120, 240};
++inline constexpr int kDefaultTabSleepMinutes = 60;
++inline constexpr base::TimeDelta kTabSleepInterval = base::Minutes(1);
++
+ void RegisterResourceLimitProfilePrefs(
+     user_prefs::PrefRegistrySyncable* registry);
+ 
+@@ -57,6 +63,9 @@ inline constexpr base::TimeDelta kResourceLimitInterval = base::Seconds(10);
+ // renderer above the limit only when every page it hosts is a background tab
+ // of this profile, or of its private windows, that DiscardRefusals() allows.
+ // Anything else keeps running and is reported as not enforced.
++//
++// It also runs the profile's tab sleep: every kTabSleepInterval it hibernates
++// background tabs that have stayed hidden for the chosen time.
+ class ResourceLimiter {
+  public:
+   struct Outcome {
+@@ -85,6 +94,10 @@ class ResourceLimiter {
+   virtual base::CallbackListSubscription AddOutcomeCallback(
+       base::RepeatingClosure callback) = 0;
+   virtual bool IsSampling() const = 0;
++  // Hibernates this profile's background tabs, private windows included, that
++  // have been hidden for the profile's sleep time as of `now` and that
++  // DiscardRefusals() allows. Returns how many tabs it put to sleep.
++  virtual size_t SleepIdleTabs(base::TimeTicks now) = 0;
+ };
+ 
+ // Creates the limiter factory so limiters start with their profiles.
+diff --git a/chrome/browser/ui/views/stainless_resource_controls_browsertest.cc b/chrome/browser/ui/views/stainless_resource_controls_browsertest.cc
+index 9ca88056899f06561eaf5809bded0e78fadc6321..20b77782b4dd16dcb9e11603f2f9723dabadc31b 100644
+--- a/chrome/browser/ui/views/stainless_resource_controls_browsertest.cc
++++ b/chrome/browser/ui/views/stainless_resource_controls_browsertest.cc
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <vector>
+ 
++#include "base/functional/callback_helpers.h"
+ #include "base/test/run_until.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+@@ -15,6 +16,8 @@
+ #include "chrome/test/base/ui_test_utils.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/test/browser_test.h"
+ #include "content/public/test/browser_test_utils.h"
+@@ -57,6 +60,12 @@ class StainlessResourceControlsBrowserTest : public InProcessBrowserTest {
+   static std::u16string LimitStatus(StainlessResourceOverviewView* overview) {
+     return std::u16string(overview->limit_status_->GetText());
+   }
++  static views::Combobox* Sleep(StainlessResourceOverviewView* overview) {
++    return overview->sleep_;
++  }
++  static std::u16string SleepStatus(StainlessResourceOverviewView* overview) {
++    return std::u16string(overview->sleep_status_->GetText());
++  }
+ };
+ 
+ IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
+@@ -168,3 +177,144 @@ IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
+   // Let the window close at the end of the test.
+   EXPECT_TRUE(content::ExecJs(guarded, "window.onbeforeunload = null;"));
+ }
++
++IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
++                       TabSleepHibernatesOnlyLongHiddenSafeBackgroundTabs) {
++  stainless::ResourceLimiter* limiter =
++      stainless::ResourceLimiter::ForProfile(browser()->GetProfile());
++  ASSERT_TRUE(limiter);
++  EXPECT_EQ(stainless::kDefaultTabSleepMinutes,
++            prefs().GetInteger(prefs::kStainlessTabSleepMinutes));
++  content::WebContents* foreground = active();
++  tabs::TabInterface* safe =
++      tabs::TabInterface::GetFromContents(OpenBackground(browser(), "b.test"));
++  content::WebContents* guarded = OpenBackground(browser(), "c.test");
++  content::PrepContentsForBeforeUnloadTest(guarded);
++  ASSERT_TRUE(content::ExecJs(guarded,
++                              "window.onbeforeunload = () => 'Unsaved';"));
++  BrowserWindowInterface* incognito = CreateIncognitoBrowser();
++  ASSERT_TRUE(ui_test_utils::NavigateToURL(
++      incognito, embedded_test_server()->GetURL("a.test", "/title1.html")));
++  tabs::TabInterface* private_tab = tabs::TabInterface::GetFromContents(
++      OpenBackground(incognito, "d.test"));
++
++  const base::TimeTicks now = base::TimeTicks::Now();
++  const base::TimeDelta sleep_time =
++      base::Minutes(stainless::kDefaultTabSleepMinutes);
++  // Nothing has been hidden long enough yet.
++  EXPECT_EQ(0u, limiter->SleepIdleTabs(now + sleep_time - base::Minutes(1)));
++  EXPECT_FALSE(safe->GetContents()->WasDiscarded());
++
++  // Off sleeps nothing, however long a tab has been hidden.
++  prefs().SetInteger(prefs::kStainlessTabSleepMinutes, 0);
++  EXPECT_EQ(0u, limiter->SleepIdleTabs(now + base::Days(1)));
++  EXPECT_FALSE(safe->GetContents()->WasDiscarded());
++
++  // The profile's background tabs sleep, private windows included. Selected
++  // tabs and the tab with a "Leave site?" handler keep running.
++  prefs().SetInteger(prefs::kStainlessTabSleepMinutes, 5);
++  EXPECT_EQ(2u, limiter->SleepIdleTabs(now + base::Minutes(6)));
++  EXPECT_TRUE(safe->GetContents()->WasDiscarded());
++  EXPECT_TRUE(private_tab->GetContents()->WasDiscarded());
++  EXPECT_FALSE(foreground->WasDiscarded());
++  EXPECT_FALSE(guarded->WasDiscarded());
++  EXPECT_FALSE(
++      incognito->GetTabStripModel()->GetActiveWebContents()->WasDiscarded());
++  EXPECT_EQ(foreground, active());
++  // A sleeping tab is not counted again.
++  EXPECT_EQ(0u, limiter->SleepIdleTabs(now + base::Minutes(7)));
++
++  // A sleeping tab loads again the way a focused or woken tab does.
++  content::WebContents* asleep = safe->GetContents();
++  EXPECT_FALSE(asleep->GetPrimaryMainFrame()->IsRenderFrameLive());
++  asleep->GetController().SetNeedsReload();
++  asleep->GetController().LoadIfNecessary();
++  EXPECT_TRUE(content::WaitForLoadStop(asleep));
++  EXPECT_EQ(u"Title Of Awesomeness", asleep->GetTitle());
++  EXPECT_EQ(true, content::EvalJs(asleep, "document.wasDiscarded"));
++
++  // Let the window close at the end of the test.
++  EXPECT_TRUE(content::ExecJs(guarded, "window.onbeforeunload = null;"));
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
++                       TabSleepKeepsTabsWithPlayingMediaRunning) {
++  stainless::ResourceLimiter* limiter =
++      stainless::ResourceLimiter::ForProfile(browser()->GetProfile());
++  ASSERT_TRUE(limiter);
++  prefs().SetInteger(prefs::kStainlessTabSleepMinutes, 5);
++  const base::TimeTicks later = base::TimeTicks::Now() + base::Hours(2);
++  auto refuses_for_media = [](content::WebContents* contents) {
++    return std::ranges::contains(
++        stainless::DiscardRefusals(contents, /*ending=*/false),
++        IDS_STAINLESS_RESOURCES_REASON_MEDIA);
++  };
++
++  // A looping video with sound starts in the selected tab, then another tab is
++  // selected in front of it. Chromium pauses a muted video in a hidden tab by
++  // itself, so only a video with sound keeps playing there.
++  content::WebContents* video = active();
++  ASSERT_EQ(true, content::EvalJs(video, R"(
++      new Promise(resolve => {
++        const player = document.createElement('video');
++        player.id = 'player';
++        player.loop = true;
++        player.src = '/media/bigbuck.webm';
++        document.body.appendChild(player);
++        player.play().then(() => resolve(true), e => resolve(String(e)));
++      }))"));
++  ASSERT_TRUE(base::test::RunUntil(
++      [&] { return video->GetCurrentlyPlayingVideoCount() > 0; }));
++  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
++      browser(), embedded_test_server()->GetURL("b.test", "/title2.html"),
++      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
++      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
++  ASSERT_NE(video, active());
++  ASSERT_EQ(false, content::EvalJs(video, "player.paused"));
++  EXPECT_GT(video->GetCurrentlyPlayingVideoCount(), 0);
++
++  // However long it has been hidden, the playing video keeps its tab awake.
++  EXPECT_TRUE(refuses_for_media(video));
++  EXPECT_EQ(0u, limiter->SleepIdleTabs(later));
++  EXPECT_FALSE(video->WasDiscarded());
++  EXPECT_EQ(false, content::EvalJs(video, "player.paused"));
++
++  // So does a tab that is making sound.
++  content::WebContents* sound = OpenBackground(browser(), "c.test");
++  {
++    base::ScopedClosureRunner audible = sound->MarkAudible();
++    ASSERT_TRUE(base::test::RunUntil([&] { return refuses_for_media(sound); }));
++    EXPECT_EQ(0u, limiter->SleepIdleTabs(later));
++    EXPECT_FALSE(sound->WasDiscarded());
++    EXPECT_FALSE(video->WasDiscarded());
++  }
++
++  // A paused video no longer counts as playing.
++  ASSERT_TRUE(content::ExecJs(video, "player.pause();"));
++  EXPECT_TRUE(base::test::RunUntil(
++      [&] { return video->GetCurrentlyPlayingVideoCount() == 0; }));
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
++                       TabSleepChoiceFollowsTheProfileSetting) {
++  StainlessResourceOverviewView* overview =
++      StainlessResourceOverviewView::Show(browser());
++  ASSERT_TRUE(overview);
++  EXPECT_TRUE(Sleep(overview)->GetEnabled());
++  EXPECT_EQ(u"1 hour", Sleep(overview)->GetModel()->GetItemAt(
++                           *Sleep(overview)->GetSelectedIndex()));
++  EXPECT_TRUE(SleepStatus(overview).contains(u"only when nothing could be lost"));
++
++  prefs().SetInteger(prefs::kStainlessTabSleepMinutes, 0);
++  EXPECT_EQ(u"Never", Sleep(overview)->GetModel()->GetItemAt(
++                          *Sleep(overview)->GetSelectedIndex()));
++  EXPECT_TRUE(SleepStatus(overview).contains(u"keep their memory"));
++
++  // Private windows show their profile's choice and cannot change it.
++  StainlessResourceOverviewView* other =
++      StainlessResourceOverviewView::Show(CreateIncognitoBrowser());
++  ASSERT_TRUE(other);
++  EXPECT_FALSE(Sleep(other)->GetEnabled());
++  EXPECT_EQ(u"Never",
++            Sleep(other)->GetModel()->GetItemAt(*Sleep(other)->GetSelectedIndex()));
++}
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_view.cc b/chrome/browser/ui/views/stainless_resource_overview_view.cc
+index afa123816baf89ae380becc4643ee1b3b2b2e307..220e1bedb1aefb6430df6b3f87eb8c69d44fba79 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_view.cc
++++ b/chrome/browser/ui/views/stainless_resource_overview_view.cc
+@@ -66,6 +66,25 @@ std::u16string OwnedTabTitle(content::WebContents* contents) {
+                                       : contents->GetTitle();
+ }
+ 
++std::u16string SleepText(int minutes) {
++  switch (minutes) {
++    case 5:
++      return Text(IDS_STAINLESS_TAB_SLEEP_5);
++    case 15:
++      return Text(IDS_STAINLESS_TAB_SLEEP_15);
++    case 30:
++      return Text(IDS_STAINLESS_TAB_SLEEP_30);
++    case 60:
++      return Text(IDS_STAINLESS_TAB_SLEEP_60);
++    case 120:
++      return Text(IDS_STAINLESS_TAB_SLEEP_120);
++    case 240:
++      return Text(IDS_STAINLESS_TAB_SLEEP_240);
++    default:
++      return Text(IDS_STAINLESS_TAB_SLEEP_NEVER);
++  }
++}
++
+ std::u16string LimitText(int limit_mb) {
+   switch (limit_mb) {
+     case 512:
+@@ -258,9 +277,35 @@ StainlessResourceOverviewView::StainlessResourceOverviewView(
+                             base::Unretained(this)));
+   }
+   UpdateLimit();
++
++  auto* sleep = AddChildView(std::make_unique<views::View>());
++  sleep->SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kHorizontal, gfx::Insets(),
++      ChromeLayoutProvider::Get()->GetDistanceMetric(
++          views::DISTANCE_RELATED_LABEL_HORIZONTAL)));
++  sleep->AddChildView(std::make_unique<views::Label>(
++      Text(IDS_STAINLESS_RESOURCES_SLEEP_LABEL)));
++  std::vector<ui::SimpleComboboxModel::Item> sleeps;
++  for (int value : stainless::kTabSleepMinutes) {
++    sleeps.emplace_back(SleepText(value));
++  }
++  sleep_model_ = std::make_unique<ui::SimpleComboboxModel>(std::move(sleeps));
++  sleep_ = sleep->AddChildView(
++      std::make_unique<views::Combobox>(sleep_model_.get()));
++  sleep_->GetViewAccessibility().SetName(
++      Text(IDS_STAINLESS_RESOURCES_SLEEP_LABEL));
++  sleep_->SetCallback(base::BindRepeating(
++      &StainlessResourceOverviewView::SleepChosen, base::Unretained(this)));
++  sleep_status_ = label(IDS_STAINLESS_RESOURCES_SLEEP_ON);
++  limit_registrar_.Add(
++      prefs::kStainlessTabSleepMinutes,
++      base::BindRepeating(&StainlessResourceOverviewView::UpdateSleep,
++                          base::Unretained(this)));
++  UpdateSleep();
+   status_ = label(IDS_STAINLESS_RESOURCES_PARTIAL);
+   for (views::Label* live :
+-       {outcome_.get(), status_.get(), limit_status_.get()}) {
++       {outcome_.get(), status_.get(), limit_status_.get(),
++        sleep_status_.get()}) {
+     live->GetViewAccessibility().SetRole(ax::mojom::Role::kStatus);
+     live->GetViewAccessibility().SetLiveRegionContainer(
+         views::ViewAccessibility::LiveRegionStatus::kPolite);
+@@ -699,6 +744,38 @@ void StainlessResourceOverviewView::LimitChosen() {
+   }
+ }
+ 
++void StainlessResourceOverviewView::SleepChosen() {
++  std::optional<size_t> index = sleep_->GetSelectedIndex();
++  if (!browser_ || !index || *index >= stainless::kTabSleepMinutes.size()) {
++    return;
++  }
++  PrefService* prefs = browser_->GetProfile()->GetOriginalProfile()->GetPrefs();
++  if (prefs->IsUserModifiablePreference(prefs::kStainlessTabSleepMinutes)) {
++    prefs->SetInteger(prefs::kStainlessTabSleepMinutes,
++                      stainless::kTabSleepMinutes[*index]);
++  }
++}
++
++void StainlessResourceOverviewView::UpdateSleep() {
++  if (!browser_) {
++    return;
++  }
++  Profile* profile = browser_->GetProfile();
++  PrefService* prefs = profile->GetOriginalProfile()->GetPrefs();
++  const int value = prefs->GetInteger(prefs::kStainlessTabSleepMinutes);
++  const auto it = std::ranges::find(stainless::kTabSleepMinutes, value);
++  if (it != stainless::kTabSleepMinutes.end()) {
++    sleep_->SetSelectedIndex(static_cast<size_t>(
++        std::distance(stainless::kTabSleepMinutes.begin(), it)));
++  }
++  // Private windows show their profile's choice without changing it.
++  sleep_->SetEnabled(
++      !profile->IsOffTheRecord() &&
++      prefs->IsUserModifiablePreference(prefs::kStainlessTabSleepMinutes));
++  sleep_status_->SetText(Text(value > 0 ? IDS_STAINLESS_RESOURCES_SLEEP_ON
++                                        : IDS_STAINLESS_RESOURCES_SLEEP_OFF));
++}
++
+ void StainlessResourceOverviewView::UpdateLimit() {
+   if (!browser_) {
+     return;
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_view.h b/chrome/browser/ui/views/stainless_resource_overview_view.h
+index 396b71fe7bcf48b8ad8fa87165010df39b852f0f..0965b1aa266093324998d79d850c15153092a499 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_view.h
++++ b/chrome/browser/ui/views/stainless_resource_overview_view.h
+@@ -115,6 +115,8 @@ class StainlessResourceOverviewView : public views::View,
+   void Resume();
+   void LimitChosen();
+   void UpdateLimit();
++  void SleepChosen();
++  void UpdateSleep();
+   void StopObserving();
+   void OnBrowserClosed(BrowserWindowInterface* browser);
+ 
+@@ -129,6 +131,9 @@ class StainlessResourceOverviewView : public views::View,
+   std::unique_ptr<ui::SimpleComboboxModel> limit_model_;
+   raw_ptr<views::Combobox> limit_ = nullptr;
+   raw_ptr<views::Label> limit_status_ = nullptr;
++  std::unique_ptr<ui::SimpleComboboxModel> sleep_model_;
++  raw_ptr<views::Combobox> sleep_ = nullptr;
++  raw_ptr<views::Label> sleep_status_ = nullptr;
+   PrefChangeRegistrar limit_registrar_;
+   base::CallbackListSubscription limit_subscription_;
+   // Result or refusal of the last control, separate from sampling status.
+diff --git a/chrome/browser/ui/views/stainless_settings_transfer.cc b/chrome/browser/ui/views/stainless_settings_transfer.cc
+index fcdf928a6baf27ed765e9741c66582116c52f2e2..ed2aaeebdb41c4f476d9285616b904d8a441ae04 100644
+--- a/chrome/browser/ui/views/stainless_settings_transfer.cc
++++ b/chrome/browser/ui/views/stainless_settings_transfer.cc
+@@ -89,11 +89,23 @@ std::vector<Choice> MemoryLimitChoices() {
+   };
+ }
+ 
++std::vector<Choice> TabSleepChoices() {
++  return {
++      {"never", 0, IDS_STAINLESS_TAB_SLEEP_NEVER},
++      {"5_minutes", 5, IDS_STAINLESS_TAB_SLEEP_5},
++      {"15_minutes", 15, IDS_STAINLESS_TAB_SLEEP_15},
++      {"30_minutes", 30, IDS_STAINLESS_TAB_SLEEP_30},
++      {"1_hour", 60, IDS_STAINLESS_TAB_SLEEP_60},
++      {"2_hours", 120, IDS_STAINLESS_TAB_SLEEP_120},
++      {"4_hours", 240, IDS_STAINLESS_TAB_SLEEP_240},
++  };
++}
++
+ // The complete allowlist. URLs, paths, accounts, credentials, keys, site
+ // lists and browsing data are deliberately absent.
+-const std::array<Spec, 14>& Specs() {
+-  static const base::NoDestructor<std::array<Spec, 14>> specs(
+-      std::array<Spec, 14>{{
++const std::array<Spec, 15>& Specs() {
++  static const base::NoDestructor<std::array<Spec, 15>> specs(
++      std::array<Spec, 15>{{
+       {"restore_on_startup", prefs::kRestoreOnStartup, Store::kProfile,
+        Kind::kChoice, IDS_STAINLESS_SETTINGS_RESTORE_ON_STARTUP,
+        StartupChoices()},
+@@ -125,6 +137,8 @@ const std::array<Spec, 14>& Specs() {
+       {"background_tab_memory_limit", prefs::kStainlessBackgroundTabMemoryLimit,
+        Store::kProfile, Kind::kChoice, IDS_STAINLESS_SETTINGS_MEMORY_LIMIT,
+        MemoryLimitChoices()},
++      {"tab_sleep", prefs::kStainlessTabSleepMinutes, Store::kProfile,
++       Kind::kChoice, IDS_STAINLESS_SETTINGS_TAB_SLEEP, TabSleepChoices()},
+       }});
+   return *specs;
+ }
+diff --git a/chrome/browser/ui/views/stainless_settings_transfer_browsertest.cc b/chrome/browser/ui/views/stainless_settings_transfer_browsertest.cc
+index 221ef6179d955c0878630e43b68e94b60af1811e..50fadf6368a81f5385565afd9f1852663833b664 100644
+--- a/chrome/browser/ui/views/stainless_settings_transfer_browsertest.cc
++++ b/chrome/browser/ui/views/stainless_settings_transfer_browsertest.cc
+@@ -217,6 +217,7 @@ IN_PROC_BROWSER_TEST_F(StainlessSettingsTransferBrowserTest,
+   prefs().SetBoolean(prefs::kShowHomeButton, true);
+   prefs().SetInteger(prefs::kWebKitDefaultFontSize, 18);
+   prefs().SetInteger(prefs::kStainlessBackgroundTabMemoryLimit, 1024);
++  prefs().SetInteger(prefs::kStainlessTabSleepMinutes, 15);
+   StainlessSettingsTransferView* view = Open();
+   ASSERT_TRUE(view);
+   const base::FilePath path = files_.GetPath().AppendASCII("export.json");
+@@ -240,6 +241,7 @@ IN_PROC_BROWSER_TEST_F(StainlessSettingsTransferBrowserTest,
+   EXPECT_EQ(true, values.FindBool("show_home_button"));
+   EXPECT_EQ(18, values.FindInt("default_font_size"));
+   EXPECT_EQ("1_gb", *values.FindString("background_tab_memory_limit"));
++  EXPECT_EQ("15_minutes", *values.FindString("tab_sleep"));
+   // No profile location, URL or account data.
+   const std::string profile_path =
+       browser()->GetProfile()->GetPath().AsUTF8Unsafe();
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index d59ea0331c915a461cc5ffbc24e9e4b94920086e..11e577a9ed8e2b9e6ba85ef1aee60ade0f2174a6 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -15,6 +15,11 @@ inline constexpr char kStainlessLazyTabRestoration[] =
+ inline constexpr char kStainlessBackgroundTabMemoryLimit[] =
+     "stainless.resources.background_tab_memory_limit_mb";
+ 
++// Profile, unsynced. Minutes a background tab of this profile stays hidden
++// before it is put to sleep. 0 means never.
++inline constexpr char kStainlessTabSleepMinutes[] =
++    "stainless.resources.tab_sleep_minutes";
++
+ }  // namespace prefs
+ 
+ #endif  // CHROME_COMMON_STAINLESS_PREF_NAMES_H_

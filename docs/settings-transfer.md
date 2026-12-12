@@ -24,6 +24,7 @@ or Chromium's importer for those. [Keyboard shortcuts](keymaps.md) have their ow
 | `password_breach_checks` | [Password breach checks](threat-protection.md#password-breach-checks) | `true`, `false` |
 | `threat_lists` | [Threat lists](threat-protection.md); applies to every profile of the browser | `true`, `false` |
 | `background_tab_memory_limit` | [Background tab memory limit](resource-overview.md#background-tab-memory-limit) | `off`, `512_mb`, `1_gb`, `2_gb`, `4_gb` |
+| `tab_sleep` | [Automatic tab sleep](resource-overview.md#automatic-tab-sleep) | `never`, `5_minutes`, `15_minutes`, `30_minutes`, `1_hour`, `2_hours`, `4_hours` |
 
 Export writes every setting's current effective value. It never writes addresses (the startup
 page list and home page are left out), history, bookmarks, passwords, cookies, accounts,
@@ -50,7 +51,7 @@ Import is unavailable in private windows, which would not keep the values, and i
 
 ## Version 1 format
 
-UTF-8 JSON with exactly three elements: the tag, version `1` and 1 to 14 records of
+UTF-8 JSON with exactly three elements: the tag, version `1` and 1 to 15 records of
 `[identifier, value]`:
 
 ```json
