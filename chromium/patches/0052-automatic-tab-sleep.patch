@@ -50,7 +50,7 @@ index 952bad75fad6213eb70ec114a7873d5af37559a9..ffe17693fb23326d9a70f91ae02c1140
          Loading <ph name="TABS">$1<ex>Fictional tab</ex></ph> again. Readings appear after it loads.
        </message>
 diff --git a/chrome/browser/stainless_resources/resource_controls.cc b/chrome/browser/stainless_resources/resource_controls.cc
-index bdc769393c42448b90583298607e22c0b7732409..1415e91b1d37ce47bb65506a26a9c0f4f3732baa 100644
+index bdc769393c42448b90583298607e22c0b7732409..f991121b7daac7cdfb66b1641a7d3c6d9d76d313 100644
 --- a/chrome/browser/stainless_resources/resource_controls.cc
 +++ b/chrome/browser/stainless_resources/resource_controls.cc
 @@ -15,6 +15,7 @@
@@ -167,7 +167,20 @@ index bdc769393c42448b90583298607e22c0b7732409..1415e91b1d37ce47bb65506a26a9c0f4
    std::optional<Outcome> last_outcome_;
    base::RepeatingClosureList callbacks_;
    base::WeakPtrFactory<ResourceLimiterImpl> weak_factory_{this};
-@@ -478,6 +536,8 @@ std::vector<int> PauseWaitReasons(content::WebContents* contents) {
+@@ -418,6 +476,12 @@ std::vector<int> DiscardRefusals(content::WebContents* contents, bool ending) {
+       add(ReasonMessage(reason));
+     }
+   }
++  // The policy above only knows about sound. A muted or silent video that is
++  // still playing counts as media too.
++  if (contents->IsCurrentlyAudible() ||
++      contents->GetCurrentlyPlayingVideoCount() > 0) {
++    add(IDS_STAINLESS_RESOURCES_REASON_MEDIA);
++  }
+   contents->GetPrimaryMainFrame()->ForEachRenderFrameHostWithAction(
+       [&add](content::RenderFrameHost* frame) {
+         if (frame->CouldDisplayBeforeUnloadDialog()) {
+@@ -478,6 +542,8 @@ std::vector<int> PauseWaitReasons(content::WebContents* contents) {
  void RegisterResourceLimitProfilePrefs(
      user_prefs::PrefRegistrySyncable* registry) {
    registry->RegisterIntegerPref(prefs::kStainlessBackgroundTabMemoryLimit, 0);
@@ -215,10 +228,18 @@ index cae940778781bf1ed4ee497d066296e0058581cf..422e22a2b6a6f3b142bb1ef8e18aa25a
  
  // Creates the limiter factory so limiters start with their profiles.
 diff --git a/chrome/browser/ui/views/stainless_resource_controls_browsertest.cc b/chrome/browser/ui/views/stainless_resource_controls_browsertest.cc
-index 9ca88056899f06561eaf5809bded0e78fadc6321..960ad371fd2270ce5bbe70d027f314602cf10e3d 100644
+index 9ca88056899f06561eaf5809bded0e78fadc6321..20b77782b4dd16dcb9e11603f2f9723dabadc31b 100644
 --- a/chrome/browser/ui/views/stainless_resource_controls_browsertest.cc
 +++ b/chrome/browser/ui/views/stainless_resource_controls_browsertest.cc
-@@ -15,6 +15,8 @@
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <vector>
+ 
++#include "base/functional/callback_helpers.h"
+ #include "base/test/run_until.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+@@ -15,6 +16,8 @@
  #include "chrome/test/base/ui_test_utils.h"
  #include "components/prefs/pref_service.h"
  #include "components/tabs/public/tab_interface.h"
@@ -227,7 +248,7 @@ index 9ca88056899f06561eaf5809bded0e78fadc6321..960ad371fd2270ce5bbe70d027f31460
  #include "content/public/browser/web_contents.h"
  #include "content/public/test/browser_test.h"
  #include "content/public/test/browser_test_utils.h"
-@@ -57,6 +59,12 @@ class StainlessResourceControlsBrowserTest : public InProcessBrowserTest {
+@@ -57,6 +60,12 @@ class StainlessResourceControlsBrowserTest : public InProcessBrowserTest {
    static std::u16string LimitStatus(StainlessResourceOverviewView* overview) {
      return std::u16string(overview->limit_status_->GetText());
    }
@@ -240,7 +261,7 @@ index 9ca88056899f06561eaf5809bded0e78fadc6321..960ad371fd2270ce5bbe70d027f31460
  };
  
  IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
-@@ -168,3 +176,86 @@ IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
+@@ -168,3 +177,144 @@ IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
    // Let the window close at the end of the test.
    EXPECT_TRUE(content::ExecJs(guarded, "window.onbeforeunload = null;"));
  }
@@ -302,6 +323,64 @@ index 9ca88056899f06561eaf5809bded0e78fadc6321..960ad371fd2270ce5bbe70d027f31460
 +
 +  // Let the window close at the end of the test.
 +  EXPECT_TRUE(content::ExecJs(guarded, "window.onbeforeunload = null;"));
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
++                       TabSleepKeepsTabsWithPlayingMediaRunning) {
++  stainless::ResourceLimiter* limiter =
++      stainless::ResourceLimiter::ForProfile(browser()->GetProfile());
++  ASSERT_TRUE(limiter);
++  prefs().SetInteger(prefs::kStainlessTabSleepMinutes, 5);
++  const base::TimeTicks later = base::TimeTicks::Now() + base::Hours(2);
++  auto refuses_for_media = [](content::WebContents* contents) {
++    return std::ranges::contains(
++        stainless::DiscardRefusals(contents, /*ending=*/false),
++        IDS_STAINLESS_RESOURCES_REASON_MEDIA);
++  };
++
++  // A looping video with sound starts in the selected tab, then another tab is
++  // selected in front of it. Chromium pauses a muted video in a hidden tab by
++  // itself, so only a video with sound keeps playing there.
++  content::WebContents* video = active();
++  ASSERT_EQ(true, content::EvalJs(video, R"(
++      new Promise(resolve => {
++        const player = document.createElement('video');
++        player.id = 'player';
++        player.loop = true;
++        player.src = '/media/bigbuck.webm';
++        document.body.appendChild(player);
++        player.play().then(() => resolve(true), e => resolve(String(e)));
++      }))"));
++  ASSERT_TRUE(base::test::RunUntil(
++      [&] { return video->GetCurrentlyPlayingVideoCount() > 0; }));
++  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
++      browser(), embedded_test_server()->GetURL("b.test", "/title2.html"),
++      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
++      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
++  ASSERT_NE(video, active());
++  ASSERT_EQ(false, content::EvalJs(video, "player.paused"));
++  EXPECT_GT(video->GetCurrentlyPlayingVideoCount(), 0);
++
++  // However long it has been hidden, the playing video keeps its tab awake.
++  EXPECT_TRUE(refuses_for_media(video));
++  EXPECT_EQ(0u, limiter->SleepIdleTabs(later));
++  EXPECT_FALSE(video->WasDiscarded());
++  EXPECT_EQ(false, content::EvalJs(video, "player.paused"));
++
++  // So does a tab that is making sound.
++  content::WebContents* sound = OpenBackground(browser(), "c.test");
++  {
++    base::ScopedClosureRunner audible = sound->MarkAudible();
++    ASSERT_TRUE(base::test::RunUntil([&] { return refuses_for_media(sound); }));
++    EXPECT_EQ(0u, limiter->SleepIdleTabs(later));
++    EXPECT_FALSE(sound->WasDiscarded());
++    EXPECT_FALSE(video->WasDiscarded());
++  }
++
++  // A paused video no longer counts as playing.
++  ASSERT_TRUE(content::ExecJs(video, "player.pause();"));
++  EXPECT_TRUE(base::test::RunUntil(
++      [&] { return video->GetCurrentlyPlayingVideoCount() == 0; }));
 +}
 +
 +IN_PROC_BROWSER_TEST_F(StainlessResourceControlsBrowserTest,
@@ -496,6 +575,26 @@ index fcdf928a6baf27ed765e9741c66582116c52f2e2..ed2aaeebdb41c4f476d9285616b904d8
        }});
    return *specs;
  }
+diff --git a/chrome/browser/ui/views/stainless_settings_transfer_browsertest.cc b/chrome/browser/ui/views/stainless_settings_transfer_browsertest.cc
+index 221ef6179d955c0878630e43b68e94b60af1811e..50fadf6368a81f5385565afd9f1852663833b664 100644
+--- a/chrome/browser/ui/views/stainless_settings_transfer_browsertest.cc
++++ b/chrome/browser/ui/views/stainless_settings_transfer_browsertest.cc
+@@ -217,6 +217,7 @@ IN_PROC_BROWSER_TEST_F(StainlessSettingsTransferBrowserTest,
+   prefs().SetBoolean(prefs::kShowHomeButton, true);
+   prefs().SetInteger(prefs::kWebKitDefaultFontSize, 18);
+   prefs().SetInteger(prefs::kStainlessBackgroundTabMemoryLimit, 1024);
++  prefs().SetInteger(prefs::kStainlessTabSleepMinutes, 15);
+   StainlessSettingsTransferView* view = Open();
+   ASSERT_TRUE(view);
+   const base::FilePath path = files_.GetPath().AppendASCII("export.json");
+@@ -240,6 +241,7 @@ IN_PROC_BROWSER_TEST_F(StainlessSettingsTransferBrowserTest,
+   EXPECT_EQ(true, values.FindBool("show_home_button"));
+   EXPECT_EQ(18, values.FindInt("default_font_size"));
+   EXPECT_EQ("1_gb", *values.FindString("background_tab_memory_limit"));
++  EXPECT_EQ("15_minutes", *values.FindString("tab_sleep"));
+   // No profile location, URL or account data.
+   const std::string profile_path =
+       browser()->GetProfile()->GetPath().AsUTF8Unsafe();
 diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
 index d59ea0331c915a461cc5ffbc24e9e4b94920086e..11e577a9ed8e2b9e6ba85ef1aee60ade0f2174a6 100644
 --- a/chrome/common/stainless_pref_names.h
