@@ -882,21 +882,40 @@ and build-host macOS. This is repeatability evidence, not bit-for-bit reproducib
 
 ## Maintaining Chromium
 
-**Source provenance checked 2026-11-25T14:55:08Z** with `./tools/stainless security-status`:
+**Source provenance checked 2026-12-12T17:00Z** with `./tools/stainless security-status`:
 fresh [official Mac Stable metadata](https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Mac&num=1)
 and the full revision's
-[official source VERSION](https://chromium.googlesource.com/chromium/src/+/4deb883708d3d25100c5aac2148aafc95dae95ac/chrome/VERSION?format=TEXT)
-agree on **Chromium 159.0.8154.34**.
+[official source VERSION](https://chromium.googlesource.com/chromium/src/+/5a8465c2f0d8a642643ed08b19b7070c354b5cad/chrome/VERSION?format=TEXT)
+agree on **Chromium 160.0.8195.19**.
 
 | Source | Version | Full Chromium revision |
 | --- | --- | --- |
-| Previous pin (159 rebase, unreleased) | 159.0.8154.13 | `4d790f9eb4c8abe65b8aaa3feba664e7c734ba56` |
-| Current pin / official Mac Stable at check time | 159.0.8154.34 | `4deb883708d3d25100c5aac2148aafc95dae95ac` |
+| Previous pin (0.1.0-preview.11) | 159.0.8154.34 | `4deb883708d3d25100c5aac2148aafc95dae95ac` |
+| Current pin / official Mac Stable at check time | 160.0.8195.19 | `5a8465c2f0d8a642643ed08b19b7070c354b5cad` |
 
-The [November 24 early Stable notes](https://chromereleases.googleblog.com/2026/11/early-stable-update-for-desktop_027920431.html)
-announce 159.0.8154.33/.34 for Windows and Mac without a separate security-fix count. Re-query
-rather than treating this dated record as current release approval. The complete 34-patch stack
-applies unchanged to .34, and its clang, lld and ninja binaries match the local-service pins.
+Re-query rather than treating this dated record as current release approval.
+
+### Move to 160.0.8195.19
+
+All 52 patches are rebased. Upstream changes the patches now follow:
+
+- Browser commands run through the Actions framework; the command controller only keeps the
+  Stainless enable-state hunks, and the Stainless commands are `ActionItem`s.
+- Password Manager templates moved from `.html` to Lit `.html.ts`, several settings pages moved
+  to Lit, and the `*MixinLit` mixins lost their suffix. 0006 ports the same removals; 0033
+  restores the Checkup page, sidebar entry and Pwned Passwords toggle in the new templates.
+- New WebUI lint rules: template loop variables are named `item`, members the template does
+  not read are `private`, and a static `loadTimeData` boolean is not a reactive property.
+- `TableView::set_observer()` became `SetObserver()`, `PushMessagingService::Unsubscribe()`
+  lost its sender id, `base::Base64UrlEncode()` returns its result,
+  `PageNode::GetLastVisibilityChangeTime()` became `GetVisibilityState().last_change_time`,
+  and `PDFiumPage::GetImageForOcr()` became `GetImageBitmap()`.
+- `RenderFrameObserver::OnMainFrameViewportRectangleChanged()` was removed. The local image
+  annotator now rechecks the viewport on scroll only; a resize alone waits for the next scroll
+  or annotation pass.
+- Upstream took infobar id 141, so the Stainless startup safe mode and site compatibility
+  infobars use 142 and 143.
+- The local-service clang and lld pins follow the 160 toolchain; ninja is unchanged.
 
 The notes below record the move from 158 to 159.0.8154.13.
 
