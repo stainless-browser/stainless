@@ -288,8 +288,9 @@ def references():
     own = {os.getpid(), os.getppid()}
     texts = []
     try:
-        listing = subprocess.run(["lsof", "-w", "-d", "cwd", "-Fpn"], capture_output=True, text=True)
-        processes = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True, check=True)
+        listing = subprocess.run(["/usr/sbin/lsof", "-w", "-d", "cwd", "-Fpn"], capture_output=True, text=True)
+        processes = subprocess.run(["/bin/ps", "-A", "-o", "pid=,command="], capture_output=True, text=True, check=True)
+        mounts = subprocess.run(["/sbin/mount"], capture_output=True, text=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError) as error:
         raise ReleaseError(f"Cannot inspect running processes: {error}") from error
     pid = None
@@ -302,7 +303,6 @@ def references():
         number, _, command = line.strip().partition(" ")
         if number.isdigit() and int(number) not in own:
             texts.append(command)
-    mounts = subprocess.run(["mount"], capture_output=True, text=True).stdout
     texts += re.findall(r" on (/.*?) \(", mounts)
     return texts
 
