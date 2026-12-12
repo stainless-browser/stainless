@@ -1,8 +1,8 @@
 diff --git a/chrome/browser/metrics/chrome_metrics_service_accessor.cc b/chrome/browser/metrics/chrome_metrics_service_accessor.cc
-index 6c593acccf8ddbfbb90bb893f6fd668666887d41..a070c83c18231f5a893a10fdb84d62f6c954d6fa 100644
+index 106439aed28a5d21afcf6edc46ac0e16ea8b53e9..a070c83c18231f5a893a10fdb84d62f6c954d6fa 100644
 --- a/chrome/browser/metrics/chrome_metrics_service_accessor.cc
 +++ b/chrome/browser/metrics/chrome_metrics_service_accessor.cc
-@@ -34,28 +34,8 @@ bool ChromeMetricsServiceAccessor::IsMetricsAndCrashReportingEnabled() {
+@@ -34,29 +34,8 @@ bool ChromeMetricsServiceAccessor::IsMetricsAndCrashReportingEnabled() {
  
  // static
  bool ChromeMetricsServiceAccessor::IsMetricsAndCrashReportingEnabled(
@@ -14,10 +14,11 @@ index 6c593acccf8ddbfbb90bb893f6fd668666887d41..a070c83c18231f5a893a10fdb84d62f6
 -  // BrowserThread::UI, e.g. when the MetricsStateManager is created during
 -  // field trial setup in ChromeMainDelegate::PostEarlyInitialization(). Once
 -  // the UI thread is registered, all calls must happen on it.
--  CHECK(!content::BrowserThread::IsThreadInitialized(
--            content::BrowserThread::UI) ||
--            content::BrowserThread::CurrentlyOn(content::BrowserThread::UI),
--        base::NotFatalUntil::M161);
+-  // TODO(crbug.com/588850177): CHECK-exclusion: Convert to a CHECK once we are
+-  // confident it won't be triggered.
+-  DCHECK(!content::BrowserThread::IsThreadInitialized(
+-             content::BrowserThread::UI) ||
+-         content::BrowserThread::CurrentlyOn(content::BrowserThread::UI));
 -
 -  // This is only possible during unit tests. If the unit test didn't set the
 -  // local_state then it doesn't care about pref value and therefore we return
@@ -34,36 +35,49 @@ index 6c593acccf8ddbfbb90bb893f6fd668666887d41..a070c83c18231f5a893a10fdb84d62f6
  
  // static
 diff --git a/components/search_engines/template_url_prepopulate_data.cc b/components/search_engines/template_url_prepopulate_data.cc
-index a59731efaa3cdda44e35060c09f493f4648378a2..f7903ffc166ea091ee922bf296fc0a77413b72a7 100644
+index 24e8f47c00242496ed23a0f4c290c3aed8576d46..6839649a710529d594d9946a421e37c13af65bfe 100644
 --- a/components/search_engines/template_url_prepopulate_data.cc
 +++ b/components/search_engines/template_url_prepopulate_data.cc
-@@ -193,8 +193,12 @@ std::vector<std::unique_ptr<TemplateURLData>> GetPrepopulatedEngines(
-     return t_urls;
-   }
- 
--  return base::ToVector(regional_prepopulated_engines,
--                        &PrepopulatedEngineToTemplateURLData);
-+  for (const auto& engine : regional_prepopulated_engines) {
-+    if (engine->id != google.id) {
-+      t_urls.push_back(PrepopulatedEngineToTemplateURLData(engine));
-+    }
-+  }
-+  return t_urls;
- }
- 
- std::unique_ptr<TemplateURLData> GetPrepopulatedEngine(
-@@ -354,9 +358,11 @@ std::unique_ptr<TemplateURLData> GetPrepopulatedFallbackSearch(
+@@ -294,9 +294,11 @@ std::unique_ptr<TemplateURLData> GetPrepopulatedFallbackSearch(
      PrefService& prefs,
      const std::vector<raw_ptr<const PrepopulatedEngine>>&
          regional_prepopulated_engines) {
--  return FindPrepopulatedEngineInternal(prefs, regional_prepopulated_engines,
--                                        google.id,
--                                        /*use_first_as_fallback=*/true);
-+  auto selected = FindPrepopulatedEngineInternal(
-+      prefs, regional_prepopulated_engines, duckduckgo.id,
+-  return PrepopulatedEngineToTemplateURLData(
+-      FindPrepopulatedEngineInternal(regional_prepopulated_engines, google.id,
+-                                     /*use_first_as_fallback=*/true));
++  const PrepopulatedEngine* selected = FindPrepopulatedEngineInternal(
++      regional_prepopulated_engines, duckduckgo.id,
 +      /*use_first_as_fallback=*/false);
-+  return selected ? std::move(selected)
-+                  : PrepopulatedEngineToTemplateURLData(&duckduckgo);
++  return PrepopulatedEngineToTemplateURLData(selected ? selected
++                                                      : &duckduckgo);
  }
  
  }  // namespace TemplateURLPrepopulateData
+diff --git a/components/search_engines/template_url_prepopulate_data_resolver.cc b/components/search_engines/template_url_prepopulate_data_resolver.cc
+index 6c63701c8a3840cc7282c9bd69ef2adc399a6cf2..78f7f8d829e3578f8eb11aa305258aa6825ede47 100644
+--- a/components/search_engines/template_url_prepopulate_data_resolver.cc
++++ b/components/search_engines/template_url_prepopulate_data_resolver.cc
+@@ -21,6 +21,7 @@
+ #include "components/search_engines/search_engine_type.h"
+ #include "components/search_engines/template_url_data.h"
+ #include "components/search_engines/template_url_prepopulate_data.h"
++#include "third_party/search_engines_data/resources/definitions/prepopulated_engines.h"
+ #include "url/gurl.h"
+ 
+ namespace TemplateURLPrepopulateData {
+@@ -31,7 +32,14 @@ Resolver::Resolver(
+     : profile_prefs_(prefs), regional_capabilities_(regional_capabilities) {}
+ 
+ PrepopulatedEngineVector Resolver::GetPrepopulatedEngines() const {
+-  return regional_capabilities_->GetRegionalPrepopulatedEngines();
++  PrepopulatedEngineVector engines;
++  for (const auto& engine :
++       regional_capabilities_->GetRegionalPrepopulatedEngines()) {
++    if (engine->id != google.id) {
++      engines.push_back(engine);
++    }
++  }
++  return engines;
+ }
+ 
+ std::unique_ptr<TemplateURLData> Resolver::GetPrepopulatedEngine(
