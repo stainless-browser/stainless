@@ -24,6 +24,18 @@ Example::
 
     python3 tools/browser_benchmark.py --summarize results.json \\
         --baseline "Chrome for Testing" --compact-out summary.json
+
+A time-based feature such as tab sleep needs a longer window and tabs that are
+not held awake by DevTools. ``--detach`` releases each tab after it loaded,
+``--checkpoints`` reports the footprint at fixed times, and ``--browser-flags``
+or ``--browser-prefs`` give one label its own flags or profile settings, so
+the same app can run twice with different settings::
+
+    python3 tools/browser_benchmark.py \\
+        --browser "Default=/path/Stainless.app" \\
+        --browser "Sleep 5 min=/path/Stainless.app" \\
+        --browser-prefs 'Sleep 5 min={"stainless":{"resources":{"tab_sleep_minutes":5}}}' \\
+        --tabs 20 --detach --sample-seconds 420 --checkpoints 30,120,300,420
 """
 
 import argparse

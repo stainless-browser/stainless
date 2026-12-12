@@ -1101,6 +1101,28 @@ way and checked on **2026-11-28**:
 This is source and browser evidence, not a package, release, installed feature or clean-host
 check.
 
+### Automatic tab sleep source evidence
+
+Patch 0052 ([automatic tab sleep](resource-overview.md#automatic-tab-sleep)) was built the
+same way and checked on **2026-12-12**:
+
+- `patch-check` verifies the complete 52-patch stack. The browser and
+  `stainless_command_palette_tests` were built with `autoninja` in the same output directory.
+- In an isolated Tart macOS 26.6 VM with its own console session, no viewer and no forwarded
+  input, the documented `--gtest_filter='Stainless*-*.MANUAL_*'` run passes all **169** tests,
+  three of them new. The VM ran the host's build tree from a read-only share, remounted and
+  hash-checked before the run.
+- The built app was measured with the [benchmark](benchmarks.md#tab-sleep) on the build host,
+  headless, with disposable profiles. `./tools/stainless smoke` was not run for this patch.
+
+| Built executable | SHA-256 |
+| --- | --- |
+| Browser launcher | `3fdd34046d1365ee3dbacf9c64631ab06bdee2d96140cadedfefcde688fbc3a0` |
+| Native fixture | `960b85731d4b4c1b4a039f3bd689d6810a8eff1f3d0cd9a766b930fca19e6128` |
+
+This is source and browser evidence, not a package, release, installed feature or clean-host
+check.
+
 ### Stainless Search source evidence
 
 Patch 0051 ([Stainless Search](search-aggregator.md)) was built the same way and checked on

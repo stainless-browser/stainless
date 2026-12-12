@@ -37,6 +37,89 @@ Testing, the closest Chromium build.
   identical user agents before drawing conclusions.
 - **Page load speed is the same.** Median TTFB, FCP, DOMContentLoaded and load times differ
   by a few percent in both directions, well inside the run-to-run ranges.
+- **Background tabs can give most of that memory back.** A later run measures
+  [automatic tab sleep](#tab-sleep): with 19 of 20 tabs asleep the browser used 410 MiB, 86%
+  less than Google Chrome with the same tabs.
+
+## Tab sleep
+
+*Measured 2026-12-12 on the same Mac, source builds, not the published preview.* Results are
+in [`benchmarks/results-2026-12-12-tab-sleep.json`](benchmarks/results-2026-12-12-tab-sleep.json).
+
+[Automatic tab sleep](resource-overview.md#automatic-tab-sleep) acts on time, so the 45 s
+window above cannot show it. This run opens the same 20 tabs, releases DevTools from each tab
+once it loaded (an attached DevTools session keeps a tab awake) and samples for 7 minutes. One
+tab stays visible; 19 are background tabs. Four rows, three runs each:
+
+- **Stainless main**: the 51-patch source build.
+- **Stainless PR**: the same build with patch 0052 and its default, sleep after 1 hour.
+  Nothing sleeps inside 7 minutes, so this row checks that the patch costs nothing.
+- **Stainless PR, sleep 5 min**: the same app with `tab_sleep_minutes` set to 5.
+- **Google Chrome**: retail 158.0.8127.108 with its defaults. Its Memory Saver is off by
+  default and works in hours, so it does nothing here either.
+
+Medians of three runs, with the range. The last column compares with Google Chrome.
+
+| Metric | Stainless main | Stainless PR | Stainless PR, sleep 5 min | Google Chrome | Sleep 5 min vs Google Chrome |
+| --- | --- | --- | --- | --- | --- |
+| Memory 30 s after loading (MiB) | 2,808 [2,787 to 2,838] | 2,776 [2,732 to 2,792] | 2,820 [2,792 to 2,827] | 3,041 [3,001 to 3,686] | -7% |
+| Memory 120 s after loading (MiB) | 2,719 [2,693 to 2,784] | 2,693 [2,688 to 2,713] | 2,716 [2,705 to 2,758] | 2,948 [2,922 to 3,545] | -8% |
+| Memory 300 s after loading (MiB) | 2,634 [2,629 to 2,671] | 2,613 [2,607 to 2,631] | 2,643 [2,600 to 2,672] | 2,850 [2,844 to 3,506] | -7% |
+| **Memory 420 s after loading (MiB)** | 2,635 [2,622 to 2,672] | 2,612 [2,601 to 2,657] | **410 [395 to 444]** | 2,843 [2,841 to 3,441] | **-86%** |
+| Processes at the end | 42 | 42 | 10 | 44 | |
+| Idle CPU, % of one core | 4.0 [3.1 to 4.5] | 4.3 [3.5 to 4.7] | 3.8 [3.0 to 3.8] | 4.0 [3.8 to 59.1] | within noise |
+| Load-phase CPU (s) | 44.1 [43.2 to 45.5] | 42.4 [41.9 to 43.3] | 43.1 [42.7 to 44.4] | 42.9 [41.6 to 43.3] | within noise |
+| Load-phase wall time (s) | 52.7 [51.6 to 53.5] | 52.9 [51.4 to 54.8] | 52.7 [50.9 to 55.0] | 51.7 [49.5 to 69.2] | within noise |
+| FCP median (ms) | 396 [368 to 444] | 404 [398 to 448] | 420 [412 to 436] | 414 [408 to 456] | within noise |
+| Load event median (ms) | 771 [699 to 777] | 819 [693 to 869] | 821 [772 to 867] | 770 [734 to 831] | within noise |
+
+Memory is the summed `phys_footprint` of the whole process tree, as in the rest of this page.
+
+- **Sleeping the 19 background tabs freed 84% of the browser's memory**: 2,643 MiB before,
+  410 MiB after, in all three runs. All 19 slept each time, their renderers exited and the
+  tabs stayed in the tab strip.
+- **With the default of 1 hour, a 7-minute run is unchanged**, as expected. The same drop
+  happens once background tabs have been hidden for the chosen time; this run only shortens
+  the wait. Stainless main and the PR build stay 7% to 8% below Google Chrome throughout.
+- **Loading is no slower.** CPU, wall time and page timings overlap across all four rows.
+- **What it costs:** a sleeping tab reloads when selected, which takes network and CPU then,
+  and loses page state the site does not save. Tabs with playing media, unsaved input and the
+  other [protected states](resource-overview.md#automatic-tab-sleep) do not sleep. None of
+  the 19 benchmark pages was protected; real sessions will keep some tabs awake.
+
+Other ways to trim memory without sleeping tabs were tried and left out because they did not
+pay for themselves on this workload. Each is a single 20-tab run against the same build
+without it:
+
+| Tried | Memory late in the run | Cost seen |
+| --- | --- | --- |
+| Freeze every background tab (`InfiniteTabsFreezing`) | no change (2,654 vs 2,662 MiB) | can stall background network work |
+| Freeze, plus purge frozen renderers (`MemoryPurgeOnFreeze`) | -7% (2,480 vs 2,662 MiB) | idle CPU 7.5% vs 5.0% |
+| V8 `--optimize-for-size` | -1% (2,580 vs 2,616 MiB) | not measured; trades JavaScript speed for size |
+| Purge background renderers after 20 to 40 s instead of 1 to 4 minutes | no lasting gain (2,662 vs 2,616 MiB) | earlier purge work |
+| Purge after 30 to 60 s and again every 5 minutes, built into the browser | within noise (2,594 vs 2,628 MiB) | idle CPU 4.2% vs 2.8%, load CPU +13% |
+
+Renderers hold about 85% of the footprint with 20 tabs (2,265 of 2,662 MiB), so trimming
+live renderers moves a few percent while releasing idle ones moves most of it.
+
+Notes for this run: the main and Google Chrome rows were measured in one session and the two
+PR rows in a second session right after it, with the same sites and settings, because the PR
+build gained its media check in between. One Google Chrome run was an outlier (one tab failed
+to load, 12 tabs reported visible, 59% idle CPU); medians absorb it and the ranges show it.
+
+To reproduce, add the options below to the [commands](#reproduce) and use
+`--baseline "Google Chrome"`:
+
+```sh
+python3 tools/browser_benchmark.py \
+  --browser "Stainless main=$SCRATCH/browsers/Stainless-main.app" \
+  --browser "Stainless PR=$SCRATCH/browsers/Stainless-pr.app" \
+  --browser "Stainless PR, sleep 5 min=$SCRATCH/browsers/Stainless-pr.app" \
+  --browser "Google Chrome=$SCRATCH/browsers/GoogleChrome.app" \
+  --browser-prefs 'Stainless PR, sleep 5 min={"stainless":{"resources":{"tab_sleep_minutes":5}}}' \
+  --tabs 20 --runs 3 --detach --sample-seconds 420 --checkpoints 30,120,300,420 \
+  --work-dir "$SCRATCH/bench"
+```
 
 ## What was measured
 

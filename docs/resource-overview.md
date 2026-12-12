@@ -91,7 +91,7 @@ request is explicit. It refuses, and changes nothing, when any tab in the row:
 - is visible or the window's active tab;
 - may have unsaved input: form interaction, user edits, or a page that would ask
   **Leave site?** (a `beforeunload` handler after user activation);
-- is playing or recently played audio, or shows picture-in-picture;
+- is playing video or audio, recently played audio, or shows picture-in-picture;
 - is using the camera or microphone, or capturing or sharing a tab, window or screen;
 - is connected to a Bluetooth or USB device, shows a PDF, or has DevTools open;
 - is pinned, or kept active by a site setting, policy, extension or app window;
@@ -167,6 +167,11 @@ DevTools, set to keep active, or holding possible unsaved input (a form field, a
 "Leave site?" handler). Nothing is sampled or measured for this; only the time since the tab
 was last shown counts.
 
+Playing media always keeps a tab awake: a video that is playing, any sound, sound that stopped
+less than a minute ago, and picture-in-picture. This also applies to **Hibernate tabs**, **End
+process** and the memory limit. Chromium itself pauses a muted video, or one without a sound
+track, when its tab is hidden, so that video counts as paused, not playing.
+
 A sleeping tab loses in-page state that the site does not save itself: scroll position in some
 pages, a paused video's position, or a web app's unsaved in-memory state. Choose a longer time,
 or **Never**, for a profile where that matters. The memory this frees is measured in the
@@ -199,6 +204,14 @@ owned headless Chromium profiles and the real task-manager providers, not a
 mock table, installed Chrome, desktop input or the real Keychain.
 See the [native build/run commands](build-macos.md#browser-command-palette).
 Use `--gtest_filter='StainlessResourceOverview*:StainlessResourceControls*'` for just this slice.
+
+**Verified tab sleep, 2026-12-12:** the 52-patch browser and native fixture passed the three
+tab sleep journeys in an isolated Tart macOS 26.6 VM with no viewer or forwarded input. Tabs
+hidden for less than the chosen time, selected tabs and a "Leave site?" tab kept running;
+long-hidden background tabs slept, a private window's included, and reloaded as discarded
+pages. A background tab playing a video with sound stayed awake however long it was hidden,
+as did a tab marked audible. The control shows 1 hour by default, **Never** when off, and is
+disabled in private windows. All 169 tests of the documented `Stainless*` run passed.
 
 **Verified pause and memory limit, 2026-11-28:** the 49-patch browser and native fixture,
 built through `./tools/stainless compile --native-tests`, passed the four
