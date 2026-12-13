@@ -1420,7 +1420,7 @@ fn check_managed_safe_mode(
     ensure!(
         configuration["session"]["restore_on_startup"] == 1
             && configuration["background_mode"]["enabled"] == true,
-        "The saved fixture must request session restoration and background mode"
+        "The saved fixture must request session restoration and background mode, found {configuration}"
     );
     let extensions = extension_configuration(profile, id)?;
     let sessions = session_inventory(profile)?;
