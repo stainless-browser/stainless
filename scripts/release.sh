@@ -594,9 +594,9 @@ package_revision() {
 }
 
 # Tag, draft and local package must agree on one release commit; without them the commit is
-# the merged bump PR, or the base head when it already carries VERSION.
+# the base head, which carries VERSION once the bump PR is merged.
 resolve_release_commit() {
-    local identity source candidate pulls draft target details
+    local identity source candidate draft target details
     local -a identities=()
     candidate=$(remote_tag_commit)
     identities+=("tag:$candidate")
@@ -622,9 +622,9 @@ resolve_release_commit() {
     elif ((PLAN_BUMP)); then
         run_bump
     else
-        pulls=$(bump_pull_requests | awk -F'\t' '$2 == "MERGED" { print $5; exit }')
-        RC=${pulls:-$BASE_SHA}
-        [[ -z $pulls ]] || log "Using the merged bump commit $RC"
+        # Nothing is tagged, drafted or packaged yet, so fixes merged after the bump are released.
+        RC=$BASE_SHA
+        log "Releasing $REMOTE/$BASE at $RC"
     fi
     verify_commit_version "$RC"
 }

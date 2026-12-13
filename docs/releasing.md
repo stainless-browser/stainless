@@ -168,7 +168,7 @@ Fix the cause and rerun the same command. The script reconstructs state from Git
 | --- | --- |
 | Validation, before the PR | Nothing was pushed; starts again |
 | PR checks failed or merge refused | The PR stays open; fix it there (or merge it per repository rules), then rerun to resume the same PR |
-| Build, test or package failed | The merged bump is reused; rebuilds at the same commit (Chromium output in the cache is incremental) |
+| Build, test or package failed | The merged bump is reused; rebuilds at the current base head, so fixes merged since then are included (Chromium output in the cache is incremental) |
 | Staging failed with a partial draft | Inspect `gh release view TAG`, delete only that unpublished draft, then rerun |
 | Release workflow failed | The draft stays unpublished; rerun to rerun the failed jobs once and watch them. If the fix needs new source, release a new version |
 | Already published | Verifies the release, tag and digests, publishes nothing, then runs the [cleanup](#cleanup) |

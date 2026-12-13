@@ -427,6 +427,24 @@ class ReleaseScriptTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Stainless-0.1.0-preview.9-macos-arm64.dmg: published digest", result.stderr)
 
+    def test_failed_build_rerun_releases_the_fixed_base(self):
+        result = self.release("0.1.0-preview.9", FAKE_FAIL="test")
+        self.assertNotEqual(result.returncode, 0)
+        (pull,) = self.load_state()["prs"]
+        self.assertEqual(pull["state"], "MERGED")
+        fix = self.base / "fix"
+        self.git(self.base, "clone", "--quiet", str(self.remote), str(fix))
+        (fix / "FIX").write_text("Synthetic fix\n")
+        self.git(fix, "add", "FIX")
+        self.git(fix, "commit", "--quiet", "-m", "Synthetic fix")
+        self.git(fix, "push", "--quiet", "origin", "main")
+        head = self.remote_ref("refs/heads/main")
+        self.assertNotEqual(head, pull["mergeCommit"]["oid"])
+        result = self.release("0.1.0-preview.9")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote_ref("refs/tags/stainless-preview-v0.1.0-preview.9^{commit}"), head)
+        self.assert_clean()
+
     def test_version_already_on_base_releases_without_a_bump(self):
         head = self.remote_ref("refs/heads/main")
         result = self.release("0.1.0-preview.8")
