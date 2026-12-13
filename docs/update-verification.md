@@ -12,20 +12,13 @@ Both releases are public, so downloading them needs no GitHub sign-in or token:
 
 | Role | Release | Chromium | Download |
 | --- | --- | --- | --- |
-| N | [0.1.0-preview.9](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.9), build 9 | 159.0.8154.34 | `Stainless-0.1.0-preview.9-macos-arm64.dmg` |
-| N+1 | [0.1.0-preview.11](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.11), build 11 | 159.0.8154.34 | Updater ZIP, discovered automatically |
+| N | [0.1.0-preview.12](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.12), build 12 | 160.0.8195.19 | `Stainless-0.1.0-preview.12-macos-arm64.dmg` |
+| N+1 | [0.1.0-preview.13](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.13), build 13 | 160.0.8195.19 | Updater ZIP, discovered automatically |
 
-Preview.9 is the earliest N: its updater checks anonymously and follows the repository move.
-Preview.4 and preview.8 updaters can't reach current releases.
-
-**This pair does not pass.** The [2026-12-11 run](#recorded-run-2026-12-11-preview9-to-preview11)
-showed that the helper in preview.9, preview.10 and preview.11 rolls a good update back while
-the new browser is still starting. The fix is in current source, and an installed helper
-performs its own update, so the next eligible pair is a published N that contains the fix and
-a later published N+1. Until both exist, keep the automatic-update gate open.
-
-Managed-root coverage also needs that later pair: no installed run has covered registered
-roots yet.
+Preview.12 is the earliest N whose helper does not roll a good update back; see the
+[2026-12-11 run](#recorded-run-2026-12-11-preview9-to-preview11). **This pair passed** the
+automatic update in the [2026-12-13 run](#recorded-run-2026-12-13-preview12-to-preview13).
+Managed roots still need a run with registered synthetic roots.
 
 ## Provision the two environments
 
@@ -126,6 +119,43 @@ Retain previous apps, profile snapshots, failed state and transaction journals u
 replacement and required recovery checks are healthy. Test removal only in the isolated
 account, following the [removal guide](install-macos.md#remove-stainless). Forget update
 authorization there before removing its app; never delete the build user's data or packages.
+
+## Recorded run: 2026-12-13, preview.12 to preview.13
+
+Evidence for [#46](https://github.com/stainless-browser/stainless/issues/46): the first
+published pair whose automatic update passed.
+
+**Environment.** A fresh `ghcr.io/cirruslabs/macos-tahoe-vanilla` Tart VM on the build Mac
+(arm64), with its own macOS installation, admin user, home and Keychain, and no checkout,
+Xcode, Rust or Homebrew. It is a separate clean macOS host, not a separate physical Mac. All
+browsing state was synthetic. The app was installed in `/Applications`, which the admin user
+can write.
+
+**Artifacts.** Both previews are Chromium 160.0.8195.19
+(`5a8465c2f0d8a642643ed08b19b7070c354b5cad`). N is preview.12 (source `d766c89`): DMG
+233,274,132 bytes, SHA-256 `670a2a7022278f5c82777e915dcb37a00c002658c69e4da35924872c94a68b6c`.
+N+1 is preview.13 (source `5e55de0`): updater ZIP 210,775,168 bytes, SHA-256
+`a26a4b96cee11a4b7b6ba90d15f13974d0410607b32877bd4918324b537e327a`.
+
+| Check | Result | Observed |
+| --- | --- | --- |
+| Download DMG and `SHA256SUMS`, no sign-in | Pass | Downloaded with `curl` over SSH because the VM has no clipboard agent; `shasum -c` OK. Not quarantined, so Gatekeeper and **Open Anyway** were not exercised |
+| Bookmark, two tabs and **Continue where you left off** across an N restart | Pass | State restored |
+| Startup discovery, download, verification, staging | Pass | No click and no token; `ready.json` names build 13 with the published ZIP's size and hash |
+| First automatic installation after quitting N | Fail, retried | "Chromium singleton ownership is present"; nothing replaced, the staged update kept. A moment later no browser ran and no `SingletonLock` remained: the updater had installed as the browser was still removing its lock |
+| **Restart to Update**, N to N+1 | Pass | Installed, launched with `--restore-last-session`, `awaiting_health` with `observed_launch` false, then `healthy: 0.1.0-preview.13` |
+| State after update | Pass | `StainlessVersion` 0.1.0-preview.13, build 13, `codesign --verify --deep --strict` OK, bookmark and both tabs kept, a normal page loads, the browser keeps running, no crash report |
+| Retained recovery data | Pass | Transaction phase `healthy`; app/profile backup and `profiles.json` retained under the transaction ID |
+| **Stainless Safe Storage** Keychain prompt | Allowed | Asked once on the new ad-hoc identity; **Always Allow** chosen |
+
+The install failure is fixed in current source: the snapshot now waits up to 10 seconds for an
+exiting browser's `SingletonLock` to go before refusing. Installed preview.12 and preview.13
+keep the old behavior, so a retry by **Restart to Update** may be needed once.
+
+**Not covered.** Gatekeeper and **Open Anyway**, offline and denied-permission behavior (see
+the 2026-12-11 run), an installed failed-launch rollback, interrupted download, the four-hour
+periodic check, managed roots, saved-password and cookie checks after the update, Incognito
+isolation and a separate physical Mac.
 
 ## Recorded run: 2026-12-11, preview.9 to preview.11
 

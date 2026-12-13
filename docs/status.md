@@ -8,12 +8,17 @@ truth for published versions; the linked docs hold the detailed evidence.
 
 ## Published previews
 
-- The newest published download is **0.1.0-preview.11, build 11**, an unsigned, unnotarized
-  Apple Silicon prerelease built on official Mac Stable Chromium **159.0.8154.34**
-  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.11),
-  2026-11-28, source `1e77d86`). Release CI re-verified its checksums, source tag,
-  license/security policy, current Chromium Stable and dependency advisories before publishing.
-  Beyond preview.10 it adds:
+- The newest published download is **0.1.0-preview.13, build 13**, an unsigned, unnotarized
+  Apple Silicon prerelease built on official Mac Stable Chromium **160.0.8195.19**
+  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.13),
+  2026-12-13, source `5e55de0`). It is preview.12 with only the version changed, published as
+  the N+1 of the first passing automatic update. Release CI re-verified checksums, source tag,
+  license/security policy, current Chromium Stable and dependency advisories for both.
+- **0.1.0-preview.12** (2026-12-13, source `d766c89`) moves to Chromium 160.0.8195.19 and adds:
+  - The fix for the false update rollback in preview.9 to preview.11, and **Restart to
+    Update** stays disabled until an update is staged.
+  - An experimental, optional [Stainless Search](search-aggregator.md) page.
+- **0.1.0-preview.11** (2026-11-28, source `1e77d86`, Chromium 159.0.8154.34) added:
   - A fix for the New Tab page's "Aw, Snap! Error code: 6" crash in preview.9 and preview.10.
     Builds no longer turn DCHECKs into crashes or apply Chromium's bot-only field-trial
     testing config ([release arguments](build-macos.md#sources-caches-and-pins)).
@@ -63,9 +68,12 @@ truth for published versions; the linked docs hold the detailed evidence.
 - **Preview.8 and earlier have no replacement for Google-backed threat/reputation and
   password-leak checks**, and no preview replaces download reputation. Read
   [removed services, compatibility and replacement gaps](degoogling.md) before using them.
-- Preview.11 passed the built-app browser smoke during packaging in an isolated macOS VM. Its
-  published `release-status.json` marks clean-host install, installed N-to-N+1 update and
-  installed failure recovery as not recorded.
+- Preview.12 and preview.13 passed the built-app browser smoke during packaging in an
+  isolated macOS VM. The installed preview.12 to preview.13 update passed on a clean macOS VM
+  ([2026-12-13 run](update-verification.md#recorded-run-2026-12-13-preview12-to-preview13)).
+- **Known issue in preview.12 and preview.13:** an automatic installation can stop with
+  "Chromium singleton ownership is present" if it starts as the browser quits; choose
+  **Restart to Update** to retry ([details](install-macos.md#known-issue-chromium-singleton-ownership-is-present)).
 - **Known issue: automatic updates from preview.9, preview.10 and preview.11 fail.** Their
   helper rolls a good update back while the new browser is still starting. Data is kept, but
   the new preview is then refused. [Install the newer preview by hand](install-macos.md#known-issue-automatic-updates-from-preview9-to-preview11).
@@ -78,33 +86,28 @@ A Homebrew cask is planned but not available yet; install from Releases.
 
 ## Current source
 
-The default branch is versioned **0.1.0-preview.11, build 11**
+The default branch is versioned **0.1.0-preview.13, build 13**
 ([`chromium/manifest.json`](../chromium/manifest.json)), the source of the newest release.
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the
 [managed mode policy matrix](profile-isolation.md#managed-browsing-modes). The versioned
 [architecture and threat model](architecture-threat-model.md) maps the current source.
-Current source also fixes the false update rollback above and disables **Restart to Update**
-until an update is staged. Installed previews get that fix only with a later preview.
-An experimental, optional [Stainless Search](search-aggregator.md) page merges results from
-sources the user confirms; DuckDuckGo stays the default engine.
+Current source also waits for an exiting browser to release its profile lock before an
+automatic installation, which installed previews get with a later preview.
 A newer preview needs a fresh version and the [release process](releasing.md).
 
 ## Open release gates
 
-An actual automatic N-to-N+1 update remains open
-([#46](https://github.com/stainless-browser/stainless/issues/46)). The
-[2026-12-11 run](update-verification.md#recorded-run-2026-12-11-preview9-to-preview11) on a
-clean macOS VM recorded download, install, offline and denied-permission behavior, startup
-discovery and staging for preview.9 to preview.11. The update itself failed twice with the
-false rollback above. With only the helper replaced by the fixed one it passed, which is
-development evidence, not release evidence.
+The published preview.12 to preview.13 automatic update passed on a clean macOS VM
+([2026-12-13 run](update-verification.md#recorded-run-2026-12-13-preview12-to-preview13)):
+startup discovery, staging, restart, health confirmation and bookmark/tab preservation, after
+one retry for the profile-lock race above. The
+[2026-12-11 run](update-verification.md#recorded-run-2026-12-11-preview9-to-preview11)
+covers offline and denied-permission behavior and the failed preview.9 to preview.11 update.
 
-Closing the gate needs a published preview that contains the fix as N and a later published
-N+1, run through the [clean-user procedure](update-verification.md). Interrupted download, the
-periodic check, managed roots, encrypted-data preservation and a separate physical Mac are
-also unrecorded. Record results in
+Still unrecorded: interrupted download, the periodic check, managed roots, an installed failed
+launch rollback with a published pair, **Open Anyway**, and a separate physical Mac. Record results in
 [epic #1](https://github.com/stainless-browser/stainless/issues/1). Local checks are not a
 completed phase; see [the Phase 1 contract](phase-one.md#release-evidence).
 

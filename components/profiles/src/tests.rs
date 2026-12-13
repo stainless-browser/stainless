@@ -624,3 +624,25 @@ fn guest_keeps_its_volume_while_a_relaunched_browser_still_uses_it() {
     assert!(!session.exists());
     assert_eq!(guest_session_count(home.path()), 0);
 }
+
+#[test]
+fn update_capture_waits_briefly_for_an_exiting_browser_to_release_its_singleton() {
+    let data = tempfile::tempdir().unwrap();
+    let lock = data.path().join("SingletonLock");
+    std::os::unix::fs::symlink("synthetic-host-1", &lock).unwrap();
+    let releasing = lock.clone();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        fs::remove_file(releasing).unwrap();
+    });
+    process::await_singleton_release(data.path(), Duration::from_secs(5)).unwrap();
+    release.join().unwrap();
+
+    std::os::unix::fs::symlink("synthetic-host-1", &lock).unwrap();
+    let started = Instant::now();
+    let error = process::await_singleton_release(data.path(), Duration::from_millis(300))
+        .unwrap_err()
+        .to_string();
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(error.contains("singleton ownership is present"), "{error}");
+}
