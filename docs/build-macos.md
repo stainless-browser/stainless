@@ -916,6 +916,9 @@ All 52 patches are rebased. Upstream changes the patches now follow:
 - Upstream took infobar id 141, so the Stainless startup safe mode and site compatibility
   infobars use 142 and 143.
 - The local-service clang and lld pins follow the 160 toolchain; ninja is unchanged.
+- Tracked prefs written into `Preferences` without their integrity hash are no longer kept.
+  The Safe Mode smoke therefore sets the startup type through Settings and pins its saved tab
+  with `chrome.tabs`, and reads both from `Preferences` or `Secure Preferences`.
 
 The notes below record the move from 158 to 159.0.8154.13.
 
