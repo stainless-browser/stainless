@@ -1177,6 +1177,37 @@ fn extension_configuration(profile: &Path, id: &str) -> Result<Value> {
     Ok(Value::Object(configuration))
 }
 
+// Pinned tabs are a tracked pref, so pin through the browser rather than editing Preferences.
+fn pin_tab(driver: &Driver, session: &str, extension: &str, url: &str) -> Result<()> {
+    let original = driver.request(
+        reqwest::Method::GET,
+        &format!("/session/{session}/window"),
+        json!({}),
+    )?;
+    let created = driver.post(session, "/window/new", json!({"type":"tab"}))?;
+    driver.post(session, "/window", json!({"handle": created["handle"]}))?;
+    driver.post(
+        session,
+        "/url",
+        json!({"url": format!("chrome-extension://{extension}/pin.html")}),
+    )?;
+    let pinned = driver.post(session, "/execute/async", json!({
+        "script": "const done = arguments[arguments.length - 1]; chrome.tabs.query({url: arguments[0]}).then(tabs => tabs.length === 1 ? chrome.tabs.update(tabs[0].id, {pinned: true}).then(tab => done(tab.pinned)) : done({tabs: tabs.length})).catch(error => done({error: String(error)}));",
+        "args": [url]
+    }))?;
+    ensure!(
+        pinned == true,
+        "Could not pin the synthetic saved tab: {pinned}"
+    );
+    driver.request(
+        reqwest::Method::DELETE,
+        &format!("/session/{session}/window"),
+        json!({}),
+    )?;
+    driver.post(session, "/window", json!({"handle": original}))?;
+    Ok(())
+}
+
 fn startup_configuration(profile: &Path) -> Result<Value> {
     let prefs: Value = serde_json::from_slice(&fs::read(profile.join("Default/Preferences"))?)?;
     let local: Value = serde_json::from_slice(&fs::read(profile.join("Local State"))?)?;
@@ -1351,6 +1382,10 @@ fn check_managed_safe_mode(
         b"document.documentElement.dataset.safeModeExtension = 'running';\n",
     )?;
     fs::write(
+        extension.join("pin.html"),
+        b"<!doctype html><title>Synthetic pin</title>\n",
+    )?;
+    fs::write(
         extension.join("background.js"),
         format!(
             "function started() {{ fetch({}).catch(error => console.error(error)); }}\nchrome.runtime.onStartup.addListener(started);\nchrome.runtime.onInstalled.addListener(started);\nstarted();\n",
@@ -1419,6 +1454,7 @@ fn check_managed_safe_mode(
         "script": "sessionStorage.setItem('synthetic-saved-session','retained'); document.cookie='safe_fixture=identity; path=/'; return true;",
         "args": []
     }))?;
+    pin_tab(driver, &session, id, &saved_url)?;
     session.close()?;
     check_network_log(profile)?;
     let control = driver.start_session_with_extension(
@@ -1435,18 +1471,17 @@ fn check_managed_safe_mode(
     control.close()?;
     check_network_log(profile)?;
     let path = profile.join("Default/Preferences");
-    let mut prefs: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let prefs: Value = serde_json::from_slice(&fs::read(&path)?)?;
     ensure!(
         prefs["profile"]["exit_type"] == "Normal",
         "The fixture browser must quit normally before testing automatic restoration"
     );
-    prefs["pinned_tabs"] = json!([{"url":saved_url}]);
-    fs::write(path, serde_json::to_vec(&prefs)?)?;
     let configuration = startup_configuration(profile)?;
     ensure!(
         configuration["session"]["restore_on_startup"] == 1
-            && configuration["background_mode"]["enabled"] == true,
-        "The saved fixture must request session restoration and background mode, found {configuration}"
+            && configuration["background_mode"]["enabled"] == true
+            && configuration["pinned_tabs"] == json!([{"url":saved_url}]),
+        "The saved fixture must request session restoration, background mode and its pinned tab, found {configuration}"
     );
     let extensions = extension_configuration(profile, id)?;
     let sessions = session_inventory(profile)?;
@@ -1518,10 +1553,15 @@ fn check_managed_safe_mode(
         session_inventory(profile)? == sessions,
         "Safe Mode rewrote or rotated the saved session/tab/app journals"
     );
+    let after = (
+        startup_configuration(profile)?,
+        extension_configuration(profile, id)?,
+    );
     ensure!(
-        startup_configuration(profile)? == configuration
-            && extension_configuration(profile, id)? == extensions,
-        "Safe Mode permanently changed saved startup, pinned-tab, identity or extension preferences"
+        after == (configuration.clone(), extensions.clone()),
+        "Safe Mode permanently changed saved startup, pinned-tab, identity or extension preferences: before {configuration} {extensions}, after {} {}",
+        after.0,
+        after.1
     );
     ensure!(
         fixture.extension_startups.load(Ordering::Acquire) == background_starts,
