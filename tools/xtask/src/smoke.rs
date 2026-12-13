@@ -431,7 +431,6 @@ impl Driver {
         });
         if let Some(extension) = extension {
             args.push(format!("--load-extension={}", extension.display()));
-            preferences["session.restore_on_startup"] = json!(1);
             preferences["profile.name"] = json!("Synthetic startup identity");
         }
         let response = self
@@ -1398,6 +1397,21 @@ fn check_managed_safe_mode(
     ensure!(
         fixture.extension_startups.load(Ordering::Acquire) > 0,
         "Normal extension background startup did not reach the loopback fixture"
+    );
+    // Chromium 160 does not keep tracked prefs ChromeDriver writes into Preferences, so set the
+    // startup type through Settings, which stores it with its integrity hash.
+    driver.post(
+        &session,
+        "/url",
+        json!({"url":"chrome://settings/onStartup"}),
+    )?;
+    let restore = driver.post(&session, "/execute/async", json!({
+        "script": "const done = arguments[arguments.length - 1]; chrome.settingsPrivate.setPref('session.restore_on_startup', 1, '', ok => done(chrome.runtime.lastError ? String(chrome.runtime.lastError.message) : ok));",
+        "args": []
+    }))?;
+    ensure!(
+        restore == true,
+        "Settings did not save session restoration: {restore}"
     );
     let saved_url = fixture.url("/saved-session");
     driver.post(&session, "/url", json!({"url":saved_url}))?;
