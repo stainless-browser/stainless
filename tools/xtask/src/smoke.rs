@@ -1211,21 +1211,20 @@ fn pin_tab(driver: &Driver, session: &str, extension: &str, url: &str) -> Result
 fn startup_configuration(profile: &Path) -> Result<Value> {
     let prefs: Value = serde_json::from_slice(&fs::read(profile.join("Default/Preferences"))?)?;
     let local: Value = serde_json::from_slice(&fs::read(profile.join("Local State"))?)?;
-    // Tracked startup prefs (session.restore_on_startup) can live in Secure Preferences.
-    let session = match &prefs["session"] {
-        Value::Null => {
-            let secure = profile.join("Default/Secure Preferences");
-            if secure.exists() {
-                serde_json::from_slice::<Value>(&fs::read(secure)?)?["session"].take()
-            } else {
-                Value::Null
-            }
-        }
-        session => session.clone(),
+    // Tracked prefs (startup type, pinned tabs) can live in Secure Preferences instead.
+    let secure_path = profile.join("Default/Secure Preferences");
+    let secure: Value = if secure_path.exists() {
+        serde_json::from_slice(&fs::read(secure_path)?)?
+    } else {
+        Value::Null
+    };
+    let tracked = |key: &str| match &prefs[key] {
+        Value::Null => secure[key].clone(),
+        value => value.clone(),
     };
     Ok(json!({
-        "session": session,
-        "pinned_tabs": prefs["pinned_tabs"],
+        "session": tracked("session"),
+        "pinned_tabs": tracked("pinned_tabs"),
         "profile_name": prefs["profile"]["name"],
         "exit_type": prefs["profile"]["exit_type"],
         "background_mode": local["background_mode"],
