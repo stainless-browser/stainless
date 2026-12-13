@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 impl Store {
     pub fn run(&self, id: &ProfileId, app_path: &Path) -> Result<()> {
@@ -231,6 +232,15 @@ pub(crate) fn run_child(
         "Profile browser exited unsuccessfully: {status}"
     );
     Ok(())
+}
+
+/// An exiting browser can drop out of the process list just before Chromium removes its lock.
+pub(crate) fn await_singleton_release(data: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while fs::symlink_metadata(data.join("SingletonLock")).is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    check_singleton(data)
 }
 
 pub(crate) fn check_singleton(data: &Path) -> Result<()> {

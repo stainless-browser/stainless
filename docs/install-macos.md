@@ -1,13 +1,14 @@
 # Installing and updating Stainless on macOS
 
 **Unsigned preview candidates are available. Phase 1 verification remains in progress.**
-A clean macOS VM has downloaded, verified and installed preview.9, and its updater found and
-staged preview.11 by itself. **The automatic restart into the update fails in preview.9 to
-preview.11**; see the [known issue](#known-issue-automatic-updates-from-preview9-to-preview11).
-The [clean-user verification procedure](update-verification.md) holds the recorded run and
-the gates that remain open.
+A clean macOS VM has installed preview.12 from its DMG, and its updater found, staged and
+installed preview.13 by itself, kept the bookmark, tabs and saved Keychain access, and
+confirmed the new browser healthy. Preview.9 to preview.11 can't update automatically; see the
+[known issue](#known-issue-automatic-updates-from-preview9-to-preview11). The
+[clean-user verification procedure](update-verification.md) holds the recorded runs and the
+gates that remain open.
 
-The newest published preview is **0.1.0-preview.11** (Chromium 159.0.8154.34); see
+The newest published preview is **0.1.0-preview.13** (Chromium 160.0.8195.19); see
 [project status](status.md#published-previews) for what each preview adds.
 **Google Safe Browsing, phishing/download reputation and password-leak checks are removed.**
 Preview.9 and later replace phishing and malware checks with on-device
@@ -19,9 +20,9 @@ enabled.
 
 ## Local development candidate
 
-Preview.11 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
+Preview.13 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
 see [project status](status.md) for what it adds. The default branch is still versioned
-0.1.0-preview.11, so a local package from it is a development build, not an update to an
+0.1.0-preview.13, so a local package from it is a development build, not an update to an
 installed copy. A newer preview needs a fresh version through the [release process](releasing.md).
 
 Local preview.5 to preview.7 candidates were built and checked locally but never published.
@@ -268,9 +269,17 @@ The menu can keep showing the old rollback as "Update error" until a later updat
 checks still run. The retained `.Stainless.previous-TRANSACTION.app` and
 `.Stainless.failed-profile-TRANSACTION` are safe to delete once the new preview works.
 
-The fix is in current source: the helper now treats a start as failed only after a launched
-browser has exited. An installed helper performs its own update, so each installed copy needs
-one manual install of a preview that contains the fix.
+Preview.12 and later contain the fix: the helper treats a start as failed only after a
+launched browser has exited. An installed helper performs its own update, so install
+preview.12 or later by hand once; later updates are automatic.
+
+### Known issue: "Chromium singleton ownership is present"
+
+In preview.12 and preview.13 the updater can try to install in the moment between the browser
+quitting and Chromium removing its profile lock. The S menu then shows "Update error" with
+this message, nothing is replaced, and automatic installation pauses. Choose
+**Restart to Update** to retry; the update then installs normally. Current source waits for
+the lock to clear before installing.
 
 ## Backups and recovery
 

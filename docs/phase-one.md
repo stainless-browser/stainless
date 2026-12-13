@@ -191,7 +191,7 @@ final asset hashes, hardware/OS matrix and installed version pair:
   Chrome/Chromium paths/keychain identities using only synthetic data.
 - [ ] Confirm native sandboxing, site isolation and certificate validation in the installed app;
   inspect actual background traffic and verify no automatic browsing/crash telemetry.
-- [ ] Publish N and N+1 and exercise the installed N updater's automatic discovery/download/hash
+- [x] Publish N and N+1 and exercise the installed N updater's automatic discovery/download/hash
   verification, controlled restart, N+1 launch and supported profile/session preservation
   without manually replacing the app. Preview.9 and later need no token.
 - [ ] Exercise offline/denied access, bad hash, wrong target/version/schema, interrupted
@@ -200,8 +200,11 @@ final asset hashes, hardware/OS matrix and installed version pair:
 - [ ] Attach the release/version/evidence/limitations to epic #1 before calling Phase 1 complete.
 
 The [2026-12-11 clean-VM run](update-verification.md#recorded-run-2026-12-11-preview9-to-preview11)
-recorded partial evidence for the install, update and recovery boxes. The published
-preview.9 to preview.11 update failed, so every box stays open.
+recorded partial evidence for the install, update and recovery boxes, and the
+[2026-12-13 run](update-verification.md#recorded-run-2026-12-13-preview12-to-preview13)
+recorded a passing published preview.12 to preview.13 automatic update, which checks the
+N-to-N+1 box. The negative and recovery cases are only partly covered, so the other boxes stay
+open.
 
 Unit fixtures cover only their actual protocol/filesystem behaviors. They do not satisfy
 clean-host or real installed-release gates. Loopback HTTPS fixtures exercise the production

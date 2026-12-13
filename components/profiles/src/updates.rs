@@ -7,6 +7,7 @@ use stainless_release::Product;
 use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -121,7 +122,7 @@ impl UpdateProfiles {
         new.validate()?;
         new.ensure_not_older_than(old)?;
         let preview = if directory_identity(&self.preview)?.is_some() {
-            process::check_singleton(&self.preview)?;
+            process::await_singleton_release(&self.preview, Duration::from_secs(10))?;
             if let Some(version) = process::last_version(&self.preview)? {
                 ensure!(
                     crate::chromium_version(&old.chromium_version)?
