@@ -422,13 +422,24 @@ fn guest_session_count(home: &Path) -> usize {
         .count()
 }
 
-fn device_is_attached(device: &str) -> bool {
-    std::process::Command::new("/usr/sbin/diskutil")
-        .args(["info", device])
-        .output()
-        .unwrap()
-        .status
-        .success()
+// diskutil eject returns before Disk Arbitration drops the device record, so allow it a moment.
+fn device_detaches(device: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let attached = std::process::Command::new("/usr/sbin/diskutil")
+            .args(["info", device])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if !attached {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -496,7 +507,7 @@ fn guest_keeps_its_whole_root_in_memory_and_erases_it_on_exit() {
         assert!(Path::new(crash_dumps).starts_with(root.parent().unwrap()));
         let device = lines[10].strip_prefix("DEVICE=").unwrap();
         assert!(device.starts_with("/dev/disk"), "{device}");
-        assert!(!device_is_attached(device), "{device} must be ejected");
+        assert!(device_detaches(device), "{device} must be ejected");
         assert!(!root.exists() && !Path::new(temporary).exists());
         assert_eq!(guest_session_count(home.path()), 0);
         previous = Some(root);
