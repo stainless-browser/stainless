@@ -1181,8 +1181,20 @@ fn extension_configuration(profile: &Path, id: &str) -> Result<Value> {
 fn startup_configuration(profile: &Path) -> Result<Value> {
     let prefs: Value = serde_json::from_slice(&fs::read(profile.join("Default/Preferences"))?)?;
     let local: Value = serde_json::from_slice(&fs::read(profile.join("Local State"))?)?;
+    // Tracked startup prefs (session.restore_on_startup) can live in Secure Preferences.
+    let session = match &prefs["session"] {
+        Value::Null => {
+            let secure = profile.join("Default/Secure Preferences");
+            if secure.exists() {
+                serde_json::from_slice::<Value>(&fs::read(secure)?)?["session"].take()
+            } else {
+                Value::Null
+            }
+        }
+        session => session.clone(),
+    };
     Ok(json!({
-        "session": prefs["session"],
+        "session": session,
         "pinned_tabs": prefs["pinned_tabs"],
         "profile_name": prefs["profile"]["name"],
         "exit_type": prefs["profile"]["exit_type"],
