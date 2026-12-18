@@ -1160,7 +1160,7 @@ fn verify_package(workspace: &Workspace, directory: &Path) -> Result<VerifiedPac
         "Package was built from another product revision"
     );
     verify_release_policy(&workspace.root, directory, &files)?;
-    workspace.security_status()?;
+    workspace.security_status(None)?;
     run(workspace
         .command("cargo")
         .current_dir(&workspace.root)
