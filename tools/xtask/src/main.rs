@@ -3,6 +3,7 @@ mod local_services;
 mod package;
 mod profiles;
 mod reapi;
+mod sbom;
 mod smoke;
 
 use anyhow::{Context, Result, bail, ensure};

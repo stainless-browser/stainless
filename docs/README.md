@@ -36,6 +36,7 @@ Start with the [project README](../README.md) for an overview and quickstart. Pa
 | [Compile cache](compile-cache.md) | Opt-in, loopback, cache-only Siso action cache for faster local compiles |
 | [Chromium update skill](../.github/skills/chromium-update/SKILL.md) | Runbook for Chromium pins, patch rebases and GN changes |
 | [Releasing](releasing.md) | Maintainer release process: `scripts/release.sh` and release CI |
+| [SBOMs](sbom.md) | The SPDX and CycloneDX files in each package: contents, checks and limits (*current source*) |
 | [Phase 1 contract](phase-one.md) | Baseline architecture, process and storage boundaries, release evidence |
 | [Architecture and threat model](architecture-threat-model.md) | Versioned map of processes, IPC, keys and data stores; threats with mitigations, tests and residual risks (*current source*) |
 | [Update verification](update-verification.md) | Clean-user procedure for installed automatic updates |

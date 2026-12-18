@@ -293,7 +293,8 @@ inside-out, runs that local browser smoke against the staged app, and produces:
 - `Stainless-VERSION-macos-arm64.zip`, the complete app consumed by the updater.
 - `stainless-preview.json`, identifying the release, platform, version, build, schema, ZIP name,
   size and SHA-256.
-- `SHA256SUMS`, `stainless-build.json`, `Cargo.lock`, Chromium/Rust notices, Rust dependency sources,
+- `SHA256SUMS`, `stainless-build.json`, `Cargo.lock`, SPDX and CycloneDX [SBOMs](sbom.md),
+  Chromium/Rust notices, Rust dependency sources,
   installation instructions, `profile-isolation.md` with native chooser/ownership/recovery limits,
   `degoogling.md` with unavailable features/replacement gaps,
   and explicit unverified release status.
@@ -879,7 +880,8 @@ overrides are removed from coordinated engine commands; no publisher keys are em
 
 Build manifests record the product commit/dirty state, upstream revisions, patch hashes, GN
 arguments, Cargo lockfile, resolved Chromium dependencies, actual Xcode/SDK/Rust/Swift versions
-and build-host macOS. This is repeatability evidence, not bit-for-bit reproducibility or SLSA.
+and build-host macOS. The [SBOMs](sbom.md) list the same inputs in SPDX and CycloneDX form.
+This is repeatability evidence, not bit-for-bit reproducibility or SLSA.
 
 ## Maintaining Chromium
 

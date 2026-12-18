@@ -373,6 +373,16 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
         workspace.root.join("Cargo.lock"),
         temporary.path().join("Cargo.lock"),
     )?;
+    crate::sbom::write(
+        temporary.path(),
+        &services_inputs(workspace),
+        commit_time(
+            workspace,
+            build["product_revision"]
+                .as_str()
+                .context("Missing product source revision")?,
+        )?,
+    )?;
     rust_notices(workspace, work.path(), temporary.path(), &resources)?;
     let helper = app.join("Contents/Helpers/Stainless Updater.app");
     fs::create_dir_all(helper.join("Contents/MacOS"))?;
@@ -1066,6 +1076,28 @@ pub(super) fn sign_inside_out(app: &Path) -> Result<()> {
     })
 }
 
+fn services_inputs(workspace: &Workspace) -> PathBuf {
+    workspace.root.join("chromium/services-inputs.json")
+}
+
+/// Committer time of a product revision in Unix seconds: the SBOMs' creation time.
+fn commit_time(workspace: &Workspace, revision: &str) -> Result<u64> {
+    ensure!(
+        stainless_release::is_hex(revision, 40),
+        "Invalid product source revision"
+    );
+    output(Command::new("git").current_dir(&workspace.root).args([
+        "show",
+        "--no-patch",
+        "--format=%ct",
+        revision,
+    ]))
+    .context("The product revision is not in this checkout")?
+    .trim()
+    .parse()
+    .context("Unexpected commit time")
+}
+
 fn verify_checksums(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for line in fs::read_to_string(directory.join("SHA256SUMS"))?.lines() {
@@ -1160,6 +1192,17 @@ fn verify_package(workspace: &Workspace, directory: &Path) -> Result<VerifiedPac
         "Package was built from another product revision"
     );
     verify_release_policy(&workspace.root, directory, &files)?;
+    for name in [crate::sbom::SPDX_NAME, crate::sbom::CYCLONEDX_NAME] {
+        ensure!(
+            files.contains(&directory.join(name)),
+            "Package lacks {name} in SHA256SUMS; repackage from a revision that generates SBOMs"
+        );
+    }
+    crate::sbom::verify(
+        directory,
+        &services_inputs(workspace),
+        commit_time(workspace, &revision)?,
+    )?;
     workspace.security_status(None)?;
     run(workspace
         .command("cargo")
