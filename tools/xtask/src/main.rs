@@ -1266,11 +1266,11 @@ mod tests {
         let workspace = Workspace::load().unwrap();
         assert_eq!(
             workspace.manifest.chromium.version.as_deref(),
-            Some("160.0.8195.19")
+            Some("160.0.8195.45")
         );
         assert_eq!(
             workspace.manifest.chromium.revision,
-            "5a8465c2f0d8a642643ed08b19b7070c354b5cad"
+            "c939902b6dafdbe4085a31c5703569f2efd56588"
         );
     }
 
