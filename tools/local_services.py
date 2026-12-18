@@ -477,7 +477,7 @@ def toolchain(manifest, chromium_cache):
     if xcode != f"Xcode {expected['version']}\nBuild version {expected['build']}":
         raise ValueError(f"Xcode input differs: {xcode}")
     sdk = subprocess.check_output(
-        ["/usr/bin/xcrun", "--show-sdk-version"], env=environment, text=True
+        ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-version"], env=environment, text=True
     ).strip()
     if sdk != expected["sdk"]:
         raise ValueError(f"SDK input differs: {sdk}")
