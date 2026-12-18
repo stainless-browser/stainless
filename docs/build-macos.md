@@ -883,18 +883,35 @@ and build-host macOS. This is repeatability evidence, not bit-for-bit reproducib
 
 ## Maintaining Chromium
 
-**Source provenance checked 2026-12-12T17:00Z** with `./tools/stainless security-status`:
-fresh [official Mac Stable metadata](https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Mac&num=1)
+**Source provenance checked 2026-12-18T18:40Z** with `./tools/stainless security-status`:
+fresh [official Mac Stable metadata](https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Mac&num=20)
 and the full revision's
-[official source VERSION](https://chromium.googlesource.com/chromium/src/+/5a8465c2f0d8a642643ed08b19b7070c354b5cad/chrome/VERSION?format=TEXT)
-agree on **Chromium 160.0.8195.19**.
+[official source VERSION](https://chromium.googlesource.com/chromium/src/+/c939902b6dafdbe4085a31c5703569f2efd56588/chrome/VERSION?format=TEXT)
+agree on **Chromium 160.0.8195.45**.
 
 | Source | Version | Full Chromium revision |
 | --- | --- | --- |
-| Previous pin (0.1.0-preview.11) | 159.0.8154.34 | `4deb883708d3d25100c5aac2148aafc95dae95ac` |
-| Current pin / official Mac Stable at check time | 160.0.8195.19 | `5a8465c2f0d8a642643ed08b19b7070c354b5cad` |
+| Previous pin (0.1.0-preview.12 and 13) | 160.0.8195.19 | `5a8465c2f0d8a642643ed08b19b7070c354b5cad` |
+| Current pin / official Mac Stable at check time | 160.0.8195.45 | `c939902b6dafdbe4085a31c5703569f2efd56588` |
 
 Re-query rather than treating this dated record as current release approval.
+
+### Move to 160.0.8195.45
+
+A patch-level move inside milestone 160, found by the daily Chromium monitor's check.
+
+- All 52 patches apply unchanged to the new revision (`./tools/stainless fetch`, exact
+  `git apply`, no fuzz). No patch was regenerated.
+- `DEPS` moves Skia, V8, ANGLE, PDFium, Dawn, DevTools and two other dependencies. The clang
+  package (`llvmorg-24-init-22876-g87a9299d-2`) is unchanged, and the clang and `ld64.lld`
+  hashes in `chromium/services-inputs.json` match the new checkout.
+- Upstream's [early Stable post](https://chromereleases.googleblog.com/2026/12/early-stable-update-for-desktop_0238121502.html)
+  for 160.0.8195.44/.45 lists no security fixes; the
+  [change log](https://chromium.googlesource.com/chromium/src/+log/160.0.8195.19..160.0.8195.45?pretty=fuller&n=10000)
+  has the detail.
+- **Not verified:** this move was prepared on a host that cannot build the browser. `build`,
+  `test`, `smoke` and `package` have not run on 160.0.8195.45. Run them on a build host with
+  the pinned Xcode before a release; published previews stay on 160.0.8195.19.
 
 ### Move to 160.0.8195.19
 

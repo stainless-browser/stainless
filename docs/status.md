@@ -88,6 +88,8 @@ A Homebrew cask is planned but not available yet; install from Releases.
 
 The default branch is versioned **0.1.0-preview.13, build 13**
 ([`chromium/manifest.json`](../chromium/manifest.json)), the source of the newest release.
+It pins Chromium **160.0.8195.45**; the full build and smoke on that pin are still owed
+([record](build-macos.md#move-to-1600819545)).
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the
