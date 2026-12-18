@@ -76,8 +76,8 @@ Treat unisolated fixture profiles and logs as potentially sensitive.
 | Requirement | Baseline |
 | --- | --- |
 | Build host | Apple Silicon Mac with an APFS source/cache volume |
-| Xcode | Full Xcode 27.2 (build 27B52), license accepted, installed anywhere. `doctor`, `bootstrap`, `patch-check` and `test` accept 26.6 or newer; `compile` and `build` need exactly the version the [local-service inputs](local-services.md) pin, and `doctor` warns when the selected Xcode is another one |
-| macOS SDK | 27.2 for `compile` and `build`, 26.5 or newer otherwise; the actual SDK is recorded in every build manifest |
+| Xcode | Full Xcode 27.3 (build 27C47), license accepted, installed anywhere. `doctor`, `bootstrap`, `patch-check` and `test` accept 26.6 or newer; `compile` and `build` need exactly the version the [local-service inputs](local-services.md) pin, and `doctor` warns when the selected Xcode is another one |
+| macOS SDK | 27.3 for `compile` and `build`, 26.5 or newer otherwise; the actual SDK is recorded in every build manifest |
 | Metal compiler | Xcode's optional Metal Toolchain component, required by ANGLE's Metal shaders |
 | Memory | At least 16 GiB; 32 GiB or more recommended |
 | Disk | At least 100 GiB free before fetching; reserve 300 GiB or more for sources, outputs, packages and backups |
@@ -820,7 +820,7 @@ The source build also prepares the fixed CPU-only translation/OCR/speech/vision 
 libraries, verifies their native input/configuration/advisory/notice evidence,
 and embeds/signs them in the built framework before browser checks. This adds
 no automatic model download or feature enablement. Its pinned native
-tool manifest requires Xcode/SDK 27.2. Native build inputs default to
+tool manifest requires Xcode/SDK 27.3. Native build inputs default to
 `$STAINLESS_CACHE_DIR/local-services`; an absolute external
 `STAINLESS_SERVICES_CACHE_DIR` can select an existing dedicated native build
 cache. This is not the installed browser's root-bound model cache.

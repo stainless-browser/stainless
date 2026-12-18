@@ -633,7 +633,7 @@ and their native/embedded dependency notices without downloading model weights.
 It validates native CMake options, exact input hashes, OSV commits and published
 upstream advisory ranges, records their provenance in `stainless-build.json`,
 and verifies dependencies/signatures before browser checks. The fixed native
-tool inputs currently require Xcode/SDK 27.2; this is a build-host requirement,
+tool inputs currently require Xcode/SDK 27.3; this is a build-host requirement,
 not evidence of an older installed macOS runtime.
 
 To build only the native libraries, without fetching model candidates:
@@ -767,7 +767,7 @@ failed download logs its network error, HTTP status and received byte count.
 It does not change the browser/product/schema pins or install anything into an
 existing app. It locks native source archives, CMake, the Chromium compiler/Ninja,
 depot_tools Python, Xcode/SDK and the explicitly reviewed model candidates.
-This snapshot requires Xcode/SDK 27.2 and the existing pinned depot_tools Python
+This snapshot requires Xcode/SDK 27.3 and the existing pinned depot_tools Python
 3.11.8. Those are native build/probe prerequisites, not new installed-browser requirements.
 
 Use an absolute, dedicated cache outside the checkout. The commands below run
