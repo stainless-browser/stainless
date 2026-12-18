@@ -699,14 +699,14 @@ impl Workspace {
         Ok(())
     }
 
-    fn security_status(&self) -> Result<()> {
+    fn security_status(&self, report: Option<&Path>) -> Result<()> {
         let version = self
             .manifest
             .chromium
             .version
             .as_deref()
             .context("Missing pinned Chromium version")?;
-        chromium::check(version, &self.manifest.chromium.revision)
+        chromium::check(version, &self.manifest.chromium.revision, report)
     }
 }
 
@@ -945,7 +945,7 @@ fn execute() -> Result<()> {
             smoke PATH      Exercise a full browser with synthetic local fixtures\n\
             publish PATH    Upload a verified package to a draft prerelease for release CI\n\
             verify-release PATH  Re-verify downloaded release assets (release CI)\n\
-            security-status Check the pin against current Chromium stable\n\
+            security-status [--report PATH]  Check the pin against current Chromium stable\n\
             \n\
             Set STAINLESS_REAPI_ADDRESS=127.0.0.1:PORT to compile/build into out/StainlessCache\n\
             through a local cache-only Siso action cache; package never uses it."
@@ -961,7 +961,10 @@ fn execute() -> Result<()> {
         false
     };
     let workspace = Workspace::load()?;
-    if !matches!(command.as_str(), "publish" | "smoke" | "verify-release") {
+    if !matches!(
+        command.as_str(),
+        "publish" | "smoke" | "verify-release" | "security-status"
+    ) {
         ensure!(
             args.len() == 1,
             "Unexpected arguments; run ./tools/stainless help"
@@ -995,6 +998,7 @@ fn execute() -> Result<()> {
                 "tests/local_services_test.py",
                 "tools/push_fixture/test_fixture.py",
                 "tests/release_script_test.py",
+                "tests/chromium_monitor_test.py",
             ] {
                 run(workspace.fixture_python()?.arg(workspace.root.join(script)))?;
             }
@@ -1026,7 +1030,11 @@ fn execute() -> Result<()> {
             );
             package::verify_release(&workspace, Path::new(&args[1]))
         }
-        "security-status" => workspace.security_status(),
+        "security-status" => match &args[1..] {
+            [] => workspace.security_status(None),
+            [flag, path] if flag == "--report" => workspace.security_status(Some(Path::new(path))),
+            _ => bail!("security-status accepts only --report PATH"),
+        },
         _ => bail!("Unknown command {command}; run ./tools/stainless help"),
     }
 }

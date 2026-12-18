@@ -417,7 +417,8 @@ Publish the appropriate packages and evidence; do not claim support for untested
   a repeatable local source build. Bit-for-bit artifact reproducibility is separately tracked in #6.
 - [ ] Keep Chromium security maintenance active from Phase 1. Record each baseline and review known
   findings before release; target critical fixes within 24 hours and other security fixes within
-  72 hours as in #6. These are engineering targets, not a claim of an existing service.
+  72 hours as in #6. A [daily monitor](build-macos.md#maintaining-chromium) reports a newer
+  Mac Stable release; the targets remain engineering targets, not a staffed service.
 - [ ] Pass the baseline browser smoke flows and the tests for every newly enabled capability.
   Keep Chromium sandboxing, site isolation, and certificate checks enabled; no automatic telemetry.
 - [ ] Download and install the actual package on a supported clean user/host, eject its image,

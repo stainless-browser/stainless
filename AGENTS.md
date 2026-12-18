@@ -42,7 +42,8 @@ For check-only or plan-only requests, inspect and report without changing source
 
 The baseline is the latest official Mac Stable Chromium version and full revision.
 Stale or unavailable upstream evidence cannot pass the release gate. The skill is a
-runbook, not a scheduled monitoring service; preserve the release-evidence boundaries in
+runbook; the [daily monitor](.github/workflows/chromium-monitor.yml) only opens a
+`chromium-monitor` issue when the pin falls behind. Preserve the release-evidence boundaries in
 [the Phase 1 contract](docs/phase-one.md#release-evidence).
 
 ## Developer commands and docs

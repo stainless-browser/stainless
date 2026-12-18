@@ -413,6 +413,7 @@ does not retain Git credentials. Dependency/build caches are disposable accelera
 Hosted CI does **not** fetch or build Chromium, run the source fixtures requiring Chromium's
 pinned Node/TypeScript tree or produce a DMG. `./tools/stainless test` also exercises
 `scripts/release.sh` against a synthetic Git remote, GitHub CLI and build tools. The separate
+[Chromium monitor](#maintaining-chromium) runs daily and only manages its tracking issue. The
 [release workflow](../.github/workflows/release.yml) runs only for pushed release tags: it
 re-verifies a draft staged from the build host and publishes it, as described in
 [releasing](releasing.md). The opt-in real-payload tests
@@ -986,18 +987,39 @@ or request a check only to inspect freshness without changing sources.
 
 The skill compares fresh official Mac Stable metadata with both pinned version and revision,
 verifies the upstream source version, preserves the downstream stack and requires actual
-browser verification. The skill does not add a background watcher or scheduled automation;
-source/native CI does not replace daily maintenance and fresh release checks.
+browser verification. Source/native CI does not replace fresh release checks.
 
-Before publishing, and daily while a preview is supported:
+The [Chromium monitor workflow](../.github/workflows/chromium-monitor.yml) runs
+`security-status --report` on `main` every day at 06:23 UTC and on manual dispatch, then
+[`scripts/chromium_monitor.py`](../scripts/chromium_monitor.py) keeps one issue labeled
+`chromium-monitor` in step:
+
+| Result | Issue |
+| --- | --- |
+| Pin is behind official Mac Stable | Opened with both versions and revisions, the evidence links and the 24-hour and 72-hour dates counted from detection; retitled and commented when upstream moves again |
+| Pin is newer than, or has a different revision from, official Mac Stable | Opened as a provenance discrepancy that says not to downgrade |
+| Pin matches | Closed with a comment |
+| Evidence unavailable, invalid or inconsistent | Nothing changes; the run fails |
+
+The monitor only reports. It cannot tell a critical fix from another one, so read the
+[Chrome Releases](https://chromereleases.googleblog.com/search/label/Stable%20updates) post
+and record the severity on the issue. It does not rebase, build, publish or check which
+Chromium the published previews contain: a closed issue means `main` is current, not that
+installed browsers are. Its token can read the repository and write issues, nothing else.
+GitHub pauses scheduled workflows after 60 days without repository activity and may delay or
+skip a run, so a quiet monitor is not evidence that the pin is current.
+
+Before publishing, and whenever the monitor has not run:
 
 ```sh
 ./tools/stainless security-status
 cargo audit --deny warnings
 ```
 
-`security-status` validates fresh official Mac Stable metadata, compares both pinned version
-and full revision, and verifies that the official revision's `chrome/VERSION` agrees. It records
+`security-status` validates fresh official Mac Stable metadata, takes the numerically highest
+listed version (an older milestone's respin can be listed after the newest release), compares
+both pinned version and full revision, and verifies that the official revision's
+`chrome/VERSION` agrees. `--report PATH` also writes the comparison as JSON. It records
 the check time and official URLs. Invalid, unavailable or inconsistent provenance blocks the
 check rather than reporting the pin current.
 
@@ -1006,7 +1028,8 @@ provenance discrepancy: by default, preserve it and stop browser build/package/p
 until resolved, rather than automatically downgrading or reusing an old check. The explicitly
 requested local preview.5 experiment above does not waive the publication gate. Version comparison
 is numeric, including every component. The 24-hour critical/72-hour other-security-fix response
-targets are engineering targets, not an already staffed monitoring service.
+targets are engineering targets. The monitor detects a new release within about a day;
+nobody is on call to meet them.
 
 To rebase, edit the pin, preserve the old checkout/package, fetch into the new revision's separate
 cache directory, resolve patch failures explicitly and run `patch-check`. Never silently discard

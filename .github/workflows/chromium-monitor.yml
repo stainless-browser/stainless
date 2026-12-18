@@ -1,0 +1,63 @@
+name: Chromium monitor
+
+# Compares the pin on main with official Mac Stable once a day and keeps one tracking issue
+# in step. It rebases nothing and publishes nothing. See docs/build-macos.md.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chromium-monitor
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  monitor:
+    name: Compare the pin with official Mac Stable
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup show
+          dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
+      - name: Restore Rust dependencies and build outputs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('**/Cargo.toml', '**/*.rs', '**/*.swift', '.cargo/config.toml') }}
+          restore-keys: |
+            rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+      - name: Check the pin against verified upstream evidence
+        run: |
+          report="$RUNNER_TEMP/chromium-status.json"
+          # A pin that is not current exits non-zero after writing the report. No report
+          # means the evidence was unavailable or invalid, which must fail this run.
+          ./tools/stainless security-status --report "$report" || true
+          [[ -s $report ]] ||
+            { echo "::error::No verified official Mac Stable evidence; the pin was not compared"; exit 1; }
+          cat "$report"
+      - name: Open, update or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -o pipefail
+          python3 scripts/chromium_monitor.py --report "$RUNNER_TEMP/chromium-status.json" \
+            --repository "$GITHUB_REPOSITORY" --run-url "$RUN_URL" | tee -a "$GITHUB_STEP_SUMMARY"
