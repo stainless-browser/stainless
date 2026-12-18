@@ -804,6 +804,15 @@ available, otherwise anonymous HTTPS. Exhausted/unavailable evidence still
 blocks the build; it never falls back to stale results. This authorization is
 for public build-time advisory reads only, not installed model downloads,
 browser traffic or private-updater credentials.
+A source may carry an `unreachable_advisory_exceptions` entry when an advisory has no
+upstream fix and the bundled runtime cannot reach the flaw. Each entry covers one advisory
+for one exact revision, expires on a fixed UTC date, and is bound to a hash of the
+advisory's summary, details and severity. The check also reads the named caller and needs
+its safe setting to be present and the unsafe calls to be absent. If any of these no longer
+holds, the build stops. Accepted exceptions are printed and recorded in the build evidence.
+The only one is `CVE-2026-150756` in whisper.cpp 1.9.5, until **2027-01-31**: `speech.cc`
+fixes the start offset at 0 and calls only `whisper_full`. Remove it when a fixed upstream
+release is pinned.
 The published RPC-only `GHSA-j8rj-fmpv-wcxw` has no stated fixed version:
 its reviewed scope is hash-bound, and the build must independently verify
 `GGML_RPC`, dynamic backend loading, server and connection support are all
