@@ -25,9 +25,15 @@ counts only when the process actually runs in a distinct Aqua/login session;
 changing HOME, using `sudo -u`, or SSH into the same active session is insufficient.
 Do not suppress activation or weaken focus/keyboard assertions to manufacture
 isolation. If no suitable environment is available, mark GUI verification
-blocked and do not rerun it locally. Apply the same rule to aggregate commands
-that launch AppKit GUI helpers. Compilation and checks that do not launch GUI
+blocked and do not rerun it locally. Compilation and checks that do not launch GUI
 processes may continue.
+
+`./tools/stainless test`, `build`, `smoke` and `package` are not in that group. They may
+run on the maintainer's own Mac when the maintainer has approved it for that task: their
+AppKit helpers prohibit activation and the browser smoke is headless with a disposable
+HOME and mock Keychain. That lowers the risk; it is still not proof of isolation. Without
+approval, use a dedicated host or VM. `scripts/release.sh` needs `--this-mac` for such a run;
+never pass `--isolated-host` on a desktop in use.
 
 Follow [native GUI-test isolation](docs/build-macos.md#native-macos-gui-test-isolation).
 Treat captures from earlier unisolated runs as potentially containing user input,

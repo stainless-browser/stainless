@@ -135,9 +135,10 @@ cargo audit --deny warnings
 ```
 
 `build` ends with offscreen AppKit updater/profile helper checks, `test` launches AppKit
-helpers and `smoke` launches the browser. Run them only in a
-[verified isolated macOS session or VM](../../../docs/build-macos.md#native-macos-gui-test-isolation),
-never on the user's active desktop; headless flags are not isolation. Without one, iterate with
+helpers and `smoke` launches a headless browser. Run them in an isolated macOS session or VM,
+or on the maintainer's own Mac once the maintainer approves it for this task
+([rule](../../../docs/build-macos.md#native-macos-gui-test-isolation)). The native browser test
+targets always need isolation. Without either, iterate with
 the pinned `autoninja` and `patch-check`, and report those gates as blocked.
 
 Use the app from the cache matching the new manifest revision, with its matching locally

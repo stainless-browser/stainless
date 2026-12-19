@@ -70,15 +70,16 @@ cargo audit --deny warnings
 
 ### Native GUI-test safety
 
-`./tools/stainless test`, `package`, `smoke` and the native browser test targets (such as
-`stainless_command_palette_tests` and `stainless_local_resource_tests`) launch real AppKit or
-browser windows that can take focus and receive your typing. Headless flags, a disposable
-`HOME` and a mock Keychain do not isolate desktop input.
-
+The native browser test targets (such as `stainless_command_palette_tests` and
+`stainless_local_resource_tests`) open real windows that take focus and receive your typing.
 Run them only on a dedicated macOS test host or VM with its own GUI session and no
-forwarded personal keyboard input. If you have no such environment, do not run them on your
-everyday desktop: rely on CI's hosted macOS runner for `./tools/stainless test`, and say in
-the pull request which checks you could not run. Never weaken focus, keyboard or activation
+forwarded personal keyboard input.
+
+`./tools/stainless test`, `build`, `smoke` and `package` launch AppKit helpers that prohibit
+activation and, for the last two, a headless browser with a disposable `HOME` and a mock
+Keychain. You may run them on your own Mac; this is not full desktop-input isolation, so use
+a dedicated host or VM if you need that guarantee. CI also runs `test`. Say in the pull
+request which checks you could not run. Never weaken focus, keyboard or activation
 assertions to make a local run look safe. Details:
 [native GUI-test isolation](docs/build-macos.md#native-macos-gui-test-isolation).
 

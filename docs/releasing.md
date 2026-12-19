@@ -20,10 +20,11 @@ flowchart LR
 
 ## Requirements
 
-- A **dedicated macOS build host or VM** with its own GUI session and no forwarded personal
-  keyboard input. `test` and `package` launch AppKit helpers and the full browser smoke; see
-  [native GUI-test isolation](build-macos.md#native-macos-gui-test-isolation). The script
-  refuses to build without `--isolated-host`.
+- A macOS build host. `test` and `package` launch AppKit helpers and the headless browser
+  smoke; see [native GUI-test isolation](build-macos.md#native-macos-gui-test-isolation). The
+  script refuses to build until you say which host it is: `--isolated-host` for a dedicated
+  host or VM with its own GUI session and no forwarded personal keyboard input, or
+  `--this-mac` for the maintainer's own Mac.
 - Everything in the [build guide](build-macos.md#requirements): Apple Silicon, full Xcode,
   the Chromium cache (`./tools/stainless bootstrap` done once) and free disk.
 - `gh` authenticated for github.com with permission to push branches and tags, open and merge
@@ -50,7 +51,8 @@ Then release on the build host:
 | Option | Meaning |
 | --- | --- |
 | `-n`, `--dry-run` | Show the plan only |
-| `--isolated-host` | Confirm the dedicated build host; required when a build will run |
+| `--isolated-host` | Confirm a dedicated build host. This or `--this-mac` is required when a build will run |
+| `--this-mac` | Accept building and smoke-testing on the maintainer's own Mac, which is not isolated |
 | `--keep-artifacts` | Keep other Chromium revision caches and older `dist/` packages after the release |
 | `--jobs N` | Chromium build parallelism, 1 to 64 (default 8) |
 | `--remote R`, `--base B` | Release remote and base branch (defaults `origin`, `main`) |

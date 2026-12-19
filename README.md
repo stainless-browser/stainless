@@ -95,8 +95,8 @@ cd stainless
 A successful build leaves `Stainless.app` in
 `~/Library/Caches/StainlessBuild/chromium/REVISION/src/out/Stainless/`.
 `./tools/stainless build`, `test` and `package` launch native AppKit (and, for `test` and
-`package`, browser) processes, so run them only on a
-[dedicated macOS test host or VM](docs/build-macos.md#native-macos-gui-test-isolation).
+`package`, headless browser) processes. They can run on your own Mac; the native browser test
+targets need a [dedicated macOS test host or VM](docs/build-macos.md#native-macos-gui-test-isolation).
 The [build guide](docs/build-macos.md) has the details.
 
 ## Why Stainless
