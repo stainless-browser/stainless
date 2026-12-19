@@ -67,6 +67,7 @@ cargo audit --deny warnings
 ```
 
 `cargo audit` needs `cargo install cargo-audit --locked` once; CI pins version 0.23.0.
+CI skips pull requests and pushes that change only Markdown files.
 
 ### Native GUI-test safety
 
