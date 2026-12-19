@@ -8,12 +8,21 @@ truth for published versions; the linked docs hold the detailed evidence.
 
 ## Published previews
 
-- The newest published download is **0.1.0-preview.13, build 13**, an unsigned, unnotarized
-  Apple Silicon prerelease built on official Mac Stable Chromium **160.0.8195.19**
+- The newest published download is **0.1.0-preview.14, build 14**, an unsigned, unnotarized
+  Apple Silicon prerelease built on official Mac Stable Chromium **160.0.8195.45**
+  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.14),
+  2026-12-19, source `741bf65`). It adds:
+  - The updater waits for an exiting browser to release its profile lock before installing.
+  - [SPDX and CycloneDX SBOMs](sbom.md) with the release files.
+  - A build with Xcode and SDK 27.3. whisper.cpp 1.9.5 ships with a reviewed, expiring
+    [exception for CVE-2026-150756](local-services.md), which its runtime cannot reach.
+
+  Release CI re-verified checksums, SBOMs, source tag, license/security policy, current Chromium
+  Stable and dependency advisories.
+- **0.1.0-preview.13** is built on Chromium 160.0.8195.19
   ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.13),
   2026-12-13, source `5e55de0`). It is preview.12 with only the version changed, published as
-  the N+1 of the first passing automatic update. Release CI re-verified checksums, source tag,
-  license/security policy, current Chromium Stable and dependency advisories for both.
+  the N+1 of the first passing automatic update.
 - **0.1.0-preview.12** (2026-12-13, source `d766c89`) moves to Chromium 160.0.8195.19 and adds:
   - The fix for the false update rollback in preview.9 to preview.11, and **Restart to
     Update** stays disabled until an update is staged.
@@ -71,6 +80,8 @@ truth for published versions; the linked docs hold the detailed evidence.
 - Preview.12 and preview.13 passed the built-app browser smoke during packaging in an
   isolated macOS VM. The installed preview.12 to preview.13 update passed on a clean macOS VM
   ([2026-12-13 run](update-verification.md#recorded-run-2026-12-13-preview12-to-preview13)).
+- Preview.14 passed the headless built-app smoke during packaging on the maintainer's Mac.
+  Its native browser GUI tests and an installed update to it have not been run.
 - **Known issue in preview.12 and preview.13:** an automatic installation can stop with
   "Chromium singleton ownership is present" if it starts as the browser quits; choose
   **Restart to Update** to retry ([details](install-macos.md#known-issue-chromium-singleton-ownership-is-present)).
@@ -86,17 +97,15 @@ A Homebrew cask is planned but not available yet; install from Releases.
 
 ## Current source
 
-The default branch is versioned **0.1.0-preview.13, build 13**
+The default branch is versioned **0.1.0-preview.14, build 14**
 ([`chromium/manifest.json`](../chromium/manifest.json)), the source of the newest release.
-It pins Chromium **160.0.8195.45**; the full build and smoke on that pin are still owed
+It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the
 [managed mode policy matrix](profile-isolation.md#managed-browsing-modes). The versioned
 [architecture and threat model](architecture-threat-model.md) maps the current source.
-Current source also waits for an exiting browser to release its profile lock before an
-automatic installation, which installed previews get with a later preview.
 A newer preview needs a fresh version and the [release process](releasing.md).
 
 ## Open release gates

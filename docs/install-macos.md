@@ -8,7 +8,7 @@ confirmed the new browser healthy. Preview.9 to preview.11 can't update automati
 [clean-user verification procedure](update-verification.md) holds the recorded runs and the
 gates that remain open.
 
-The newest published preview is **0.1.0-preview.13** (Chromium 160.0.8195.19); see
+The newest published preview is **0.1.0-preview.14** (Chromium 160.0.8195.45); see
 [project status](status.md#published-previews) for what each preview adds.
 **Google Safe Browsing, phishing/download reputation and password-leak checks are removed.**
 Preview.9 and later replace phishing and malware checks with on-device
@@ -20,9 +20,9 @@ enabled.
 
 ## Local development candidate
 
-Preview.13 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
+Preview.14 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
 see [project status](status.md) for what it adds. The default branch is still versioned
-0.1.0-preview.13, so a local package from it is a development build, not an update to an
+0.1.0-preview.14, so a local package from it is a development build, not an update to an
 installed copy. A newer preview needs a fresh version through the [release process](releasing.md).
 
 Local preview.5 to preview.7 candidates were built and checked locally but never published.
@@ -278,8 +278,9 @@ preview.12 or later by hand once; later updates are automatic.
 In preview.12 and preview.13 the updater can try to install in the moment between the browser
 quitting and Chromium removing its profile lock. The S menu then shows "Update error" with
 this message, nothing is replaced, and automatic installation pauses. Choose
-**Restart to Update** to retry; the update then installs normally. Current source waits for
-the lock to clear before installing.
+**Restart to Update** to retry; the update then installs normally. Preview.14 waits for the
+lock to clear, but the installed copy does the work, so this can still happen once while
+updating from preview.12 or preview.13.
 
 ## Backups and recovery
 
