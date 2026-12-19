@@ -693,7 +693,7 @@ impl Workspace {
             "local_services": local_services::provenance(self)?,
             "resolved_dependencies": output(self.chromium_command("gclient")?
                 .current_dir(self.checkout()).args(["revinfo", "--actual"]))?,
-            "swift": output(self.command("xcrun").args(["swiftc", "--version"]))?.trim(),
+            "swift": output(self.command("xcrun").args(["--sdk", "macosx", "swiftc", "--version"]))?.trim(),
             "macos": output(Command::new("sw_vers").arg("-productVersion"))?.trim(),
         });
         if let Some(cache) = &self.reapi {

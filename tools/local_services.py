@@ -243,11 +243,12 @@ def discard_foreign_build(build, source):
     return True
 
 
-def verify_runtime_configuration(build, engine, compiler):
+def verify_runtime_configuration(build, engine, compiler, sysroot):
     expected = {
         "BUILD_SHARED_LIBS": "OFF",
         "CMAKE_OSX_ARCHITECTURES": "arm64",
         "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0",
+        "CMAKE_OSX_SYSROOT": sysroot,
         "CMAKE_C_COMPILER": str(compiler),
         "CMAKE_CXX_COMPILER": str(compiler.parent / "clang++"),
         "CMAKE_LINKER_TYPE": "LLD",
@@ -481,7 +482,12 @@ def toolchain(manifest, chromium_cache):
     ).strip()
     if sdk != expected["sdk"]:
         raise ValueError(f"SDK input differs: {sdk}")
+    # DEVELOPER_DIR alone can leave clang and CMake on the Command Line Tools SDK.
+    sdk_path = subprocess.check_output(
+        ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], env=environment, text=True
+    ).strip()
     environment.update({
+        "SDKROOT": sdk_path,
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "CC": str(clang),
         "CXX": str(clang.parent / "clang++"),
@@ -597,6 +603,7 @@ def prepare(args):
             "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}",
             f"-DCMAKE_C_COMPILER={clang}", "-DCMAKE_LINKER_TYPE=LLD",
             "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0",
+            f"-DCMAKE_OSX_SYSROOT={environment['SDKROOT']}",
             "-DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew;/opt/local",
             "-DBUILD_SHARED_LIBS=OFF",
         ]
@@ -831,7 +838,9 @@ def prepare(args):
             elif engine == "vision":
                 command.append(llama_build_info)
             subprocess.run(command, check=True, env=runtime_environment)
-            configuration = verify_runtime_configuration(build, engine, clang)
+            configuration = verify_runtime_configuration(
+                build, engine, clang, environment["SDKROOT"]
+            )
             if engine == "vision":
                 verify_disabled_advisories(
                     result["source_advisories"], cmake_values(build / "CMakeCache.txt")

@@ -336,6 +336,54 @@ class InputPreparationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "beside the pinned clang"):
                 services.toolchain(manifest, root)
 
+    def test_native_builds_use_the_selected_xcode_sdk(self):
+        sdk = "/synthetic/Xcode.app/SDKs/MacOSX1.2.sdk"
+        answers = {
+            "-version": "Xcode 1.2\nBuild version 1A2\n",
+            "--show-sdk-version": "1.2\n", "--show-sdk-path": sdk + "\n",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = {"xcode": {
+                "version": "1.2", "build": "1A2", "sdk": "1.2", "deployment_target": "1.0",
+            }}
+            for name in ("clang", "lld", "ninja", "python"):
+                base = root / (
+                    "depot_tools/depot" if name == "python" else "chromium/revision/src"
+                )
+                base.mkdir(parents=True, exist_ok=True)
+                (base / name).write_bytes(name.encode())
+                tools[name] = {
+                    "path": name, "sha256": hashlib.sha256(name.encode()).hexdigest(),
+                }
+            manifest = {
+                "chromium_revision": "revision", "depot_tools_revision": "depot",
+                "tools": tools,
+            }
+            with (
+                mock.patch.dict(os.environ, {"SDKROOT": "/synthetic/CommandLineTools.sdk"}),
+                mock.patch.object(
+                    services.sys, "executable", str(root / "depot_tools/depot/python")
+                ),
+                mock.patch.object(
+                    services.subprocess, "check_output",
+                    side_effect=lambda command, **_: answers[command[-1]],
+                ),
+            ):
+                environment, _, _ = services.toolchain(manifest, root)
+        self.assertEqual(environment["SDKROOT"], sdk)
+        with (
+            mock.patch.object(
+                services, "cmake_values", return_value={
+                    "BUILD_SHARED_LIBS": "OFF", "CMAKE_OSX_ARCHITECTURES": "arm64",
+                    "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0",
+                    "CMAKE_OSX_SYSROOT": "/other.sdk",
+                }
+            ),
+            self.assertRaisesRegex(ValueError, "CMAKE_OSX_SYSROOT"),
+        ):
+            services.verify_runtime_configuration(Path("build"), "ocr", Path("clang"), sdk)
+
     def test_composed_runtime_preserves_nested_submodule_edits(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
