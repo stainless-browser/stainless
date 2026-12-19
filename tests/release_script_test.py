@@ -463,6 +463,17 @@ class ReleaseScriptTest(unittest.TestCase):
         self.assertFalse([line for line in self.logged() if line.startswith(("stainless", "cargo audit --deny"))])
         self.assert_clean()
 
+    def test_dry_run_accepts_either_confirmed_host(self):
+        for flag, prompted in ((None, True), ("--isolated-host", False), ("--this-mac", False)):
+            with self.subTest(flag=flag):
+                result = subprocess.run(
+                    [str(self.checkout / "scripts/release.sh"), "--dry-run",
+                     *([flag] if flag else []), "0.1.0-preview.9"],
+                    cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("or --this-mac" in result.stdout, prompted)
+
     def test_rejects_an_unexpected_push_destination(self):
         self.git(self.checkout, "remote", "set-url", "--push", "origin", "git@github.com:fork/stainless.git")
         result = self.release("--dry-run", "0.1.0-preview.9")

@@ -37,10 +37,16 @@ typing, beep or open system input UI.
 `CHROME_HEADLESS=1` suppresses crash dialogs; it does not isolate WindowServer,
 focus or keyboard input. Neither `--headless=new`, a virtual-display assertion,
 background application behavior, a disposable HOME nor mock Keychain establishes
-desktop-input isolation. The same precaution applies to aggregate commands that
-launch AppKit GUI helpers: `./tools/stainless test`, `package`, and also `build`,
-which finishes by running the updater's offscreen Swift branding, token-template,
-launch-observation and managed-profile checks.
+desktop-input isolation.
+
+**`./tools/stainless test`, `build`, `smoke` and `package` may run on the maintainer's own
+Mac** when the maintainer chooses to (decision of 2026-12-19). They are lower risk, not
+isolated: the updater's Swift checks set the `prohibited` activation policy, so macOS does not
+let them become the active app; the smoke runs `--headless=new` with a disposable HOME, mock
+Keychain and synthetic profiles; disk images mount with `-nobrowse`. None of them uses the
+clipboard, the installed app or the user's browser profile. If one ever takes focus or shows
+a window, stop it and treat that as a bug. The rest of this section applies to the native
+browser test targets above.
 
 Use a **dedicated macOS test VM or separate test host**, with its own logged-in
 GUI environment and no personal keyboard input forwarded into it. Close any VM
@@ -76,8 +82,8 @@ Treat unisolated fixture profiles and logs as potentially sensitive.
 | Requirement | Baseline |
 | --- | --- |
 | Build host | Apple Silicon Mac with an APFS source/cache volume |
-| Xcode | Full Xcode 27.2 (build 27B52), license accepted, installed anywhere. `doctor`, `bootstrap`, `patch-check` and `test` accept 26.6 or newer; `compile` and `build` need exactly the version the [local-service inputs](local-services.md) pin, and `doctor` warns when the selected Xcode is another one |
-| macOS SDK | 27.2 for `compile` and `build`, 26.5 or newer otherwise; the actual SDK is recorded in every build manifest |
+| Xcode | Full Xcode 27.3 (build 27C47), license accepted, installed anywhere. `doctor`, `bootstrap`, `patch-check` and `test` accept 26.6 or newer; `compile` and `build` need exactly the version the [local-service inputs](local-services.md) pin, and `doctor` warns when the selected Xcode is another one |
+| macOS SDK | 27.3 for `compile` and `build`, 26.5 or newer otherwise; the actual SDK is recorded in every build manifest |
 | Metal compiler | Xcode's optional Metal Toolchain component, required by ANGLE's Metal shaders |
 | Memory | At least 16 GiB; 32 GiB or more recommended |
 | Disk | At least 100 GiB free before fetching; reserve 300 GiB or more for sources, outputs, packages and backups |
@@ -165,7 +171,7 @@ use owned synthetic browser processes and an isolated HOME, without developer to
 The native checks cover metadata/create/launch/recovery transport, bundled-helper selection,
 lifecycle, error reporting and keyboard control order. An offscreen render or isolated
 HOME does not prove that an AppKit process cannot activate or receive desktop input;
-run GUI helpers under the [isolation requirement](#native-macos-gui-test-isolation).
+see [where each command may run](#native-macos-gui-test-isolation).
 They also run AppKit recovery controls against the actual production Rust helper in an empty
 synthetic HOME without developer tools on PATH: live start acknowledgement, cold admission
 after normal fixture-browser exit, verified backup, new-identity restore, original preservation
@@ -263,8 +269,8 @@ synthetic bookmark, which must be in the profile's `Bookmarks` file after the br
 and still listed by the bookmark manager after the later restarts.
 The synthetic browser uses Chromium's mock Keychain and never imports the user's profile.
 It never uses `--no-sandbox` or disables TLS validation. Browser-command automation
-is not proof of desktop-input isolation; native GUI execution must follow the
-[separate-host/session requirement](#native-macos-gui-test-isolation).
+is not proof of desktop-input isolation; see
+[where each command may run](#native-macos-gui-test-isolation).
 The extended smoke also checks an actual cross-origin out-of-process iframe and native
 `sandbox_check` status for its own renderer children. Native UI, session restoration
 and clean-host install checks remain separate release gates. The synthetic TLS fixture needs the macOS `openssl` command.
@@ -820,7 +826,7 @@ The source build also prepares the fixed CPU-only translation/OCR/speech/vision 
 libraries, verifies their native input/configuration/advisory/notice evidence,
 and embeds/signs them in the built framework before browser checks. This adds
 no automatic model download or feature enablement. Its pinned native
-tool manifest requires Xcode/SDK 27.2. Native build inputs default to
+tool manifest requires Xcode/SDK 27.3. Native build inputs default to
 `$STAINLESS_CACHE_DIR/local-services`; an absolute external
 `STAINLESS_SERVICES_CACHE_DIR` can select an existing dedicated native build
 cache. This is not the installed browser's root-bound model cache.

@@ -182,7 +182,10 @@ impl Workspace {
     fn reapi_salt(&self) -> Result<reapi::Salt> {
         reapi::Salt::new(
             &output(self.command("xcodebuild").arg("-version"))?,
-            &output(self.command("xcrun").arg("--show-sdk-build-version"))?,
+            &output(
+                self.command("xcrun")
+                    .args(["--sdk", "macosx", "--show-sdk-build-version"]),
+            )?,
         )
     }
 
@@ -283,7 +286,10 @@ impl Workspace {
             "Xcode {} or newer is required; found {version}",
             self.manifest.platform.minimum_xcode
         );
-        let sdk = output(self.command("xcrun").arg("--show-sdk-version"))?;
+        let sdk = output(
+            self.command("xcrun")
+                .args(["--sdk", "macosx", "--show-sdk-version"]),
+        )?;
         ensure!(
             macos_version(sdk.trim())? >= macos_version(&self.manifest.platform.minimum_sdk)?,
             "macOS SDK {} or newer is required; found {}",
@@ -653,7 +659,7 @@ impl Workspace {
             "patches": patches?,
             "gn_args_sha256": sha256(&self.output().join("args.gn"))?,
             "xcode": output(self.command("xcodebuild").arg("-version"))?.trim(),
-            "sdk": output(self.command("xcrun").arg("--show-sdk-version"))?.trim(),
+            "sdk": output(self.command("xcrun").args(["--sdk", "macosx", "--show-sdk-version"]))?.trim(),
             "metal": output(self.command("xcrun").args(["metal", "--version"]))?.trim(),
             "rustc": output(Command::new("rustc").arg("--version"))?.trim(),
             "depot_python": output(self.chromium_command("python-bin/python3")?.arg("--version"))?.trim(),
@@ -687,7 +693,7 @@ impl Workspace {
             "local_services": local_services::provenance(self)?,
             "resolved_dependencies": output(self.chromium_command("gclient")?
                 .current_dir(self.checkout()).args(["revinfo", "--actual"]))?,
-            "swift": output(self.command("xcrun").args(["swiftc", "--version"]))?.trim(),
+            "swift": output(self.command("xcrun").args(["--sdk", "macosx", "swiftc", "--version"]))?.trim(),
             "macos": output(Command::new("sw_vers").arg("-productVersion"))?.trim(),
         });
         if let Some(cache) = &self.reapi {

@@ -20,7 +20,8 @@ Release Stainless VERSION (MAJOR.MINOR.PATCH-preview.N, optional leading "v"):
   3. In a temporary worktree at the release commit run security-status,
      cargo audit, test, build and package; the package is kept in dist/VERSION.
      test and package launch AppKit helpers and the full browser smoke, so this
-     stage requires --isolated-host (docs/build-macos.md#native-macos-gui-test-isolation).
+     stage requires --isolated-host or --this-mac
+     (docs/build-macos.md#native-macos-gui-test-isolation).
   4. Stage a draft prerelease (./tools/stainless publish) and push the
      annotated stainless-preview-vVERSION tag.
   5. Watch the tag-triggered release workflow that re-verifies and publishes.
@@ -37,6 +38,8 @@ Options:
       --isolated-host
                   Confirm this is a dedicated macOS build host or VM with its own
                   GUI session and no forwarded personal keyboard input
+      --this-mac  Accept running the helpers and headless smoke on the
+                  maintainer's own Mac, which is not isolated
       --keep-artifacts
                   Keep other Chromium revision caches and older dist packages
       --jobs N    Chromium build parallelism, 1-64 (default 8)
@@ -59,7 +62,7 @@ die() {
 }
 
 DRY_RUN=0
-ISOLATED=0
+HOST_CONFIRMED=0
 KEEP_ARTIFACTS=0
 JOBS=8
 REMOTE=origin
@@ -95,7 +98,7 @@ parse_args() {
             exit 0
             ;;
         -n | --dry-run) DRY_RUN=1 ;;
-        --isolated-host) ISOLATED=1 ;;
+        --isolated-host | --this-mac) HOST_CONFIRMED=1 ;;
         --keep-artifacts) KEEP_ARTIFACTS=1 ;;
         --jobs | --remote | --base)
             (($# >= 2)) || die "$1 needs a value"
@@ -821,8 +824,8 @@ dry_run_report() {
         printf '%s/%s already carries %s; no bump PR is needed.\n' "$REMOTE" "$BASE" "$PLAN_VERSION"
     fi
     printf 'Would run security-status, cargo audit, test, build --jobs %s and package at the release\n' "$JOBS"
-    if needs_build && ((!ISOLATED)); then
-        printf 'The build stage needs --isolated-host on a dedicated macOS build host or VM.\n'
+    if needs_build && ((!HOST_CONFIRMED)); then
+        printf 'The build stage needs --isolated-host (dedicated host or VM) or --this-mac.\n'
     fi
     printf 'commit, keep dist/%s, stage a draft, push %s, watch %s and verify publication.\n' \
         "$PLAN_VERSION" "$TAG" "$WORKFLOW"
@@ -845,8 +848,8 @@ main() {
         dry_run_report
         return
     fi
-    if needs_build && ((!ISOLATED)); then
-        die "Building $TAG runs AppKit helpers and the full browser smoke. Run it on a dedicated macOS build host or VM and pass --isolated-host (docs/build-macos.md#native-macos-gui-test-isolation)"
+    if needs_build && ((!HOST_CONFIRMED)); then
+        die "Building $TAG runs AppKit helpers and the full browser smoke. On a dedicated macOS build host or VM pass --isolated-host; on your own Mac pass --this-mac (docs/build-macos.md#native-macos-gui-test-isolation)"
     fi
     acquire_lock
     if [[ $PLAN_STATE == published ]]; then

@@ -37,6 +37,8 @@ fn build_icon_tools(workspace: &Workspace) -> Result<()> {
         run(workspace
             .command("xcrun")
             .args([
+                "--sdk",
+                "macosx",
                 "swiftc",
                 "-O",
                 "-parse-as-library",
@@ -61,6 +63,8 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
     run(workspace
         .command("xcrun")
         .args([
+            "--sdk",
+            "macosx",
             "swiftc",
             "-O",
             "-swift-version",
@@ -97,6 +101,8 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
     run(workspace
         .command("xcrun")
         .args([
+            "--sdk",
+            "macosx",
             "swiftc",
             "-O",
             "-swift-version",
@@ -130,6 +136,8 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
     run(workspace
         .command("xcrun")
         .args([
+            "--sdk",
+            "macosx",
             "swiftc",
             "-O",
             "-swift-version",
@@ -156,6 +164,8 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
     run(workspace
         .command("xcrun")
         .args([
+            "--sdk",
+            "macosx",
             "swiftc",
             "-O",
             "-swift-version",
@@ -182,6 +192,8 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
     run(workspace
         .command("xcrun")
         .args([
+            "--sdk",
+            "macosx",
             "swiftc",
             "-O",
             "-swift-version",
