@@ -1311,6 +1311,25 @@ mod tests {
     }
 
     #[test]
+    fn a_check_while_the_app_is_absent_can_be_repeated_once_it_is_back() {
+        let root = tempfile::tempdir().unwrap();
+        let locations = fixture(root.path());
+        install_with(&locations, fake_validation).unwrap();
+        let health = locations.state.join("health");
+        fs::create_dir_all(&health).unwrap();
+        fs::write(health.join("2"), "ready\n").unwrap();
+        let aside = locations.app.with_file_name("Replaced.app");
+        fs::rename(&locations.app, &aside).unwrap();
+
+        assert!(reconcile(&locations, false).is_err());
+        assert_eq!(journal(&locations).phase, Phase::Installed);
+
+        fs::rename(&aside, &locations.app).unwrap();
+        assert_eq!(reconcile(&locations, false).unwrap().state, "healthy");
+        assert_eq!(bundle::product(&locations.app).unwrap(), product(2));
+    }
+
+    #[test]
     fn keeps_healthy_update_and_last_known_good_backup() {
         let root = tempfile::tempdir().unwrap();
         let locations = fixture(root.path());
