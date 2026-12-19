@@ -84,6 +84,8 @@ int32_t stainless_speech_run(StainlessSpeech* engine, const int16_t* pcm,
     }
     auto params = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
     params.n_threads = static_cast<int>(engine->threads);
+    // CVE-2026-150756: a negative offset reads before the mel buffer.
+    params.offset_ms = 0;
     params.no_context = true;
     params.no_timestamps = true;
     params.translate = false;
