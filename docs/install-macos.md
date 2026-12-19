@@ -282,6 +282,14 @@ this message, nothing is replaced, and automatic installation pauses. Choose
 lock to clear, but the installed copy does the work, so this can still happen once while
 updating from preview.12 or preview.13.
 
+### Known issue: "Cannot read the Stainless app manifest"
+
+Up to preview.14, replacing the app by hand while an update awaits confirmation can leave the
+S menu on "Update error" with this message. The helper from before the replacement keeps
+running and does not check again. Choose **Quit Stainless Updates**, then quit and reopen
+Stainless; the installed preview starts its own helper. Current source repeats a failed
+check, after 30 seconds at first and at most 10 minutes apart.
+
 ## Backups and recovery
 
 Replacement uses an atomic macOS directory exchange: an interruption cannot create a gap

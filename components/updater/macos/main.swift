@@ -65,7 +65,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
     private var stagedVersion: String?
     private var installationFailure: String?
     private var relaunchOnRecovery = false
-    private var pendingHealth = false
+    private var recovery = RecoverySchedule()
     private var launch = LaunchObservation()
     private var restartRequested = false
     private var sawBrowser = false
@@ -134,15 +134,14 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in
                     guard let self else { return }
                     self.sawBrowser = true
-                    if self.pendingHealth { self.launch.recordLaunch() }
+                    if self.recovery.isUnresolved { self.launch.recordLaunch() }
                 }
             }
         }
         perform("status") { reply in
             self.staged = reply.state == "staged"
-            self.pendingHealth = ["awaiting_launch", "awaiting_health", "recovering"].contains(reply.state)
             let running = !self.browsers.isEmpty
-            if self.pendingHealth { self.launch.record(browserRunning: running) }
+            if self.recovery.isUnresolved { self.launch.record(browserRunning: running) }
             self.perform("reconcile", observedStart: self.launch.ended(browserRunning: running)) { recovery in
                 if !["awaiting_launch", "awaiting_health", "recovering", "rolled_back", "error"].contains(recovery.state) {
                     self.checkAutomatically()
@@ -194,10 +193,12 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                     try runner.run(operation, observedStart: observedStart, input: input)
                 }.value
                 busy = false
+                if operation == "reconcile" && reply.state == "error" { recovery.fail(at: Date()) }
                 apply(reply)
                 completion?(reply)
             } catch {
                 busy = false
+                if operation == "reconcile" { recovery.fail(at: Date()) }
                 report(error.localizedDescription)
             }
             updateControls()
@@ -215,12 +216,12 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
             stagedVersion = reply.version
         case "awaiting_launch", "awaiting_health", "recovering":
             staged = false
-            pendingHealth = true
+            recovery.begin()
         case "idle":
-            pendingHealth = false
+            recovery.finish()
             launch.reset()
         case "healthy", "rolled_back":
-            pendingHealth = false
+            recovery.finish()
             launch.reset()
             if reply.state == "rolled_back" {
                 staged = false
@@ -260,20 +261,20 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         profilesItem.title = profileChooser?.actionNeeded == nil
             ? "Managed Profiles..." : "Managed Profiles (action needed)..."
         profilesItem.toolTip = profileChooser?.actionNeeded
-        profileChooser?.mutationBlockReason = pendingHealth
+        profileChooser?.mutationBlockReason = recovery.isPending
             ? "Finish or recover the pending preview update before creating or opening managed profiles. Existing metadata can still be refreshed."
             : (restartRequested ? "A browser restart/update is pending. Wait for it to finish." : nil)
         profileChooser?.recoveryBlockReason = profileChooser?.mutationBlockReason
             ?? (busy ? "Wait for the current update operation before entering profile recovery." : nil)
         profileChooser?.runningBrowserCount = browsers.count
-        checkItem.isEnabled = !busy && runner != nil && !pendingHealth && !profileRecovery
+        checkItem.isEnabled = !busy && runner != nil && !recovery.isPending && !profileRecovery
         authorizationItem.isEnabled = !busy && runner != nil && !profileRecovery
         restartItem.isEnabled = !busy && staged && !restartRequested && !profileRecovery
         forgetItem.isEnabled = !busy && runner != nil && !profileRecovery
     }
 
     private func checkAutomatically() {
-        guard !busy && !pendingHealth && profileChooser?.holdsRecoveryBoundary != true else { return }
+        guard !busy && !recovery.isPending && profileChooser?.holdsRecoveryBoundary != true else { return }
         lastCheck = Date()
         statusLine.title = "Checking/downloading preview..."
         perform("check")
@@ -394,12 +395,10 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
             report("Restart canceled: Stainless is still running. Resolve any download or unsaved-work prompt, then retry.")
             updateControls()
         }
-        if pendingHealth {
+        if recovery.isDue(at: Date()) {
             launch.record(browserRunning: !running.isEmpty)
             perform("reconcile", observedStart: launch.ended(browserRunning: !running.isEmpty)) { reply in
                 if reply.state == "error" {
-                    self.pendingHealth = false
-                    self.installationFailure = reply.message
                     self.relaunchOnRecovery = false
                     return
                 }
@@ -413,12 +412,13 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         } else if staged && running.isEmpty && sawBrowser && installationFailure == nil
+                    && (restartRequested || !recovery.isUnresolved)
                     && profileChooser?.hasWork != true {
             perform("install") { reply in
                 let requestedRestart = self.restartRequested
                 guard reply.state == "awaiting_launch" else {
                     self.installationFailure = reply.message
-                    self.pendingHealth = true
+                    self.recovery.begin()
                     self.restartRequested = false
                     if requestedRestart { self.launchBrowser() }
                     return
@@ -428,6 +428,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                 self.restartRequested = false
             }
         } else if running.isEmpty && sawBrowser && !staged && installationFailure == nil
+                    && !recovery.isUnresolved
                     && profileChooser?.keepsHelperAlive != true {
             NSApp.terminate(nil)
         } else if Date().timeIntervalSince(lastCheck) >= 4 * 60 * 60 {
@@ -443,7 +444,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
             let launched = application != nil
             let message = error?.localizedDescription
             Task { @MainActor in
-                if launched && self.pendingHealth { self.launch.recordLaunch() }
+                if launched && self.recovery.isUnresolved { self.launch.recordLaunch() }
                 if let message { self.report("Browser restart failed: \(message)") }
             }
         }

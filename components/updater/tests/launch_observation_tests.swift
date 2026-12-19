@@ -49,6 +49,41 @@ struct LaunchObservationTests {
         observation.reset()
         try expect(!observation.ended(browserRunning: false),
             "The old browser's relaunch was counted as the new installation's launch")
+        try checkRecoverySchedule()
         print("Updater launch observation checks passed.")
+    }
+
+    private static func checkRecoverySchedule() throws {
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        var recovery = RecoverySchedule()
+        try expect(!recovery.isUnresolved && !recovery.isDue(at: start),
+            "A helper without an update transaction scheduled a recovery check")
+
+        recovery.begin()
+        try expect(recovery.isPending && recovery.isDue(at: start),
+            "A pending transaction was not checked on every tick")
+
+        recovery.fail(at: start)
+        try expect(recovery.isUnresolved, "One failed check ended recovery for good")
+        try expect(!recovery.isPending, "A failed check kept the update controls blocked")
+        try expect(!recovery.isDue(at: start.addingTimeInterval(RecoverySchedule.firstRetry - 1)),
+            "A failed check was retried without a delay")
+        let second = start.addingTimeInterval(RecoverySchedule.firstRetry)
+        try expect(recovery.isDue(at: second), "A failed check was never retried")
+
+        recovery.fail(at: second)
+        try expect(!recovery.isDue(at: second.addingTimeInterval(RecoverySchedule.firstRetry)),
+            "Repeated failures did not increase the delay")
+        for _ in 0..<2000 { recovery.fail(at: start) }
+        try expect(recovery.isDue(at: start.addingTimeInterval(RecoverySchedule.longestRetry)),
+            "Repeated failures pushed the next check past the longest delay")
+
+        recovery.begin()
+        recovery.fail(at: start)
+        try expect(recovery.isDue(at: second), "A check that worked did not reset the delay")
+
+        recovery.finish()
+        try expect(!recovery.isUnresolved && !recovery.isDue(at: .distantFuture),
+            "A finished transaction was checked again")
     }
 }
