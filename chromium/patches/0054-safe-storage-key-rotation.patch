@@ -1,0 +1,1693 @@
+diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_process_impl.cc
+index 6e7068454ca0c473b88c54f89431e92895748aec..69b52ca44ccd2a1254dcc607a6a59cce56d82013 100644
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -1713,6 +1713,7 @@ void BrowserProcessImpl::PreMainMessageLoopRun() {
+           std::make_unique<os_crypt_async::KeychainKeyProvider>(
+               "v11", kCustomUserDataSalt));
+     }
++    os_crypt_async::KeychainKeyProvider::AddRotatedKeyProviders(providers);
+   }
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+diff --git a/chrome/browser/push_messaging/stainless_push_messaging_service.cc b/chrome/browser/push_messaging/stainless_push_messaging_service.cc
+index 58120d8a5a59bea790ce75d8c95bcc5748613bf1..baf7c351dfee3186509ba6fbd81abd70a1a70d0f 100644
+--- a/chrome/browser/push_messaging/stainless_push_messaging_service.cc
++++ b/chrome/browser/push_messaging/stainless_push_messaging_service.cc
+@@ -673,6 +673,7 @@ void PushMessagingService::Impl::EncryptorReady(
+     Error("Local Push key protection is unavailable");
+     return;
+   }
++  bool older_key = false;
+   if (disk_ && disk_->ciphertext && !reset_after_load_) {
+     os_crypt_async::Encryptor::DecryptFlags flags;
+     auto plaintext =
+@@ -694,6 +695,7 @@ void PushMessagingService::Impl::EncryptorReady(
+           "required");
+       return;
+     }
++    older_key = flags.should_reencrypt;
+     disk_->ciphertext.reset();
+   } else {
+     decoded_ = true;
+@@ -711,6 +713,9 @@ void PushMessagingService::Impl::EncryptorReady(
+     status_ = Excluded() ? "Unavailable in this browsing mode" : "Disabled";
+     return;
+   }
++  if (older_key) {
++    Save(base::DoNothing());
++  }
+   ValidateAndConnect();
+ }
+ 
+diff --git a/chrome/browser/stainless_startup/BUILD.gn b/chrome/browser/stainless_startup/BUILD.gn
+index e1a0ad6fc515b4fcc3858818103c5c7aa8acc48a..c2f97598b23d371ff1e9fc72c0ef17970e9bfe05 100644
+--- a/chrome/browser/stainless_startup/BUILD.gn
++++ b/chrome/browser/stainless_startup/BUILD.gn
+@@ -14,3 +14,15 @@ source_set("stainless_startup") {
+     "//crypto",
+   ]
+ }
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "safe_storage_key_unittest.cc" ]
++  deps = [
++    ":stainless_startup",
++    "//base",
++    "//base/test:test_support",
++    "//components/os_crypt/common:switches",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/stainless_startup/safe_storage_key.cc b/chrome/browser/stainless_startup/safe_storage_key.cc
+index 7d46a3493f3f1f36a1a6c207c319249e376161a1..7b13540d3d75b99493dbbcbf2f423879e91d0b61 100644
+--- a/chrome/browser/stainless_startup/safe_storage_key.cc
++++ b/chrome/browser/stainless_startup/safe_storage_key.cc
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <string>
++#include <utility>
+ 
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
+@@ -14,6 +15,7 @@
+ #include "base/json/json_writer.h"
+ #include "base/logging.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "components/os_crypt/common/os_crypt_switches.h"
+ #include "crypto/random.h"
+@@ -22,8 +24,11 @@ namespace stainless {
+ namespace {
+ 
+ constexpr int kRecordVersion = 1;
++constexpr int kRotatedRecordVersion = 2;
+ constexpr size_t kMaxRecordBytes = 4096;
+ constexpr size_t kKeyIdBytes = 16;
++// Stored values are tagged with this much of a rotated key's ID.
++constexpr size_t kKeyTagCharacters = 8;
+ 
+ bool IsKeyId(const std::string& key_id) {
+   return key_id.size() == 2 * kKeyIdBytes &&
+@@ -32,18 +37,56 @@ bool IsKeyId(const std::string& key_id) {
+          });
+ }
+ 
+-bool WriteRecord(const base::FilePath& record, const std::string& key_id) {
++std::string NewKeyId() {
++  std::array<uint8_t, kKeyIdBytes> bytes;
++  crypto::RandBytes(bytes);
++  return base::HexEncodeLower(bytes);
++}
++
++bool HasTagOf(const std::vector<std::string>& key_ids,
++              const std::string& key_id) {
++  return std::ranges::any_of(key_ids, [&key_id](const std::string& other) {
++    return other.starts_with(key_id.substr(0, kKeyTagCharacters));
++  });
++}
++
++bool WriteRecord(const base::FilePath& record, const SafeStorageKeys& keys) {
+   base::DictValue dict;
+-  dict.Set("version", kRecordVersion);
+-  dict.Set("key_id", key_id);
++  dict.Set("version",
++           keys.rotated.empty() ? kRecordVersion : kRotatedRecordVersion);
++  dict.Set("key_id", keys.first);
++  if (!keys.rotated.empty()) {
++    base::ListValue rotated;
++    for (const std::string& key_id : keys.rotated) {
++      rotated.Append(key_id);
++    }
++    dict.Set("rotated", std::move(rotated));
++  }
+   std::optional<std::string> json = base::WriteJson(dict);
+   return json &&
+          base::ImportantFileWriter::WriteFileAtomically(record, *json + "\n");
+ }
+ 
++// `keys` with a new key that encrypts from now on.
++SafeStorageKeys WithNewKey(SafeStorageKeys keys) {
++  std::string key_id;
++  do {
++    key_id = NewKeyId();
++  } while (HasTagOf(keys.rotated, key_id));
++  keys.rotated.push_back(std::move(key_id));
++  return keys;
++}
++
+ }  // namespace
+ 
+-std::optional<std::string> ReadSafeStorageKeyId(
++SafeStorageKeys::SafeStorageKeys() = default;
++SafeStorageKeys::SafeStorageKeys(const SafeStorageKeys&) = default;
++SafeStorageKeys::SafeStorageKeys(SafeStorageKeys&&) = default;
++SafeStorageKeys& SafeStorageKeys::operator=(const SafeStorageKeys&) = default;
++SafeStorageKeys& SafeStorageKeys::operator=(SafeStorageKeys&&) = default;
++SafeStorageKeys::~SafeStorageKeys() = default;
++
++std::optional<SafeStorageKeys> ReadSafeStorageKeys(
+     const base::FilePath& user_data_dir) {
+   std::string contents;
+   if (!base::ReadFileToStringWithMaxSize(
+@@ -53,21 +96,44 @@ std::optional<std::string> ReadSafeStorageKeyId(
+   }
+   std::optional<base::DictValue> dict =
+       base::JSONReader::ReadDict(contents, base::JSON_PARSE_RFC);
+-  if (!dict || dict->size() != 2 ||
+-      dict->FindInt("version") != kRecordVersion) {
++  if (!dict) {
++    return std::nullopt;
++  }
++  const std::optional<int> version = dict->FindInt("version");
++  const std::string* first = dict->FindString("key_id");
++  if (!first || (*first != kLegacySafeStorageKeyId && !IsKeyId(*first))) {
+     return std::nullopt;
+   }
+-  const std::string* key_id = dict->FindString("key_id");
+-  if (!key_id || (*key_id != kLegacySafeStorageKeyId && !IsKeyId(*key_id))) {
++  SafeStorageKeys keys;
++  keys.first = *first;
++  if (version == kRecordVersion && dict->size() == 2) {
++    return keys;
++  }
++  const base::ListValue* rotated = dict->FindList("rotated");
++  if (version != kRotatedRecordVersion || dict->size() != 3 || !rotated ||
++      rotated->empty() || rotated->size() > kMaxRotatedSafeStorageKeys) {
+     return std::nullopt;
+   }
+-  return *key_id;
++  for (const base::Value& value : *rotated) {
++    const std::string* key_id = value.GetIfString();
++    if (!key_id || !IsKeyId(*key_id) || HasTagOf(keys.rotated, *key_id)) {
++      return std::nullopt;
++    }
++    keys.rotated.push_back(*key_id);
++  }
++  return keys;
+ }
+ 
+ bool SelectSafeStorageKey(const base::FilePath& user_data_dir,
+                           base::CommandLine& command_line) {
+-  // Only this function chooses the key; a launch argument cannot.
++  // Only this function chooses the keys; a launch argument cannot.
+   command_line.RemoveSwitch(os_crypt::switches::kStainlessSafeStorageKey);
++  command_line.RemoveSwitch(
++      os_crypt::switches::kStainlessRotatedSafeStorageKeys);
++  // Dropped here so that a relaunch does not rotate again.
++  const bool rotation_requested =
++      command_line.HasSwitch(kRotateSafeStorageKeySwitch);
++  command_line.RemoveSwitch(kRotateSafeStorageKeySwitch);
+   const std::string managed_mode =
+       command_line.GetSwitchValueASCII("stainless-managed-mode");
+   if (user_data_dir.empty() || managed_mode == "incognito" ||
+@@ -76,10 +142,10 @@ bool SelectSafeStorageKey(const base::FilePath& user_data_dir,
+     return true;
+   }
+   const base::FilePath record = user_data_dir.Append(kSafeStorageKeyFileName);
+-  std::optional<std::string> key_id;
++  std::optional<SafeStorageKeys> keys;
+   if (base::PathExists(record)) {
+-    key_id = ReadSafeStorageKeyId(user_data_dir);
+-    if (!key_id) {
++    keys = ReadSafeStorageKeys(user_data_dir);
++    if (!keys) {
+       LOG(ERROR) << "The Stainless Safe Storage key record " << record
+                  << " is unreadable. Stainless will not start this profile, "
+                     "because another key would make its saved passwords and "
+@@ -88,26 +154,41 @@ bool SelectSafeStorageKey(const base::FilePath& user_data_dir,
+     }
+   } else {
+     // A root that already holds Chromium data was encrypted with the shared
+-    // item; changing its key would hide that data.
++    // item, so that stays its first key.
+     const bool fresh =
+         !base::PathExists(user_data_dir.AppendASCII("Local State")) &&
+         !base::PathExists(user_data_dir.AppendASCII("Default"));
+-    if (fresh) {
+-      std::array<uint8_t, kKeyIdBytes> bytes;
+-      crypto::RandBytes(bytes);
+-      key_id = base::HexEncodeLower(bytes);
+-    } else {
+-      key_id = kLegacySafeStorageKeyId;
+-    }
+-    if (!WriteRecord(record, *key_id)) {
+-      LOG(ERROR) << "Cannot record the Stainless Safe Storage key in "
+-                 << record << "; Stainless will not start this profile";
++    keys.emplace();
++    keys->first = fresh ? NewKeyId() : kLegacySafeStorageKeyId;
++    if (!WriteRecord(record, *keys)) {
++      LOG(ERROR) << "Cannot record the Stainless Safe Storage key in " << record
++                 << "; Stainless will not start this profile";
+       return false;
+     }
+   }
+-  if (*key_id != kLegacySafeStorageKeyId) {
++  if (rotation_requested ||
++      (keys->first == kLegacySafeStorageKeyId && keys->rotated.empty())) {
++    if (keys->rotated.size() >= kMaxRotatedSafeStorageKeys) {
++      LOG(ERROR) << "This profile already rotated its Safe Storage key "
++                 << kMaxRotatedSafeStorageKeys
++                 << " times; it keeps its current key";
++    } else if (SafeStorageKeys updated = WithNewKey(*keys);
++               WriteRecord(record, updated)) {
++      // The record is on disk before anything is encrypted with the new key.
++      keys = std::move(updated);
++    } else {
++      LOG(ERROR) << "Cannot record a new Stainless Safe Storage key in "
++                 << record << "; this profile keeps its current key";
++    }
++  }
++  if (keys->first != kLegacySafeStorageKeyId) {
+     command_line.AppendSwitchASCII(os_crypt::switches::kStainlessSafeStorageKey,
+-                                   *key_id);
++                                   keys->first);
++  }
++  if (!keys->rotated.empty()) {
++    command_line.AppendSwitchASCII(
++        os_crypt::switches::kStainlessRotatedSafeStorageKeys,
++        base::JoinString(keys->rotated, ","));
+   }
+   return true;
+ }
+diff --git a/chrome/browser/stainless_startup/safe_storage_key.h b/chrome/browser/stainless_startup/safe_storage_key.h
+index bcef2e17be6a6b7683bb0c80bc466c8ab09e1cd8..b317c43a88d513801487a6342909b0f88cb664dd 100644
+--- a/chrome/browser/stainless_startup/safe_storage_key.h
++++ b/chrome/browser/stainless_startup/safe_storage_key.h
+@@ -5,6 +5,7 @@
+ 
+ #include <optional>
+ #include <string>
++#include <vector>
+ 
+ namespace base {
+ class CommandLine;
+@@ -13,27 +14,52 @@ class FilePath;
+ 
+ namespace stainless {
+ 
+-// Versioned per-root record naming the Keychain item that protects this root's
+-// Safe Storage key: {"version":1,"key_id":"<32 lowercase hex>"}, or
+-// {"version":1,"key_id":"legacy"} for a root created before per-root keys,
+-// which keeps the shared "Stainless Safe Storage" / "Stainless" item.
++// Versioned per-root record naming the Keychain items that hold this root's
++// Safe Storage keys. {"version":1,"key_id":"<32 lowercase hex>"} is a root that
++// still uses its first key. After a rotation it is
++// {"version":2,"key_id":"<first key>","rotated":["<32 lowercase hex>",...]}:
++// the last rotated key encrypts and the others only decrypt. A first key of
++// "legacy" is the shared "Stainless Safe Storage" / "Stainless" item of roots
++// created before per-root keys. Browsers that know only version 1 refuse to
++// start a rotated root instead of failing to read its data.
+ inline constexpr char kSafeStorageKeyFileName[] = "Stainless Safe Storage Key";
+ inline constexpr char kLegacySafeStorageKeyId[] = "legacy";
+ 
++// Launch switch: give this root a new key now. Used once, then dropped.
++inline constexpr char kRotateSafeStorageKeySwitch[] =
++    "stainless-rotate-safe-storage-key";
++
++// Every key stays readable, so the number of rotations is bounded.
++inline constexpr size_t kMaxRotatedSafeStorageKeys = 8;
++
++struct SafeStorageKeys {
++  SafeStorageKeys();
++  SafeStorageKeys(const SafeStorageKeys&);
++  SafeStorageKeys(SafeStorageKeys&&);
++  SafeStorageKeys& operator=(const SafeStorageKeys&);
++  SafeStorageKeys& operator=(SafeStorageKeys&&);
++  ~SafeStorageKeys();
++
++  std::string first;
++  // Oldest first.
++  std::vector<std::string> rotated;
++};
++
+ // Browser process only. Call after acquiring the process singleton and before
+-// OSCrypt starts. A new persistent root gets its own random key ID; a root that
+-// already holds Chromium data keeps the shared legacy item; fresh managed
+-// Incognito and Guest roots use the shared item without a record. A root key
+-// is passed to OSCrypt with os_crypt::switches::kStainlessSafeStorageKey.
+-// Returns false, and the browser must not start, when the record is unreadable
+-// or cannot be written: another key would hide the root's saved passwords and
+-// cookies.
++// OSCrypt starts. A new persistent root gets its own random key ID. A root that
++// uses the shared legacy item gets its own key here: new data uses that key,
++// and the shared item is kept to read old data. Fresh managed Incognito and
++// Guest roots use the shared item without a record. Keys are passed to OSCrypt
++// with os_crypt::switches::kStainlessSafeStorageKey and
++// kStainlessRotatedSafeStorageKeys. Returns false, and the browser must not
++// start, when the record is unreadable or a first record cannot be written:
++// another key would hide the root's saved passwords and cookies. A rotation
++// that cannot be recorded is logged and the root keeps its current key.
+ bool SelectSafeStorageKey(const base::FilePath& user_data_dir,
+                           base::CommandLine& command_line);
+ 
+-// The recorded key ID, kLegacySafeStorageKeyId, or std::nullopt when there is
+-// no valid record.
+-std::optional<std::string> ReadSafeStorageKeyId(
++// The recorded keys, or std::nullopt when there is no valid record.
++std::optional<SafeStorageKeys> ReadSafeStorageKeys(
+     const base::FilePath& user_data_dir);
+ 
+ }  // namespace stainless
+diff --git a/chrome/browser/stainless_startup/safe_storage_key_browsertest.cc b/chrome/browser/stainless_startup/safe_storage_key_browsertest.cc
+index 35568b263d737666a6ad9f7cf5bf5d0a9d96320e..9773f31acd4133af5da30d6c0d6639e8e0395314 100644
+--- a/chrome/browser/stainless_startup/safe_storage_key_browsertest.cc
++++ b/chrome/browser/stainless_startup/safe_storage_key_browsertest.cc
+@@ -25,7 +25,14 @@ base::FilePath UserDataDir() {
+ 
+ std::optional<std::string> RecordedKeyId() {
+   base::ScopedAllowBlockingForTesting allow_blocking;
+-  return stainless::ReadSafeStorageKeyId(UserDataDir());
++  std::optional<stainless::SafeStorageKeys> keys =
++      stainless::ReadSafeStorageKeys(UserDataDir());
++  return keys ? std::make_optional(keys->first) : std::nullopt;
++}
++
++std::string RotatedKeyIds() {
++  return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++      os_crypt::switches::kStainlessRotatedSafeStorageKeys);
+ }
+ 
+ std::string SelectedKeyId() {
+@@ -69,6 +76,9 @@ class StainlessRecordedSafeStorageKeyBrowserTest : public InProcessBrowserTest {
+     command_line->AppendSwitchASCII(
+         os_crypt::switches::kStainlessSafeStorageKey,
+         "ffeeddccbbaa99887766554433221100");
++    command_line->AppendSwitchASCII(
++        os_crypt::switches::kStainlessRotatedSafeStorageKeys,
++        "ffeeddccbbaa99887766554433221100");
+   }
+ };
+ 
+@@ -76,9 +86,11 @@ IN_PROC_BROWSER_TEST_F(StainlessRecordedSafeStorageKeyBrowserTest,
+                        UsesTheRecordedKeyOnly) {
+   EXPECT_EQ(kRecordedKey, RecordedKeyId());
+   EXPECT_EQ(kRecordedKey, SelectedKeyId());
++  EXPECT_EQ("", RotatedKeyIds());
+ }
+ 
+-// A root that held Chromium data before per-root keys keeps the shared item.
++// A root that held Chromium data before per-root keys moves to its own key and
++// keeps the shared item to read old data.
+ class StainlessLegacyRootSafeStorageKeyBrowserTest
+     : public InProcessBrowserTest {
+  protected:
+@@ -88,10 +100,18 @@ class StainlessLegacyRootSafeStorageKeyBrowserTest
+ };
+ 
+ IN_PROC_BROWSER_TEST_F(StainlessLegacyRootSafeStorageKeyBrowserTest,
+-                       KeepsTheSharedItem) {
++                       PRE_MovesToItsOwnKeyOnce) {
+   EXPECT_EQ(stainless::kLegacySafeStorageKeyId, RecordedKeyId());
+   EXPECT_FALSE(base::CommandLine::ForCurrentProcess()->HasSwitch(
+       os_crypt::switches::kStainlessSafeStorageKey));
++  EXPECT_EQ(32u, RotatedKeyIds().size());
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessLegacyRootSafeStorageKeyBrowserTest,
++                       MovesToItsOwnKeyOnce) {
++  // Still one rotated key after a second launch.
++  EXPECT_EQ(stainless::kLegacySafeStorageKeyId, RecordedKeyId());
++  EXPECT_EQ(32u, RotatedKeyIds().size());
+ }
+ 
+ class StainlessTemporaryRootSafeStorageKeyBrowserTest
+diff --git a/chrome/browser/stainless_startup/safe_storage_key_unittest.cc b/chrome/browser/stainless_startup/safe_storage_key_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3640b1051a598ca0bd2c7b15865a1f129f419d7c
+--- /dev/null
++++ b/chrome/browser/stainless_startup/safe_storage_key_unittest.cc
+@@ -0,0 +1,145 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_startup/safe_storage_key.h"
++
++#include <optional>
++#include <string>
++
++#include "base/command_line.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "components/os_crypt/common/os_crypt_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless {
++namespace {
++
++constexpr char kKeyA[] = "00112233445566778899aabbccddeeff";
++constexpr char kKeyB[] = "ffeeddccbbaa99887766554433221100";
++
++class StainlessSafeStorageRecordTest : public testing::Test {
++ protected:
++  void SetUp() override { ASSERT_TRUE(root_.CreateUniqueTempDir()); }
++
++  base::FilePath record() const {
++    return root_.GetPath().Append(kSafeStorageKeyFileName);
++  }
++  void WriteRecordFile(const std::string& contents) {
++    ASSERT_TRUE(base::WriteFile(record(), contents));
++  }
++  std::string RecordFile() const {
++    std::string contents;
++    base::ReadFileToString(record(), &contents);
++    return contents;
++  }
++  bool Select(bool rotate = false) {
++    command_line_ = base::CommandLine(base::CommandLine::NO_PROGRAM);
++    if (rotate) {
++      command_line_.AppendSwitch(kRotateSafeStorageKeySwitch);
++    }
++    return SelectSafeStorageKey(root_.GetPath(), command_line_);
++  }
++  std::string FirstSwitch() const {
++    return command_line_.GetSwitchValueASCII(
++        os_crypt::switches::kStainlessSafeStorageKey);
++  }
++  std::string RotatedSwitch() const {
++    return command_line_.GetSwitchValueASCII(
++        os_crypt::switches::kStainlessRotatedSafeStorageKeys);
++  }
++
++  base::ScopedTempDir root_;
++  base::CommandLine command_line_{base::CommandLine::NO_PROGRAM};
++};
++
++TEST_F(StainlessSafeStorageRecordTest, NewRootKeepsOneKey) {
++  ASSERT_TRUE(Select());
++  const std::string first = FirstSwitch();
++  EXPECT_EQ(32u, first.size());
++  EXPECT_EQ("", RotatedSwitch());
++  ASSERT_TRUE(Select());
++  EXPECT_EQ(first, FirstSwitch());
++  EXPECT_EQ("", RotatedSwitch());
++}
++
++TEST_F(StainlessSafeStorageRecordTest, OlderRootMovesToItsOwnKeyOnce) {
++  // With a "legacy" record, and with data but no record yet.
++  for (const bool recorded : {true, false}) {
++    SCOPED_TRACE(recorded);
++    if (recorded) {
++      WriteRecordFile(R"({"version":1,"key_id":"legacy"})");
++    } else {
++      ASSERT_TRUE(base::DeleteFile(record()));
++      ASSERT_TRUE(
++          base::WriteFile(root_.GetPath().AppendASCII("Local State"), "{}"));
++    }
++    ASSERT_TRUE(Select());
++    const std::string rotated = RotatedSwitch();
++    EXPECT_EQ(32u, rotated.size());
++    EXPECT_EQ("", FirstSwitch());
++    std::optional<SafeStorageKeys> keys = ReadSafeStorageKeys(root_.GetPath());
++    ASSERT_TRUE(keys);
++    EXPECT_EQ(kLegacySafeStorageKeyId, keys->first);
++    ASSERT_TRUE(Select());
++    EXPECT_EQ(rotated, RotatedSwitch());
++  }
++}
++
++TEST_F(StainlessSafeStorageRecordTest, RotatesOnRequestUpToTheLimit) {
++  WriteRecordFile(std::string(R"({"version":1,"key_id":")") + kKeyA + "\"}");
++  std::string previous;
++  for (size_t i = 1; i <= kMaxRotatedSafeStorageKeys; ++i) {
++    ASSERT_TRUE(Select(/*rotate=*/true));
++    // Not rotated again by a relaunch with the same arguments.
++    EXPECT_FALSE(command_line_.HasSwitch(kRotateSafeStorageKeySwitch));
++    EXPECT_EQ(kKeyA, FirstSwitch());
++    EXPECT_EQ(i * 33 - 1, RotatedSwitch().size());
++    EXPECT_TRUE(RotatedSwitch().starts_with(previous));
++    previous = RotatedSwitch();
++  }
++  ASSERT_TRUE(Select(/*rotate=*/true));
++  EXPECT_EQ(previous, RotatedSwitch());
++}
++
++TEST_F(StainlessSafeStorageRecordTest, KeepsTheCurrentKeyIfItCannotRecord) {
++  const std::string contents = R"({"version":1,"key_id":"legacy"})";
++  WriteRecordFile(contents);
++  ASSERT_TRUE(base::SetPosixFilePermissions(root_.GetPath(), 0500));
++  EXPECT_TRUE(Select());
++  ASSERT_TRUE(base::SetPosixFilePermissions(root_.GetPath(), 0700));
++  EXPECT_EQ("", RotatedSwitch());
++  EXPECT_EQ(contents, RecordFile());
++}
++
++TEST_F(StainlessSafeStorageRecordTest, RefusesMalformedRecords) {
++  const std::string a = kKeyA;
++  const std::string b = kKeyB;
++  for (const std::string& contents : {
++           std::string("{}"),
++           std::string(R"({"version":3,"key_id":"legacy"})"),
++           std::string(R"({"version":2,"key_id":"legacy"})"),
++           std::string(R"({"version":2,"key_id":"legacy","rotated":[]})"),
++           std::string(R"({"version":2,"key_id":"legacy","rotated":["x"]})"),
++           R"({"version":1,"key_id":"legacy","rotated":[")" + a + R"("]})",
++           // Two keys with the same tag.
++           R"({"version":2,"key_id":"legacy","rotated":[")" + a + R"(",")" +
++               a.substr(0, 8) + b.substr(8) + R"("]})",
++       }) {
++    SCOPED_TRACE(contents);
++    WriteRecordFile(contents);
++    EXPECT_FALSE(Select());
++    EXPECT_EQ(contents, RecordFile());
++  }
++}
++
++TEST_F(StainlessSafeStorageRecordTest, TemporaryRootsRecordNothing) {
++  command_line_.AppendSwitchASCII("stainless-managed-mode", "guest");
++  command_line_.AppendSwitchASCII(
++      os_crypt::switches::kStainlessRotatedSafeStorageKeys, kKeyA);
++  EXPECT_TRUE(SelectSafeStorageKey(root_.GetPath(), command_line_));
++  EXPECT_EQ("", RotatedSwitch());
++  EXPECT_FALSE(base::PathExists(record()));
++}
++
++}  // namespace
++}  // namespace stainless
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 52ab28c1efe514814ca2ef56c0089cc5f2757400..4bf043261d4ef8309905249d9a4d1668a0c9070e 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1447,6 +1447,7 @@ if (!is_android) {
+       deps = [
+         "//base/test:run_all_unittests",
+         "//chrome/browser/stainless_search:unit_tests",
++        "//chrome/browser/stainless_startup:unit_tests",
+         "//chrome/browser/stainless_threats:unit_tests",
+         "//chrome/browser/stainless_updates:unit_tests",
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+diff --git a/components/cookie_config/cookie_store_util.cc b/components/cookie_config/cookie_store_util.cc
+index 2a0c713fe17abeea053f0002d09a77efe15ae75f..02ac32ebf2aa33ef890a2ed31edd60606440860e 100644
+--- a/components/cookie_config/cookie_store_util.cc
++++ b/components/cookie_config/cookie_store_util.cc
+@@ -55,6 +55,7 @@ class CookieOSCryptoDelegate : public net::CookieCryptoDelegate {
+                      std::string* ciphertext) override;
+   bool DecryptString(const std::string& ciphertext,
+                      std::string* plaintext) override;
++  bool NeedsReencryption(const std::string& ciphertext) override;
+ 
+  private:
+   void OnOsCryptReady(scoped_refptr<os_crypt_async::Encryptor> encryptor);
+@@ -112,6 +113,11 @@ bool CookieOSCryptoDelegate::DecryptString(const std::string& ciphertext,
+   return encryptor_->DecryptString(ciphertext, plaintext);
+ }
+ 
++bool CookieOSCryptoDelegate::NeedsReencryption(const std::string& ciphertext) {
++  CHECK(encryptor_) << "NeedsReencryption called before Init completed";
++  return encryptor_->NeedsReencryption(ciphertext);
++}
++
+ void CookieOSCryptoDelegate::OnOsCryptReady(
+     scoped_refptr<os_crypt_async::Encryptor> encryptor) {
+   encryptor_ = std::move(encryptor);
+diff --git a/components/os_crypt/async/browser/BUILD.gn b/components/os_crypt/async/browser/BUILD.gn
+index b35eee7a78f84eae5654c0807ae58e33b29ccaaf..d32a8e432af14acc6ef05f9a0c97affcfdac7eb1 100644
+--- a/components/os_crypt/async/browser/BUILD.gn
++++ b/components/os_crypt/async/browser/BUILD.gn
+@@ -225,11 +225,21 @@ if (is_apple) {
+       ":keychain_key_provider",
+       "//base",
+       "//base/test:test_support",
++      "//components/cookie_config",
+       "//components/os_crypt/async/common",
+       "//components/os_crypt/common:switches",
++      "//components/os_crypt/stainless:reencrypt_columns",
++      "//components/password_manager/core/browser:password_form",
++      "//components/password_manager/core/browser:password_string",
++      "//components/password_manager/core/browser/password_store:password_store_impl",
+       "//crypto",
+       "//crypto:mock_apple_keychain",
++      "//net",
++      "//net:extras",
++      "//sql",
++      "//sql:test_support",
+       "//testing/gtest",
++      "//url",
+     ]
+   }
+ }
+diff --git a/components/os_crypt/async/browser/keychain_key_provider.h b/components/os_crypt/async/browser/keychain_key_provider.h
+index 03d8b16250593b95f581ddc7f010b9624d582fee..a303dc64f48914818d0127116b9b70deb659475e 100644
+--- a/components/os_crypt/async/browser/keychain_key_provider.h
++++ b/components/os_crypt/async/browser/keychain_key_provider.h
+@@ -7,7 +7,9 @@
+ 
+ #include <stdint.h>
+ 
++#include <memory>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/containers/span.h"
+@@ -34,6 +36,13 @@ class COMPONENT_EXPORT(OS_CRYPT_ASYNC) KeychainKeyProvider
+   KeychainKeyProvider& operator=(const KeychainKeyProvider&) = delete;
+   ~KeychainKeyProvider() override;
+ 
++  // Stainless: appends one provider per key in
++  // os_crypt::switches::kStainlessRotatedSafeStorageKeys. Only the newest key
++  // encrypts; the root's first key and older rotated keys stay available for
++  // decryption.
++  static void AddRotatedKeyProviders(
++      std::vector<std::pair<size_t, std::unique_ptr<KeyProvider>>>& providers);
++
+  private:
+   friend class KeychainKeyProviderCompatTest;
+   friend class StainlessSafeStorageKeyTest;
+@@ -49,6 +58,14 @@ class COMPONENT_EXPORT(OS_CRYPT_ASYNC) KeychainKeyProvider
+                       std::string key_tag,
+                       base::span<const uint8_t> pbkdf2_salt);
+ 
++  // Stainless: the key with ID `rotated_key_id`.
++  KeychainKeyProvider(crypto::apple::KeychainV2* keychain,
++                      std::string rotated_key_id);
++
++  static void AddRotatedKeyProvidersForKeychain(
++      crypto::apple::KeychainV2* keychain,
++      std::vector<std::pair<size_t, std::unique_ptr<KeyProvider>>>& providers);
++
+   // os_crypt_async::KeyProvider interface.
+   void GetKey(KeyCallback callback) override;
+   bool UseForEncryption() override;
+@@ -56,6 +73,7 @@ class COMPONENT_EXPORT(OS_CRYPT_ASYNC) KeychainKeyProvider
+   raw_ptr<crypto::apple::KeychainV2> keychain_for_testing_ = nullptr;
+   const std::string key_tag_;
+   const std::vector<uint8_t> pbkdf2_salt_;
++  const std::string rotated_key_id_;
+ };
+ 
+ }  // namespace os_crypt_async
+diff --git a/components/os_crypt/async/browser/keychain_key_provider.mm b/components/os_crypt/async/browser/keychain_key_provider.mm
+index 54dca77bf70e15cfb9f613930ebafdd5bdeed375..a1540e7e89d410a738b98fbf3a79c4efc021551e 100644
+--- a/components/os_crypt/async/browser/keychain_key_provider.mm
++++ b/components/os_crypt/async/browser/keychain_key_provider.mm
+@@ -15,6 +15,9 @@
+ #include "base/containers/span.h"
+ #include "base/containers/to_vector.h"
+ #include "base/functional/bind.h"
++#include "base/memory/ptr_util.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_split.h"
+ #include "base/task/thread_pool.h"
+ #include "base/types/expected.h"
+ #include "components/os_crypt/async/common/algorithm.mojom.h"
+@@ -36,11 +39,23 @@ constexpr auto kDefaultSalt =
+     std::to_array<uint8_t>({'s', 'a', 'l', 't', 'y', 's', 'a', 'l', 't'});
+ constexpr size_t kIterations = 1003;
+ 
++// Stainless: above the precedence of the root's first key.
++constexpr size_t kFirstRotatedKeyPrecedence = 100;
++
++std::vector<std::string> RotatedKeyIds() {
++  return base::SplitString(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          os_crypt::switches::kStainlessRotatedSafeStorageKeys),
++      ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++}
++
+ // This function runs on a worker thread and performs blocking Keychain IO.
+ base::expected<Encryptor::Key, KeyProvider::KeyError> GetKeyTask(
+     crypto::SubtlePassKey subtle_passkey,
+     base::span<const uint8_t> pbkdf2_salt,
+-    crypto::apple::KeychainV2* keychain_for_testing) {
++    crypto::apple::KeychainV2* keychain_for_testing,
++    std::string rotated_key_id,
++    bool create_if_missing) {
+   std::unique_ptr<crypto::apple::FakeKeychainV2> scoped_fake_keychain;
+   crypto::apple::KeychainV2* keychain_to_use = keychain_for_testing;
+   if (!keychain_to_use) {
+@@ -54,7 +69,8 @@ base::expected<Encryptor::Key, KeyProvider::KeyError> GetKeyTask(
+     }
+   }
+ 
+-  KeychainPassword keychain_password(*keychain_to_use);
++  KeychainPassword keychain_password(
++      *keychain_to_use, std::move(rotated_key_id), create_if_missing);
+   std::string password = keychain_password.GetPassword();
+ 
+   // `password` can be an empty string if keychain access is denied by the user
+@@ -92,8 +108,33 @@ KeychainKeyProvider::KeychainKeyProvider(
+       key_tag_(std::move(key_tag)),
+       pbkdf2_salt_(base::ToVector(pbkdf2_salt)) {}
+ 
++KeychainKeyProvider::KeychainKeyProvider(
++    crypto::apple::KeychainV2* keychain_for_testing,
++    std::string rotated_key_id)
++    : keychain_for_testing_(keychain_for_testing),
++      key_tag_(base::StrCat({"s", rotated_key_id.substr(0, 8), "."})),
++      pbkdf2_salt_(base::ToVector(kDefaultSalt)),
++      rotated_key_id_(std::move(rotated_key_id)) {}
++
+ KeychainKeyProvider::~KeychainKeyProvider() = default;
+ 
++// static
++void KeychainKeyProvider::AddRotatedKeyProviders(
++    std::vector<std::pair<size_t, std::unique_ptr<KeyProvider>>>& providers) {
++  AddRotatedKeyProvidersForKeychain(/*keychain=*/nullptr, providers);
++}
++
++// static
++void KeychainKeyProvider::AddRotatedKeyProvidersForKeychain(
++    crypto::apple::KeychainV2* keychain,
++    std::vector<std::pair<size_t, std::unique_ptr<KeyProvider>>>& providers) {
++  size_t precedence = kFirstRotatedKeyPrecedence;
++  for (std::string& key_id : RotatedKeyIds()) {
++    providers.emplace_back(precedence++, base::WrapUnique(new KeychainKeyProvider(
++                                             keychain, std::move(key_id))));
++  }
++}
++
+ void KeychainKeyProvider::GetKey(KeyCallback callback) {
+   // Apple's documentation [1] recommends accessing the keychain on a worker
+   // thread. [1]
+@@ -101,12 +142,18 @@ void KeychainKeyProvider::GetKey(KeyCallback callback) {
+   base::ThreadPool::PostTaskAndReplyWithResult(
+       FROM_HERE, {base::TaskPriority::USER_BLOCKING, base::MayBlock()},
+       base::BindOnce(&GetKeyTask, crypto::SubtlePassKey{}, pbkdf2_salt_,
+-                     keychain_for_testing_),
++                     keychain_for_testing_, rotated_key_id_,
++                     /*create_if_missing=*/UseForEncryption()),
+       base::BindOnce(std::move(callback), key_tag_));
+ }
+ 
+ bool KeychainKeyProvider::UseForEncryption() {
+-  return true;
++  // Stainless: never fall back to an older key. Without the newest key,
++  // encryption is unavailable, so Chromium keeps values it cannot read instead
++  // of treating them as lost.
++  const std::vector<std::string> rotated = RotatedKeyIds();
++  return rotated.empty() ? rotated_key_id_.empty()
++                         : rotated_key_id_ == rotated.back();
+ }
+ 
+ }  // namespace os_crypt_async
+diff --git a/components/os_crypt/async/browser/stainless_safe_storage_key_unittest.mm b/components/os_crypt/async/browser/stainless_safe_storage_key_unittest.mm
+index 8f6c9bf13badbac3cfeff2b9019a19b49c873f19..0f3e5df9f18ce1fb241269e7b79bdb307ffef4d4 100644
+--- a/components/os_crypt/async/browser/stainless_safe_storage_key_unittest.mm
++++ b/components/os_crypt/async/browser/stainless_safe_storage_key_unittest.mm
+@@ -1,29 +1,51 @@
+ // Copyright 2026 Synctune Open
+ 
+ #include <map>
++#include <memory>
++#include <optional>
++#include <set>
+ #include <string>
+ #include <utility>
+ #include <vector>
+ 
+ #include "base/containers/to_vector.h"
++#include "base/files/file_path.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/run_loop.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/synchronization/lock.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
+ #include "base/test/scoped_command_line.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
++#include "base/time/time.h"
++#include "components/cookie_config/cookie_store_util.h"
+ #include "components/os_crypt/async/browser/keychain_key_provider.h"
+ #include "components/os_crypt/async/browser/os_crypt_async.h"
+ #include "components/os_crypt/async/common/encryptor.h"
+ #include "components/os_crypt/common/os_crypt_switches.h"
++#include "components/os_crypt/stainless/reencrypt_columns.h"
++#include "components/password_manager/core/browser/password_store/login_database.h"
++#include "components/password_manager/core/browser/password_store/stored_credential.h"
+ #include "crypto/apple/fake_keychain_v2.h"
++#include "net/cookies/canonical_cookie.h"
++#include "net/cookies/cookie_constants.h"
++#include "net/extras/sqlite/cookie_crypto_delegate.h"
++#include "net/extras/sqlite/sqlite_persistent_cookie_store.h"
++#include "net/log/net_log_with_source.h"
++#include "sql/database.h"
++#include "sql/statement.h"
++#include "sql/test/test_helpers.h"
+ #include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
+ 
+ namespace os_crypt_async {
+-namespace {
+ 
+-constexpr char kRootA[] = "0123456789abcdef0123456789abcdef";
+-constexpr char kRootB[] = "fedcba9876543210fedcba9876543210";
++namespace {
+ 
+ // Stores generic passwords per service and account, like the real Keychain.
+ // The stock fake returns one fixed password for every account.
+@@ -36,7 +58,11 @@ class AccountKeychain final : public crypto::apple::FakeKeychainV2 {
+       std::string_view account_name) override {
+     base::AutoLock lock(lock_);
+     requested_.emplace_back(account_name);
+-    auto it = items_.find({std::string(service_name), std::string(account_name)});
++    if (denied_.contains(std::string(account_name))) {
++      return base::unexpected(errSecAuthFailed);
++    }
++    auto it =
++        items_.find({std::string(service_name), std::string(account_name)});
+     if (it == items_.end()) {
+       return base::unexpected(errSecItemNotFound);
+     }
+@@ -52,6 +78,12 @@ class AccountKeychain final : public crypto::apple::FakeKeychainV2 {
+     return noErr;
+   }
+ 
++  // As if the user refused access to this account's item.
++  void Deny(const std::string& account) {
++    base::AutoLock lock(lock_);
++    denied_.insert(account);
++  }
++
+   std::vector<std::string> requested() const {
+     base::AutoLock lock(lock_);
+     return requested_;
+@@ -66,28 +98,64 @@ class AccountKeychain final : public crypto::apple::FakeKeychainV2 {
+   mutable base::Lock lock_;
+   std::map<std::pair<std::string, std::string>, std::vector<uint8_t>> items_;
+   std::vector<std::string> requested_;
++  std::set<std::string> denied_;
+ };
+ 
+ }  // namespace
+ 
++// What a managed root registers for the default root's key.
++class BlockedKeyProvider : public KeyProvider {
++ private:
++  void GetKey(KeyCallback callback) override {
++    std::move(callback).Run(
++        "v10", base::unexpected(KeyError::kTemporarilyUnavailable));
++  }
++  bool UseForEncryption() override { return false; }
++};
++
+ class StainlessSafeStorageKeyTest : public testing::Test {
+  protected:
+-  // The encryptor a browser for the root with `key_id` would get. An empty
+-  // `key_id` is a root that uses the shared legacy item.
+-  scoped_refptr<Encryptor> EncryptorFor(const std::string& key_id) {
++  // The OSCryptAsync a browser for the root would get. An empty `key_id` is a
++  // root whose first key is the shared legacy item. `rotated` holds
++  // comma-separated key IDs.
++  std::unique_ptr<OSCryptAsync> OSCryptFor(const std::string& key_id,
++                                           const std::string& rotated = "",
++                                           bool managed = false) {
+     base::test::ScopedCommandLine command_line;
+     if (!key_id.empty()) {
+       command_line.GetProcessCommandLine()->AppendSwitchASCII(
+           os_crypt::switches::kStainlessSafeStorageKey, key_id);
+     }
+-    std::vector<std::pair<OSCryptAsync::Precedence,
+-                          std::unique_ptr<KeyProvider>>>
++    if (!rotated.empty()) {
++      command_line.GetProcessCommandLine()->AppendSwitchASCII(
++          os_crypt::switches::kStainlessRotatedSafeStorageKeys, rotated);
++    }
++    std::vector<
++        std::pair<OSCryptAsync::Precedence, std::unique_ptr<KeyProvider>>>
+         providers;
+-    providers.emplace_back(
+-        10u, base::WrapUnique(new KeychainKeyProvider(&keychain_)));
+-    OSCryptAsync os_crypt(std::move(providers));
++    if (managed) {
++      providers.emplace_back(10u, std::make_unique<BlockedKeyProvider>());
++      providers.emplace_back(
++          15u, base::WrapUnique(new KeychainKeyProvider(
++                   &keychain_, "v11", base::byte_span_from_cstring("pepper"))));
++    } else {
++      providers.emplace_back(
++          10u, base::WrapUnique(new KeychainKeyProvider(&keychain_)));
++    }
++    KeychainKeyProvider::AddRotatedKeyProvidersForKeychain(&keychain_,
++                                                           providers);
++    auto os_crypt = std::make_unique<OSCryptAsync>(std::move(providers));
++    // Read the keys while the switches are set.
++    base::test::TestFuture<scoped_refptr<Encryptor>> encryptor;
++    os_crypt->GetInstance(encryptor.GetCallback());
++    EXPECT_TRUE(encryptor.Wait());
++    return os_crypt;
++  }
++
++  scoped_refptr<Encryptor> EncryptorFor(const std::string& key_id,
++                                        const std::string& rotated = "") {
+     base::test::TestFuture<scoped_refptr<Encryptor>> encryptor;
+-    os_crypt.GetInstance(encryptor.GetCallback());
++    OSCryptFor(key_id, rotated)->GetInstance(encryptor.GetCallback());
+     return encryptor.Take();
+   }
+ 
+@@ -111,6 +179,9 @@ class StainlessSafeStorageKeyTest : public testing::Test {
+ 
+ namespace {
+ 
++constexpr char kRootA[] = "0123456789abcdef0123456789abcdef";
++constexpr char kRootB[] = "fedcba9876543210fedcba9876543210";
++
+ TEST_F(StainlessSafeStorageKeyTest, EachRootUsesItsOwnKeychainItem) {
+   scoped_refptr<Encryptor> root_a = EncryptorFor(kRootA);
+   ASSERT_TRUE(root_a);
+@@ -154,5 +225,219 @@ TEST_F(StainlessSafeStorageKeyTest, MalformedKeyIdNeverFallsBackToShared) {
+   EXPECT_EQ(0u, keychain_.item_count());
+ }
+ 
++TEST_F(StainlessSafeStorageKeyTest, RotatedRootReadsOldAndWritesNew) {
++  const std::string old_value = Encrypt(*EncryptorFor(std::string()));
++
++  scoped_refptr<Encryptor> rotated = EncryptorFor(std::string(), kRootA);
++  EXPECT_TRUE(Decrypts(*rotated, old_value));
++  EXPECT_TRUE(rotated->NeedsReencryption(old_value));
++  const std::string new_value = Encrypt(*rotated);
++  EXPECT_FALSE(rotated->NeedsReencryption(new_value));
++  EXPECT_FALSE(rotated->HasUnavailableKey());
++
++  // The shared item alone cannot read what the root writes now.
++  EXPECT_FALSE(Decrypts(*EncryptorFor(std::string()), new_value));
++
++  // After a second rotation all three generations are readable.
++  scoped_refptr<Encryptor> twice =
++      EncryptorFor(std::string(), std::string(kRootA) + "," + kRootB);
++  EXPECT_TRUE(Decrypts(*twice, old_value));
++  EXPECT_TRUE(Decrypts(*twice, new_value));
++  EXPECT_TRUE(twice->NeedsReencryption(new_value));
++  EXPECT_FALSE(Decrypts(*rotated, Encrypt(*twice)));
++}
++
++TEST_F(StainlessSafeStorageKeyTest, RefusedKeysNeverFallBackOrLookLost) {
++  const std::string old_value = Encrypt(*EncryptorFor(std::string()));
++  ASSERT_TRUE(EncryptorFor(std::string(), kRootA));
++
++  // New key refused: nothing is written with the old key instead.
++  keychain_.Deny(std::string("Stainless ") + kRootA);
++  scoped_refptr<Encryptor> without_new = EncryptorFor(std::string(), kRootA);
++  EXPECT_FALSE(without_new->IsEncryptionAvailable());
++  EXPECT_FALSE(without_new->NeedsReencryption(old_value));
++  EXPECT_TRUE(Decrypts(*without_new, old_value));
++
++  // Old key refused: old values are unreadable for now, not lost.
++  keychain_.Deny("Stainless");
++  scoped_refptr<Encryptor> without_old = EncryptorFor(std::string(), kRootB);
++  EXPECT_TRUE(without_old->IsEncryptionAvailable());
++  EXPECT_FALSE(Decrypts(*without_old, old_value));
++  EXPECT_TRUE(without_old->HasUnavailableKey());
++}
++
++TEST_F(StainlessSafeStorageKeyTest, MissingOldKeyIsNotRecreated) {
++  scoped_refptr<Encryptor> encryptor = EncryptorFor(std::string(), kRootA);
++  EXPECT_TRUE(encryptor->IsEncryptionAvailable());
++  EXPECT_TRUE(encryptor->HasUnavailableKey());
++  EXPECT_EQ(1u, keychain_.item_count());
++}
++
++// Managed roots block the default root's key on purpose; that alone must not
++// look like a refused key.
++TEST_F(StainlessSafeStorageKeyTest, ManagedRootIgnoresTheBlockedDefaultKey) {
++  const auto encryptor_for = [this](const std::string& rotated) {
++    base::test::TestFuture<scoped_refptr<Encryptor>> encryptor;
++    OSCryptFor(kRootA, rotated, /*managed=*/true)
++        ->GetInstance(encryptor.GetCallback());
++    return encryptor.Take();
++  };
++  const std::string old_value = Encrypt(*encryptor_for(""));
++  EXPECT_FALSE(encryptor_for("")->HasUnavailableKey());
++  EXPECT_FALSE(encryptor_for(kRootB)->HasUnavailableKey());
++  EXPECT_TRUE(Decrypts(*encryptor_for(kRootB), old_value));
++  keychain_.Deny(std::string("Stainless ") + kRootA);
++  EXPECT_TRUE(encryptor_for(kRootB)->HasUnavailableKey());
++}
++
++constexpr char kNewKey[] = "0123456789abcdef0123456789abcdef";
++
++// Stores encrypted before and after an older root moves to its own key.
++class StainlessKeyRotationTest : public StainlessSafeStorageKeyTest {
++ protected:
++  void SetUp() override { ASSERT_TRUE(directory_.CreateUniqueTempDir()); }
++
++  base::FilePath Path(const char* name) const {
++    return directory_.GetPath().AppendASCII(name);
++  }
++
++  // The raw stored values of `column`, read without a browser.
++  std::vector<std::string> Raw(const base::FilePath& path,
++                               const std::string& table,
++                               const std::string& column) {
++    std::vector<std::string> values;
++    sql::Database db(sql::test::kTestTag);
++    EXPECT_TRUE(db.Open(path));
++    sql::Statement select(db.GetUniqueStatement("SELECT " + column + " FROM " +
++                                                table + " ORDER BY rowid"));
++    while (select.Step()) {
++      values.push_back(select.ColumnBlobAsString(0));
++    }
++    return values;
++  }
++
++  base::ScopedTempDir directory_;
++};
++
++TEST_F(StainlessKeyRotationTest, RewritesOnlyReadableOldValues) {
++  const std::string old_value = Encrypt(*EncryptorFor(std::string()));
++  scoped_refptr<Encryptor> rotated = EncryptorFor(std::string(), kNewKey);
++  const std::string current = Encrypt(*rotated);
++
++  sql::Database db(sql::test::kTestTag);
++  ASSERT_TRUE(db.OpenInMemory());
++  ASSERT_TRUE(db.Execute("CREATE TABLE t(v BLOB)"));
++  for (const std::string& value :
++       {old_value, current, std::string(), std::string("v10damaged")}) {
++    sql::Statement insert(db.GetUniqueStatement("INSERT INTO t VALUES(?)"));
++    insert.BindBlob(0, value);
++    ASSERT_TRUE(insert.Run());
++  }
++  constexpr stainless::EncryptedColumn kColumns[] = {{"absent", "v"},
++                                                     {"t", "v"}};
++  const auto values = [&db] {
++    std::vector<std::string> result;
++    sql::Statement select(
++        db.GetUniqueStatement("SELECT v FROM t ORDER BY rowid"));
++    while (select.Step()) {
++      result.push_back(select.ColumnBlobAsString(0));
++    }
++    return result;
++  };
++
++  ASSERT_TRUE(stainless::ReencryptColumns(db, *rotated, kColumns));
++  const std::vector<std::string> once = values();
++  ASSERT_EQ(4u, once.size());
++  EXPECT_FALSE(rotated->NeedsReencryption(once[0]));
++  EXPECT_TRUE(Decrypts(*rotated, once[0]));
++  EXPECT_EQ(current, once[1]);
++  EXPECT_EQ("", once[2]);
++  EXPECT_EQ("v10damaged", once[3]);
++
++  ASSERT_TRUE(stainless::ReencryptColumns(db, *rotated, kColumns));
++  EXPECT_EQ(once, values());
++}
++
++TEST_F(StainlessKeyRotationTest, PasswordsMoveToTheNewKey) {
++  const base::FilePath path = Path("Login Data");
++  const auto open = [&path](scoped_refptr<Encryptor> encryptor) {
++    auto db = std::make_unique<password_manager::LoginDatabase>(
++        path, password_manager::IsAccountStore(false));
++    EXPECT_TRUE(db->Init(base::NullCallback(), std::move(encryptor)));
++    return db;
++  };
++  {
++    password_manager::StoredCredential credential;
++    credential.url = GURL("https://example.test/login");
++    credential.signon_realm = "https://example.test/";
++    credential.username_value = u"synthetic-user";
++    credential.password_value =
++        password_manager::PasswordString(u"synthetic-password");
++    auto db = open(EncryptorFor(std::string()));
++    ASSERT_EQ(1u, db->AddLogin(std::move(credential)).size());
++  }
++  scoped_refptr<Encryptor> rotated = EncryptorFor(std::string(), kNewKey);
++  std::vector<std::string> raw = Raw(path, "logins", "password_value");
++  ASSERT_EQ(1u, raw.size());
++  EXPECT_TRUE(rotated->NeedsReencryption(raw[0]));
++
++  std::vector<password_manager::StoredCredential> credentials;
++  {
++    auto db = open(rotated);
++    ASSERT_EQ(password_manager::FormRetrievalResult::kSuccess,
++              db->GetAllLogins(&credentials));
++  }
++  ASSERT_EQ(1u, credentials.size());
++  EXPECT_EQ(u"synthetic-password", credentials[0].password_value.value());
++  raw = Raw(path, "logins", "password_value");
++  ASSERT_EQ(1u, raw.size());
++  EXPECT_FALSE(rotated->NeedsReencryption(raw[0]));
++}
++
++TEST_F(StainlessKeyRotationTest, CookiesMoveToTheNewKey) {
++  const base::FilePath path = Path("Cookies");
++  // Loads the store with `os_crypt`, optionally adds a cookie, and closes it.
++  const auto run = [&](std::unique_ptr<OSCryptAsync> os_crypt, bool add) {
++    auto background = base::ThreadPool::CreateSequencedTaskRunner(
++        {base::MayBlock(), base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
++    auto store = base::MakeRefCounted<net::SQLitePersistentCookieStore>(
++        path, base::SequencedTaskRunner::GetCurrentDefault(), background,
++        /*restore_old_session_cookies=*/true,
++        cookie_config::GetCookieCryptoDelegate(
++            os_crypt.get(), base::SequencedTaskRunner::GetCurrentDefault()),
++        /*enable_exclusive_access=*/false);
++    base::test::TestFuture<std::vector<std::unique_ptr<net::CanonicalCookie>>>
++        loaded;
++    store->Load(loaded.GetCallback(), net::NetLogWithSource());
++    std::vector<std::string> values;
++    for (const auto& cookie : loaded.Take()) {
++      values.push_back(cookie->Value());
++    }
++    if (add) {
++      store->AddCookie(*net::CanonicalCookie::CreateForTesting(
++          GURL("https://example.test/"), "name=synthetic; Max-Age=86400",
++          base::Time::Now(), net::CookieSourceType::kHTTP));
++    }
++    base::RunLoop flushed;
++    store->Flush(flushed.QuitClosure());
++    flushed.Run();
++    store.reset();
++    task_environment_.RunUntilIdle();
++    return values;
++  };
++
++  EXPECT_TRUE(run(OSCryptFor(std::string()), /*add=*/true).empty());
++  scoped_refptr<Encryptor> rotated = EncryptorFor(std::string(), kNewKey);
++  std::vector<std::string> raw = Raw(path, "cookies", "encrypted_value");
++  ASSERT_EQ(1u, raw.size());
++  EXPECT_TRUE(rotated->NeedsReencryption(raw[0]));
++
++  const std::vector<std::string> expected = {"synthetic"};
++  EXPECT_EQ(expected, run(OSCryptFor(std::string(), kNewKey), /*add=*/false));
++  raw = Raw(path, "cookies", "encrypted_value");
++  ASSERT_EQ(1u, raw.size());
++  EXPECT_FALSE(rotated->NeedsReencryption(raw[0]));
++}
++
+ }  // namespace
+ }  // namespace os_crypt_async
+diff --git a/components/os_crypt/async/common/encryptor.cc b/components/os_crypt/async/common/encryptor.cc
+index c958013e878b16b0d1410cbaac829f51e4d55e32..801173bbec2ba598360a3f52d94d77e160a6ab87 100644
+--- a/components/os_crypt/async/common/encryptor.cc
++++ b/components/os_crypt/async/common/encryptor.cc
+@@ -318,6 +318,18 @@ std::optional<std::string_view> Encryptor::provider_for_encryption() const {
+              : std::nullopt;
+ }
+ 
++bool Encryptor::NeedsReencryption(std::string_view ciphertext) const {
++  return !ciphertext.empty() && DefaultEncryptionProviderAvailable() &&
++         !ciphertext.starts_with(provider_for_encryption_);
++}
++
++bool Encryptor::HasUnavailableKey() const {
++  return std::ranges::any_of(keys_, [this](const auto& key) {
++    return !key.second.has_value() &&
++           !(key.first == "v10" && keys_.contains("v11"));
++  });
++}
++
+ bool Encryptor::DefaultEncryptionProviderAvailable() const {
+   if (provider_for_encryption_.empty()) {
+     return false;
+diff --git a/components/os_crypt/async/common/encryptor.h b/components/os_crypt/async/common/encryptor.h
+index 7db314cb7cd56ed38b4704a7658f971280a712b0..cc29892b642abd673083bfe24319f0d97b275970 100644
+--- a/components/os_crypt/async/common/encryptor.h
++++ b/components/os_crypt/async/common/encryptor.h
+@@ -172,6 +172,16 @@ class COMPONENT_EXPORT(OS_CRYPT_ASYNC) Encryptor
+   // std::nullopt if no encryption provider is available.
+   std::optional<std::string_view> provider_for_encryption() const;
+ 
++  // Stainless: true if `ciphertext` is not tagged with the key that encrypts
++  // now, so it should be rewritten once decrypted. Does not decrypt.
++  bool NeedsReencryption(std::string_view ciphertext) const;
++
++  // Stainless: true if a key that may be needed to decrypt stored data could
++  // not be read, so undecryptable data must not be treated as lost. Ignores the
++  // default root's "v10" key, which is blocked on purpose in every root that
++  // uses "v11".
++  bool HasUnavailableKey() const;
++
+  protected:
+   // Create an encryptor with a set of `keys`. This is used internally by tests.
+   // The `provider_for_encryption` specifies which provider is used for
+diff --git a/components/os_crypt/common/keychain_password_mac.h b/components/os_crypt/common/keychain_password_mac.h
+index c4cf9c0f8330c282425919927de3da7a5834f148..5a4299e5a2ac777c2a8fc4d27bf55e7357901440 100644
+--- a/components/os_crypt/common/keychain_password_mac.h
++++ b/components/os_crypt/common/keychain_password_mac.h
+@@ -23,6 +23,13 @@ class KeychainPassword {
+ 
+   explicit KeychainPassword(crypto::apple::KeychainV2& keychain);
+ 
++  // Stainless: the item of the root's rotated key `rotated_key_id`, or its
++  // first item when that is empty. A missing item is created only when
++  // `create_if_missing` is set; a key kept to decrypt old data never is.
++  KeychainPassword(crypto::apple::KeychainV2& keychain,
++                   std::string rotated_key_id,
++                   bool create_if_missing);
++
+   KeychainPassword(const KeychainPassword&) = delete;
+   KeychainPassword& operator=(const KeychainPassword&) = delete;
+ 
+@@ -42,6 +49,8 @@ class KeychainPassword {
+ 
+  private:
+   raw_ref<crypto::apple::KeychainV2> keychain_;
++  const std::string rotated_key_id_;
++  const bool create_if_missing_ = true;
+ };
+ 
+ #endif  // COMPONENTS_OS_CRYPT_COMMON_KEYCHAIN_PASSWORD_MAC_H_
+diff --git a/components/os_crypt/common/keychain_password_mac.mm b/components/os_crypt/common/keychain_password_mac.mm
+index a5b7737d18cc14ef9abf08118c059afc34b5165c..56e5ef4a135f4d3ef84cc83164131e5dfe64f83e 100644
+--- a/components/os_crypt/common/keychain_password_mac.mm
++++ b/components/os_crypt/common/keychain_password_mac.mm
+@@ -75,19 +75,25 @@ std::string AddRandomPasswordToKeychain(KeychainV2& keychain,
+   return password;
+ }
+ 
+-// Stainless: the account of this root's Safe Storage item. A root with its
+-// own key uses "Stainless <key ID>"; otherwise the shared "Stainless" item.
++// Stainless: the account of this root's Safe Storage item. A rotated key, or a
++// root with its own key, uses "Stainless <key ID>"; otherwise the shared
++// "Stainless" item.
+ // A malformed key ID returns nullopt rather than falling back to the shared
+ // item, which would hide the root's data behind the wrong key.
+ std::optional<std::string> StainlessAccountName(
+-    const std::string& shared_account) {
++    const std::string& shared_account,
++    const std::string& rotated_key_id) {
+   const base::CommandLine* command_line =
+       base::CommandLine::ForCurrentProcess();
+-  if (!command_line->HasSwitch(os_crypt::switches::kStainlessSafeStorageKey)) {
++  if (rotated_key_id.empty() &&
++      !command_line->HasSwitch(os_crypt::switches::kStainlessSafeStorageKey)) {
+     return shared_account;
+   }
+-  const std::string key_id = command_line->GetSwitchValueASCII(
+-      os_crypt::switches::kStainlessSafeStorageKey);
++  const std::string key_id =
++      rotated_key_id.empty()
++          ? command_line->GetSwitchValueASCII(
++                os_crypt::switches::kStainlessSafeStorageKey)
++          : rotated_key_id;
+   if (key_id.size() != 32 || !std::ranges::all_of(key_id, [](char c) {
+         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+       })) {
+@@ -113,6 +119,13 @@ KeychainPassword::KeychainNameType& KeychainPassword::GetAccountName() {
+ KeychainPassword::KeychainPassword(KeychainV2& keychain)
+     : keychain_(keychain) {}
+ 
++KeychainPassword::KeychainPassword(KeychainV2& keychain,
++                                   std::string rotated_key_id,
++                                   bool create_if_missing)
++    : keychain_(keychain),
++      rotated_key_id_(std::move(rotated_key_id)),
++      create_if_missing_(create_if_missing) {}
++
+ KeychainPassword::~KeychainPassword() = default;
+ 
+ std::string KeychainPassword::GetPassword() const {
+@@ -123,7 +136,7 @@ std::string KeychainPassword::GetPassword() const {
+   };
+ 
+   const std::optional<std::string> account =
+-      StainlessAccountName(GetAccountName());
++      StainlessAccountName(GetAccountName(), rotated_key_id_);
+   if (!account) {
+     LOG(ERROR) << "Invalid Stainless Safe Storage key ID; not using Keychain";
+     uma_result = FindGenericPasswordResult::kErrorOccurred;
+@@ -138,6 +151,11 @@ std::string KeychainPassword::GetPassword() const {
+ 
+   if (password.error() == errSecItemNotFound) {
+     uma_result = FindGenericPasswordResult::kPasswordNotFound;
++    if (!create_if_missing_) {
++      LOG(ERROR) << "An older Stainless Safe Storage key is missing from the "
++                    "Keychain; values still encrypted with it are unreadable";
++      return std::string();
++    }
+     return AddRandomPasswordToKeychain(*keychain_, GetServiceName(), *account);
+   }
+ 
+diff --git a/components/os_crypt/common/os_crypt_switches.h b/components/os_crypt/common/os_crypt_switches.h
+index 2ae264aca659b37f03c9c810908f604a49ca117d..85f28fcef9a47fe2ef7c62b50a987bd632db2cae 100644
+--- a/components/os_crypt/common/os_crypt_switches.h
++++ b/components/os_crypt/common/os_crypt_switches.h
+@@ -23,6 +23,12 @@ inline constexpr char kUseMockKeychain[] = "use-mock-keychain";
+ inline constexpr char kStainlessSafeStorageKey[] =
+     "stainless-safe-storage-key";
+ 
++// Stainless: comma-separated key IDs of the keys this root rotated to, oldest
++// first, set by the browser at startup. The last one encrypts; the others and
++// the item above only decrypt.
++inline constexpr char kStainlessRotatedSafeStorageKeys[] =
++    "stainless-rotated-safe-storage-keys";
++
+ #endif  // BUILDFLAG(IS_APPLE)
+ 
+ }  // namespace os_crypt::switches
+diff --git a/components/os_crypt/stainless/BUILD.gn b/components/os_crypt/stainless/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..892a535d3e3cdb93afa504a2d9d1a0f435760bec
+--- /dev/null
++++ b/components/os_crypt/stainless/BUILD.gn
+@@ -0,0 +1,13 @@
++# Copyright 2026 Synctune Open
++
++source_set("reencrypt_columns") {
++  sources = [
++    "reencrypt_columns.cc",
++    "reencrypt_columns.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    "//components/os_crypt/async/common",
++    "//sql",
++  ]
++}
+diff --git a/components/os_crypt/stainless/reencrypt_columns.cc b/components/os_crypt/stainless/reencrypt_columns.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..597c87848461965a436134566415fd6a0a009852
+--- /dev/null
++++ b/components/os_crypt/stainless/reencrypt_columns.cc
+@@ -0,0 +1,73 @@
++// Copyright 2026 Synctune Open
++
++#include "components/os_crypt/stainless/reencrypt_columns.h"
++
++#include <stdint.h>
++
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/logging.h"
++#include "base/strings/strcat.h"
++#include "components/os_crypt/async/common/encryptor.h"
++#include "sql/database.h"
++#include "sql/statement.h"
++#include "sql/transaction.h"
++
++namespace stainless {
++
++bool ReencryptColumns(sql::Database& db,
++                      const os_crypt_async::Encryptor& encryptor,
++                      base::span<const EncryptedColumn> columns) {
++  if (!encryptor.IsEncryptionAvailable()) {
++    return true;
++  }
++  sql::Transaction transaction(&db);
++  if (!transaction.Begin()) {
++    return false;
++  }
++  size_t unreadable = 0;
++  for (const auto& [table, column] : columns) {
++    if (!db.DoesColumnExist(table, column)) {
++      continue;
++    }
++    std::vector<std::pair<int64_t, std::string>> rewritten;
++    sql::Statement select(db.GetUniqueStatement(
++        base::StrCat({"SELECT rowid,", column, " FROM ", table})));
++    while (select.Step()) {
++      const std::string ciphertext = select.ColumnBlobAsString(1);
++      if (!encryptor.NeedsReencryption(ciphertext)) {
++        continue;
++      }
++      std::string plaintext;
++      std::string updated;
++      if (!encryptor.DecryptString(ciphertext, &plaintext) ||
++          !encryptor.EncryptString(plaintext, &updated)) {
++        ++unreadable;
++        continue;
++      }
++      rewritten.emplace_back(select.ColumnInt64(0), std::move(updated));
++    }
++    if (!select.Succeeded()) {
++      return false;
++    }
++    sql::Statement update(db.GetUniqueStatement(
++        base::StrCat({"UPDATE ", table, " SET ", column, "=? WHERE rowid=?"})));
++    for (auto& [rowid, ciphertext] : rewritten) {
++      update.Reset(/*clear_bound_vars=*/true);
++      update.BindBlob(0, std::move(ciphertext));
++      update.BindInt64(1, rowid);
++      if (!update.Run()) {
++        return false;
++      }
++    }
++  }
++  LOG_IF(WARNING, unreadable)
++      << unreadable
++      << " stored values use an older Safe Storage key and cannot be read now; "
++         "they were left unchanged";
++  return transaction.Commit();
++}
++
++}  // namespace stainless
+diff --git a/components/os_crypt/stainless/reencrypt_columns.h b/components/os_crypt/stainless/reencrypt_columns.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e8acd16d502cc4db0962fff48c658c3189fe26c
+--- /dev/null
++++ b/components/os_crypt/stainless/reencrypt_columns.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_OS_CRYPT_STAINLESS_REENCRYPT_COLUMNS_H_
++#define COMPONENTS_OS_CRYPT_STAINLESS_REENCRYPT_COLUMNS_H_
++
++#include "base/containers/span.h"
++#include "base/strings/cstring_view.h"
++
++namespace os_crypt_async {
++class Encryptor;
++}  // namespace os_crypt_async
++
++namespace sql {
++class Database;
++}  // namespace sql
++
++namespace stainless {
++
++struct EncryptedColumn {
++  base::cstring_view table;
++  base::cstring_view column;
++};
++
++// Rewrites values in `columns` that were encrypted with an older Safe Storage
++// key, in one transaction: either all are rewritten or none are, and unreadable
++// values stay as they are. Missing tables and columns are skipped. Does nothing
++// when every value already uses the current key, so it can run at every open.
++// Returns false, having changed nothing, on a database error.
++bool ReencryptColumns(sql::Database& db,
++                      const os_crypt_async::Encryptor& encryptor,
++                      base::span<const EncryptedColumn> columns);
++
++}  // namespace stainless
++
++#endif  // COMPONENTS_OS_CRYPT_STAINLESS_REENCRYPT_COLUMNS_H_
+diff --git a/components/password_manager/core/browser/password_store/BUILD.gn b/components/password_manager/core/browser/password_store/BUILD.gn
+index bd6ad96d85623548494c708f00601cfcf4440a87..6a8e48d5e818b3d20f0a51e4b37684e4a0e4b7be 100644
+--- a/components/password_manager/core/browser/password_store/BUILD.gn
++++ b/components/password_manager/core/browser/password_store/BUILD.gn
+@@ -54,6 +54,7 @@ source_set("password_store_impl") {
+     "//components/autofill/core/common",
+     "//components/os_crypt/browser",
+     "//components/os_crypt/common",
++    "//components/os_crypt/stainless:reencrypt_columns",
+     "//components/password_manager/core/browser:metrics_util",
+     "//components/password_manager/core/browser:password_manager_buildflags",
+     "//components/password_manager/core/browser:password_switches",
+diff --git a/components/password_manager/core/browser/password_store/login_database.cc b/components/password_manager/core/browser/password_store/login_database.cc
+index 67e1b794cba07f7789cb22fa5adf967c4673a813..ad5095c0472f0d354538db88a2437b7ef53d4b1b 100644
+--- a/components/password_manager/core/browser/password_store/login_database.cc
++++ b/components/password_manager/core/browser/password_store/login_database.cc
+@@ -43,6 +43,7 @@
+ #include "components/affiliations/core/browser/affiliation_utils.h"
+ #include "components/affiliations/core/browser/sql_table_builder.h"
+ #include "components/os_crypt/async/common/encryptor.h"
++#include "components/os_crypt/stainless/reencrypt_columns.h"
+ #include "components/password_manager/core/browser/features/password_features.h"
+ #include "components/password_manager/core/browser/password_form.h"
+ #include "components/password_manager/core/browser/password_manager_metrics_util.h"
+@@ -1058,6 +1059,11 @@ bool ShouldDeleteUndecryptablePasswords(
+     return false;
+   }
+ 
++  // Stainless: after a key rotation, passwords may still need an older key.
++  if (encryptor->HasUnavailableKey()) {
++    return false;
++  }
++
+   if (!is_enabled_by_policy) {
+     return false;
+   }
+@@ -1279,6 +1285,18 @@ bool LoginDatabase::Init(
+     return false;
+   }
+ 
++  // Stainless: move passwords and notes to the root's current key.
++  constexpr stainless::EncryptedColumn kEncryptedColumns[] = {
++      {"logins", "password_value"},
++      {"password_notes", "value"},
++      {"sync_entities_metadata", "metadata"},
++  };
++  if (encryptor_ &&
++      !stainless::ReencryptColumns(db_, *encryptor_, kEncryptedColumns)) {
++    LOG(WARNING) << "Cannot move saved passwords to the current Safe Storage "
++                    "key; retrying at the next start";
++  }
++
+   LogDatabaseInitError(INIT_OK);
+ 
+   // Keep the database open if everything went well.
+diff --git a/components/webdata/common/BUILD.gn b/components/webdata/common/BUILD.gn
+index 633d6ae3017fbd38fbbb49c360ffd504a0540958..acd3f7e1b08d4446454a2a65ecd0af515e087779 100644
+--- a/components/webdata/common/BUILD.gn
++++ b/components/webdata/common/BUILD.gn
+@@ -31,6 +31,7 @@ component("common") {
+   deps = [
+     "//base",
+     "//build:blink_buildflags",
++    "//components/os_crypt/stainless:reencrypt_columns",
+   ]
+   public_deps = [
+     "//components/os_crypt/browser",
+diff --git a/components/webdata/common/web_database.cc b/components/webdata/common/web_database.cc
+index 8be3f7290824aa08e1dcf06c39ce4e5d7c994ed6..502693485da1b54ac64de117c00c4bdbe8de3ae7 100644
+--- a/components/webdata/common/web_database.cc
++++ b/components/webdata/common/web_database.cc
+@@ -14,6 +14,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/stringprintf.h"
+ #include "components/os_crypt/async/common/encryptor.h"
++#include "components/os_crypt/stainless/reencrypt_columns.h"
+ #include "sql/transaction.h"
+ 
+ const base::FilePath::CharType WebDatabase::kInMemoryPath[] =
+@@ -43,6 +44,19 @@ void LogInitResult(WebDatabase::InitResult result) {
+ // that column, so they cannot insert offers into a version 162 database.
+ constexpr int kCompatibleVersionNumber = 162;
+ 
++// Stainless: rewritten with the root's current Safe Storage key after a
++// rotation.
++constexpr stainless::EncryptedColumn kEncryptedColumns[] = {
++    {"autofill_ai_attributes", "value_encrypted"},
++    {"credit_cards", "card_number_encrypted"},
++    {"keywords", "url_hash"},
++    {"local_ibans", "value_encrypted"},
++    {"local_stored_cvc", "value_encrypted"},
++    {"payment_instrument_creation_options", "serialized_value_encrypted"},
++    {"server_stored_cvc", "value_encrypted"},
++    {"token_service", "encrypted_token"},
++};
++
+ // Change the version number and possibly the compatibility version of
+ // |meta_table_|.
+ [[nodiscard]] bool ChangeVersion(sql::MetaTable* meta_table,
+@@ -205,6 +219,12 @@ sql::InitStatus WebDatabase::Init(
+     return sql::INIT_FAILURE;
+   }
+ 
++  if (encryptor &&
++      !stainless::ReencryptColumns(db_, *encryptor, kEncryptedColumns)) {
++    LOG(WARNING) << "Cannot move saved form data to the current Safe Storage "
++                    "key; retrying at the next start";
++  }
++
+   LogInitResult(InitResult::kSuccess);
+   DCHECK(db_.is_open());
+   return sql::INIT_OK;
+diff --git a/net/extras/sqlite/cookie_crypto_delegate.h b/net/extras/sqlite/cookie_crypto_delegate.h
+index 61648f2cea51fae1a41c1a86cc09f4eb44872ed8..fcd15991ccf6f97b75e4229d668ac98233553200 100644
+--- a/net/extras/sqlite/cookie_crypto_delegate.h
++++ b/net/extras/sqlite/cookie_crypto_delegate.h
+@@ -41,8 +41,16 @@ class COMPONENT_EXPORT(NET_EXTRAS) CookieCryptoDelegate {
+   // callback from `Init` has run. This method can be called on any sequence.
+   virtual bool DecryptString(const std::string& ciphertext,
+                              std::string* plaintext) = 0;
++
++  // Stainless: true if `ciphertext` was encrypted with an older key and should
++  // be rewritten. Same calling rules as `DecryptString`.
++  virtual bool NeedsReencryption(const std::string& ciphertext);
+ };
+ 
++inline bool CookieCryptoDelegate::NeedsReencryption(const std::string&) {
++  return false;
++}
++
+ }  // namespace net
+ 
+ #endif  // NET_EXTRAS_SQLITE_COOKIE_CRYPTO_DELEGATE_H_
+diff --git a/net/extras/sqlite/sqlite_persistent_cookie_store.cc b/net/extras/sqlite/sqlite_persistent_cookie_store.cc
+index 0c6641534304de6a9f58c650c959acbf9e079dc6..3bd28394cd2673ccb041eaefc4de3b49af4b2511 100644
+--- a/net/extras/sqlite/sqlite_persistent_cookie_store.cc
++++ b/net/extras/sqlite/sqlite_persistent_cookie_store.cc
+@@ -530,6 +530,10 @@ class SQLitePersistentCookieStore::Backend
+   // If false, we should filter out session cookies when reading the DB.
+   bool restore_old_session_cookies_;
+ 
++  // Stainless: rewrites cookies encrypted with an older Safe Storage key, all
++  // or none. Unreadable cookies stay as they are.
++  bool ReencryptCookies();
++
+   // Crypto instance, or nullptr if encryption is disabled.
+   std::unique_ptr<CookieCryptoDelegate> crypto_;
+ 
+@@ -860,9 +864,48 @@ bool SQLitePersistentCookieStore::Backend::DoInitializeDatabase() {
+   if (!restore_old_session_cookies_)
+     DeleteSessionCookiesOnStartup();
+ 
++  if (crypto_ && !ReencryptCookies()) {
++    LOG(WARNING) << "Cannot move cookies to the current Safe Storage key; "
++                    "retrying at the next start";
++  }
++
+   return true;
+ }
+ 
++bool SQLitePersistentCookieStore::Backend::ReencryptCookies() {
++  sql::Transaction transaction(db());
++  if (!transaction.Begin()) {
++    return false;
++  }
++  std::map<int64_t, std::string> rewritten;
++  sql::Statement select(db()->GetUniqueStatement(
++      "SELECT rowid, encrypted_value FROM cookies"));
++  while (select.Step()) {
++    const std::string ciphertext = select.ColumnString(1);
++    std::string plaintext;
++    std::string updated;
++    if (crypto_->NeedsReencryption(ciphertext) &&
++        crypto_->DecryptString(ciphertext, &plaintext) &&
++        crypto_->EncryptString(plaintext, &updated)) {
++      rewritten[select.ColumnInt64(0)] = std::move(updated);
++    }
++  }
++  if (!select.Succeeded()) {
++    return false;
++  }
++  sql::Statement update(db()->GetUniqueStatement(
++      "UPDATE cookies SET encrypted_value=? WHERE rowid=?"));
++  for (const auto& [rowid, ciphertext] : rewritten) {
++    update.Reset(/*clear_bound_vars=*/true);
++    update.BindString(0, ciphertext);
++    update.BindInt64(1, rowid);
++    if (!update.Run()) {
++      return false;
++    }
++  }
++  return transaction.Commit();
++}
++
+ void SQLitePersistentCookieStore::Backend::ChainLoadCookies(
+     LoadedCallback loaded_callback) {
+   DCHECK(background_task_runner()->RunsTasksInCurrentSequence());
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index 3912eefea361c15ae401f42da1b2c3fec0930ce4..0719b5cdcec2a954d28e1dc10cbfd40223205b0f 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -387,6 +387,7 @@ class CookieOSCryptAsyncDelegate : public net::CookieCryptoDelegate {
+                      std::string* ciphertext) override;
+   bool DecryptString(const std::string& ciphertext,
+                      std::string* plaintext) override;
++  bool NeedsReencryption(const std::string& ciphertext) override;
+ 
+  private:
+   void InitCallback(
+@@ -421,6 +422,11 @@ bool CookieOSCryptAsyncDelegate::DecryptString(const std::string& ciphertext,
+   return instance_->DecryptString(ciphertext, plaintext);
+ }
+ 
++bool CookieOSCryptAsyncDelegate::NeedsReencryption(
++    const std::string& ciphertext) {
++  return instance_->NeedsReencryption(ciphertext);
++}
++
+ void CookieOSCryptAsyncDelegate::InitCallback(
+     mojo::Remote<network::mojom::CookieEncryptionProvider> lifetime,
+     scoped_refptr<os_crypt_async::Encryptor> encryptor) {

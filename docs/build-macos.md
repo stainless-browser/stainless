@@ -510,7 +510,7 @@ see its [resource limits and invocation](local-services.md#bounded-resource-fixt
 
 `--native-tests` also links `stainless_privacy_unittests`, which covers
 [threat-list and Pwned Passwords parsing](threat-protection.md#verification) and the
-release notes and staged-update checks. It starts no
+release notes, staged-update and Safe Storage key rotation checks. It starts no
 browser or AppKit UI, so unlike the fixtures above it may run on a developer desktop:
 
 ```sh
@@ -778,7 +778,7 @@ including Google New Tab page and Lens studies. The smoke now requires that
 and `chrome://version` pages show that release first, then the Chromium version, for example
 `Version 0.1.0-preview.10 (build 10) powered by Chromium 159.0.8154.34 (arm64)`. A version
 change rebuilds only the files that read it; packaging checks the generated arguments.
-The [fifty-three patches](../chromium/patches/) separate identity, browsing defaults/telemetry,
+The [fifty-four patches](../chromium/patches/) separate identity, browsing defaults/telemetry,
 macOS updater integration, translated/native branding, Google-service removal and managed
 mode/local-settings integration, temporary managed startup Safe Mode, the native command palette
 profile-local shortcut customization, previewed portable keymaps and a
@@ -820,7 +820,8 @@ managed mode policy-matrix browser tests, user-invoked
 the optional [Stainless Search](search-aggregator.md) page,
 [automatic tab sleep](resource-overview.md#automatic-tab-sleep), and the
 [What's New page](install-macos.md#whats-new) with the in-browser
-[restart to update](install-macos.md#restart-from-the-browser) bar.
+[restart to update](install-macos.md#restart-from-the-browser) bar, and
+[Safe Storage key rotation](profile-isolation.md#moving-to-a-new-key).
 The first fourteen patch files are unchanged by the service slice.
 The Safe Mode shared startup selector is
 declared in the existing GN constants target. The generated product-version arguments and

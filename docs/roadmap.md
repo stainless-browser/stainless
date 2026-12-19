@@ -183,8 +183,9 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    mitigation, test and residual risk. It adds no isolation or encryption.
    [Per-root Safe Storage keys](profile-isolation.md#per-root-safe-storage-keys) give each new
    root its own Keychain item for the values Chromium encrypts, with a test that another root's
-   key cannot decrypt them. Live-storage read-denial tests, encryption at rest, re-encrypting
-   older roots, key rotation and the coordinator remain open in #4.
+   key cannot decrypt them. Older roots [move to their own key](profile-isolation.md#moving-to-a-new-key),
+   and any root can rotate its key. Live-storage read-denial tests, encryption at rest, retiring
+   old keys and the coordinator remain open in #4.
 2. Add profile/space primitives and the policy matrix in #7. Ship Standard, Incognito, and Guest
    first. Keep future Privacy Container, Developer, Agent Sandbox, and Tor modes unavailable
    until their capability owners implement and verify them.

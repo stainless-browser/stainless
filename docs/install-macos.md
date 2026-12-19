@@ -247,7 +247,9 @@ elevate. Use `~/Applications` or arrange appropriate app-folder permissions.
 
 Every unsigned build has a new ad-hoc identity, so after an update or a manual install macOS
 can ask for your login Keychain password to let Stainless use **Stainless Safe Storage**.
-Check that the dialog names Stainless. If you deny it, bookmarks and tabs still load and
+Check that the dialog names Stainless. In *current source*, a profile that
+[moved to a new key](profile-isolation.md#moving-to-a-new-key) uses two items, so macOS can ask
+twice. If you deny it, bookmarks and tabs still load and
 Stainless asks you to relaunch so it can load encrypted profile data such as cookies.
 
 ### Restart from the browser
