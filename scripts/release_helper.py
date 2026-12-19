@@ -209,6 +209,15 @@ def manifest_info(manifest):
     return {"VERSION": str(version), "BUILD": str(build), "CHROMIUM": revision}
 
 
+def check_notes(notes, version):
+    """The browser shows these notes on its What's New page, so a release must have them."""
+    chosen = parse_requested(version)
+    for release in json.loads(Path(notes).read_text(encoding="utf-8"))["releases"]:
+        if parse_requested(release["version"]) == chosen and release["changes"]:
+            return {}
+    raise ReleaseError(f"Add release notes for {chosen} to chromium/release-notes.json first")
+
+
 def package_info(directory):
     directory = Path(directory)
     build = json.loads((directory / "stainless-build.json").read_text(encoding="utf-8"))
@@ -452,6 +461,9 @@ def main(argv=None):
     command.add_argument("--build", required=True, type=int)
     command = commands.add_parser("manifest", help="print the product version/build")
     command.add_argument("manifest")
+    command = commands.add_parser("check-notes", help="require release notes for VERSION")
+    command.add_argument("version")
+    command.add_argument("--notes", required=True)
     command = commands.add_parser("package", help="print a local package's identity")
     command.add_argument("directory")
     command = commands.add_parser("verify-assets", help="match published assets to SHA256SUMS")
@@ -475,6 +487,8 @@ def main(argv=None):
             result = bump(args.manifest, args.version, args.build)
         elif args.command == "manifest":
             result = manifest_info(args.manifest)
+        elif args.command == "check-notes":
+            result = check_notes(args.notes, args.version)
         elif args.command == "package":
             result = package_info(args.directory)
         elif args.command == "prune":

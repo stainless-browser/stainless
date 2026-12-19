@@ -3,6 +3,7 @@ mod local_services;
 mod package;
 mod profiles;
 mod reapi;
+mod release_notes;
 mod sbom;
 mod smoke;
 
@@ -541,7 +542,8 @@ impl Workspace {
     }
 
     // The checked-in GN args plus the product version and build that the
-    // browser's About and version pages show ahead of Chromium's version.
+    // browser's About and version pages show ahead of Chromium's version, and
+    // the release notes for its What's New page.
     fn gn_args(&self) -> Result<String> {
         let mut args = fs::read_to_string(self.root.join("chromium/args.gn"))?;
         if !args.is_empty() && !args.ends_with('\n') {
@@ -549,8 +551,10 @@ impl Workspace {
         }
         let product = &self.manifest.product;
         args.push_str(&format!(
-            "stainless_product_version = \"{}\"\nstainless_product_build = {}\n",
-            product.version, product.build
+            "stainless_product_version = \"{}\"\nstainless_product_build = {}\nstainless_release_notes = \"{}\"\n",
+            product.version,
+            product.build,
+            release_notes::encoded(&self.root, product)?
         ));
         Ok(args)
     }
@@ -1290,8 +1294,10 @@ mod tests {
         assert_eq!(
             args,
             format!(
-                "{checked_in}stainless_product_version = \"{}\"\nstainless_product_build = {}\n",
-                product.version, product.build
+                "{checked_in}stainless_product_version = \"{}\"\nstainless_product_build = {}\nstainless_release_notes = \"{}\"\n",
+                product.version,
+                product.build,
+                release_notes::encoded(&workspace.root, product).unwrap()
             )
         );
         assert!(

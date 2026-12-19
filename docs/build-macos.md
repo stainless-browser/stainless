@@ -509,7 +509,8 @@ source/browser/runtime provenance. The latter uses a test-only bounded worker;
 see its [resource limits and invocation](local-services.md#bounded-resource-fixture).
 
 `--native-tests` also links `stainless_privacy_unittests`, which covers
-[threat-list and Pwned Passwords parsing](threat-protection.md#verification). It starts no
+[threat-list and Pwned Passwords parsing](threat-protection.md#verification) and the
+release notes and staged-update checks. It starts no
 browser or AppKit UI, so unlike the fixtures above it may run on a developer desktop:
 
 ```sh
@@ -771,12 +772,13 @@ in its most-visited cache after the testing config's `LRUCacheMemoryConsumer` ex
 shrank that cache. The testing config also forced over a thousand other experiments,
 including Google New Tab page and Lens studies. The smoke now requires that
 `chrome://version` reports no field-trial testing config.
-`compile` and `build` write it to the output directory with two generated lines,
-`stainless_product_version` and `stainless_product_build`, taken from the manifest. The About
+`compile` and `build` write it to the output directory with three generated lines:
+`stainless_product_version` and `stainless_product_build`, taken from the manifest, and
+`stainless_release_notes`, the [release notes](releasing.md#release-notes) as Base64. The About
 and `chrome://version` pages show that release first, then the Chromium version, for example
 `Version 0.1.0-preview.10 (build 10) powered by Chromium 159.0.8154.34 (arm64)`. A version
 change rebuilds only the files that read it; packaging checks the generated arguments.
-The [fifty-two patches](../chromium/patches/) separate identity, browsing defaults/telemetry,
+The [fifty-three patches](../chromium/patches/) separate identity, browsing defaults/telemetry,
 macOS updater integration, translated/native branding, Google-service removal and managed
 mode/local-settings integration, temporary managed startup Safe Mode, the native command palette
 profile-local shortcut customization, previewed portable keymaps and a
@@ -815,8 +817,10 @@ opt-in [lazy tab restoration](session-restore.md), resource-overview
 [per-root Safe Storage keys](profile-isolation.md#per-root-safe-storage-keys), the
 managed mode policy-matrix browser tests, user-invoked
 [local page and search-result summaries](local-services.md#local-page-and-search-result-summaries),
-the optional [Stainless Search](search-aggregator.md) page and
-[automatic tab sleep](resource-overview.md#automatic-tab-sleep).
+the optional [Stainless Search](search-aggregator.md) page,
+[automatic tab sleep](resource-overview.md#automatic-tab-sleep), and the
+[What's New page](install-macos.md#whats-new) with the in-browser
+[restart to update](install-macos.md#restart-from-the-browser) bar.
 The first fourteen patch files are unchanged by the service slice.
 The Safe Mode shared startup selector is
 declared in the existing GN constants target. The generated product-version arguments and

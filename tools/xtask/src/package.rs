@@ -57,6 +57,31 @@ fn build_icon_tools(workspace: &Workspace) -> Result<()> {
     Ok(())
 }
 
+/// Compiles one updater source file with its tests and runs them.
+fn run_swift_test(workspace: &Workspace, name: &str, destination: &Path) -> Result<()> {
+    let updater = workspace.root.join("components/updater");
+    let tests = destination.join(format!("{}-tests", name.replace('_', "-")));
+    run(workspace
+        .command("xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "6",
+            "-warnings-as-errors",
+            "-parse-as-library",
+            "-target",
+            "arm64-apple-macosx13.0",
+        ])
+        .arg(updater.join(format!("macos/{name}.swift")))
+        .arg(updater.join(format!("tests/{name}_tests.swift")))
+        .arg("-o")
+        .arg(&tests))?;
+    run(&mut Command::new(tests))
+}
+
 pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<()> {
     build_icon_tools(workspace)?;
     let destination = workspace.root.join("target/native");
@@ -95,6 +120,11 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
                 .root
                 .join("components/updater/macos/managed_profiles.swift"),
         )
+        .arg(
+            workspace
+                .root
+                .join("components/updater/macos/restart_request.swift"),
+        )
         .arg("-o")
         .arg(destination.join("Stainless Updater")))?;
     let branding_tests = destination.join("updater-branding-tests");
@@ -132,62 +162,13 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
         .arg(workspace.root.join("chromium/branding/stainless-icon.png"))
         .arg(&status_icon)
         .arg(destination.join("updater-branding-fixture.png")))?;
-    let tests = destination.join("github-token-template-tests");
-    run(workspace
-        .command("xcrun")
-        .args([
-            "--sdk",
-            "macosx",
-            "swiftc",
-            "-O",
-            "-swift-version",
-            "6",
-            "-warnings-as-errors",
-            "-parse-as-library",
-            "-target",
-            "arm64-apple-macosx13.0",
-        ])
-        .arg(
-            workspace
-                .root
-                .join("components/updater/macos/github_token_template.swift"),
-        )
-        .arg(
-            workspace
-                .root
-                .join("components/updater/tests/github_token_template_tests.swift"),
-        )
-        .arg("-o")
-        .arg(&tests))?;
-    run(&mut Command::new(tests))?;
-    let launch_tests = destination.join("launch-observation-tests");
-    run(workspace
-        .command("xcrun")
-        .args([
-            "--sdk",
-            "macosx",
-            "swiftc",
-            "-O",
-            "-swift-version",
-            "6",
-            "-warnings-as-errors",
-            "-parse-as-library",
-            "-target",
-            "arm64-apple-macosx13.0",
-        ])
-        .arg(
-            workspace
-                .root
-                .join("components/updater/macos/launch_observation.swift"),
-        )
-        .arg(
-            workspace
-                .root
-                .join("components/updater/tests/launch_observation_tests.swift"),
-        )
-        .arg("-o")
-        .arg(&launch_tests))?;
-    run(&mut Command::new(launch_tests))?;
+    for name in [
+        "github_token_template",
+        "launch_observation",
+        "restart_request",
+    ] {
+        run_swift_test(workspace, name, &destination)?;
+    }
     let profile_tests = destination.join("managed-profiles-tests");
     run(workspace
         .command("xcrun")

@@ -250,6 +250,27 @@ can ask for your login Keychain password to let Stainless use **Stainless Safe S
 Check that the dialog names Stainless. If you deny it, bookmarks and tabs still load and
 Stainless asks you to relaunch so it can load encrypted profile data such as cookies.
 
+### Restart from the browser
+
+*Current source.* When a newer preview is staged, every browser window shows a bar with a
+**Restart to Update** button. It asks the updater to do the same as its menu item: Stainless
+quits normally, the update is installed and your tabs reopen. Incognito windows don't come
+back. If a download or unsaved page keeps Stainless open, the bar returns about two minutes
+later. Closing the bar hides it for that version until the next launch; the update still
+installs after a normal quit. The bar does not appear in managed profiles, which have no
+updater of their own.
+
+The browser passes the request as a file, `restart-request`, in
+`~/Library/Application Support/Stainless Updater`. The updater uses it once and ignores it
+after 90 seconds.
+
+### What's New
+
+*Current source.* The first normal launch after an update opens `stainless://whats-new` in a
+tab, once per version. Open it any time with **What's new** in the app menu or the Help menu.
+The notes are built into the browser, so the page loads nothing from the network. It does not
+open by itself on a first run, in Safe Mode, in Incognito or after a crash.
+
 ### Known issue: automatic updates from preview.9 to preview.11
 
 **Restart to Update** in preview.9, preview.10 and preview.11 installs the new preview, starts

@@ -154,6 +154,11 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var stateDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Stainless Updater", isDirectory: true)
+    }
+
     private func prepareRunner() throws -> Runner {
         guard let app = browserApp else {
             throw NSError(domain: "StainlessUpdater", code: 1,
@@ -164,8 +169,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
             throw NSError(domain: "StainlessUpdater", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "Installed browser has no build identity."])
         }
-        let state = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Stainless Updater/runners", isDirectory: true)
+        let state = stateDirectory.appendingPathComponent("runners", isDirectory: true)
         try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
         let source = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/stainless-update")
@@ -375,6 +379,20 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         updateControls()
     }
 
+    /// Runs **Restart to Update** for the button in the browser's update bar.
+    private func restartIfBrowserAsked() {
+        do {
+            guard try RestartRequest.take(in: stateDirectory), !restartRequested else { return }
+            guard staged else {
+                NSLog("Stainless updates: the browser asked to restart, but no update is staged")
+                return
+            }
+            restart()
+        } catch {
+            report("Cannot read the browser's restart request: \(error.localizedDescription)")
+        }
+    }
+
     private func requestNormalBrowserQuit() -> Bool {
         var accepted = true
         for browser in browsers {
@@ -388,6 +406,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         profileChooser?.runningBrowserCount = running.count
         guard !busy && profileChooser?.holdsRecoveryBoundary != true else { return }
         if !running.isEmpty { sawBrowser = true }
+        restartIfBrowserAsked()
         if restartRequested, let deadline = restartDeadline, Date() > deadline, !running.isEmpty {
             restartRequested = false
             relaunchOnRecovery = false

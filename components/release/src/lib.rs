@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use semver::Version;
+pub use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;

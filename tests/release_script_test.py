@@ -253,6 +253,13 @@ class ReleaseScriptTest(unittest.TestCase):
         self.git(self.base, "init", "--quiet", "-b", "main", str(seed))
         (seed / "chromium").mkdir()
         (seed / "chromium/manifest.json").write_text(MANIFEST % ("0.1.0-preview.8", 8))
+        (seed / "chromium/release-notes.json").write_text(json.dumps({
+            "schema_version": 1,
+            "releases": [
+                {"version": f"0.1.0-preview.{number}", "changes": ["Synthetic change"]}
+                for number in (9, 8)
+            ],
+        }))
         (seed / "components/release/src").mkdir(parents=True)
         (seed / "components/release/src/lib.rs").write_text(
             f'pub const REPOSITORY: &str = "{REPOSITORY}";\n'
@@ -329,6 +336,13 @@ class ReleaseScriptTest(unittest.TestCase):
             with self.subTest(version=version):
                 result = self.release(version)
                 self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse([line for line in self.logged() if " create" in line or "push" in line])
+        self.assert_clean()
+
+    def test_release_without_notes_stops_before_any_change(self):
+        result = self.release("0.1.0-preview.10")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Add release notes for 0.1.0-preview.10", result.stderr)
         self.assertFalse([line for line in self.logged() if " create" in line or "push" in line])
         self.assert_clean()
 

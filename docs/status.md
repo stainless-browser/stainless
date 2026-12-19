@@ -101,6 +101,8 @@ The default branch is versioned **0.1.0-preview.14, build 14**
 ([`chromium/manifest.json`](../chromium/manifest.json)), the source of the newest release.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
+Unreleased so far: a [What's New page](install-macos.md#whats-new) that opens once after an
+update, and a **Restart to Update** button [in the browser](install-macos.md#restart-from-the-browser).
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the
