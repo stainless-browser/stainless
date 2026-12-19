@@ -137,6 +137,72 @@ class InputPreparationTest(unittest.TestCase):
                         for call in queried.call_args_list
                     ))
 
+    def test_unreachable_advisory_exception_is_narrow_and_expires(self):
+        advisory = {
+            "id": "CVE-fictional-1", "summary": "Fictional offset read",
+            "details": "Fictional caller-supplied offset", "severity": [],
+            "modified": "2026-01-01T00:00:00Z",
+        }
+        exception = {
+            "revision": "1" * 40, "expires": "2026-02-01",
+            "scope_sha256": advisories.advisory_scope_digest(advisory),
+            "caller": "caller.cc", "required_text": ["offset = 0;"],
+            "forbidden_text": ["run_parallel"], "reason": "Fictional", "source": "Fictional",
+        }
+        safe, inside = "offset = 0;\nrun();\n", 1769817600  # 2026-01-31T00:00:00Z
+        cases = {
+            "allowed": {}, "metadata only": {"advisory": {"modified": "2026-01-30T00:00:00Z"}},
+            "expired": {"now": inside + 86400},
+            "another revision": {"entry": {"revision": "2" * 40}},
+            "scope changed": {"advisory": {"details": "Also reachable without an offset"}},
+            "severity changed": {"advisory": {"severity": [{"score": "higher"}]}},
+            "setting lost": {"caller": "run();\n"},
+            "setting repeated": {"caller": safe + safe},
+            "unsafe call": {"caller": safe + "run_parallel();\n"},
+            "no proof": {"exception": {"required_text": []}},
+            "another advisory": {"extra": {"id": "CVE-fictional-2"}},
+        }
+        for name, case in cases.items():
+            entry = {
+                "version": "1.0.0", "revision": "1" * 40,
+                "unreachable_advisory_exceptions": {
+                    "CVE-fictional-1": {**exception, **case.get("exception", {})},
+                }, **case.get("entry", {}),
+            }
+            found = [{**advisory, **case.get("advisory", {})}]
+            if "extra" in case:
+                found.append({**advisory, **case["extra"]})
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "caller.cc").write_text(case.get("caller", safe))
+                with (
+                    mock.patch.object(advisories, "query", return_value={"vulns": found}),
+                    mock.patch.object(advisories.time, "time", return_value=case.get("now", inside)),
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as printed,
+                ):
+                    check = lambda: advisories.check_source_advisories(
+                        {"sources": {"runtime": entry}}, root, set(), root
+                    )
+                    if name in ("allowed", "metadata only"):
+                        record = check()["inputs"]["runtime"]["unreachable_exceptions"][0]
+                        self.assertEqual(record["id"], "CVE-fictional-1")
+                        self.assertIn("until 2026-02-01", printed.getvalue())
+                    else:
+                        with self.assertRaises(ValueError):
+                            check()
+
+    def test_checked_in_advisory_exceptions_match_their_callers(self):
+        manifest = json.loads((ROOT / "chromium/services-inputs.json").read_text())
+        for name, entry in manifest["sources"].items():
+            for identifier, item in entry.get("unreachable_advisory_exceptions", {}).items():
+                with self.subTest(source=name, advisory=identifier):
+                    caller = (ROOT / item["caller"]).read_text()
+                    self.assertEqual(item["revision"], entry["revision"])
+                    for text in item["required_text"]:
+                        self.assertEqual(caller.count(text), 1)
+                    for text in item["forbidden_text"]:
+                        self.assertNotIn(text, caller)
+
     def test_native_non_speech_fixtures_are_deterministic_and_bounded(self):
         specification = json.loads(speech.CORPUS.read_text())["negative_cases"]
         first = runtime_fixture.negative_speech_pcm(specification)

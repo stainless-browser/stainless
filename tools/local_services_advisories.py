@@ -1,12 +1,17 @@
 """Fail-closed native source advisory checks, including Git build references."""
 
+import calendar
 import hashlib
 import functools
 import json
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @functools.lru_cache(maxsize=1)
@@ -143,6 +148,38 @@ def disposition(entry, advisory, repository, comparisons):
     return result
 
 
+def advisory_scope_digest(advisory):
+    scope = {key: advisory.get(key) for key in ("summary", "details", "severity")}
+    return hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+
+
+def unreachable_advisory(entry, advisory, root, now):
+    """Return evidence for a reviewed, unexpired exception, or None without one."""
+    identifier = advisory.get("id")
+    exception = entry.get("unreachable_advisory_exceptions", {}).get(identifier)
+    if exception is None:
+        return None
+    if exception["revision"] != entry["revision"]:
+        raise ValueError(f"Advisory exception is for another source revision: {identifier}")
+    expires = time.strptime(exception["expires"], "%Y-%m-%d")
+    if now >= calendar.timegm(expires):
+        raise ValueError(f"Advisory exception expired on {exception['expires']}: {identifier}")
+    if advisory_scope_digest(advisory) != exception["scope_sha256"]:
+        raise ValueError(f"Reviewed advisory scope changed: {identifier}")
+    required, forbidden = exception["required_text"], exception["forbidden_text"]
+    if not required or not forbidden:
+        raise ValueError(f"Advisory exception has no caller proof: {identifier}")
+    caller = (root / exception["caller"]).read_text()
+    if any(caller.count(text) != 1 for text in required):
+        raise ValueError(f"Advisory exception caller lost its safe setting: {identifier}")
+    if any(text in caller for text in forbidden):
+        raise ValueError(f"Advisory exception caller may reach the flaw: {identifier}")
+    return {
+        "id": identifier, **exception,
+        "caller_sha256": hashlib.sha256(caller.encode()).hexdigest(),
+    }
+
+
 def verify_disabled_advisories(evidence, options):
     for entry in evidence["inputs"].values():
         for item in entry.get("upstream", {}).get("dispositions", []):
@@ -162,7 +199,7 @@ def ensure_configurations_verified(evidence):
                 raise ValueError(f"Unverified optional-feature advisory: {item['id']}")
 
 
-def check_source_advisories(manifest, cache, upstream_components):
+def check_source_advisories(manifest, cache, upstream_components, root=ROOT):
     evidence = {"checked_at_unix": int(time.time()),
                 "source": "https://api.osv.dev/v1/query", "inputs": {}}
     evidence["embedded_coverage"] = {
@@ -185,7 +222,21 @@ def check_source_advisories(manifest, cache, upstream_components):
             data = query(evidence["source"], {"commit": entry["revision"]})
             if not isinstance(data, dict) or not isinstance(data.get("vulns", []), list):
                 raise ValueError(f"Invalid source advisory response for {name}")
+            exceptions = [
+                item for item in (
+                    unreachable_advisory(
+                        entry, advisory, root, evidence["checked_at_unix"]
+                    ) for advisory in data.get("vulns", [])
+                ) if item
+            ]
             evidence["inputs"][name] = {"revision": entry["revision"], "response": data}
+            if exceptions:
+                evidence["inputs"][name]["unreachable_exceptions"] = exceptions
+                for item in exceptions:
+                    print(
+                        f"Native source advisories: {name} {item['id']} allowed as "
+                        f"unreachable until {item['expires']}"
+                    )
         else:
             evidence["inputs"][name] = {
                 "parent_revision": manifest["sources"][entry["parent"]]["revision"],
@@ -231,16 +282,17 @@ def check_source_advisories(manifest, cache, upstream_components):
         }
     path = cache / "source-advisories.json"
     path.write_text(json.dumps(evidence, indent=2) + "\n")
-    affected = {
-        name: [item["id"] for item in record.get("response", {}).get("vulns", [])]
-        for name, record in evidence["inputs"].items()
-        if record.get("response", {}).get("vulns")
-    }
+    affected = {}
     for name, record in evidence["inputs"].items():
+        allowed = {item["id"] for item in record.get("unreachable_exceptions", [])}
         ids = [
+            item["id"] for item in record.get("response", {}).get("vulns", [])
+            if item["id"] not in allowed
+        ]
+        ids.extend(
             item["id"] for item in record.get("upstream", {}).get("dispositions", [])
             if item["affected"]
-        ]
+        )
         if ids:
             affected.setdefault(name, []).extend(ids)
     if affected:
