@@ -1,6 +1,6 @@
 # Software bills of materials
 
-*Current source: published previews up to 0.1.0-preview.13 have no SBOM.*
+*Published from 0.1.0-preview.14; earlier previews have no SBOM.*
 
 Every package carries two SBOMs with the same content, both listed in `SHA256SUMS`:
 

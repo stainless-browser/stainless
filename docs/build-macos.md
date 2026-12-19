@@ -917,9 +917,9 @@ A patch-level move inside milestone 160, found by the daily Chromium monitor's c
   for 160.0.8195.44/.45 lists no security fixes; the
   [change log](https://chromium.googlesource.com/chromium/src/+log/160.0.8195.19..160.0.8195.45?pretty=fuller&n=10000)
   has the detail.
-- **Not verified:** this move was prepared on a host that cannot build the browser. `build`,
-  `test`, `smoke` and `package` have not run on 160.0.8195.45. Run them on a build host with
-  the pinned Xcode before a release; published previews stay on 160.0.8195.19.
+- `build`, `test`, the headless `smoke` and `package` pass on 2026-12-19 on the maintainer's Mac
+  (macOS 27.2.1, Xcode 27.3, SDK 27.3). Published as 0.1.0-preview.14.
+- **Not verified:** the native browser GUI test targets have not run on 160.0.8195.45.
 
 ### Move to 160.0.8195.19
 
