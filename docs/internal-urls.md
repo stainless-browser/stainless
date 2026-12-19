@@ -13,10 +13,12 @@ queries and fragments:
 
 `settings`, `password-manager`, `history`, `downloads`, `bookmarks`,
 `extensions`, `version`, `policy`, `components`, `credits`,
-`certificate-manager`, `chrome-urls`, `about`, `help` and `search`.
+`certificate-manager`, `chrome-urls`, `about`, `help`, `search` and `whats-new`.
 
 `stainless://search` is the optional [Stainless Search](search-aggregator.md) page. Unlike
-the other hosts it is a Stainless page, not a renamed Chromium one.
+most other hosts it is a Stainless page, not a renamed Chromium one.
+`stainless://whats-new` is also a Stainless page: the
+[release notes](install-macos.md#whats-new) built into the browser.
 
 Availability still follows the canonical native page; aliases do not enable
 disabled or unavailable features.

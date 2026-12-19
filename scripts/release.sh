@@ -6,6 +6,7 @@ export GIT_PAGER=cat GH_PAGER=cat PAGER=cat GIT_EDITOR=true GIT_TERMINAL_PROMPT=
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 HELPER="$ROOT/scripts/release_helper.py"
 MANIFEST=chromium/manifest.json
+NOTES=chromium/release-notes.json
 WORKFLOW=release.yml
 
 usage() {
@@ -364,6 +365,11 @@ plan_release() {
     TAG=$PLAN_TAG
     BRANCH="release/$PLAN_VERSION"
     PKG="$ROOT/dist/$PLAN_VERSION"
+    if [[ $PLAN_STATE == new ]]; then
+        git -C "$ROOT" show "$BASE_SHA:$NOTES" >"$WORK/release-notes.json" ||
+            die "Cannot read $NOTES from $REMOTE/$BASE"
+        python3 "$HELPER" check-notes "$PLAN_VERSION" --notes "$WORK/release-notes.json" || exit $?
+    fi
 }
 
 remote_tag_commit() {

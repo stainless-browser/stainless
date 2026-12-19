@@ -63,6 +63,15 @@ Then release on the build host:
 release workflow to appear), `STAINLESS_RELEASE_STOP_GRACE` (30 s between SIGTERM and SIGKILL
 when stopping a step) and `STAINLESS_RELEASE_POLL_INTERVAL` (10 s).
 
+### Release notes
+
+The browser's [What's New page](install-macos.md#whats-new) shows
+[`chromium/release-notes.json`](../chromium/release-notes.json). Add an entry for the next
+version, newest first, with short user-facing changes as plain text, in the pull requests that
+make those changes. Builds leave out entries newer than `product.version` and fail when the
+current version has none. The release script stops before the version bump when the requested
+version has no entry.
+
 ### Versions
 
 Stainless only implements the preview channel, so versions have the form
@@ -79,7 +88,8 @@ for example `0.1.0-preview.4` to `0.1.0-preview.8` (previews 5 to 7 were never p
 ## What the script does
 
 1. **Preflight.** Validates the version, tools, `gh` authentication, remote identity, the
-   script's freshness against `origin/main` and existing PR, tag, draft and package state.
+   script's freshness against `origin/main`, the [release notes](#release-notes) and existing
+   PR, tag, draft and package state.
    One release runs at a time per repository (lock in the Git common directory).
 2. **Bump PR** (only when `main` does not already carry the version). In a temporary
    worktree from fresh `origin/main` it sets `product.version`/`product.build` in

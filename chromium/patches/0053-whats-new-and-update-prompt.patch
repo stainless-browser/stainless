@@ -1,0 +1,1431 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 981fe85a6ab13e882aa1520c8acf438ce59db8d8..022b3e2a2daf18a0adad060e721c6ca827509acc 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3609,6 +3609,12 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_AUTOMATIC_STARTUP_SAFE_MODE" desc="Persistent notice for a launch that entered Safe Mode after repeated failed startups." translateable="false">
+         Stainless Safe Mode: Stainless did not start successfully twice in a row, so extensions, background apps and session restoration are off for this launch. Saved data are kept; these tabs are not saved. To reopen chosen tabs from your last session, use History, Review Previous Session. Quit normally, then open Stainless again to start normally.
+       </message>
++      <message name="IDS_STAINLESS_UPDATE_READY" desc="Bar shown in every window when the updater has a newer version ready to install." translateable="false">
++        Stainless <ph name="VERSION">$1<ex>0.1.0-preview.15</ex></ph> is ready. Restarting installs it and reopens your tabs, except in Incognito windows.
++      </message>
++      <message name="IDS_STAINLESS_RESTART_TO_UPDATE" desc="Button that quits the browser, installs the update and opens the browser again." translateable="false">
++        Restart to Update
++      </message>
+       <message name="IDS_STAINLESS_ONBOARDING_TITLE" desc="Title of the optional, account-free first-run setup dialog." translateable="false">
+         Welcome to Stainless
+       </message>
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index c90c0f4458378e0d320fed567162bb15fce30510..996e28e04486528704a0ae317d8b8b209d168e5e 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1858,6 +1858,9 @@ source_set("core") {
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_startup",
+       "//chrome/browser/stainless_threats",
++      "//chrome/browser/stainless_updates",
++      "//chrome/browser/stainless_updates:update_prompt",
++      "//chrome/browser/ui/webui/version:stainless_version_buildflags",
+       "//chrome/browser/ui:browser_mac",
+       "//chrome/browser/ui/browser_window:create_browser_window",
+       "//chrome/browser/ui/cocoa",
+diff --git a/chrome/browser/chrome_browser_main_mac.mm b/chrome/browser/chrome_browser_main_mac.mm
+index 52ec2782733c89766e7a67a898c0a53dc42bd91e..240fec60740b436ded57d90bacb21edea3d82db1 100644
+--- a/chrome/browser/chrome_browser_main_mac.mm
++++ b/chrome/browser/chrome_browser_main_mac.mm
+@@ -40,8 +40,10 @@
+ #include "chrome/browser/first_run/first_run.h"
+ #include "chrome/browser/mac/install_from_dmg.h"
+ #include "chrome/browser/mac/metrics.h"
++#include "chrome/browser/stainless_updates/update_prompt.h"
+ #include "chrome/browser/ui/cocoa/main_menu_builder.h"
+ #include "chrome/browser/ui/cocoa/renderer_context_menu/chrome_swizzle_services_menu_updater.h"
++#include "chrome/browser/ui/webui/version/stainless_version_buildflags.h"
+ #include "chrome/browser/updater/updater.h"
+ #include "chrome/common/channel_info.h"
+ #include "chrome/common/chrome_paths.h"
+@@ -122,6 +124,20 @@ void StartStainlessUpdater() {
+          }];
+ }
+ 
++// Offers Restart to Update in the browser where the updater helper runs.
++void StartStainlessUpdatePrompt() {
++  const auto* command = base::CommandLine::ForCurrentProcess();
++  const auto directory = StainlessUpdateDirectory();
++  if (command->HasSwitch("headless") || command->HasSwitch("user-data-dir") ||
++      directory.empty()) {
++    return;
++  }
++  static base::NoDestructor<stainless_updates::UpdatePrompt> prompt(
++      directory, BUILDFLAG(STAINLESS_PRODUCT_BUILD),
++      base::BindRepeating(&StartStainlessUpdater));
++  prompt->Start();
++}
++
+ void ScheduleStainlessStartupHealth() {
+   const auto* command = base::CommandLine::ForCurrentProcess();
+   if (command->HasSwitch("headless") ||
+@@ -291,6 +307,7 @@ void ChromeBrowserMainPartsMac::PostProfileInit(Profile* profile,
+   ChromeBrowserMainPartsPosix::PostProfileInit(profile, is_initial_profile);
+   if (is_initial_profile) {
+     ScheduleStainlessStartupHealth();
++    StartStainlessUpdatePrompt();
+   }
+ }
+ 
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index c09550f9f1832a3b6a34c2b1578022607bb81f37..aede36838ea676bd4dfcab6cfc9e8f17a99b3847 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -907,6 +907,7 @@ bool IsStainlessInternalPage(const GURL& url) {
+       "search",
+       "settings",
+       "version",
++      "whats-new",
+   });
+   return url.is_valid() && url.SchemeIs(content::kChromeUIScheme) &&
+          !url.has_username() && !url.has_password() && !url.has_port() &&
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+index 3df7fc5ff0cc23f6117e8ad05ad07ef2607a15ab..9d42ae7d67092eb0b7932498543538f7560b7a1b 100644
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -473,6 +473,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_resources",
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_threats:prefs",
++      "//chrome/browser/stainless_updates:core",
+       "//chrome/browser/ui/cocoa",
+       "//chrome/browser/web_applications",
+     ]
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 9d7aa0bafe245d84559ce25de5ea5b8ffaaf4484..07282aad3402ed6ae29a1edd879fb576d0179519 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -527,6 +527,7 @@
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
++#include "chrome/browser/stainless_updates/whats_new_state.h"
+ #include "chrome/common/stainless_pref_names.h"
+ #include "chrome/browser/ui/cocoa/apps/quit_with_apps_controller_mac.h"
+ #include "chrome/browser/ui/cocoa/confirm_quit.h"
+@@ -2062,6 +2063,7 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
+   AppShimRegistry::Get()->RegisterLocalPrefs(registry);
+   GlassFrameService::RegisterLocalStatePrefs(registry);
+   stainless_threats::RegisterLocalStatePrefs(registry);
++  stainless_updates::RegisterLocalStatePrefs(registry);
+ 
+   registry->RegisterBooleanPref(prefs::kUpdateOnZeroWindowEnabled, true);
+ #endif
+diff --git a/chrome/browser/stainless_updates/BUILD.gn b/chrome/browser/stainless_updates/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c0fcd4a20fe5fb0cc84e616cb06c4939300321b
+--- /dev/null
++++ b/chrome/browser/stainless_updates/BUILD.gn
+@@ -0,0 +1,74 @@
++# Copyright 2026 Synctune Open
++
++import("//build/buildflag_header.gni")
++
++declare_args() {
++  # Base64 of the release notes JSON, generated by the Stainless coordinator
++  # from chromium/release-notes.json.
++  stainless_release_notes = ""
++}
++
++buildflag_header("release_notes_buildflags") {
++  header = "release_notes_buildflags.h"
++  flags = [ "STAINLESS_RELEASE_NOTES=\"$stainless_release_notes\"" ]
++}
++
++source_set("core") {
++  sources = [
++    "release_notes.cc",
++    "release_notes.h",
++    "staged_update.cc",
++    "staged_update.h",
++    "whats_new_state.cc",
++    "whats_new_state.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [ "//components/prefs" ]
++}
++
++source_set("stainless_updates") {
++  sources = [
++    "whats_new_ui.cc",
++    "whats_new_ui.h",
++  ]
++  public_deps = [
++    "//base",
++    "//content/public/browser",
++  ]
++  deps = [
++    ":core",
++    ":release_notes_buildflags",
++    "//chrome/browser/ui/webui/version:stainless_version_buildflags",
++    "//chrome/common:non_code_constants",
++    "//content/public/common",
++  ]
++}
++
++source_set("update_prompt") {
++  sources = [
++    "update_prompt.cc",
++    "update_prompt.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++  ]
++  deps = [
++    "//chrome/app:branded_strings",
++    "//chrome/browser/devtools",
++    "//components/infobars/core",
++    "//ui/base",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "updates_unittest.cc" ]
++  deps = [
++    ":core",
++    "//base",
++    "//base/test:test_support",
++    "//components/prefs:test_support",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/stainless_updates/release_notes.cc b/chrome/browser/stainless_updates/release_notes.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1630d006c0f842b65dd8318af3ce132cfa83d70
+--- /dev/null
++++ b/chrome/browser/stainless_updates/release_notes.cc
+@@ -0,0 +1,134 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_updates/release_notes.h"
++
++#include <optional>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/json/json_reader.h"
++#include "base/logging.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/values.h"
++
++namespace stainless_updates {
++namespace {
++
++constexpr char kReleasePage[] =
++    "https://github.com/stainless-browser/stainless/releases/tag/"
++    "stainless-preview-v";
++
++constexpr char kStyle[] = R"CSS(
++:root { font: 15px/1.5 system-ui, sans-serif; color-scheme: light dark; }
++body { margin: 0; }
++main { max-width: 46rem; margin: 0 auto; padding: 2rem 1rem 3rem; }
++h1 { font-size: 1.6rem; font-weight: 600; margin: 0 0 1rem; }
++h2 { font-size: 1.1rem; font-weight: 600; margin: 2rem 0 .5rem; }
++ul { margin: 0; padding-inline-start: 1.25rem; }
++li { margin: .4rem 0; }
++.earlier { border-top: 1px solid
++  color-mix(in srgb, currentColor 25%, transparent); margin-top: 2rem; }
++)CSS";
++
++std::string Changes(const ReleaseNote& note) {
++  std::string html = "<ul>\n";
++  for (const auto& change : note.changes) {
++    base::StrAppend(&html, {"<li>", base::EscapeForHTML(change), "</li>\n"});
++  }
++  return html + "</ul>\n";
++}
++
++}  // namespace
++
++ReleaseNote::ReleaseNote() = default;
++ReleaseNote::ReleaseNote(const ReleaseNote&) = default;
++ReleaseNote::ReleaseNote(ReleaseNote&&) = default;
++ReleaseNote& ReleaseNote::operator=(ReleaseNote&&) = default;
++ReleaseNote::~ReleaseNote() = default;
++
++std::vector<ReleaseNote> DecodeReleaseNotes(std::string_view base64) {
++  std::vector<ReleaseNote> notes;
++  if (base64.empty()) {
++    return notes;
++  }
++  std::string json;
++  std::optional<base::DictValue> root;
++  if (base::Base64Decode(base64, &json)) {
++    root = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  const auto* releases = root ? root->FindList("releases") : nullptr;
++  if (!releases) {
++    LOG(ERROR) << "Cannot read the Stainless release notes in this build";
++    return notes;
++  }
++  for (const auto& release : *releases) {
++    const auto* entry = release.GetIfDict();
++    const auto* version = entry ? entry->FindString("version") : nullptr;
++    const auto* changes = entry ? entry->FindList("changes") : nullptr;
++    if (!version || !changes) {
++      continue;
++    }
++    ReleaseNote note;
++    note.version = *version;
++    for (const auto& change : *changes) {
++      if (change.is_string()) {
++        note.changes.push_back(change.GetString());
++      }
++    }
++    notes.push_back(std::move(note));
++  }
++  return notes;
++}
++
++std::string WhatsNewDocument(std::string_view version,
++                             base::span<const ReleaseNote> notes) {
++  const std::string name =
++      version.empty()
++          ? "Stainless"
++          : base::StrCat({"Stainless ", base::EscapeForHTML(version)});
++  std::string html = base::StrCat({R"HTML(<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="referrer" content="no-referrer">
++<meta name="viewport" content="width=device-width">
++<title>What's new</title>
++<link rel="stylesheet" href="whats_new.css">
++</head>
++<body>
++<main>
++<h1>What's new in )HTML",
++                                   name, "</h1>\n"});
++  std::string earlier;
++  bool found = false;
++  for (const auto& note : notes) {
++    if (note.version == version) {
++      found = true;
++      html += Changes(note);
++    } else {
++      base::StrAppend(&earlier, {"<h2>", base::EscapeForHTML(note.version),
++                                 "</h2>\n", Changes(note)});
++    }
++  }
++  if (!found) {
++    html += "<p>This build has no release notes.</p>\n";
++  } else {
++    base::StrAppend(
++        &html, {"<p><a href=\"", kReleasePage, base::EscapeForHTML(version),
++                "\" target=\"_blank\" rel=\"noreferrer noopener\">"
++                "Release details on GitHub</a></p>\n"});
++  }
++  if (!earlier.empty()) {
++    base::StrAppend(
++        &html, {"<section class=\"earlier\" aria-label=\"Earlier releases\">\n",
++                earlier, "</section>\n"});
++  }
++  return html + "</main>\n</body>\n</html>\n";
++}
++
++std::string_view WhatsNewStyle() {
++  return kStyle;
++}
++
++}  // namespace stainless_updates
+diff --git a/chrome/browser/stainless_updates/release_notes.h b/chrome/browser/stainless_updates/release_notes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..118b319cf6ef0da91e12020bbcd93ba13417cd02
+--- /dev/null
++++ b/chrome/browser/stainless_updates/release_notes.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_UPDATES_RELEASE_NOTES_H_
++#define CHROME_BROWSER_STAINLESS_UPDATES_RELEASE_NOTES_H_
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++
++namespace stainless_updates {
++
++struct ReleaseNote {
++  ReleaseNote();
++  ReleaseNote(const ReleaseNote&);
++  ReleaseNote(ReleaseNote&&);
++  ReleaseNote& operator=(ReleaseNote&&);
++  ~ReleaseNote();
++
++  std::string version;
++  std::vector<std::string> changes;
++};
++
++// Reads the notes built into the browser, newest first. Empty when a local
++// build has none or they cannot be read.
++std::vector<ReleaseNote> DecodeReleaseNotes(std::string_view base64);
++
++// The whole What's New document. It is static: no script and no remote content.
++std::string WhatsNewDocument(std::string_view version,
++                             base::span<const ReleaseNote> notes);
++
++std::string_view WhatsNewStyle();
++
++}  // namespace stainless_updates
++
++#endif  // CHROME_BROWSER_STAINLESS_UPDATES_RELEASE_NOTES_H_
+diff --git a/chrome/browser/stainless_updates/staged_update.cc b/chrome/browser/stainless_updates/staged_update.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf6d29ef56a0afdccbec76921b447c01d8398178
+--- /dev/null
++++ b/chrome/browser/stainless_updates/staged_update.cc
+@@ -0,0 +1,56 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_updates/staged_update.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/files/file_util.h"
++#include "base/files/important_file_writer.h"
++#include "base/json/json_reader.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++
++namespace stainless_updates {
++namespace {
++
++// The updater applies the same limit to release metadata.
++constexpr size_t kMaximumMetadataBytes = 1024 * 1024;
++constexpr size_t kMaximumVersionLength = 64;
++
++bool IsVersion(const std::string& text) {
++  return !text.empty() && text.size() <= kMaximumVersionLength &&
++         std::ranges::all_of(text, [](char c) {
++           return base::IsAsciiAlphaNumeric(c) || c == '.' || c == '-';
++         });
++}
++
++}  // namespace
++
++std::optional<StagedUpdate> FindStagedUpdate(const base::FilePath& directory,
++                                             int current_build) {
++  std::string json;
++  if (!base::ReadFileToStringWithMaxSize(directory.Append("ready.json"), &json,
++                                         kMaximumMetadataBytes)) {
++    return std::nullopt;
++  }
++  const auto feed = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  const auto* release = feed ? feed->FindDict("release") : nullptr;
++  const auto* version = release ? release->FindString("version") : nullptr;
++  const int build = release ? release->FindInt("build").value_or(0) : 0;
++  if (!version || !IsVersion(*version) || build <= current_build ||
++      !base::DirectoryExists(directory.Append("staged")
++                                 .Append(base::NumberToString(build))
++                                 .Append("Stainless.app"))) {
++    return std::nullopt;
++  }
++  return StagedUpdate{*version, build};
++}
++
++bool RequestUpdateRestart(const base::FilePath& directory) {
++  return base::ImportantFileWriter::WriteFileAtomically(
++      directory.Append("restart-request"), "restart\n");
++}
++
++}  // namespace stainless_updates
+diff --git a/chrome/browser/stainless_updates/staged_update.h b/chrome/browser/stainless_updates/staged_update.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cb913ed6a66d391e990b2086e41598b8d1758f9
+--- /dev/null
++++ b/chrome/browser/stainless_updates/staged_update.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_UPDATES_STAGED_UPDATE_H_
++#define CHROME_BROWSER_STAINLESS_UPDATES_STAGED_UPDATE_H_
++
++#include <optional>
++#include <string>
++
++#include "base/files/file_path.h"
++
++namespace stainless_updates {
++
++struct StagedUpdate {
++  std::string version;
++  int build = 0;
++};
++
++// Reads the update that the Stainless updater has verified and staged in its
++// state directory, if it is newer than `current_build`. This only decides
++// whether to offer a restart: the updater checks the update again before it
++// installs it. Blocks on disk.
++std::optional<StagedUpdate> FindStagedUpdate(const base::FilePath& directory,
++                                             int current_build);
++
++// Asks the updater to run its Restart to Update. Blocks on disk.
++bool RequestUpdateRestart(const base::FilePath& directory);
++
++}  // namespace stainless_updates
++
++#endif  // CHROME_BROWSER_STAINLESS_UPDATES_STAGED_UPDATE_H_
+diff --git a/chrome/browser/stainless_updates/update_prompt.cc b/chrome/browser/stainless_updates/update_prompt.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..112d6bc6c6de5cf6d0bdec9078268625778713e5
+--- /dev/null
++++ b/chrome/browser/stainless_updates/update_prompt.cc
+@@ -0,0 +1,139 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_updates/update_prompt.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "chrome/browser/devtools/global_confirm_info_bar.h"
++#include "chrome/grit/branded_strings.h"
++#include "components/infobars/core/confirm_infobar_delegate.h"
++#include "ui/base/l10n/l10n_util.h"
++
++namespace stainless_updates {
++namespace {
++
++// Longer than the updater honors a restart request, so that the bar returns
++// only after a request was used or dropped.
++constexpr base::TimeDelta kCheckInterval = base::Minutes(2);
++
++class UpdatePromptDelegate final : public ConfirmInfoBarDelegate {
++ public:
++  UpdatePromptDelegate(const std::string& version,
++                       base::OnceClosure restart,
++                       base::OnceClosure dismiss)
++      : version_(base::UTF8ToUTF16(version)),
++        restart_(std::move(restart)),
++        dismiss_(std::move(dismiss)) {}
++  ~UpdatePromptDelegate() override = default;
++
++ private:
++  infobars::InfoBarDelegate::InfoBarIdentifier GetIdentifier() const override {
++    return STAINLESS_UPDATE_READY_INFOBAR_DELEGATE;
++  }
++  std::u16string GetMessageText() const override {
++    return l10n_util::GetStringFUTF16(IDS_STAINLESS_UPDATE_READY, version_);
++  }
++  int GetButtons() const override { return BUTTON_OK; }
++  std::u16string GetButtonLabel(InfoBarButton button) const override {
++    return l10n_util::GetStringUTF16(IDS_STAINLESS_RESTART_TO_UPDATE);
++  }
++  bool Accept() override {
++    if (restart_) {
++      std::move(restart_).Run();
++    }
++    return true;
++  }
++  void InfoBarDismissed() override {
++    if (dismiss_) {
++      std::move(dismiss_).Run();
++    }
++  }
++
++  const std::u16string version_;
++  base::OnceClosure restart_;
++  base::OnceClosure dismiss_;
++};
++
++}  // namespace
++
++UpdatePrompt::UpdatePrompt(base::FilePath directory,
++                           int current_build,
++                           base::RepeatingClosure start_updater)
++    : directory_(std::move(directory)),
++      current_build_(current_build),
++      start_updater_(std::move(start_updater)),
++      files_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++           base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})) {}
++
++UpdatePrompt::~UpdatePrompt() {
++  Hide();
++}
++
++void UpdatePrompt::Start() {
++  timer_.Start(FROM_HERE, kCheckInterval, this, &UpdatePrompt::Check);
++  Check();
++}
++
++void UpdatePrompt::Check() {
++  files_->PostTaskAndReplyWithResult(
++      FROM_HERE, base::BindOnce(&FindStagedUpdate, directory_, current_build_),
++      base::BindOnce(&UpdatePrompt::OnChecked, checks_.GetWeakPtr()));
++}
++
++void UpdatePrompt::OnChecked(std::optional<StagedUpdate> update) {
++  if (!update || update->build == dismissed_build_) {
++    Hide();
++    return;
++  }
++  if (bar_ && shown_build_ == update->build) {
++    return;
++  }
++  Hide();
++  shown_build_ = update->build;
++  bar_ = GlobalConfirmInfoBar::Show(
++             std::make_unique<UpdatePromptDelegate>(
++                 update->version,
++                 base::BindOnce(&UpdatePrompt::Restart, weak_.GetWeakPtr()),
++                 base::BindOnce(&UpdatePrompt::Dismiss, weak_.GetWeakPtr())))
++             ->GetWeakPtr();
++}
++
++void UpdatePrompt::Hide() {
++  if (bar_) {
++    bar_->Close();
++  }
++}
++
++void UpdatePrompt::Restart() {
++  // The bar is closing. If the browser still runs at the next check, because a
++  // download or an unsaved page kept it open, the bar comes back.
++  checks_.InvalidateWeakPtrs();
++  timer_.Reset();
++  files_->PostTaskAndReplyWithResult(
++      FROM_HERE, base::BindOnce(&RequestUpdateRestart, directory_),
++      base::BindOnce(&UpdatePrompt::OnRestartRequested, weak_.GetWeakPtr()));
++}
++
++void UpdatePrompt::OnRestartRequested(bool written) {
++  if (!written) {
++    LOG(ERROR) << "Cannot ask the Stainless updater to restart; use Restart to "
++                  "Update in its menu";
++    return;
++  }
++  start_updater_.Run();
++}
++
++void UpdatePrompt::Dismiss() {
++  checks_.InvalidateWeakPtrs();
++  dismissed_build_ = shown_build_;
++}
++
++}  // namespace stainless_updates
+diff --git a/chrome/browser/stainless_updates/update_prompt.h b/chrome/browser/stainless_updates/update_prompt.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..93f442cfc8ec655f06e303590d42ae69b8c8da59
+--- /dev/null
++++ b/chrome/browser/stainless_updates/update_prompt.h
+@@ -0,0 +1,60 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_UPDATES_UPDATE_PROMPT_H_
++#define CHROME_BROWSER_STAINLESS_UPDATES_UPDATE_PROMPT_H_
++
++#include <optional>
++
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/stainless_updates/staged_update.h"
++
++class GlobalConfirmInfoBar;
++
++namespace stainless_updates {
++
++// Shows a bar with a Restart to Update button in every window while the
++// Stainless updater has a newer build staged. The updater still does the work:
++// it quits the browser normally, installs the update and opens the browser
++// again. Closing the bar hides it for that build until the next launch.
++class UpdatePrompt {
++ public:
++  // `directory` is the updater's state directory. `start_updater` opens the
++  // updater helper, which does nothing when it already runs.
++  UpdatePrompt(base::FilePath directory,
++               int current_build,
++               base::RepeatingClosure start_updater);
++  UpdatePrompt(const UpdatePrompt&) = delete;
++  UpdatePrompt& operator=(const UpdatePrompt&) = delete;
++  ~UpdatePrompt();
++
++  // Checks now and then regularly.
++  void Start();
++
++ private:
++  void Check();
++  void OnChecked(std::optional<StagedUpdate> update);
++  void Hide();
++  void Restart();
++  void OnRestartRequested(bool written);
++  void Dismiss();
++
++  const base::FilePath directory_;
++  const int current_build_;
++  const base::RepeatingClosure start_updater_;
++  const scoped_refptr<base::SequencedTaskRunner> files_;
++  base::RepeatingTimer timer_;
++  base::WeakPtr<GlobalConfirmInfoBar> bar_;
++  int shown_build_ = 0;
++  int dismissed_build_ = 0;
++  base::WeakPtrFactory<UpdatePrompt> checks_{this};
++  base::WeakPtrFactory<UpdatePrompt> weak_{this};
++};
++
++}  // namespace stainless_updates
++
++#endif  // CHROME_BROWSER_STAINLESS_UPDATES_UPDATE_PROMPT_H_
+diff --git a/chrome/browser/stainless_updates/updates_unittest.cc b/chrome/browser/stainless_updates/updates_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3f49c8b9e8395710b9422633e8f4ea74117d31d
+--- /dev/null
++++ b/chrome/browser/stainless_updates/updates_unittest.cc
+@@ -0,0 +1,129 @@
++// Copyright 2026 Synctune Open
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/base64.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/strings/string_number_conversions.h"
++#include "chrome/browser/stainless_updates/release_notes.h"
++#include "chrome/browser/stainless_updates/staged_update.h"
++#include "chrome/browser/stainless_updates/whats_new_state.h"
++#include "components/prefs/testing_pref_service.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_updates {
++namespace {
++
++constexpr char kNotes[] = R"({"schema_version":1,"releases":[
++  {"version":"9.9.9-preview.2","changes":["Second <b>one</b>","Another"]},
++  {"version":"9.9.9-preview.1","changes":["First"]}]})";
++
++TEST(StainlessReleaseNotesTest, ReadsReleasesInOrder) {
++  const auto notes = DecodeReleaseNotes(base::Base64Encode(kNotes));
++  ASSERT_EQ(notes.size(), 2u);
++  EXPECT_EQ(notes[0].version, "9.9.9-preview.2");
++  EXPECT_EQ(notes[0].changes.size(), 2u);
++  EXPECT_EQ(notes[1].changes[0], "First");
++}
++
++TEST(StainlessReleaseNotesTest, UnreadableNotesAreEmpty) {
++  EXPECT_TRUE(DecodeReleaseNotes("").empty());
++  EXPECT_TRUE(DecodeReleaseNotes("not base64!").empty());
++  EXPECT_TRUE(DecodeReleaseNotes(base::Base64Encode("[]")).empty());
++}
++
++TEST(StainlessReleaseNotesTest, DocumentShowsTheCurrentReleaseFirst) {
++  const auto page = WhatsNewDocument(
++      "9.9.9-preview.2", DecodeReleaseNotes(base::Base64Encode(kNotes)));
++  const auto current = page.find("Another");
++  const auto earlier = page.find("<h2>9.9.9-preview.1</h2>");
++  EXPECT_NE(page.find("new in Stainless 9.9.9-preview.2</h1>"),
++            std::string::npos);
++  ASSERT_NE(current, std::string::npos);
++  ASSERT_NE(earlier, std::string::npos);
++  EXPECT_LT(current, earlier);
++  EXPECT_NE(page.find("/releases/tag/stainless-preview-v9.9.9-preview.2\""),
++            std::string::npos);
++  // Notes are text, never markup.
++  EXPECT_EQ(page.find("<b>"), std::string::npos);
++  EXPECT_NE(page.find("Second &lt;b&gt;one&lt;/b&gt;"), std::string::npos);
++}
++
++TEST(StainlessReleaseNotesTest, DocumentWithoutNotesSaysSo) {
++  const auto page = WhatsNewDocument("", {});
++  EXPECT_NE(page.find("new in Stainless</h1>"), std::string::npos);
++  EXPECT_NE(page.find("This build has no release notes."), std::string::npos);
++  EXPECT_EQ(page.find("github.com"), std::string::npos);
++}
++
++class StainlessStagedUpdateTest : public testing::Test {
++ protected:
++  void SetUp() override { ASSERT_TRUE(directory_.CreateUniqueTempDir()); }
++
++  void Stage(std::string_view json, int build) {
++    ASSERT_TRUE(
++        base::WriteFile(directory_.GetPath().Append("ready.json"), json));
++    ASSERT_TRUE(base::CreateDirectory(directory_.GetPath()
++                                          .Append("staged")
++                                          .Append(base::NumberToString(build))
++                                          .Append("Stainless.app")));
++  }
++
++  std::optional<StagedUpdate> Find(int current) {
++    return FindStagedUpdate(directory_.GetPath(), current);
++  }
++
++  base::ScopedTempDir directory_;
++};
++
++TEST_F(StainlessStagedUpdateTest, OffersOnlyANewerStagedBuild) {
++  EXPECT_FALSE(Find(1));
++  Stage(R"({"release":{"version":"9.9.9-preview.2","build":2}})", 2);
++  const auto update = Find(1);
++  ASSERT_TRUE(update);
++  EXPECT_EQ(update->version, "9.9.9-preview.2");
++  EXPECT_EQ(update->build, 2);
++  EXPECT_FALSE(Find(2));
++  EXPECT_FALSE(Find(3));
++}
++
++TEST_F(StainlessStagedUpdateTest, IgnoresMetadataWithoutItsApp) {
++  Stage(R"({"release":{"version":"9.9.9-preview.3","build":3}})", 2);
++  EXPECT_FALSE(Find(1));
++}
++
++TEST_F(StainlessStagedUpdateTest, IgnoresMalformedMetadata) {
++  for (const char* json :
++       {"", "{", "[]", R"({"release":{"build":2}})",
++        R"({"release":{"version":"9.9.9-preview.2"}})",
++        R"({"release":{"version":"Call now!","build":2}})",
++        R"({"release":{"version":"9.9.9-preview.2","build":"2"}})"}) {
++    Stage(json, 2);
++    EXPECT_FALSE(Find(1)) << json;
++  }
++}
++
++TEST_F(StainlessStagedUpdateTest, WritesARestartRequest) {
++  ASSERT_TRUE(RequestUpdateRestart(directory_.GetPath()));
++  EXPECT_TRUE(base::PathExists(directory_.GetPath().Append("restart-request")));
++  EXPECT_FALSE(RequestUpdateRestart(directory_.GetPath().Append("missing")));
++}
++
++TEST(StainlessWhatsNewStateTest, ShowsOncePerNewerBuild) {
++  TestingPrefServiceSimple prefs;
++  RegisterLocalStatePrefs(prefs.registry());
++  EXPECT_FALSE(ShouldShowWhatsNew(prefs, 0));
++  EXPECT_TRUE(ShouldShowWhatsNew(prefs, 15));
++  MarkWhatsNewShown(prefs, 15);
++  EXPECT_FALSE(ShouldShowWhatsNew(prefs, 15));
++  MarkWhatsNewShown(prefs, 14);
++  EXPECT_FALSE(ShouldShowWhatsNew(prefs, 15));
++  EXPECT_TRUE(ShouldShowWhatsNew(prefs, 16));
++}
++
++}  // namespace
++}  // namespace stainless_updates
+diff --git a/chrome/browser/stainless_updates/whats_new_state.cc b/chrome/browser/stainless_updates/whats_new_state.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1e6ee733bdb79d8a1ee5af5cc398e8aa3efa27b
+--- /dev/null
++++ b/chrome/browser/stainless_updates/whats_new_state.cc
+@@ -0,0 +1,30 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_updates/whats_new_state.h"
++
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++
++namespace stainless_updates {
++namespace {
++
++constexpr char kWhatsNewBuildPref[] = "stainless.whats_new_build";
++
++}  // namespace
++
++void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
++  registry->RegisterIntegerPref(kWhatsNewBuildPref, 0);
++}
++
++bool ShouldShowWhatsNew(const PrefService& local_state, int build) {
++  return build > local_state.GetInteger(kWhatsNewBuildPref);
++}
++
++void MarkWhatsNewShown(PrefService& local_state, int build) {
++  // An older build opened after a rollback keeps the newer record.
++  if (ShouldShowWhatsNew(local_state, build)) {
++    local_state.SetInteger(kWhatsNewBuildPref, build);
++  }
++}
++
++}  // namespace stainless_updates
+diff --git a/chrome/browser/stainless_updates/whats_new_state.h b/chrome/browser/stainless_updates/whats_new_state.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b491a648f79d088b859e63234753d3be09df87c
+--- /dev/null
++++ b/chrome/browser/stainless_updates/whats_new_state.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_UPDATES_WHATS_NEW_STATE_H_
++#define CHROME_BROWSER_STAINLESS_UPDATES_WHATS_NEW_STATE_H_
++
++class PrefRegistrySimple;
++class PrefService;
++
++namespace stainless_updates {
++
++void RegisterLocalStatePrefs(PrefRegistrySimple* registry);
++
++// Whether `build` is newer than the last build whose What's New page opened by
++// itself. A browser updated from a release without the page counts as newer.
++bool ShouldShowWhatsNew(const PrefService& local_state, int build);
++
++// Also used on a first run, which has nothing to compare with.
++void MarkWhatsNewShown(PrefService& local_state, int build);
++
++}  // namespace stainless_updates
++
++#endif  // CHROME_BROWSER_STAINLESS_UPDATES_WHATS_NEW_STATE_H_
+diff --git a/chrome/browser/stainless_updates/whats_new_ui.cc b/chrome/browser/stainless_updates/whats_new_ui.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..abe2154c9c8b3fbb3fcff9ad80d505c37db739f3
+--- /dev/null
++++ b/chrome/browser/stainless_updates/whats_new_ui.cc
+@@ -0,0 +1,55 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_updates/whats_new_ui.h"
++
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/memory/ref_counted_memory.h"
++#include "chrome/browser/stainless_updates/release_notes.h"
++#include "chrome/browser/stainless_updates/release_notes_buildflags.h"
++#include "chrome/browser/ui/webui/version/stainless_version_buildflags.h"
++#include "chrome/common/webui_url_constants.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_ui.h"
++#include "content/public/browser/web_ui_data_source.h"
++#include "content/public/common/url_constants.h"
++
++namespace stainless_updates {
++namespace {
++
++constexpr char kStylePath[] = "whats_new.css";
++
++bool HasResource(const std::string& path) {
++  return path.empty() || path == kStylePath;
++}
++
++void ServeResource(const std::string& path,
++                   content::WebUIDataSource::GotDataCallback callback) {
++  std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
++      path == kStylePath
++          ? std::string(WhatsNewStyle())
++          : WhatsNewDocument(
++                BUILDFLAG(STAINLESS_PRODUCT_VERSION),
++                DecodeReleaseNotes(BUILDFLAG(STAINLESS_RELEASE_NOTES)))));
++}
++
++}  // namespace
++
++WhatsNewUI::WhatsNewUI(content::WebUI* web_ui)
++    : content::WebUIController(web_ui) {
++  auto* source = content::WebUIDataSource::CreateAndAdd(
++      web_ui->GetWebContents()->GetBrowserContext(),
++      chrome::kChromeUIWhatsNewHost);
++  source->SetRequestFilter(base::BindRepeating(&HasResource),
++                           base::BindRepeating(&ServeResource));
++}
++
++WhatsNewUI::~WhatsNewUI() = default;
++
++WhatsNewUIConfig::WhatsNewUIConfig()
++    : DefaultWebUIConfig(content::kChromeUIScheme,
++                         chrome::kChromeUIWhatsNewHost) {}
++
++}  // namespace stainless_updates
+diff --git a/chrome/browser/stainless_updates/whats_new_ui.h b/chrome/browser/stainless_updates/whats_new_ui.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7f762b4341da06db8067b92a00536a9db5272bf
+--- /dev/null
++++ b/chrome/browser/stainless_updates/whats_new_ui.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_UPDATES_WHATS_NEW_UI_H_
++#define CHROME_BROWSER_STAINLESS_UPDATES_WHATS_NEW_UI_H_
++
++#include "content/public/browser/web_ui_controller.h"
++#include "content/public/browser/webui_config.h"
++
++namespace stainless_updates {
++
++// The release notes built into this version. It replaces Chromium's What's New
++// page, which loads remote Google content.
++class WhatsNewUI final : public content::WebUIController {
++ public:
++  explicit WhatsNewUI(content::WebUI* web_ui);
++  ~WhatsNewUI() override;
++};
++
++class WhatsNewUIConfig final : public content::DefaultWebUIConfig<WhatsNewUI> {
++ public:
++  WhatsNewUIConfig();
++};
++
++}  // namespace stainless_updates
++
++#endif  // CHROME_BROWSER_STAINLESS_UPDATES_WHATS_NEW_UI_H_
+diff --git a/chrome/browser/ui/browser_actions.cc b/chrome/browser/ui/browser_actions.cc
+index 95bb0d2081d505f1c9805c9709eb7ea9e54c13d0..3bd194fcf77ac05a6034ec05f582fb04ba0eed5a 100644
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -5403,8 +5403,7 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+           .Build());
+ #endif
+ 
+-#if BUILDFLAG(GOOGLE_CHROME_BRANDING) && \
+-    (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX))
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+   root_action_item_->AddChild(
+       actions::ActionItem::Builder(
+           base::BindRepeating(
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+index ba09393d05e253ae7b60c33aaa62fbbbb78d5838..dc6990043b84c168fdc80f723c1588dace311ed8 100644
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -1441,9 +1441,9 @@ void BrowserCommandController::UpdateCommandsForFullscreenMode() {
+   command_updater_->UpdateCommandEnabled(IDC_EDIT_SEARCH_ENGINES, show_main_ui);
+   command_updater_->UpdateCommandEnabled(IDC_VIEW_PASSWORDS, show_main_ui);
+   command_updater_->UpdateCommandEnabled(IDC_ABOUT, show_main_ui);
++  command_updater_->UpdateCommandEnabled(IDC_CHROME_WHATS_NEW, show_main_ui);
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+   command_updater_->UpdateCommandEnabled(IDC_CHROME_TIPS, show_main_ui);
+-  command_updater_->UpdateCommandEnabled(IDC_CHROME_WHATS_NEW, show_main_ui);
+ #endif
+   command_updater_->UpdateCommandEnabled(IDC_SHARING_HUB, show_main_ui);
+   command_updater_->UpdateCommandEnabled(IDC_SHARING_HUB_SCREENSHOT,
+diff --git a/chrome/browser/ui/chrome_pages.cc b/chrome/browser/ui/chrome_pages.cc
+index 7826c64b1336bc016ba5f75d4129689b28d25493..50375484854616fc41483e6fcb940b9ab0c45c9e 100644
+--- a/chrome/browser/ui/chrome_pages.cc
++++ b/chrome/browser/ui/chrome_pages.cc
+@@ -407,13 +407,13 @@ void ShowChromeTips(BrowserWindowInterface* browser) {
+   static const char kChromeTipsURL[] = "https://www.google.com/chrome/tips/";
+   ShowSingletonTab(browser, GURL(kChromeTipsURL));
+ }
++#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+ void ShowChromeWhatsNew(BrowserWindowInterface* browser) {
+   ShowSingletonTab(browser, GURL(kChromeUIWhatsNewURL));
+ }
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+-#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ 
+ void LaunchReleaseNotes(Profile* profile, apps::LaunchSource source) {
+ #if BUILDFLAG(IS_CHROMEOS) && BUILDFLAG(GOOGLE_CHROME_BRANDING)
+diff --git a/chrome/browser/ui/chrome_pages.h b/chrome/browser/ui/chrome_pages.h
+index c7a33e959b2ae9a727e7f5fe499fb398a7c9c751..a4906d01790616748a8d450b94186cbe7a3f9a4b 100644
+--- a/chrome/browser/ui/chrome_pages.h
++++ b/chrome/browser/ui/chrome_pages.h
+@@ -84,8 +84,8 @@ void ShowHelp(BrowserWindowInterface* browser, HelpSource source);
+ void ShowHelpForProfile(Profile* profile, HelpSource source);
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ void ShowChromeTips(BrowserWindowInterface* browser);
+-void ShowChromeWhatsNew(BrowserWindowInterface* browser);
+ #endif
++void ShowChromeWhatsNew(BrowserWindowInterface* browser);
+ void LaunchReleaseNotes(Profile* profile, apps::LaunchSource source);
+ void ShowChromeEnterpriseReleaseNotes(BrowserWindowInterface* browser);
+ void ShowBetaForum(BrowserWindowInterface* browser);
+diff --git a/chrome/browser/ui/cocoa/main_menu_builder.mm b/chrome/browser/ui/cocoa/main_menu_builder.mm
+index e5bc687ac6410c192314b4ddda32e286a427c818..ae127cf6c823237a1d03ec6b35d8848114fe55bc 100644
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -632,6 +632,7 @@ NSMenuItem* BuildHelpMenu(NSApplication* nsapp,
+                         .command_id(IDC_REPORT_UNSAFE_SITE));
+   }
+ #endif
++  items.push_back(Item(IDS_CHROME_WHATS_NEW).command_id(IDC_CHROME_WHATS_NEW));
+   items.push_back(Item(IDS_HELP_MAC)
+                       .string_format_1(product_name)
+                       .command_id(IDC_HELP_PAGE_VIA_MENU));
+diff --git a/chrome/browser/ui/startup/BUILD.gn b/chrome/browser/ui/startup/BUILD.gn
+index a3f355e8e394a4082f818fa8716d1c32211b19af..22b3a43256ce9a9353cab0ef483fea8ad53baf84 100644
+--- a/chrome/browser/ui/startup/BUILD.gn
++++ b/chrome/browser/ui/startup/BUILD.gn
+@@ -260,6 +260,8 @@ source_set("impl") {
+       "//chrome/browser/ui/waap:manager",
+       "//chrome/browser/ui/waap:window_creation",
+       "//chrome/browser/ui/webui/settings",
++      "//chrome/browser/stainless_updates:core",
++      "//chrome/browser/ui/webui/version:stainless_version_buildflags",
+       "//chrome/browser/ui/webui/whats_new",
+       "//chrome/browser/web_applications",
+       "//chrome/browser/web_applications/isolated_web_apps",
+diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+index 8f6b6eccf9f8691213ab91c1e3b9eec02b2d2003..3cf313d1d40b6486fcbd8fbd3b29aaf90b8e04e3 100644
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+@@ -36,6 +36,7 @@
+ #include "chrome/browser/sessions/session_restore.h"
+ #include "chrome/browser/sessions/session_service.h"
+ #include "chrome/browser/sessions/session_service_factory.h"
++#include "chrome/browser/stainless_updates/whats_new_state.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window.h"
+@@ -59,6 +60,7 @@
+ #include "chrome/browser/ui/toasts/toast_controller.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/waap/window_creation.h"
++#include "chrome/browser/ui/webui/version/stainless_version_buildflags.h"
+ #include "chrome/browser/ui/webui/whats_new/whats_new_util.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/chrome_version.h"
+@@ -543,13 +545,30 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
+         !SessionStartupPref::TypeHasRecommendedValue(profile_->GetPrefs());
+   }
+ 
+-  const bool whats_new_enabled =
+-      whats_new::ShouldShowForState(local_state, promotions_enabled);
++  // Once after an update. Automated launches pass --no-first-run.
++  bool whats_new_enabled = false;
++  if (local_state && !base::CommandLine::ForCurrentProcess()->HasSwitch(
++                         switches::kNoFirstRun)) {
++    if (is_first_run_ == chrome::startup::IsFirstRun::kYes) {
++      stainless_updates::MarkWhatsNewShown(
++          *local_state, BUILDFLAG(STAINLESS_PRODUCT_BUILD));
++    } else {
++      whats_new_enabled = stainless_updates::ShouldShowWhatsNew(
++          *local_state, BUILDFLAG(STAINLESS_PRODUCT_BUILD));
++    }
++  }
+ 
+   auto result = DetermineStartupTabs(
+       StartupTabProviderImpl(), process_startup, is_incognito_or_guest,
+       is_post_crash_launch, promotions_enabled, whats_new_enabled);
+   StartupTabs tabs = std::move(result.tabs);
++  if (whats_new_enabled &&
++      std::ranges::any_of(tabs, [](const StartupTab& tab) {
++        return tab.url == GURL(chrome::kChromeUIWhatsNewURL);
++      })) {
++    stainless_updates::MarkWhatsNewShown(*local_state,
++                                         BUILDFLAG(STAINLESS_PRODUCT_BUILD));
++  }
+ 
+   // Return immediately if we start an async restore, since the remainder of
+   // that process is self-contained.
+diff --git a/chrome/browser/ui/startup/startup_tab_provider.cc b/chrome/browser/ui/startup/startup_tab_provider.cc
+index df5b77eccfcf7deb7f027a51e60d5ff3412bc3f5..37ee7c6e7c5eba6cbdab8b1d6d4acbdb0d49994f 100644
+--- a/chrome/browser/ui/startup/startup_tab_provider.cc
++++ b/chrome/browser/ui/startup/startup_tab_provider.cc
+@@ -62,7 +62,6 @@
+ #if !BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/search/search.h"
+ #include "chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.h"
+-#include "chrome/browser/ui/webui/whats_new/whats_new_util.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "extensions/browser/extension_registry.h"
+ #include "extensions/common/manifest_handlers/chrome_url_overrides_handler.h"
+@@ -286,7 +285,8 @@ StartupTabs StartupTabProviderImpl::GetNewFeaturesTabsForState(
+     bool whats_new_enabled) {
+   StartupTabs tabs;
+   if (whats_new_enabled) {
+-    tabs.emplace_back(whats_new::GetWebUIStartupURL());
++    // Built in, so unlike Chromium's page it needs no fetch before its tab.
++    tabs.emplace_back(GURL(chrome::kChromeUIWhatsNewURL));
+   }
+   return tabs;
+ }
+diff --git a/chrome/browser/ui/toolbar/app_menu_model.cc b/chrome/browser/ui/toolbar/app_menu_model.cc
+index 26480d2ae57ab87bcc9f727bfe2b7ffa575169ce..b55d89a6a5929472f1e845408f5591bdefba6acc 100644
+--- a/chrome/browser/ui/toolbar/app_menu_model.cc
++++ b/chrome/browser/ui/toolbar/app_menu_model.cc
+@@ -1815,6 +1815,7 @@ void AppMenuModel::LogMenuMetrics(int command_id) {
+       }
+       LogMenuAction(MENU_ACTION_CHROME_TIPS);
+       break;
++#endif
+     case IDC_CHROME_WHATS_NEW:
+       if (!uma_action_recorded_) {
+         base::UmaHistogramMediumTimes("WrenchMenu.TimeToAction.ChromeWhatsNew",
+@@ -1822,7 +1823,6 @@ void AppMenuModel::LogMenuMetrics(int command_id) {
+       }
+       LogMenuAction(MENU_ACTION_CHROME_WHATS_NEW);
+       break;
+-#endif
+ 
+     case IDC_TOGGLE_REQUEST_TABLET_SITE:
+       if (!uma_action_recorded_) {
+@@ -2572,6 +2572,10 @@ void AppMenuModel::Build() {
+                                    features::IsRoundedIconsEnabled()
+                                        ? vector_icons::kInfoIcon
+                                        : vector_icons::kInfoRefreshOldIcon);
++  AddItemWithStringIdAndVectorIcon(
++      this, IDC_CHROME_WHATS_NEW, IDS_CHROME_WHATS_NEW,
++      features::IsRoundedIconsEnabled() ? kReleaseAlertIcon
++                                        : kReleaseAlertOldIcon);
+ #endif
+ #endif
+ 
+diff --git a/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc b/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
+index c5e3d38e90d0db04a6acfd87c8e8eef6e90bd0c7..cf714bb11f91cd79ea5cc5967bcdffad14cd84c6 100644
+--- a/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
++++ b/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
+@@ -1281,6 +1281,7 @@ void ActionAppMenuManager::AddFooterActions(actions::ActionItem* root) {
+             {.element_id = AppMenuModel::kHelpMenuItem});
+ #else
+         section.AddAction(kActionAbout);
++        section.AddAction(kActionChromeWhatsNew);
+ #endif
+ 
+         if (browser_defaults::kShowExitMenuItem) {
+diff --git a/chrome/browser/ui/views/app_menu/action_app_menu_metrics.cc b/chrome/browser/ui/views/app_menu/action_app_menu_metrics.cc
+index fd479dc18ccfd8d3d26fcbf86923380016b7380b..7ace2babba8feb0c91d9121edb92ddc7b17d6b4c 100644
+--- a/chrome/browser/ui/views/app_menu/action_app_menu_metrics.cc
++++ b/chrome/browser/ui/views/app_menu/action_app_menu_metrics.cc
+@@ -407,10 +407,10 @@ void ActionAppMenuMetrics::LogMenuActionWithId(actions::ActionId action_id) {
+     case kActionChromeTips:
+       RecordAction(MENU_ACTION_CHROME_TIPS, "ChromeTips");
+       break;
++#endif
+     case kActionChromeWhatsNew:
+       RecordAction(MENU_ACTION_CHROME_WHATS_NEW, "ChromeWhatsNew");
+       break;
+-#endif
+ 
+     case kActionToggleRequestTabletSite:
+       RecordAction(MENU_ACTION_TOGGLE_REQUEST_TABLET_SITE, "RequestTabletSite");
+diff --git a/chrome/browser/ui/views/stainless_updates_browsertest.cc b/chrome/browser/ui/views/stainless_updates_browsertest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c0f06f99c75462b73421720d36fb9d2b02fc8ef
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_updates_browsertest.cc
+@@ -0,0 +1,128 @@
++// Copyright 2026 Synctune Open
++
++#include <string>
++
++#include "base/command_line.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/callback_helpers.h"
++#include "base/strings/strcat.h"
++#include "base/test/run_until.h"
++#include "base/threading/thread_restrictions.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/stainless_updates/update_prompt.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/webui/version/stainless_version_buildflags.h"
++#include "chrome/test/base/in_process_browser_test.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/infobars/content/content_infobar_manager.h"
++#include "components/infobars/core/confirm_infobar_delegate.h"
++#include "components/infobars/core/infobar.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "content/public/test/test_utils.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/display/screen.h"
++
++namespace {
++
++class StainlessUpdatesBrowserTest : public InProcessBrowserTest {
++ public:
++  void SetUpCommandLine(base::CommandLine* command) override {
++    command->AppendSwitchASCII("headless", "new");
++    command->AppendSwitch("use-mock-keychain");
++    command->AppendSwitchASCII("lang", "en-US");
++  }
++
++  void SetUpOnMainThread() override {
++    ASSERT_TRUE(display::Screen::Get()->IsHeadless());
++    base::ScopedAllowBlockingForTesting allow_blocking;
++    ASSERT_TRUE(directory_.CreateUniqueTempDir());
++    ASSERT_TRUE(base::CreateDirectory(
++        directory_.GetPath().Append("staged/2/Stainless.app")));
++    ASSERT_TRUE(base::WriteFile(
++        directory_.GetPath().Append("ready.json"),
++        R"({"release":{"version":"9.9.9-preview.2","build":2}})"));
++  }
++
++ protected:
++  TabStripModel* tabs() { return browser()->GetTabStripModel(); }
++
++  infobars::InfoBar* UpdateBar(int tab) {
++    auto* manager = infobars::ContentInfoBarManager::FromWebContents(
++        tabs()->GetWebContentsAt(tab));
++    for (infobars::InfoBar* bar : manager->infobars()) {
++      if (bar->GetIdentifier() ==
++          infobars::InfoBarDelegate::STAINLESS_UPDATE_READY_INFOBAR_DELEGATE) {
++        return bar;
++      }
++    }
++    return nullptr;
++  }
++
++  bool RestartRequested() {
++    base::ScopedAllowBlockingForTesting allow_blocking;
++    return base::PathExists(directory_.GetPath().Append("restart-request"));
++  }
++
++  base::ScopedTempDir directory_;
++};
++
++IN_PROC_BROWSER_TEST_F(StainlessUpdatesBrowserTest, MenuOpensTheReleaseNotes) {
++  ui_test_utils::TabAddedWaiter added(browser());
++  ASSERT_TRUE(chrome::ExecuteCommand(browser(), IDC_CHROME_WHATS_NEW));
++  added.Wait();
++  auto* page = tabs()->GetActiveWebContents();
++  ASSERT_TRUE(content::WaitForLoadStop(page));
++  EXPECT_EQ(page->GetVisibleURL().spec(), "stainless://whats-new/");
++  EXPECT_EQ(content::EvalJs(page, "document.querySelector('h1').textContent"),
++            base::StrCat({"What's new in Stainless ",
++                          BUILDFLAG(STAINLESS_PRODUCT_VERSION)}));
++  EXPECT_EQ(content::EvalJs(page, "document.querySelectorAll('li').length > 0"),
++            true);
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessUpdatesBrowserTest,
++                       EveryTabOffersTheRestartAndOneClickRequestsIt) {
++  stainless_updates::UpdatePrompt prompt(directory_.GetPath(), 1,
++                                         base::DoNothing());
++  prompt.Start();
++  ASSERT_TRUE(base::test::RunUntil([&] { return UpdateBar(0) != nullptr; }));
++  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
++      browser(), GURL("about:blank"),
++      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
++      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
++  ASSERT_TRUE(UpdateBar(1));
++
++  auto* delegate = UpdateBar(1)->delegate()->AsConfirmInfoBarDelegate();
++  EXPECT_NE(delegate->GetMessageText().find(u"9.9.9-preview.2"),
++            std::u16string::npos);
++  EXPECT_EQ(delegate->GetButtonLabel(ConfirmInfoBarDelegate::BUTTON_OK),
++            u"Restart to Update");
++  EXPECT_FALSE(RestartRequested());
++  if (delegate->Accept()) {
++    UpdateBar(1)->RemoveSelf();
++  }
++  EXPECT_TRUE(base::test::RunUntil([&] { return RestartRequested(); }));
++  EXPECT_FALSE(UpdateBar(0));
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessUpdatesBrowserTest,
++                       ClosingTheBarKeepsItClosedForThatBuild) {
++  stainless_updates::UpdatePrompt prompt(directory_.GetPath(), 1,
++                                         base::DoNothing());
++  prompt.Start();
++  ASSERT_TRUE(base::test::RunUntil([&] { return UpdateBar(0) != nullptr; }));
++  auto* bar = UpdateBar(0);
++  bar->delegate()->InfoBarDismissed();
++  bar->RemoveSelf();
++  prompt.Start();
++  content::RunAllTasksUntilIdle();
++  EXPECT_FALSE(UpdateBar(0));
++  EXPECT_FALSE(RestartRequested());
++}
++
++}  // namespace
+diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
+index d11cb908a7907e54ef7e28857fcb5e2958b75712..bd205a0a15c73500b500e4ca3395b18986ff762f 100644
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -51,6 +51,7 @@ source_set("configs") {
+     ":webui",
+     "//chrome/browser/actor/ui:actor_overlay",
+     "//chrome/browser/stainless_search",
++    "//chrome/browser/stainless_updates",
+     "//chrome/browser/browser_actuator/internals",
+     "//chrome/browser/contextual_tasks:ui",
+     "//chrome/browser/glic",
+diff --git a/chrome/browser/ui/webui/chrome_web_ui_configs.cc b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+index c123437bb41c356dcba2c6d3c26c38644921be18..0a346ceb3d3224bbcce493edf2c31716ec1ab824 100644
+--- a/chrome/browser/ui/webui/chrome_web_ui_configs.cc
++++ b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+@@ -13,6 +13,7 @@
+ #include "chrome/browser/glic/host/glic_ui.h"
+ #include "chrome/browser/optimization_guide/optimization_guide_internals_ui.h"
+ #include "chrome/browser/stainless_search/search_ui.h"
++#include "chrome/browser/stainless_updates/whats_new_ui.h"
+ #include "chrome/browser/ui/webui/about/about_ui.h"
+ #include "chrome/browser/ui/webui/accessibility/accessibility_ui.h"
+ #include "chrome/browser/ui/webui/actor_internals/actor_internals_ui.h"
+@@ -457,7 +458,7 @@ void RegisterChromeWebUIConfigs() {
+   map.AddWebUIConfig(std::make_unique<BrowserSwitchUIConfig>());
+   map.AddWebUIConfig(std::make_unique<HistorySyncOptinUIConfig>());
+   map.AddWebUIConfig(std::make_unique<WebAppSettingsUIConfig>());
+-  map.AddWebUIConfig(std::make_unique<WhatsNewUIConfig>());
++  map.AddWebUIConfig(std::make_unique<stainless_updates::WhatsNewUIConfig>());
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+ 
+ #if BUILDFLAG(ENABLE_ON_DEVICE_TRANSLATION) && !BUILDFLAG(IS_CHROMEOS)
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 9647555f24d4b0a10565830d43f464f3cc51a69d..52ab28c1efe514814ca2ef56c0089cc5f2757400 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1277,6 +1277,7 @@ if (!is_android) {
+         "../browser/ui/views/stainless_shortcut_editor_browsertest.mm",
+         "../browser/ui/views/stainless_site_compatibility_browsertest.cc",
+         "../browser/ui/views/stainless_translation_browsertest.cc",
++        "../browser/ui/views/stainless_updates_browsertest.cc",
+         "../browser/ui/views/stainless_caption_browsertest.cc",
+         "../browser/ui/views/stainless_ocr_browsertest.cc",
+         "../browser/ui/views/stainless_image_descriptions_browsertest.cc",
+@@ -1321,6 +1322,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_site_compatibility",
+         "//chrome/browser/stainless_startup",
+         "//chrome/browser/stainless_threats:prefs",
++        "//chrome/browser/stainless_updates:update_prompt",
+         "//chrome/browser/sync",
+         "//chrome/browser/task_manager",
+         "//chrome/browser/tracing",
+@@ -1341,6 +1343,7 @@ if (!is_android) {
+         "//chrome/browser/ui/views/profiles:profile_menu_coordinator",
+         "//chrome/browser/ui/views/profiles:profile_menu_view_base",
+         "//chrome/browser/ui/webui/settings",
++        "//chrome/browser/ui/webui/version:stainless_version_buildflags",
+         "//chrome/common",
+         "//chrome/common:non_code_constants",
+         "//chrome/services/stainless_local/public/mojom",
+@@ -1445,6 +1448,7 @@ if (!is_android) {
+         "//base/test:run_all_unittests",
+         "//chrome/browser/stainless_search:unit_tests",
+         "//chrome/browser/stainless_threats:unit_tests",
++        "//chrome/browser/stainless_updates:unit_tests",
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
+       ]
+diff --git a/components/infobars/core/infobar_delegate.h b/components/infobars/core/infobar_delegate.h
+index fc2737969477b46c432837ea5e2466b1701af955..d7b8aec44475353c8c22a4cce0af8e3810dd6777 100644
+--- a/components/infobars/core/infobar_delegate.h
++++ b/components/infobars/core/infobar_delegate.h
+@@ -221,6 +221,7 @@ class InfoBarDelegate {
+     NON_MODAL_SIGNIN_PROMO_INFOBAR_DELEGATE_IOS = 141,
+     STAINLESS_STARTUP_SAFE_MODE_INFOBAR_DELEGATE = 142,
+     STAINLESS_SITE_COMPATIBILITY_INFOBAR_DELEGATE = 143,
++    STAINLESS_UPDATE_READY_INFOBAR_DELEGATE = 144,
+   };
+   // LINT.ThenChange(//tools/metrics/histograms/metadata/browser/enums.xml:InfoBarIdentifier)
+ 
+diff --git a/tools/metrics/histograms/metadata/browser/enums.xml b/tools/metrics/histograms/metadata/browser/enums.xml
+index 1f549cc4b2296398c050cfb8f426060762b5e591..374466828d468bd9e73c2c791febee5934c9899e 100644
+--- a/tools/metrics/histograms/metadata/browser/enums.xml
++++ b/tools/metrics/histograms/metadata/browser/enums.xml
+@@ -353,6 +353,7 @@ chromium-metrics-reviews@google.com.
+   <int value="141" label="NON_MODAL_SIGNIN_PROMO_INFOBAR_DELEGATE_IOS"/>
+   <int value="142" label="STAINLESS_STARTUP_SAFE_MODE_INFOBAR_DELEGATE"/>
+   <int value="143" label="STAINLESS_SITE_COMPATIBILITY_INFOBAR_DELEGATE"/>
++  <int value="144" label="STAINLESS_UPDATE_READY_INFOBAR_DELEGATE"/>
+ </enum>
+ 
+ <!-- LINT.ThenChange(//components/infobars/core/infobar_delegate.h:InfoBarIdentifier) -->

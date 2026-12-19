@@ -122,6 +122,7 @@ only; this whole-system map has its own version.
 | `stainless-update` to a managed browser | Owned child with derived `--user-data-dir`, `--disk-cache-dir` and a fixed mode switch; Guest also sets private temp and crash locations | No arbitrary arguments, paths or PIDs | `components/profiles/src/process.rs` |
 | Browsers, helper and updater | `flock` on `install.lock` (browsers shared; replacement and cold copies exclusive), `state.lock`, `registry.lock`, per-root `owner.lock` | Advisory locks between cooperating processes only | `0003-macos-updater.patch`, `components/updater/src/lib.rs`, `components/profiles/src/files.rs` |
 | Browser to updater health | File `health/BUILD` with `ready`, written 30 seconds after a default-root start | Malformed markers rejected; ignored once rollback starts | `0003-macos-updater.patch`, `components/updater/src/install.rs` |
+| Browser to AppKit helper restart request | File `restart-request`, written when the user selects **Restart to Update** in the browser | Used once, regular file only, dropped after 90 seconds and ignored unless an update is staged. The helper only runs its normal quit and verified install | `0053-whats-new-and-update-prompt.patch`, `components/updater/macos/restart_request.swift` |
 | Updater to GitHub | HTTPS from Rust (reqwest) | Host and repository-ID allowlist, redirect limit, no cross-origin credential forwarding, size and SHA-256 | `components/release/src/lib.rs`, `components/updater/src/network.rs` |
 | Browser to the network | HTTPS and WSS through the network service | See [network egress](#network-egress) | Patches 0015, 0019, 0032, 0033 |
 
@@ -153,7 +154,7 @@ re-encryption of older roots exists. See
 | Disk caches | `~/Library/Caches/Stainless` or a managed `cache/` | HTTP and other caches; not backed up | Browser |
 | Local model packs | `~/Library/Caches/Stainless/LocalModels/BINDING/` or `CACHE/StainlessLocalModels/BINDING/` | Hash-verified packs bound to one user-data root, 4 GiB budget | Browser after consent; the worker reads handles only |
 | Crashpad database | Under the default user-data root, even for managed launches; Guest redirects it | Local crash dumps that can contain page memory | Crashpad handler |
-| Updater state | `~/Library/Application Support/Stainless Updater/` | `install.lock`, `state.lock`, `status.json`, `ready.json`, `transaction.json`, `staged/`, `health/`, `runners/` | Updater, AppKit helper; browser writes `health/` |
+| Updater state | `~/Library/Application Support/Stainless Updater/` | `install.lock`, `state.lock`, `status.json`, `ready.json`, `transaction.json`, `restart-request`, `staged/`, `health/`, `runners/` | Updater, AppKit helper; browser reads `ready.json` and writes `health/` and `restart-request` |
 | Update snapshots and retained apps | `Stainless Updater/backups/TRANSACTION/`, `.Stainless.previous-TRANSACTION.app` | Plaintext root snapshots, captured registry, recovery plan, previous app | Updater |
 | Failed roots | `.Stainless.failed-profile-TRANSACTION`, `profiles/p-ID/failed-TRANSACTION/` | Plaintext data kept after rollback | Updater |
 
