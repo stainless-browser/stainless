@@ -14,6 +14,10 @@ pub const REPOSITORY: &str = "stainless-browser/stainless";
 // current owner.
 pub const REPOSITORY_ID: u64 = 1_305_167_953;
 pub const API_ROOT: &str = "https://api.github.com/repositories/1305167953";
+// Anonymous checks read github.com's release feed and download URLs, which do not draw
+// on the REST API's 60 requests per hour shared by every anonymous client on a network.
+pub const WEB_ROOT: &str = "https://github.com/stainless-browser/stainless";
+pub const RELEASE_TAG_PREFIX: &str = "stainless-preview-v";
 pub const FEED_NAME: &str = "stainless-preview.json";
 pub const MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_METADATA_BYTES: u64 = 1024 * 1024;
@@ -53,8 +57,16 @@ impl Product {
     }
 
     pub fn release_tag(&self) -> String {
-        format!("stainless-preview-v{}", self.version)
+        format!("{RELEASE_TAG_PREFIX}{}", self.version)
     }
+}
+
+/// Returns the version a preview release tag names, if it is one.
+pub fn preview_tag_version(tag: &str) -> Option<Version> {
+    tag.strip_prefix(RELEASE_TAG_PREFIX)?
+        .parse::<Version>()
+        .ok()
+        .filter(|version| version.build.is_empty())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -238,6 +250,50 @@ pub fn validate_asset_url(url: &Url) -> Result<()> {
     Ok(())
 }
 
+/// Accepts this repository's public release feed and preview release download URLs.
+pub fn validate_web_url(url: &Url) -> Result<()> {
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("github.com")
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Untrusted GitHub release source"
+    );
+    let rest = url
+        .path()
+        .strip_prefix(&format!("/{REPOSITORY}/releases"))
+        .context("Wrong update repository")?;
+    if rest == ".atom" {
+        return Ok(());
+    }
+    let (tag, name) = rest
+        .strip_prefix("/download/")
+        .and_then(|rest| rest.split_once('/'))
+        .context("Expected a release download URL")?;
+    ensure!(
+        preview_tag_version(tag).is_some() && is_plain_file_name(name),
+        "Invalid release download URL"
+    );
+    Ok(())
+}
+
+fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
+}
+
+pub fn web_download_url(tag: &str, name: &str) -> Result<Url> {
+    let url = Url::parse(&format!("{WEB_ROOT}/releases/download/{tag}/{name}"))?;
+    validate_web_url(&url)?;
+    Ok(url)
+}
+
 pub fn validate_redirect(url: &Url) -> Result<()> {
     ensure!(
         url.scheme() == "https"
@@ -249,6 +305,7 @@ pub fn validate_redirect(url: &Url) -> Result<()> {
     );
     match url.host_str() {
         Some("api.github.com") => validate_api_url(url),
+        Some("github.com") => validate_web_url(url),
         Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => Ok(()),
         _ => bail!("Update redirect host is not trusted"),
     }
@@ -422,6 +479,56 @@ mod tests {
                 validate_redirect(&Url::parse(url).unwrap()).is_err(),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn accepts_only_this_repositorys_release_feed_and_preview_downloads() {
+        let tag = product(2).release_tag();
+        for url in [
+            format!("{WEB_ROOT}/releases.atom"),
+            web_download_url(&tag, FEED_NAME).unwrap().to_string(),
+            format!("{WEB_ROOT}/releases/download/{tag}/Stainless-0.1.0-preview.2-macos-arm64.zip"),
+        ] {
+            let url = Url::parse(&url).unwrap();
+            validate_web_url(&url).unwrap();
+            validate_redirect(&url).unwrap();
+        }
+        for url in [
+            "http://github.com/stainless-browser/stainless/releases.atom",
+            "https://github.com/stainless-browser/stainless/releases.atom?after=1",
+            "https://github.com/another/repo/releases.atom",
+            "https://github.com/stainless-browser/stainless-fork/releases.atom",
+            "https://github.com.evil.invalid/stainless-browser/stainless/releases.atom",
+            "https://token@github.com/stainless-browser/stainless/releases.atom",
+            "https://github.com/stainless-browser/stainless/releases/download/v1.0.0/feed.json",
+            "https://github.com/stainless-browser/stainless/releases/download/stainless-preview-v0.1.0-preview.2+x/a.zip",
+            "https://github.com/stainless-browser/stainless/releases/download/stainless-preview-v0.1.0-preview.2/a/b.zip",
+            "https://github.com/stainless-browser/stainless/releases/download/stainless-preview-v0.1.0-preview.2/.hidden",
+            "https://github.com/stainless-browser/stainless/releases/download/stainless-preview-v0.1.0-preview.2/",
+            "https://github.com/stainless-browser/stainless/archive/main.zip",
+        ] {
+            assert!(
+                validate_web_url(&Url::parse(url).unwrap()).is_err(),
+                "{url}"
+            );
+        }
+        assert!(web_download_url(&tag, "../x").is_err());
+    }
+
+    #[test]
+    fn reads_versions_only_from_preview_tags() {
+        assert_eq!(
+            preview_tag_version("stainless-preview-v0.1.0-preview.2"),
+            Some(product(2).version)
+        );
+        for tag in [
+            "v0.1.0-preview.2",
+            "stainless-preview-v",
+            "stainless-preview-vnext",
+            "stainless-preview-v0.1.0-preview.2+build",
+        ] {
+            assert!(preview_tag_version(tag).is_none(), "{tag}");
         }
     }
 

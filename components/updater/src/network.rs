@@ -3,8 +3,9 @@ use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use stainless_release::{
-    API_ROOT, FEED_NAME, MAX_METADATA_BYTES, Product, UpdateFeed, validate_api_url,
-    validate_asset_url, validate_redirect,
+    API_ROOT, FEED_NAME, MAX_METADATA_BYTES, Product, REPOSITORY_ID, UpdateFeed, WEB_ROOT,
+    preview_tag_version, validate_api_url, validate_asset_url, validate_redirect, validate_web_url,
+    web_download_url,
 };
 use std::fs::File;
 use std::io::{Read, Write};
@@ -118,12 +119,17 @@ impl PreviewClient {
     }
 
     fn get(&self, url: &Url, binary: bool) -> Result<Response> {
-        validate_api_url(url)?;
-        if binary {
-            validate_asset_url(url)?;
+        let web = url.host_str() == Some("github.com");
+        if web {
+            validate_web_url(url)?;
+        } else {
+            validate_api_url(url)?;
+            if binary {
+                validate_asset_url(url)?;
+            }
         }
         let mut headers = HeaderMap::new();
-        if let Some(token) = &self.token {
+        if let Some(token) = self.token.as_ref().filter(|_| !web) {
             let mut authorization = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
                 .context("Invalid update authorization")?;
             authorization.set_sensitive(true);
@@ -131,10 +137,10 @@ impl PreviewClient {
         }
         headers.insert(
             ACCEPT,
-            HeaderValue::from_static(if binary {
-                "application/octet-stream"
-            } else {
-                "application/vnd.github+json"
+            HeaderValue::from_static(match (binary, web) {
+                (true, _) => "application/octet-stream",
+                (false, true) => "application/atom+xml",
+                (false, false) => "application/vnd.github+json",
             }),
         );
         let response = self.client.get(url.clone()).headers(headers).send()
@@ -154,7 +160,43 @@ impl PreviewClient {
         Ok(response)
     }
 
+    /// Finds the newest preview. Anonymous checks use github.com's release feed so that
+    /// other anonymous API clients on the network cannot exhaust the updater's quota; a
+    /// token selects the REST API, which private forks need.
     pub fn discover(
+        &self,
+        current: &Product,
+        os_version: &str,
+    ) -> Result<Option<(UpdateFeed, ReleaseAsset)>> {
+        if self.token.is_some() {
+            self.discover_api(current, os_version)
+        } else {
+            self.discover_web(current, os_version)
+        }
+    }
+
+    fn discover_web(
+        &self,
+        current: &Product,
+        os_version: &str,
+    ) -> Result<Option<(UpdateFeed, ReleaseAsset)>> {
+        let url = Url::parse(&format!("{WEB_ROOT}/releases.atom"))?;
+        let atom = String::from_utf8(bounded_body(self.get(&url, false)?)?)
+            .context("Malformed or incomplete update metadata")?;
+        let Some(tag) = newest_feed_tag(&atom, current)? else {
+            return Ok(None);
+        };
+        let feed: UpdateFeed = bounded_json(self.get(&web_download_url(&tag, FEED_NAME)?, true)?)?;
+        accept_feed(&feed, &tag, current, os_version)?;
+        let asset = ReleaseAsset {
+            url: web_download_url(&tag, &feed.asset.name)?,
+            name: feed.asset.name.clone(),
+            size: feed.asset.size,
+        };
+        Ok(Some((feed, asset)))
+    }
+
+    fn discover_api(
         &self,
         current: &Product,
         os_version: &str,
@@ -162,14 +204,10 @@ impl PreviewClient {
         let url = Url::parse(&format!("{API_ROOT}/releases?per_page=100"))?;
         let releases: Vec<GitHubRelease> = bounded_json(self.get(&url, false)?)?;
         for release in releases {
-            if release.draft
-                || !release.prerelease
-                || !release.tag_name.starts_with("stainless-preview-v")
-            {
+            if release.draft || !release.prerelease {
                 continue;
             }
-            let version = release.tag_name.trim_start_matches("stainless-preview-v");
-            let Ok(version) = version.parse::<semver::Version>() else {
+            let Some(version) = preview_tag_version(&release.tag_name) else {
                 continue;
             };
             if version <= current.version {
@@ -187,11 +225,7 @@ impl PreviewClient {
                 "Update feed is too large"
             );
             let feed: UpdateFeed = bounded_json(self.get(&metadata.url, true)?)?;
-            feed.validate_upgrade(current, os_version)?;
-            ensure!(
-                feed.release_tag == release.tag_name,
-                "Feed belongs to a different release"
-            );
+            accept_feed(&feed, &release.tag_name, current, os_version)?;
             let asset = release
                 .assets
                 .into_iter()
@@ -208,7 +242,6 @@ impl PreviewClient {
     }
 
     pub fn download(&self, asset: &ReleaseAsset, destination: &Path) -> Result<()> {
-        validate_asset_url(&asset.url)?;
         let mut response = self.get(&asset.url, true)?.take(asset.size + 1);
         let mut file = File::options()
             .write(true)
@@ -226,10 +259,38 @@ impl PreviewClient {
     }
 }
 
+fn accept_feed(feed: &UpdateFeed, tag: &str, current: &Product, os_version: &str) -> Result<()> {
+    feed.validate_upgrade(current, os_version)?;
+    ensure!(
+        feed.release_tag == tag,
+        "Feed belongs to a different release"
+    );
+    Ok(())
+}
+
+/// Returns the newest preview tag in this repository's Atom release feed that is newer
+/// than `current`. Entries are identified by the numeric repository ID, which survives
+/// renames; drafts never appear in the public feed.
+fn newest_feed_tag(atom: &str, current: &Product) -> Result<Option<String>> {
+    ensure!(
+        atom.contains("<feed") && atom.contains("</feed>"),
+        "Malformed or incomplete update metadata"
+    );
+    let marker = format!("<id>tag:github.com,2008:Repository/{REPOSITORY_ID}/");
+    Ok(atom
+        .split(marker.as_str())
+        .skip(1)
+        .filter_map(|rest| rest.split_once("</id>").map(|(tag, _)| tag))
+        .filter_map(|tag| preview_tag_version(tag).map(|version| (version, tag)))
+        .filter(|(version, _)| *version > current.version)
+        .max_by(|left, right| left.0.cmp(&right.0))
+        .map(|(_, tag)| tag.to_owned()))
+}
+
 fn http_failure(status: u16, authenticated: bool, rate_limited: bool) -> String {
     let advice = match (authenticated, rate_limited, status) {
         (false, true, _) => {
-            "GitHub's anonymous API limit is shared by everyone on this network. Updates retry automatically; an optional read-only GitHub token raises the limit"
+            "GitHub is limiting anonymous requests from this network. Updates retry automatically; an optional read-only GitHub token avoids the shared anonymous limit"
         }
         (true, true, _) => {
             "GitHub's API rate limit for this token is exhausted. Updates retry automatically"
@@ -245,7 +306,7 @@ fn http_failure(status: u16, authenticated: bool, rate_limited: bool) -> String 
     format!("Update server returned HTTP {status}. {advice}; browsing is unaffected")
 }
 
-fn bounded_json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+fn bounded_body(response: Response) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     response
         .take(MAX_METADATA_BYTES + 1)
@@ -255,7 +316,12 @@ fn bounded_json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T>
         data.len() as u64 <= MAX_METADATA_BYTES,
         "Update metadata exceeds the size limit"
     );
-    serde_json::from_slice(&data).context("Malformed or incomplete update metadata")
+    Ok(data)
+}
+
+fn bounded_json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+    serde_json::from_slice(&bounded_body(response)?)
+        .context("Malformed or incomplete update metadata")
 }
 
 #[cfg(all(test, target_os = "macos"))]
