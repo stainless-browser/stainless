@@ -60,7 +60,7 @@ flowchart LR
     HIBP["api.pwnedpasswords.com, opt-in"]
     Push["User-configured Autopush server, opt-in"]
     Packs["Model packs on GitHub releases, consented"]
-    GitHub["api.github.com and release-asset hosts"]
+    GitHub["github.com, api.github.com and release-asset hosts"]
   end
 
   Browser <-->|"Mojo"| Renderer
@@ -163,7 +163,7 @@ for reading; nothing retires them yet. No vault key or encrypted-database key ex
 | Destination | Process | When | Details |
 | --- | --- | --- | --- |
 | Websites, DNS, certificate and revocation checks | Browser | User browsing | [Network baseline](phase-one.md#network-and-privacy-baseline) |
-| `api.github.com`, `release-assets.githubusercontent.com`, `objects.githubusercontent.com` | `stainless-update` | Startup and every 4 hours while the helper runs; anonymous unless a token exists | [Automatic updates](install-macos.md#automatic-updates) |
+| `github.com` (anonymous), `api.github.com` (with a token), `release-assets.githubusercontent.com`, `objects.githubusercontent.com` | `stainless-update` | Startup and every 4 hours while the helper runs; anonymous unless a token exists | [Automatic updates](install-macos.md#automatic-updates) |
 | `cdn.jsdelivr.net`, `raw.githubusercontent.com`, `codeberg.org`, `gitlab.com`, `hole.cert.pl` | Browser | About 30 seconds after start, then every 6 hours while threat protection is on (default) | [Threat lists](threat-protection.md#threat-lists) |
 | `api.pwnedpasswords.com` | Browser | Opt-in, after a sign-in, a password edit or Checkup | [Breach checks](threat-protection.md#password-breach-checks) |
 | User-configured Autopush server | Browser | Opt-in Web Push in regular profiles | [Web Push](web-push-self-hosting.md) |

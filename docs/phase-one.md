@@ -122,7 +122,7 @@ No telemetry is not a no-network guarantee:
 | User navigations, DNS and provider search | Normal browsing; direct DuckDuckGo search is not locally sanitized yet |
 | Certificate/revocation validation | Normal inherited TLS checks remain required; removal does not waive certificate validation |
 | Safe Browsing, Google component/extension delivery, portal/time/suggestions/variation checks | Disabled/unavailable; current source also removes their settings controls, while retaining backend restrictions |
-| GitHub API and release-asset hosts | Startup/periodic update checks; anonymous in current source, after token authorization in preview.8 and earlier |
+| GitHub release feed, API and release-asset hosts | Startup/periodic update checks; anonymous in current source, after token authorization in preview.8 and earlier |
 | Threat-list hosts (current source) | HaGeZi mirrors and CERT Polska list downloads every 6 hours while threat protection is on; no visited URL is sent |
 | Have I Been Pwned (current source, opt-in) | 5-character SHA-1 prefixes after a sign-in, a saved-password edit or a Checkup run, only when breach checks are on |
 | Google sign-in/sync and other Google-backed browser services | Disabled/unavailable; user-directed Google-site visits and explicit custom providers are separate |

@@ -14,6 +14,8 @@ ROOT = "/repositories/1305167953/releases"
 API = "https://api.github.com" + ROOT
 # Listings name assets under the repository's current owner.
 OWNER_ROOT = "/repos/stainless-browser/stainless/releases"
+WEB_ROOT = "/stainless-browser/stainless/releases"
+ATOM_ID = "tag:github.com,2008:Repository/{}/{}"
 AUTHORIZATION = "Bearer synthetic-update-authorization"
 MAX_METADATA_BYTES = 1024 * 1024
 PAYLOAD = b"abc"
@@ -29,6 +31,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_CONNECT(self):
         if self.path not in (
             "api.github.com:443",
+            "github.com:443",
             "release-assets.githubusercontent.com:443",
         ):
             self.send_error(502, "Fixture refuses external destinations")
@@ -103,10 +106,15 @@ class Handler(BaseHTTPRequestHandler):
         if scenario == "private_repo" and authorization is None:
             self.reply(b"Not Found", 404)
             return
-        if scenario == "rate_limited":
-            self.send_response(403)
+        web = self.headers.get("Host") == "github.com"
+        if web and authorization is not None:
+            self.reply(b"Credential was sent to github.com", 400)
+            return
+        if scenario == "rate_limited" or (scenario == "api_rate_limited" and not web):
+            self.send_response(429 if web else 403)
             self.send_header("Content-Length", "0")
-            self.send_header("X-RateLimit-Remaining", "0")
+            if not web:
+                self.send_header("X-RateLimit-Remaining", "0")
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
@@ -123,6 +131,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         request = urlsplit(self.path)
         path = request.path
+        if web:
+            self.web(path)
+            return
         if scenario == "foreign_repository_redirect" and path == ROOT:
             self.reply(
                 b"", 301,
@@ -182,6 +193,39 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(PAYLOAD + b"x")
             else:
                 self.reply(PAYLOAD)
+        else:
+            self.reply(b"Unknown synthetic endpoint", 404)
+
+    def web(self, path):
+        """Serves github.com's public release feed and download redirects."""
+        scenario = self.server.scenario
+        feed = self.feed()
+        tag = feed["release_tag"]
+        if path == WEB_ROOT + ".atom":
+            if scenario == "bad_atom":
+                self.reply(b"<html>Synthetic captive portal</html>")
+                return
+            # The newest preview is listed after decoys: an older preview, a foreign
+            # repository's newer tag and a non-preview tag.
+            entries = [
+                (1305167953, "stainless-preview-v0.1.0-preview.1"),
+                (1, "stainless-preview-v9.0.0-preview.1"),
+                (1305167953, "v9.0.0"),
+                (1305167953, tag),
+            ]
+            body = '<?xml version="1.0"?>\n<feed xmlns="http://www.w3.org/2005/Atom">\n'
+            for repository, name in entries:
+                body += "<entry><id>{}</id><title>Synthetic</title></entry>\n".format(
+                    ATOM_ID.format(repository, name)
+                )
+            self.reply((body + "</feed>\n").encode())
+        elif path == "{}/download/{}/stainless-preview.json".format(WEB_ROOT, tag):
+            self.reply(json.dumps(feed).encode())
+        elif path == "{}/download/{}/{}".format(WEB_ROOT, tag, feed["asset"]["name"]):
+            self.reply(
+                b"", 302,
+                location="https://release-assets.githubusercontent.com/fixture.zip",
+            )
         else:
             self.reply(b"Unknown synthetic endpoint", 404)
 

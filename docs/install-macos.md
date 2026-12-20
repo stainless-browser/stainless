@@ -175,9 +175,13 @@ Stronger modes, deletion and automatic migration are not offered.
 ## Automatic updates
 
 Ordinary browsing is account-free. Updaters built from current source read this public
-repository's releases anonymously, so no token or GitHub account is needed. An optional
-read-only token only raises GitHub's anonymous API rate limit (60 requests per hour per IP
-address) or reaches a private fork. **Published previews up to preview.8 still require a
+repository's releases anonymously, so no token or GitHub account is needed. Anonymous
+checks read the public release feed (`github.com/stainless-browser/stainless/releases.atom`)
+and `github.com` release downloads, not the REST API, so other anonymous API clients on the
+same network cannot exhaust the updater's quota. Preview.15 and earlier used the REST API
+anonymously and could fail with HTTP 403 when its 60 requests per hour per IP address ran
+out; with them, add a token or wait for the limit to reset. With a token, checks use the
+REST API, which a private fork needs. **Published previews up to preview.8 still require a
 token** until they update to a release built from current source.
 
 The repository moved from `mbianchidev/stainless` to `stainless-browser/stainless`.

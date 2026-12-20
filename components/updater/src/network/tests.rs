@@ -40,7 +40,8 @@ impl TestServer {
              [ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n\
              [server]\nbasicConstraints=critical,CA:FALSE\n\
              keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n\
-             subjectAltName=DNS:api.github.com,DNS:release-assets.githubusercontent.com\n",
+             subjectAltName=DNS:api.github.com,DNS:github.com,\
+             DNS:release-assets.githubusercontent.com\n",
         )?;
         for args in [
             vec![
@@ -213,6 +214,40 @@ fn public_releases_update_anonymously_without_sending_credentials() -> Result<()
 }
 
 #[test]
+fn anonymous_checks_use_the_release_feed_not_the_exhausted_api() -> Result<()> {
+    let server = TestServer::start("api_rate_limited")?;
+    let client = server.client_with(true, None)?;
+    let (feed, asset) = client
+        .discover(&current(), "26.6")?
+        .context("Anonymous check did not find the newest preview in the release feed")?;
+    assert_eq!(feed.release.build, 2);
+    assert_eq!(asset.url.host_str(), Some("github.com"));
+    let download = server.directory.path().join("update.zip");
+    client.download(&asset, &download)?;
+    verify_asset(&download, &feed.asset)?;
+    assert!(client.discover(&feed.release, "26.6")?.is_none());
+    let message = format!(
+        "{:#}",
+        server
+            .client(true)?
+            .discover(&current(), "26.6")
+            .unwrap_err()
+    );
+    assert!(message.contains("limit for this token"), "{message}");
+
+    let server = TestServer::start("bad_atom")?;
+    let message = format!(
+        "{:#}",
+        server
+            .client_with(true, None)?
+            .discover(&current(), "26.6")
+            .unwrap_err()
+    );
+    assert!(message.contains("Malformed or incomplete"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn anonymous_denials_and_rate_limits_explain_the_optional_token() -> Result<()> {
     for (scenario, token, expected) in [
         (
@@ -220,7 +255,7 @@ fn anonymous_denials_and_rate_limits_explain_the_optional_token() -> Result<()> 
             None,
             "private fork needs an optional read-only GitHub token",
         ),
-        ("rate_limited", None, "anonymous API limit"),
+        ("rate_limited", None, "limiting anonymous requests"),
         (
             "rate_limited",
             Some("synthetic-update-authorization"),
