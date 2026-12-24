@@ -1,6 +1,6 @@
 # Update mirrors
 
-*Current source.* The updater can fetch previews from HTTPS mirrors that you choose, so that
+*From preview.16.* The updater can fetch previews from HTTPS mirrors that you choose, so that
 updates do not depend on GitHub alone. There is no built-in mirror, and only you can add one.
 
 ## Use a mirror
