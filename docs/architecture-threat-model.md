@@ -22,7 +22,7 @@ windows: run it only in the
 `./tools/stainless smoke APP` ([`tools/xtask/src/smoke.rs`](../tools/xtask/src/smoke.rs)).
 "Rust" tests run in `./tools/stainless test` and CI.
 
-## Architecture version 6
+## Architecture version 5
 
 ```mermaid
 flowchart LR
@@ -268,4 +268,3 @@ This page covers #4's first two acceptance criteria. Still open:
 | 3 | 2026-11-28 | Local worker `Summarize` request and summary runtime entry point; threat row for page and search-result text reaching local summaries (patch 0050) |
 | 4 | 2026-12-11 | Stainless Search page, its egress row and threat row (patch 0051) |
 | 5 | 2026-12-19 | Safe Storage key rotation: older roots move to their own key, stored values are rewritten and old keys stay for reading (patch 0054) |
-| 6 | 2026-12-24 | No boundary change. Smoke now checks that sandboxed children of one browser are denied another live root |
