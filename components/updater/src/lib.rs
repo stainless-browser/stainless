@@ -3,6 +3,7 @@ pub mod history;
 pub mod install;
 pub mod mirrors;
 pub mod network;
+pub mod offline;
 pub mod trust;
 
 use anyhow::{Context, Result, ensure};

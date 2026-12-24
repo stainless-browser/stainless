@@ -380,18 +380,7 @@ impl PreviewClient {
         }
         let url = mirror.feed_url(self.trust.feed_name())?;
         let feed = self.trust.read(&bounded_body(self.get_mirror(&url)?)?)?;
-        feed.validate()?;
-        if feed.release == *current {
-            return Ok(None);
-        }
-        ensure!(
-            feed.release.version >= current.version,
-            "This mirror is out of date: it offers {}, older than the installed {}",
-            feed.release.version,
-            current.version
-        );
-        feed.validate_upgrade(current, os_version)?;
-        Ok(Some(feed))
+        offered(feed, current, os_version, "mirror")
     }
 
     fn get_mirror(&self, url: &Url) -> Result<Response> {
@@ -410,12 +399,34 @@ impl PreviewClient {
     }
 }
 
-fn save(response: Response, size: u64, destination: &Path) -> Result<()> {
+/// Returns the feed if it is an upgrade, or `None` if it is the installed version. `source`
+/// names what offered it.
+pub(crate) fn offered(
+    feed: UpdateFeed,
+    current: &Product,
+    os_version: &str,
+    source: &str,
+) -> Result<Option<UpdateFeed>> {
+    feed.validate()?;
+    if feed.release == *current {
+        return Ok(None);
+    }
+    ensure!(
+        feed.release.version >= current.version,
+        "This {source} is out of date: it offers {}, older than the installed {}",
+        feed.release.version,
+        current.version
+    );
+    feed.validate_upgrade(current, os_version)?;
+    Ok(Some(feed))
+}
+
+pub(crate) fn save(source: impl Read, size: u64, destination: &Path) -> Result<()> {
     let mut file = File::options()
         .write(true)
         .create_new(true)
         .open(destination)?;
-    let count = std::io::copy(&mut response.take(size + 1), &mut file)
+    let count = std::io::copy(&mut source.take(size + 1), &mut file)
         .context("Update download interrupted; the installed browser has not been changed")?;
     ensure!(
         count == size,

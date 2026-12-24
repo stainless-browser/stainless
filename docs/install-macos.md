@@ -241,6 +241,8 @@ the complete ZIP's size and SHA-256. It rejects malformed, corrupt, stale/downgr
 incompatible-schema payloads without replacing the app. Download credentials are not forwarded
 to cross-origin release-asset redirects.
 
+In *current source*, a Mac without internet access can [update from a file](offline-updates.md).
+
 **Restart to Update** requests normal browser quit. Resolve any download/unsaved-work prompt
 yourself; the updater does not force-close active work. It will only replace files after every
 Stainless browser instance for the current macOS user releases its installation lock. A staged update can also

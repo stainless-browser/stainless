@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 private struct Reply: Decodable, Sendable {
     let state: String
@@ -67,6 +68,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
     private let restartItem = NSMenuItem(title: "Restart to Update", action: #selector(restart), keyEquivalent: "")
     private let forgetItem = NSMenuItem(title: "Remove GitHub Token", action: #selector(forget), keyEquivalent: "")
     private let historyItem = NSMenuItem(title: "Update History...", action: #selector(showHistory), keyEquivalent: "")
+    private let importItem = NSMenuItem(title: "Update From File...", action: #selector(importUpdate), keyEquivalent: "")
     private let mirrorsItem = NSMenuItem(title: "Update Mirrors...", action: #selector(editMirrors), keyEquivalent: "")
     private let profilesItem = NSMenuItem(title: "Managed Profiles...", action: #selector(showProfiles), keyEquivalent: "")
     private var runner: Runner?
@@ -113,7 +115,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         menu.addItem(.separator())
-        for item in [checkItem, authorizationItem, restartItem, forgetItem, mirrorsItem, historyItem] {
+        for item in [checkItem, importItem, authorizationItem, restartItem, forgetItem, mirrorsItem, historyItem] {
             item.target = self
             menu.addItem(item)
         }
@@ -285,6 +287,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
             ?? (busy ? "Wait for the current update operation before entering profile recovery." : nil)
         profileChooser?.runningBrowserCount = browsers.count
         checkItem.isEnabled = !busy && runner != nil && !recovery.isPending && !profileRecovery
+        importItem.isEnabled = checkItem.isEnabled
         authorizationItem.isEnabled = !busy && runner != nil && !profileRecovery
         restartItem.isEnabled = !busy && staged && !restartRequested && !profileRecovery
         forgetItem.isEnabled = !busy && runner != nil && !profileRecovery
@@ -380,6 +383,29 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func forget() { perform("forget") }
+
+    @objc private func importUpdate() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose stainless-preview.signed.json. The update's ZIP file must be in the same folder."
+        panel.prompt = "Check Update"
+        panel.allowedContentTypes = [.json]
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        statusLine.title = "Checking the update file..."
+        perform("import", input: file.path) { reply in
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = switch reply.state {
+                case "staged": "Update ready"
+                case "error": "This update was not accepted"
+                default: "Nothing to update"
+                }
+                alert.informativeText = reply.message
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
+    }
 
     @objc private func showHistory() {
         perform("history") { reply in

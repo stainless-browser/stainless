@@ -109,6 +109,10 @@ impl Trust {
         }
     }
 
+    pub fn requires_signature(&self) -> bool {
+        self.keys.is_some()
+    }
+
     /// The only feed file this updater reads. With pinned keys there is no unsigned fallback.
     pub fn feed_name(&self) -> &'static str {
         if self.keys.is_some() {
