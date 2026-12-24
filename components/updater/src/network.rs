@@ -1,15 +1,17 @@
-use anyhow::{Context, Result, ensure};
+use crate::mirrors::Mirror;
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::redirect::Policy;
 use serde::Deserialize;
 use stainless_release::{
     API_ROOT, FEED_NAME, MAX_METADATA_BYTES, Product, REPOSITORY_ID, UpdateFeed, WEB_ROOT,
     preview_tag_version, validate_api_url, validate_asset_url, validate_redirect, validate_web_url,
-    web_download_url,
+    verify_asset, web_download_url,
 };
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
@@ -36,7 +38,24 @@ struct GitHubRelease {
 
 pub struct PreviewClient {
     client: Client,
+    // Separate, so that a mirror gets neither GitHub's redirect allowlist nor its token.
+    mirror_client: Client,
     token: Option<Zeroizing<String>>,
+}
+
+/// A downloaded payload that matches its feed.
+#[derive(Debug)]
+pub struct Update {
+    pub feed: UpdateFeed,
+    pub payload: PathBuf,
+    pub mirror: Option<Mirror>,
+}
+
+#[derive(Debug)]
+pub struct Check {
+    pub update: Option<Update>,
+    /// Why each source tried before the one that answered did not.
+    pub failures: Vec<String>,
 }
 
 /// Returns the optional user-provided GitHub token. Public releases need none.
@@ -101,21 +120,45 @@ impl PreviewClient {
             .https_only(true)
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(3600))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 || validate_redirect(attempt.url()).is_err() {
-                    attempt.error("Untrusted or excessive update redirect")
-                } else {
-                    attempt.follow()
-                }
-            }))
             .user_agent("Stainless-Preview-Updater/1")
     }
 
+    fn github_redirects() -> Policy {
+        Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || validate_redirect(attempt.url()).is_err() {
+                attempt.error("Untrusted or excessive update redirect")
+            } else {
+                attempt.follow()
+            }
+        })
+    }
+
+    fn mirror_redirects() -> Policy {
+        Policy::custom(|attempt| {
+            let same_origin = attempt
+                .previous()
+                .first()
+                .is_some_and(|first| first.origin() == attempt.url().origin());
+            if attempt.previous().len() >= 5 || !same_origin {
+                attempt.error("Mirror redirected to another origin or too often")
+            } else {
+                attempt.follow()
+            }
+        })
+    }
+
     pub fn new(token: Option<Zeroizing<String>>) -> Result<Self> {
-        let client = Self::client_builder()
-            .build()
-            .context("Cannot initialize validated HTTPS networking")?;
-        Ok(Self { client, token })
+        let build = |redirects| {
+            Self::client_builder()
+                .redirect(redirects)
+                .build()
+                .context("Cannot initialize validated HTTPS networking")
+        };
+        Ok(Self {
+            client: build(Self::github_redirects())?,
+            mirror_client: build(Self::mirror_redirects())?,
+            token,
+        })
     }
 
     fn get(&self, url: &Url, binary: bool) -> Result<Response> {
@@ -242,21 +285,132 @@ impl PreviewClient {
     }
 
     pub fn download(&self, asset: &ReleaseAsset, destination: &Path) -> Result<()> {
-        let mut response = self.get(&asset.url, true)?.take(asset.size + 1);
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(destination)?;
-        let count = std::io::copy(&mut response, &mut file)
-            .context("Update download interrupted; the installed browser has not been changed")?;
-        ensure!(
-            count == asset.size,
-            "Update download was truncated or exceeded the declared size"
-        );
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
+        save(self.get(&asset.url, true)?, asset.size, destination)
     }
+
+    /// Checks GitHub first and tries each mirror in order only if the sources before it
+    /// failed. Once GitHub has announced a release, a mirror can supply only that payload.
+    pub fn check(
+        &self,
+        current: &Product,
+        os_version: &str,
+        mirrors: &[Mirror],
+        directory: &Path,
+        accept_build: impl Fn(u64) -> Result<()>,
+    ) -> Result<Check> {
+        let mut announced = None;
+        let github = self
+            .discover(current, os_version)
+            .and_then(|found| match found {
+                None => Ok(None),
+                Some((feed, asset)) => {
+                    announced = Some(feed.clone());
+                    accept_build(feed.release.build)?;
+                    let payload = directory.join("update.zip");
+                    self.download(&asset, &payload)?;
+                    verify_asset(&payload, &feed.asset)?;
+                    Ok(Some(Update {
+                        feed,
+                        payload,
+                        mirror: None,
+                    }))
+                }
+            });
+        let error = match github {
+            Ok(update) => {
+                return Ok(Check {
+                    update,
+                    failures: Vec::new(),
+                });
+            }
+            Err(error) => error,
+        };
+        if mirrors.is_empty() {
+            return Err(error);
+        }
+        if let Some(feed) = &announced {
+            accept_build(feed.release.build)?;
+        }
+        let mut failures = vec![format!("GitHub: {error:#}")];
+        for (index, mirror) in mirrors.iter().enumerate() {
+            let payload = directory.join(format!("mirror-{index}.zip"));
+            let result = self
+                .mirror_feed(mirror, announced.as_ref(), current, os_version)
+                .and_then(|feed| {
+                    let Some(feed) = feed else { return Ok(None) };
+                    accept_build(feed.release.build)?;
+                    let response = self.get_mirror(&mirror.payload_url(&feed)?)?;
+                    save(response, feed.asset.size, &payload)?;
+                    verify_asset(&payload, &feed.asset)?;
+                    Ok(Some(Update {
+                        feed,
+                        payload,
+                        mirror: Some(mirror.clone()),
+                    }))
+                });
+            match result {
+                Ok(update) => return Ok(Check { update, failures }),
+                Err(error) => failures.push(format!("{}: {error:#}", mirror.as_str())),
+            }
+        }
+        bail!("No update source worked. {}", failures.join(" | "))
+    }
+
+    fn mirror_feed(
+        &self,
+        mirror: &Mirror,
+        announced: Option<&UpdateFeed>,
+        current: &Product,
+        os_version: &str,
+    ) -> Result<Option<UpdateFeed>> {
+        if let Some(feed) = announced {
+            return Ok(Some(feed.clone()));
+        }
+        let feed: UpdateFeed = bounded_json(self.get_mirror(&mirror.feed_url()?)?)?;
+        feed.validate()?;
+        if feed.release == *current {
+            return Ok(None);
+        }
+        ensure!(
+            feed.release.version >= current.version,
+            "This mirror is out of date: it offers {}, older than the installed {}",
+            feed.release.version,
+            current.version
+        );
+        feed.validate_upgrade(current, os_version)?;
+        Ok(Some(feed))
+    }
+
+    fn get_mirror(&self, url: &Url) -> Result<Response> {
+        let response = self.mirror_client.get(url.clone()).send().map_err(|_| {
+            anyhow::anyhow!(
+                "HTTPS request failed. Check the mirror's address, certificate and redirects"
+            )
+        })?;
+        let status = response.status();
+        ensure!(
+            status.is_success(),
+            "The mirror returned HTTP {}",
+            status.as_u16()
+        );
+        Ok(response)
+    }
+}
+
+fn save(response: Response, size: u64, destination: &Path) -> Result<()> {
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let count = std::io::copy(&mut response.take(size + 1), &mut file)
+        .context("Update download interrupted; the installed browser has not been changed")?;
+    ensure!(
+        count == size,
+        "Update download was truncated or exceeded the declared size"
+    );
+    file.flush()?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn accept_feed(feed: &UpdateFeed, tag: &str, current: &Product, os_version: &str) -> Result<()> {

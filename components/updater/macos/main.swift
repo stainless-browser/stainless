@@ -5,6 +5,7 @@ private struct Reply: Decodable, Sendable {
     let state: String
     let message: String
     let version: String?
+    let mirrors: [String]?
 }
 
 private struct Runner: Sendable {
@@ -56,6 +57,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
     private let authorizationItem = NSMenuItem(title: "Add Optional GitHub Token...", action: #selector(authorize), keyEquivalent: "")
     private let restartItem = NSMenuItem(title: "Restart to Update", action: #selector(restart), keyEquivalent: "")
     private let forgetItem = NSMenuItem(title: "Remove GitHub Token", action: #selector(forget), keyEquivalent: "")
+    private let mirrorsItem = NSMenuItem(title: "Update Mirrors...", action: #selector(editMirrors), keyEquivalent: "")
     private let profilesItem = NSMenuItem(title: "Managed Profiles...", action: #selector(showProfiles), keyEquivalent: "")
     private var runner: Runner?
     private var browserApp: URL?
@@ -101,7 +103,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         menu.addItem(.separator())
-        for item in [checkItem, authorizationItem, restartItem, forgetItem] {
+        for item in [checkItem, authorizationItem, restartItem, forgetItem, mirrorsItem] {
             item.target = self
             menu.addItem(item)
         }
@@ -198,7 +200,8 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                 }.value
                 busy = false
                 if operation == "reconcile" && reply.state == "error" { recovery.fail(at: Date()) }
-                apply(reply)
+                // Reading the mirror list says nothing about the state of updates.
+                if operation != "mirrors" || reply.state == "error" { apply(reply) }
                 completion?(reply)
             } catch {
                 busy = false
@@ -275,6 +278,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         authorizationItem.isEnabled = !busy && runner != nil && !profileRecovery
         restartItem.isEnabled = !busy && staged && !restartRequested && !profileRecovery
         forgetItem.isEnabled = !busy && runner != nil && !profileRecovery
+        mirrorsItem.isEnabled = !busy && runner != nil && !profileRecovery
     }
 
     private func checkAutomatically() {
@@ -365,6 +369,44 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func forget() { perform("forget") }
+
+    @objc private func editMirrors() {
+        perform("mirrors") { reply in
+            guard let mirrors = reply.mirrors else { return }
+            // Let the finished operation re-enable the controls before the dialog blocks.
+            DispatchQueue.main.async { self.showMirrorEditor(mirrors, problem: reply.message) }
+        }
+    }
+
+    private func showMirrorEditor(_ mirrors: [String], problem: String) {
+        let alert = NSAlert()
+        alert.messageText = "Update mirrors"
+        alert.informativeText = (problem.isEmpty ? "" : problem + "\n\n")
+            + "Stainless updates from GitHub. If GitHub fails, it tries these HTTPS addresses in order, one per line. Updates are not signed yet, so add only mirrors you trust as much as GitHub. Leave empty to use GitHub only."
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 96))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let text = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+        text.isRichText = false
+        text.isAutomaticQuoteSubstitutionEnabled = false
+        text.isAutomaticDashSubstitutionEnabled = false
+        text.isAutomaticTextReplacementEnabled = false
+        text.isAutomaticSpellingCorrectionEnabled = false
+        text.autoresizingMask = .width
+        text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        text.string = mirrors.joined(separator: "\n")
+        text.setAccessibilityLabel("Update mirror addresses, one per line")
+        scroll.documentView = text
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = text
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        perform("set-mirrors", input: text.string) { reply in
+            if reply.state == "mirrors_saved" { self.checkAutomatically() }
+        }
+    }
 
     @objc private func restart() {
         guard staged && !busy && profileChooser?.holdsRecoveryBoundary != true else { return }

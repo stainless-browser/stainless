@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use stainless_profiles::native;
-use stainless_updater::{Locations, Status, bundle, install, network, write_json};
+use stainless_updater::{Locations, Status, bundle, install, mirrors, network, write_json};
 use std::io::Read;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -95,15 +95,81 @@ fn execute() -> Result<Status> {
             "check" => {
                 let current = bundle::product(&locations.app)?;
                 let client = network::PreviewClient::new(network::token()?)?;
-                if let Some((feed, asset)) = client.discover(&current, &install::os_version()?)? {
-                    install::reject_failed_build(&locations, feed.release.build)?;
-                    let download = tempfile::tempdir_in(&locations.state)?;
-                    let payload = download.path().join("update.zip");
-                    client.download(&asset, &payload)?;
-                    install::stage(&locations, &feed, &payload)?
-                } else {
-                    Status::new("current", "No newer preview is available.")
+                let download = tempfile::tempdir_in(&locations.state)?;
+                // Damaged mirrors must not stop updates from GitHub.
+                let (mirrors, damaged) = match mirrors::load(&locations.state) {
+                    Ok(mirrors) => (mirrors, None),
+                    Err(error) => (Vec::new(), Some(format!("Mirrors: {error:#}"))),
+                };
+                let mut check = client.check(
+                    &current,
+                    &install::os_version()?,
+                    &mirrors,
+                    download.path(),
+                    |build| install::reject_failed_build(&locations, build),
+                )?;
+                let mirror_only = !check.failures.is_empty();
+                check.failures.extend(damaged);
+                for failure in &check.failures {
+                    eprintln!("Stainless updater: source failed: {failure}");
                 }
+                let mut status = match &check.update {
+                    Some(update) => {
+                        let mut status = install::stage(&locations, &update.feed, &update.payload)?;
+                        if let Some(mirror) = &update.mirror {
+                            status.message =
+                                format!("{} Downloaded from {}.", status.message, mirror.as_str());
+                        }
+                        status
+                    }
+                    None if mirror_only => {
+                        Status::new("current", "The mirror lists no newer preview.")
+                    }
+                    None => Status::new("current", "No newer preview is available."),
+                };
+                if !check.failures.is_empty() {
+                    status.message = format!(
+                        "{} Sources that failed: {}",
+                        status.message,
+                        check.failures.join(" | ")
+                    );
+                }
+                status
+            }
+            "mirrors" => {
+                // An unreadable list still opens the editor, so that it can be replaced.
+                let (message, mirrors) = match mirrors::load(&locations.state) {
+                    Ok(mirrors) => (String::new(), mirrors),
+                    Err(error) => (format!("{error:#}"), Vec::new()),
+                };
+                let mut status = Status::new("mirrors", message);
+                status.mirrors = Some(
+                    mirrors
+                        .iter()
+                        .map(|mirror| mirror.as_str().to_owned())
+                        .collect(),
+                );
+                status
+            }
+            "set-mirrors" => {
+                let mut input = String::new();
+                std::io::stdin()
+                    .take(mirrors::MAX_SETTING_BYTES + 1)
+                    .read_to_string(&mut input)?;
+                ensure!(
+                    input.len() as u64 <= mirrors::MAX_SETTING_BYTES,
+                    "The list of update mirrors is too long"
+                );
+                let chosen = mirrors::parse_lines(&input)?;
+                mirrors::save(&locations.state, &chosen)?;
+                Status::new(
+                    "mirrors_saved",
+                    if chosen.is_empty() {
+                        "No update mirrors. Updates come from GitHub only."
+                    } else {
+                        "Update mirrors saved. They are used only when GitHub fails."
+                    },
+                )
             }
             "install" => install::install(&locations)?,
             "reconcile" => install::reconcile(
@@ -116,7 +182,7 @@ fn execute() -> Result<Status> {
     let status = match result {
         Ok(status) => status,
         Err(error) => {
-            if !matches!(operation, "status" | "reconcile") {
+            if !matches!(operation, "status" | "reconcile" | "mirrors") {
                 write_json(
                     &locations.state.join("status.json"),
                     &Status::new("error", format!("{error:#}")),
@@ -126,7 +192,7 @@ fn execute() -> Result<Status> {
             return Err(error);
         }
     };
-    if operation != "status" {
+    if !matches!(operation, "status" | "mirrors") {
         write_json(&locations.state.join("status.json"), &status)?;
     }
     Ok(status)
