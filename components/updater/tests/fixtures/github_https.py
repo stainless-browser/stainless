@@ -212,6 +212,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def mirror(self, scenario):
         """Serves the documented mirror layout below /stainless/."""
+        if self.server.mirror_root is not None:
+            root = self.server.mirror_root.resolve()
+            path = (root / self.path.removeprefix("/stainless/")).resolve()
+            if path.is_relative_to(root) and path.is_file():
+                self.reply(path.read_bytes())
+            else:
+                self.reply(b"Not in the mirror", 404)
+            return
         feed = self.feed()
         payload = PAYLOAD
         if scenario in ("current", "stale"):
@@ -277,11 +285,13 @@ class Handler(BaseHTTPRequestHandler):
 parser = argparse.ArgumentParser()
 parser.add_argument("--scenario", required=True)
 parser.add_argument("--mirror", default="healthy")
+parser.add_argument("--mirror-root", type=Path)
 args = parser.parse_args()
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 server.daemon_threads = True
 server.scenario = args.scenario
 server.mirror = args.mirror
+server.mirror_root = args.mirror_root
 server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 server.tls.load_cert_chain("server.pem", "server-key.pem")
 Path("port.tmp").write_text(str(server.server_port), encoding="ascii")
