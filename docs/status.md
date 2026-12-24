@@ -124,7 +124,8 @@ It pins Chromium **160.0.8195.45**
 Unreleased so far: [built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by
 default, [updates from a file](offline-updates.md) for Macs without internet access, a
 [network rate per process](resource-overview.md#metrics-and-attribution) in the
-resource overview, an [audit log](audit-log.md) of update decisions, and an
+resource overview, an [audit log](audit-log.md) of update decisions,
+[certificate and connection details](connection-details.md) with warnings for weaker connections, and an
 [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after
 the update bar is closed. The native browser tests for the network rate and the update notice are
 compiled but have not been run.

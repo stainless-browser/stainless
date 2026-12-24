@@ -1,0 +1,1660 @@
+diff --git a/chrome/browser/browsing_data/BUILD.gn b/chrome/browser/browsing_data/BUILD.gn
+index 5fd679939a0c17b2b6e139c5a1871cb9958645e8..4a4a9255eaad716c3310e3ec907823d41c29800c 100644
+--- a/chrome/browser/browsing_data/BUILD.gn
++++ b/chrome/browser/browsing_data/BUILD.gn
+@@ -139,6 +139,7 @@ source_set("impl") {
+     "//chrome/browser/signin",
+     "//chrome/browser/skills",
+     "//chrome/browser/spellchecker",
++    "//chrome/browser/stainless_connection",
+     "//chrome/browser/strike_database",
+     "//chrome/browser/sync",
+     "//chrome/browser/sync:factories",
+diff --git a/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc b/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc
+index a09eb48f14d5ef045f76e4b90e8ab68f4db6d0af..ee43c897ddf41be379d19c2679cbae95997997b6 100644
+--- a/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc
++++ b/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc
+@@ -83,6 +83,7 @@
+ #include "chrome/browser/skills/skills_service_factory.h"
+ #include "chrome/browser/spellchecker/spellcheck_factory.h"
+ #include "chrome/browser/spellchecker/spellcheck_service.h"
++#include "chrome/browser/stainless_connection/connection_history.h"
+ #include "chrome/browser/strike_database/strike_database_factory.h"
+ #include "chrome/browser/sync/sync_service_factory.h"
+ #include "chrome/browser/translate/chrome_translate_client.h"
+@@ -422,6 +423,7 @@ void ChromeBrowsingDataRemoverDelegate::RemoveEmbedderData(
+   //////////////////////////////////////////////////////////////////////////////
+   // DATA_TYPE_HISTORY
+   if ((remove_mask & constants::DATA_TYPE_HISTORY) && may_delete_history) {
++    stainless::ConnectionHistory::Clear(profile_);
+     history::HistoryService* history_service =
+         HistoryServiceFactory::GetForProfile(
+             profile_, ServiceAccessType::EXPLICIT_ACCESS);
+diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/browser/net/system_network_context_manager.cc
+index 53685d399bf4ceb2b6c36d1420f863e38f88710c..51958a94dac1c416bb0857942f0474f385d01cea 100644
+--- a/chrome/browser/net/system_network_context_manager.cc
++++ b/chrome/browser/net/system_network_context_manager.cc
+@@ -713,11 +713,11 @@ SystemNetworkContextManager::SystemNetworkContextManager(
+       true, base::DoNothing());
+ #endif
+ 
+-  if (IsCertificateTransparencyEnabled()) {
+-    content::GetCertVerifierServiceFactory()->UpdateCtLogList(
+-        GetStaticCtLogListMojo(),
+-        certificate_transparency::GetLogListTimestamp(), base::DoNothing());
+-  }
++  // Always set, so that the certificate viewer can report Certificate
++  // Transparency. ChromeRequireCTDelegate does not require it.
++  content::GetCertVerifierServiceFactory()->UpdateCtLogList(
++      GetStaticCtLogListMojo(), certificate_transparency::GetLogListTimestamp(),
++      base::DoNothing());
+ 
+   if (content::IsOutOfProcessNetworkService() &&
+       base::FeatureList::IsEnabled(
+diff --git a/chrome/browser/resources/certificate_viewer/certificate_viewer.css b/chrome/browser/resources/certificate_viewer/certificate_viewer.css
+index fa545c17eed1cec8232dc9c90230a5cb12d37e86..5fc0fe199a8dd5639bcc9588e90cbbce8182c10f 100644
+--- a/chrome/browser/resources/certificate_viewer/certificate_viewer.css
++++ b/chrome/browser/resources/certificate_viewer/certificate_viewer.css
+@@ -118,3 +118,24 @@ html {
+   margin-inline-start: 1px;
+ }
+ 
++
++#connection-facts {
++  line-height: 18px;
++  margin: 17px 20px;
++}
++
++#connection-facts dt {
++  font-weight: bold;
++  margin-top: 16px;
++}
++
++#connection-facts dd {
++  margin-inline-start: 0;
++  overflow-wrap: anywhere;
++  user-select: text;
++  white-space: pre-wrap;
++}
++
++#connection-facts .reason {
++  color: #616161;
++}
+diff --git a/chrome/browser/resources/certificate_viewer/certificate_viewer.html b/chrome/browser/resources/certificate_viewer/certificate_viewer.html
+index f92bc0d60691f9303ec1ec9da3276fdd0dda483c..5268442f2f8d1b9f4b26e45cfd94cb56ac9740b1 100644
+--- a/chrome/browser/resources/certificate_viewer/certificate_viewer.html
++++ b/chrome/browser/resources/certificate_viewer/certificate_viewer.html
+@@ -13,6 +13,10 @@
+           tabindex="0">
+         $i18n{general}
+       </div>
++      <div slot="tab" id="connection-tab" role="tab"
++          aria-controls="connection">
++        Connection
++      </div>
+       <div slot="tab" id="details-tab" role="tab" aria-controls="details">
+         $i18n{details}
+       </div>
+@@ -94,6 +98,12 @@
+         </div>
+       </div>
+ 
++      <!-- Connection -->
++      <div slot="panel" id="connection" role="tabpanel"
++           aria-labelledby="connection-tab">
++        <dl id="connection-facts"></dl>
++      </div>
++
+       <!-- Details -->
+       <div slot="panel" id="details" role="tabpanel"
+            aria-labelledby="details-tab">
+diff --git a/chrome/browser/resources/certificate_viewer/certificate_viewer.ts b/chrome/browser/resources/certificate_viewer/certificate_viewer.ts
+index 9279467e6b3539a0b48c7521fc809157aa6d96d1..8e0f09b1151a769cb76b5d77aac6fdce1accf3b5 100644
+--- a/chrome/browser/resources/certificate_viewer/certificate_viewer.ts
++++ b/chrome/browser/resources/certificate_viewer/certificate_viewer.ts
+@@ -34,12 +34,20 @@ interface CertificateMetadata {
+   isEditable: boolean;
+ }
+ 
++interface ConnectionFact {
++  label: string;
++  value: string;
++  reason: string;
++  warning: boolean;
++}
++
+ interface CertificateInfo {
+   general: {[key: string]: string};
+   hierarchy: TreeInfo[];
+   isError: boolean;
+ 
+   certMetadata?: CertificateMetadata;
++  connection?: ConnectionFact[];
+ }
+ 
+ export interface TreeItemDetail {
+@@ -63,6 +71,7 @@ function initialize() {
+       JSON.parse(chrome.getVariableValue('dialogArguments')) as CertificateInfo;
+   getCertificateInfo(args);
+   getCertificateMetadata(args);
++  showConnection(args.connection);
+ 
+   /**
+    * Initialize the second tab's contents.
+@@ -101,6 +110,31 @@ function initialize() {
+   exportButton.onclick = exportCertificate;
+ }
+ 
++/** Shows how the page's connection was judged, or removes the empty tab. */
++function showConnection(facts: ConnectionFact[] = []) {
++  const list = document.querySelector<HTMLElement>('#connection-facts');
++  assert(list);
++  if (facts.length === 0) {
++    // cr-tab-box can still select a hidden tab with the keyboard.
++    document.querySelector('#connection-tab')!.remove();
++    document.querySelector('#connection')!.remove();
++    return;
++  }
++  for (const fact of facts) {
++    const label = document.createElement('dt');
++    label.textContent = fact.label;
++    const value = document.createElement('dd');
++    value.textContent = fact.warning ? `\u26A0 ${fact.value}` : fact.value;
++    list.append(label, value);
++    if (fact.reason) {
++      const reason = document.createElement('dd');
++      reason.className = 'reason';
++      reason.textContent = fact.reason;
++      list.append(reason);
++    }
++  }
++}
++
+ function getCertificateMetadata(certInfo: CertificateInfo) {
+   const modificationsTab =
+       document.querySelector<HTMLElement>('#modifications-tab');
+diff --git a/chrome/browser/stainless_connection/BUILD.gn b/chrome/browser/stainless_connection/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..829d5fefd9b7a6af18869eaaab94f054e3c76455
+--- /dev/null
++++ b/chrome/browser/stainless_connection/BUILD.gn
+@@ -0,0 +1,38 @@
++# Copyright 2026 Synctune Open
++
++source_set("stainless_connection") {
++  sources = [
++    "connection_facts.cc",
++    "connection_facts.h",
++    "connection_history.cc",
++    "connection_history.h",
++    "connection_tab_helper.cc",
++    "connection_tab_helper.h",
++  ]
++  public_deps = [
++    "//base",
++    "//content/public/browser",
++    "//url",
++  ]
++  deps = [
++    "//base:i18n",
++    "//components/certificate_transparency",
++    "//net",
++    "//third_party/boringssl",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "connection_unittest.cc" ]
++  deps = [
++    ":stainless_connection",
++    "//base",
++    "//components/certificate_transparency",
++    "//content/public/browser",
++    "//net",
++    "//net:test_support",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+diff --git a/chrome/browser/stainless_connection/connection_facts.cc b/chrome/browser/stainless_connection/connection_facts.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d37f6b1600ca3f7b0a2a120d8d4393d512a334b4
+--- /dev/null
++++ b/chrome/browser/stainless_connection/connection_facts.cc
+@@ -0,0 +1,405 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_connection/connection_facts.h"
++
++#include <algorithm>
++#include <string_view>
++#include <utility>
++
++#include "base/i18n/time_formatting.h"
++#include "base/notreached.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "components/certificate_transparency/ct_known_logs.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/ssl_status.h"
++#include "content/public/browser/web_contents.h"
++#include "net/base/net_errors.h"
++#include "net/cert/cert_status_flags.h"
++#include "net/cert/ct_policy_status.h"
++#include "net/cert/sct_status_flags.h"
++#include "net/cert/x509_certificate.h"
++#include "net/ssl/ssl_cipher_suite_names.h"
++#include "net/ssl/ssl_connection_status_flags.h"
++#include "third_party/boringssl/src/include/openssl/pool.h"
++#include "third_party/boringssl/src/include/openssl/ssl.h"
++
++namespace stainless {
++namespace {
++
++using net::ct::CTPolicyCompliance;
++
++constexpr size_t kMaxNamesShown = 20;
++
++std::string FormatTime(base::Time time) {
++  return base::UTF16ToUTF8(base::TimeFormatShortDateAndTime(time));
++}
++
++ConnectionFact DescribeEncryption(const content::SSLStatus& ssl) {
++  ConnectionFact fact{.label = "Encryption"};
++  const uint16_t suite =
++      net::SSLConnectionStatusToCipherSuite(ssl.connection_status);
++  if (!suite) {
++    fact.value = "Not available";
++    fact.reason = "The page came from the cache, without connection details.";
++    return fact;
++  }
++  const char* version;
++  net::SSLVersionToString(
++      &version, net::SSLConnectionStatusToVersion(ssl.connection_status));
++  const char *key_exchange, *cipher, *mac;
++  bool is_aead, is_tls13;
++  net::SSLCipherSuiteToStrings(&key_exchange, &cipher, &mac, &is_aead,
++                               &is_tls13, suite);
++  const char* group = ssl.key_exchange_group
++                          ? SSL_get_curve_name(ssl.key_exchange_group)
++                          : nullptr;
++  std::vector<std::string> parts = {version, cipher};
++  if (key_exchange) {
++    parts.push_back(key_exchange);
++  }
++  if (group) {
++    parts.push_back(group);
++  }
++  if (const char* signature =
++          ssl.peer_signature_algorithm
++              ? SSL_get_signature_algorithm_name(ssl.peer_signature_algorithm,
++                                                 /*include_curve=*/0)
++              : nullptr) {
++    parts.push_back(base::StrCat({"signed with ", signature}));
++  }
++  fact.value = base::JoinString(parts, ", ");
++
++  const int obsolete = net::ObsoleteSSLStatus(ssl.connection_status,
++                                              ssl.peer_signature_algorithm);
++  std::vector<std::string_view> weak;
++  if (obsolete & net::OBSOLETE_SSL_MASK_PROTOCOL) {
++    weak.push_back("protocol version");
++  }
++  if (obsolete & net::OBSOLETE_SSL_MASK_KEY_EXCHANGE) {
++    weak.push_back("key exchange");
++  }
++  if (obsolete & net::OBSOLETE_SSL_MASK_CIPHER) {
++    weak.push_back("cipher");
++  }
++  if (obsolete & net::OBSOLETE_SSL_MASK_SIGNATURE) {
++    weak.push_back("server signature");
++  }
++  fact.warning = !weak.empty();
++  fact.reason = weak.empty()
++                    ? "Every part meets Chromium's current standard."
++                    : base::StrCat({"Outdated by Chromium's current standard: ",
++                                    base::JoinString(weak, ", "), "."});
++  return fact;
++}
++
++ConnectionFact DescribeTrust(const content::SSLStatus& ssl) {
++  ConnectionFact fact{.label = "Trusted because of"};
++  if (net::IsCertStatusError(ssl.cert_status)) {
++    fact.value = "Nothing: the certificate was not accepted";
++    fact.reason =
++        net::ErrorToShortString(net::MapCertStatusToNetError(ssl.cert_status));
++    fact.warning = true;
++    return fact;
++  }
++  fact.value = RootName(*ssl.certificate);
++  switch (GetRootKind(ssl)) {
++    case RootKind::kPublic:
++      fact.reason = "A public certificate authority in Chromium's root store.";
++      break;
++    case RootKind::kUnknown:
++      fact.reason =
++          "This page came from the cache, which does not record whether the "
++          "authority is public. Reload the page to see it.";
++      break;
++    case RootKind::kAdded:
++      fact.reason =
++          "Not a public certificate authority. It was added on this Mac, in "
++          "Keychain Access, in Stainless or by an organization. Whoever holds "
++          "its key can read and change this connection.";
++      fact.warning = true;
++      break;
++  }
++  return fact;
++}
++
++bool NameCovers(std::string_view name, std::string_view host) {
++  if (base::EqualsCaseInsensitiveASCII(name, host)) {
++    return true;
++  }
++  const size_t dot = host.find('.');
++  return name.starts_with("*.") && dot != std::string_view::npos && dot > 0 &&
++         base::EqualsCaseInsensitiveASCII(name.substr(1), host.substr(dot));
++}
++
++ConnectionFact DescribeNames(const GURL& url, const content::SSLStatus& ssl) {
++  ConnectionFact fact{.label = "Issued for"};
++  std::vector<std::string> names;
++  ssl.certificate->GetSubjectAltName(&names, /*ip_addrs=*/nullptr);
++  const std::string host(url.host());
++  const auto match = std::ranges::find_if(
++      names, [&](const std::string& name) { return NameCovers(name, host); });
++  if (match != names.end()) {
++    fact.reason = base::StrCat({"This site is covered by ", *match, "."});
++    // Keep the name that matters visible when the list is cut.
++    std::rotate(names.begin(), match, match + 1);
++  } else if (ssl.cert_status & net::CERT_STATUS_COMMON_NAME_INVALID) {
++    fact.reason = base::StrCat({"No name covers ", host, "."});
++    fact.warning = true;
++  }
++  if (names.empty()) {
++    fact.value = "No domain names";
++    return fact;
++  }
++  const size_t hidden =
++      names.size() > kMaxNamesShown ? names.size() - kMaxNamesShown : 0;
++  names.resize(names.size() - hidden);
++  fact.value = base::JoinString(names, ", ");
++  if (hidden) {
++    base::StrAppend(&fact.value,
++                    {" and ", base::NumberToString(hidden), " more"});
++  }
++  return fact;
++}
++
++ConnectionFact DescribeValidity(const content::SSLStatus& ssl, base::Time now) {
++  const net::X509Certificate& certificate = *ssl.certificate;
++  ConnectionFact fact{.label = "Valid"};
++  fact.value = base::StrCat({FormatTime(certificate.valid_start()), " to ",
++                             FormatTime(certificate.valid_expiry())});
++  if (now < certificate.valid_start() || now > certificate.valid_expiry()) {
++    fact.reason = "The clock of this Mac is outside this period.";
++    fact.warning = true;
++  } else {
++    fact.reason = base::StrCat(
++        {"Expires in ",
++         base::NumberToString((certificate.valid_expiry() - now).InDays()),
++         " days."});
++  }
++  return fact;
++}
++
++ConnectionFact DescribeKey(const content::SSLStatus& ssl) {
++  size_t bits = 0;
++  auto type = net::X509Certificate::kPublicKeyTypeUnknown;
++  net::X509Certificate::GetPublicKeyInfo(ssl.certificate->cert_buffer(), &bits,
++                                         &type);
++  ConnectionFact fact{.label = "Site key"};
++  switch (type) {
++    case net::X509Certificate::kPublicKeyTypeRSA:
++      fact.value = base::StrCat({"RSA, ", base::NumberToString(bits), " bits"});
++      break;
++    case net::X509Certificate::kPublicKeyTypeECDSA:
++      fact.value =
++          base::StrCat({"ECDSA, ", base::NumberToString(bits), " bits"});
++      break;
++    default:
++      fact.value = "Another type";
++      break;
++  }
++  if (ssl.cert_status &
++      (net::CERT_STATUS_WEAK_KEY | net::CERT_STATUS_WEAK_SIGNATURE_ALGORITHM |
++       net::CERT_STATUS_SHA1_SIGNATURE_PRESENT)) {
++    fact.reason =
++        "The chain has a weak key or signature. The Details tab shows the "
++        "algorithms of each certificate.";
++    fact.warning = true;
++  }
++  return fact;
++}
++
++ConnectionFact DescribeTransparency(const content::SSLStatus& ssl,
++                                    base::Time log_list_time,
++                                    base::Time now) {
++  ConnectionFact fact{.label = "Public logs"};
++  if (GetRootKind(ssl) == RootKind::kUnknown) {
++    fact.value = "Not available";
++    fact.reason =
++        "This page came from the cache. Reload the page to see the logs.";
++    return fact;
++  }
++  if (GetRootKind(ssl) == RootKind::kAdded) {
++    fact.value = "Does not apply";
++    fact.reason =
++        "Only certificates from public authorities have to be in "
++        "Certificate Transparency logs.";
++    return fact;
++  }
++  std::vector<std::string> valid;
++  size_t unusable = 0;
++  for (const auto& entry : ssl.signed_certificate_timestamps) {
++    if (entry.status == net::ct::SCT_STATUS_OK) {
++      valid.push_back(base::StrCat({entry.sct->log_description, " (",
++                                    FormatTime(entry.sct->timestamp), ")"}));
++    } else {
++      ++unusable;
++    }
++  }
++  fact.value =
++      valid.empty() ? "No valid log promise" : base::JoinString(valid, "\n");
++  switch (ssl.ct_policy_compliance) {
++    case CTPolicyCompliance::CT_POLICY_COMPLIES_VIA_SCTS:
++      fact.reason =
++          "These logs signed a promise to publish the certificate. That meets "
++          "Chromium's Certificate Transparency policy.";
++      break;
++    case CTPolicyCompliance::CT_POLICY_NOT_ENOUGH_SCTS:
++    case CTPolicyCompliance::CT_POLICY_NOT_DIVERSE_SCTS:
++      fact.reason =
++          "Does not meet Chromium's Certificate Transparency policy, which "
++          "asks for promises from enough independent logs. Stainless reports "
++          "this but does not block the site.";
++      fact.warning = true;
++      break;
++    case CTPolicyCompliance::CT_POLICY_BUILD_NOT_TIMELY:
++      fact.reason = base::StrCat(
++          {"Not judged: the log list in this version of Stainless is ",
++           base::NumberToString((now - log_list_time).InDays()),
++           " days old. Update Stainless."});
++      break;
++    case CTPolicyCompliance::CT_POLICY_COMPLIANCE_DETAILS_NOT_AVAILABLE:
++    case CTPolicyCompliance::CT_POLICY_COUNT:
++      NOTREACHED();  // This is RootKind::kUnknown.
++  }
++  if (unusable) {
++    base::StrAppend(&fact.reason, {" Unknown or invalid promises: ",
++                                   base::NumberToString(unusable), "."});
++  }
++  return fact;
++}
++
++ConnectionFact DescribeRevocation(const content::SSLStatus& ssl) {
++  ConnectionFact fact{.label = "Revocation"};
++  if (ssl.cert_status & net::CERT_STATUS_REVOKED) {
++    fact.value = "Revoked";
++    fact.reason = "The authority withdrew a certificate in this chain.";
++    fact.warning = true;
++  } else if (ssl.cert_status & net::CERT_STATUS_REV_CHECKING_ENABLED) {
++    fact.value =
++        ssl.cert_status & (net::CERT_STATUS_UNABLE_TO_CHECK_REVOCATION |
++                           net::CERT_STATUS_NO_REVOCATION_MECHANISM)
++            ? "Could not be checked"
++            : "Checked with the authority, not revoked";
++    fact.reason = "Online checks are turned on by a policy.";
++  } else {
++    fact.value = "Not checked with the authority";
++    fact.reason =
++        "Asking would tell the authority which site you visit, and Stainless "
++        "has no local list of revoked certificates. It refuses keys that "
++        "Chromium blocks in its code, and certificates that the site itself "
++        "sends a signed \"revoked\" status for.";
++  }
++  return fact;
++}
++
++ConnectionFact DescribeContent(const content::SSLStatus& ssl) {
++  ConnectionFact fact{.label = "Page content"};
++  std::vector<std::string_view> problems;
++  if (ssl.content_status & content::SSLStatus::RAN_INSECURE_CONTENT) {
++    problems.push_back("ran scripts loaded without encryption");
++  }
++  if (ssl.content_status & content::SSLStatus::DISPLAYED_INSECURE_CONTENT) {
++    problems.push_back("shows content loaded without encryption");
++  }
++  if (ssl.content_status & content::SSLStatus::RAN_CONTENT_WITH_CERT_ERRORS) {
++    problems.push_back("ran scripts from a site with a bad certificate");
++  }
++  if (ssl.content_status &
++      content::SSLStatus::DISPLAYED_CONTENT_WITH_CERT_ERRORS) {
++    problems.push_back("shows content from a site with a bad certificate");
++  }
++  if (ssl.content_status &
++      content::SSLStatus::DISPLAYED_FORM_WITH_INSECURE_ACTION) {
++    problems.push_back("has a form that sends data without encryption");
++  }
++  fact.warning = !problems.empty();
++  fact.value =
++      problems.empty()
++          ? "No insecure content found"
++          : base::StrCat({"This page ", base::JoinString(problems, ", "), "."});
++  return fact;
++}
++
++}  // namespace
++
++RootKind GetRootKind(const content::SSLStatus& ssl) {
++  if (ssl.is_issued_by_known_root) {
++    return RootKind::kPublic;
++  }
++  // The verifier judges transparency for every chain it accepts, so a missing
++  // result means that this connection's details were not kept.
++  return ssl.ct_policy_compliance ==
++                 CTPolicyCompliance::CT_POLICY_COMPLIANCE_DETAILS_NOT_AVAILABLE
++             ? RootKind::kUnknown
++             : RootKind::kAdded;
++}
++
++bool HasTrustedCertificate(const content::SSLStatus& ssl) {
++  return ssl.initialized && ssl.certificate &&
++         !net::IsCertStatusError(ssl.cert_status);
++}
++
++std::string RootName(const net::X509Certificate& certificate) {
++  const auto& chain = certificate.intermediate_buffers();
++  if (chain.empty()) {
++    return certificate.issuer().GetDisplayName();
++  }
++  scoped_refptr<net::X509Certificate> root =
++      net::X509Certificate::CreateFromBuffer(bssl::UpRef(chain.back()), {});
++  return root ? root->subject().GetDisplayName()
++              : certificate.issuer().GetDisplayName();
++}
++
++std::vector<ConnectionFact> DescribeConnection(const GURL& url,
++                                               const content::SSLStatus& ssl,
++                                               base::Time log_list_time,
++                                               base::Time now) {
++  if (!ssl.initialized || !ssl.certificate) {
++    return {};
++  }
++  std::vector<ConnectionFact> facts = {
++      DescribeTrust(ssl), DescribeEncryption(ssl), DescribeNames(url, ssl),
++      DescribeValidity(ssl, now), DescribeKey(ssl)};
++  if (HasTrustedCertificate(ssl)) {
++    facts.push_back(DescribeTransparency(ssl, log_list_time, now));
++  }
++  facts.push_back(DescribeRevocation(ssl));
++  if (ssl.pkp_bypassed) {
++    facts.push_back(
++        {.label = "Pinned keys",
++         .value = "Skipped",
++         .reason = "This site has a fixed list of expected keys. Chromium does "
++                   "not apply it to a certificate added on this Mac.",
++         .warning = true});
++  }
++  facts.push_back(DescribeContent(ssl));
++  return facts;
++}
++
++base::ListValue ConnectionFactsForViewer(
++    content::WebContents* contents,
++    const net::X509Certificate& certificate) {
++  base::ListValue list;
++  content::NavigationEntry* entry =
++      contents ? contents->GetController().GetVisibleEntry() : nullptr;
++  if (!entry || !entry->GetSSL().certificate ||
++      !entry->GetSSL().certificate->EqualsExcludingChain(&certificate)) {
++    return list;
++  }
++  for (ConnectionFact& fact :
++       DescribeConnection(entry->GetURL(), entry->GetSSL(),
++                          certificate_transparency::GetLogListTimestamp(),
++                          base::Time::Now())) {
++    list.Append(base::DictValue()
++                    .Set("label", std::move(fact.label))
++                    .Set("value", std::move(fact.value))
++                    .Set("reason", std::move(fact.reason))
++                    .Set("warning", fact.warning));
++  }
++  return list;
++}
++
++}  // namespace stainless
+diff --git a/chrome/browser/stainless_connection/connection_facts.h b/chrome/browser/stainless_connection/connection_facts.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..454b293eff79e290c083c22e4e66d2a7c8c76451
+--- /dev/null
++++ b/chrome/browser/stainless_connection/connection_facts.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_CONNECTION_CONNECTION_FACTS_H_
++#define CHROME_BROWSER_STAINLESS_CONNECTION_CONNECTION_FACTS_H_
++
++#include <string>
++#include <vector>
++
++#include "base/time/time.h"
++#include "base/values.h"
++#include "url/gurl.h"
++
++namespace content {
++struct SSLStatus;
++class WebContents;
++}  // namespace content
++
++namespace net {
++class X509Certificate;
++}  // namespace net
++
++namespace stainless {
++
++// One line of the certificate viewer's Connection tab. It reports what
++// Chromium's own certificate validation decided; it decides nothing itself.
++struct ConnectionFact {
++  std::string label;
++  std::string value;
++  // Which certificate, rule or limit is behind `value`.
++  std::string reason;
++  bool warning = false;
++};
++
++// Who vouches for an accepted certificate.
++enum class RootKind {
++  // Not recorded: the page came from the cache, which does not keep it.
++  kUnknown,
++  // A public authority in Chromium's root store.
++  kPublic,
++  // A root added on this device, by the user, an organization or software.
++  kAdded,
++};
++RootKind GetRootKind(const content::SSLStatus& ssl);
++
++// Whether `ssl` is an encrypted connection with an accepted certificate.
++bool HasTrustedCertificate(const content::SSLStatus& ssl);
++
++// The name of the certificate that `certificate`'s chain ends in.
++std::string RootName(const net::X509Certificate& certificate);
++
++// `log_list_time` is the date of the transparency log list in this build.
++std::vector<ConnectionFact> DescribeConnection(const GURL& url,
++                                               const content::SSLStatus& ssl,
++                                               base::Time log_list_time,
++                                               base::Time now);
++
++// The facts about the page in `contents` for the certificate viewer. Empty if
++// the page does not use `certificate`.
++base::ListValue ConnectionFactsForViewer(
++    content::WebContents* contents,
++    const net::X509Certificate& certificate);
++
++}  // namespace stainless
++
++#endif  // CHROME_BROWSER_STAINLESS_CONNECTION_CONNECTION_FACTS_H_
+diff --git a/chrome/browser/stainless_connection/connection_history.cc b/chrome/browser/stainless_connection/connection_history.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bd3590c8d11ff41ac1e1459f604e644ef60301a
+--- /dev/null
++++ b/chrome/browser/stainless_connection/connection_history.cc
+@@ -0,0 +1,120 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_connection/connection_history.h"
++
++#include <algorithm>
++#include <memory>
++
++#include "base/strings/strcat.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/stainless_connection/connection_facts.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/ssl_status.h"
++#include "net/base/url_util.h"
++#include "net/cert/x509_certificate.h"
++#include "net/ssl/ssl_cipher_suite_names.h"
++#include "net/ssl/ssl_connection_status_flags.h"
++#include "url/url_constants.h"
++
++namespace stainless {
++namespace {
++
++constexpr char kHistoryKey[] = "stainless_connection_history";
++
++// The TLS version, with QUIC as the TLS 1.3 that it uses. 0 if unknown.
++int TlsVersion(const content::SSLStatus& ssl) {
++  const int version = net::SSLConnectionStatusToVersion(ssl.connection_status);
++  return version == net::SSL_CONNECTION_VERSION_QUIC
++             ? net::SSL_CONNECTION_VERSION_TLS1_3
++             : version;
++}
++
++std::u16string VersionName(int version) {
++  const char* name;
++  net::SSLVersionToString(&name, version);
++  return base::ASCIIToUTF16(name);
++}
++
++}  // namespace
++
++ConnectionHistory::ConnectionHistory() : hosts_(kMaxHosts) {}
++
++ConnectionHistory::~ConnectionHistory() = default;
++
++// static
++ConnectionHistory* ConnectionHistory::Get(content::BrowserContext* context) {
++  auto* history =
++      static_cast<ConnectionHistory*>(context->GetUserData(kHistoryKey));
++  if (!history) {
++    auto created = std::make_unique<ConnectionHistory>();
++    history = created.get();
++    context->SetUserData(kHistoryKey, std::move(created));
++  }
++  return history;
++}
++
++// static
++void ConnectionHistory::Clear(content::BrowserContext* context) {
++  context->RemoveUserData(kHistoryKey);
++}
++
++std::vector<ConnectionNotice> ConnectionHistory::Record(
++    const GURL& url,
++    const content::SSLStatus& ssl) {
++  std::vector<ConnectionNotice> notices;
++  // Another port is another service. Default ports are not part of the URL, so
++  // http://site and https://site are the same one.
++  const std::string host = base::StrCat({url.host(), ":", url.port()});
++  const auto known = hosts_.Get(host);
++
++  if (url.SchemeIs(url::kHttpScheme)) {
++    if (known != hosts_.end() && !net::IsLocalhost(url)) {
++      notices.emplace_back(
++          u"This site was encrypted before",
++          u"Earlier in this session it used HTTPS. This page came over plain "
++          u"HTTP, which others on the network can read and change.");
++    }
++    return notices;
++  }
++  const RootKind root_kind = GetRootKind(ssl);
++  if (!url.SchemeIs(url::kHttpsScheme) || !HasTrustedCertificate(ssl) ||
++      root_kind == RootKind::kUnknown) {
++    return notices;
++  }
++
++  const std::u16string root = base::UTF8ToUTF16(RootName(*ssl.certificate));
++  const int version = TlsVersion(ssl);
++  Best best = known == hosts_.end() ? Best() : known->second;
++
++  if (root_kind == RootKind::kAdded) {
++    if (best.public_root) {
++      notices.emplace_back(
++          u"The certificate authority changed",
++          base::StrCat({u"Earlier in this session a public authority vouched "
++                        u"for this site. Now it is \u201c",
++                        root,
++                        u"\u201d, a certificate added on this Mac. Something "
++                        u"may be reading this connection."}));
++    } else {
++      notices.emplace_back(
++          u"Trusted by a certificate added on this Mac",
++          base::StrCat({u"\u201c", root,
++                        u"\u201d is not a public authority. Whoever holds its "
++                        u"key can read and change this connection."}));
++    }
++  }
++  if (version && version < best.version) {
++    notices.emplace_back(
++        u"Weaker encryption than before",
++        base::StrCat({u"This site now uses ", VersionName(version),
++                      u". Earlier in this session it used ",
++                      VersionName(best.version), u"."}));
++  }
++
++  best.version = std::max(best.version, version);
++  best.public_root |= root_kind == RootKind::kPublic;
++  hosts_.Put(host, best);
++  return notices;
++}
++
++}  // namespace stainless
+diff --git a/chrome/browser/stainless_connection/connection_history.h b/chrome/browser/stainless_connection/connection_history.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..88fa29682bc5e2f0092d7ca9aa547fc58bc7268e
+--- /dev/null
++++ b/chrome/browser/stainless_connection/connection_history.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_CONNECTION_CONNECTION_HISTORY_H_
++#define CHROME_BROWSER_STAINLESS_CONNECTION_CONNECTION_HISTORY_H_
++
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/containers/lru_cache.h"
++#include "base/supports_user_data.h"
++#include "url/gurl.h"
++
++namespace content {
++class BrowserContext;
++struct SSLStatus;
++}  // namespace content
++
++namespace stainless {
++
++// A title and its explanation.
++using ConnectionNotice = std::pair<std::u16string, std::u16string>;
++
++// Remembers how sites connected, to notice when one connects in a weaker way
++// than before. It is kept in memory for one profile (Incognito has its own),
++// never written to disk, and gone when the browser quits.
++class ConnectionHistory : public base::SupportsUserData::Data {
++ public:
++  static constexpr size_t kMaxHosts = 1000;
++
++  ConnectionHistory();
++  ConnectionHistory(const ConnectionHistory&) = delete;
++  ConnectionHistory& operator=(const ConnectionHistory&) = delete;
++  ~ConnectionHistory() override;
++
++  static ConnectionHistory* Get(content::BrowserContext* context);
++  // Forgets every site, for when the user deletes browsing history.
++  static void Clear(content::BrowserContext* context);
++
++  // Compares this page load with earlier ones of the same host and port,
++  // records it and returns what the user should know. Skips certificates that
++  // Chromium rejected, which its own warning covers, and pages from the cache,
++  // which describe an older connection.
++  std::vector<ConnectionNotice> Record(const GURL& url,
++                                       const content::SSLStatus& ssl);
++
++ private:
++  struct Best {
++    int version = 0;
++    bool public_root = false;
++  };
++
++  base::LRUCache<std::string, Best> hosts_;
++};
++
++}  // namespace stainless
++
++#endif  // CHROME_BROWSER_STAINLESS_CONNECTION_CONNECTION_HISTORY_H_
+diff --git a/chrome/browser/stainless_connection/connection_tab_helper.cc b/chrome/browser/stainless_connection/connection_tab_helper.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c23bd0ea0f96269005374d3cb8f78d7e07a24c4f
+--- /dev/null
++++ b/chrome/browser/stainless_connection/connection_tab_helper.cc
+@@ -0,0 +1,44 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_connection/connection_tab_helper.h"
++
++#include "base/strings/strcat.h"
++#include "base/strings/utf_string_conversions.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++
++namespace stainless {
++
++ConnectionTabHelper::ConnectionTabHelper(content::WebContents* contents)
++    : content::WebContentsObserver(contents),
++      content::WebContentsUserData<ConnectionTabHelper>(*contents) {}
++
++ConnectionTabHelper::~ConnectionTabHelper() = default;
++
++void ConnectionTabHelper::DidFinishNavigation(
++    content::NavigationHandle* navigation) {
++  if (!navigation->IsInPrimaryMainFrame() || !navigation->HasCommitted() ||
++      navigation->IsSameDocument()) {
++    return;
++  }
++  notices_.clear();
++  content::NavigationEntry* entry =
++      web_contents()->GetController().GetLastCommittedEntry();
++  if (navigation->IsErrorPage() || !entry) {
++    return;
++  }
++  notices_ = ConnectionHistory::Get(web_contents()->GetBrowserContext())
++                 ->Record(navigation->GetURL(), entry->GetSSL());
++  for (const auto& [title, details] : notices_) {
++    navigation->GetRenderFrameHost()->AddMessageToConsole(
++        blink::mojom::ConsoleMessageLevel::kWarning,
++        base::UTF16ToUTF8(base::StrCat({title, u". ", details})));
++  }
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(ConnectionTabHelper);
++
++}  // namespace stainless
+diff --git a/chrome/browser/stainless_connection/connection_tab_helper.h b/chrome/browser/stainless_connection/connection_tab_helper.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5111aa885eb864813f049c58d76da9327db5bb02
+--- /dev/null
++++ b/chrome/browser/stainless_connection/connection_tab_helper.h
+@@ -0,0 +1,40 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_CONNECTION_CONNECTION_TAB_HELPER_H_
++#define CHROME_BROWSER_STAINLESS_CONNECTION_CONNECTION_TAB_HELPER_H_
++
++#include <vector>
++
++#include "chrome/browser/stainless_connection/connection_history.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++
++namespace stainless {
++
++// Keeps the connection notices of the page in a tab, for the site information
++// panel, and writes them to the page's console.
++class ConnectionTabHelper
++    : public content::WebContentsObserver,
++      public content::WebContentsUserData<ConnectionTabHelper> {
++ public:
++  ConnectionTabHelper(const ConnectionTabHelper&) = delete;
++  ConnectionTabHelper& operator=(const ConnectionTabHelper&) = delete;
++  ~ConnectionTabHelper() override;
++
++  const std::vector<ConnectionNotice>& notices() const { return notices_; }
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* navigation) override;
++
++ private:
++  friend class content::WebContentsUserData<ConnectionTabHelper>;
++  explicit ConnectionTabHelper(content::WebContents* contents);
++
++  std::vector<ConnectionNotice> notices_;
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++}  // namespace stainless
++
++#endif  // CHROME_BROWSER_STAINLESS_CONNECTION_CONNECTION_TAB_HELPER_H_
+diff --git a/chrome/browser/stainless_connection/connection_unittest.cc b/chrome/browser/stainless_connection/connection_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6513a3ccfb9d9cc81f28a6b1fb5cafc2d92d9da2
+--- /dev/null
++++ b/chrome/browser/stainless_connection/connection_unittest.cc
+@@ -0,0 +1,285 @@
++// Copyright 2026 Synctune Open
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "chrome/browser/stainless_connection/connection_facts.h"
++#include "chrome/browser/stainless_connection/connection_history.h"
++#include "components/certificate_transparency/chrome_require_ct_delegate.h"
++#include "content/public/browser/ssl_status.h"
++#include "net/cert/cert_status_flags.h"
++#include "net/cert/sct_status_flags.h"
++#include "net/cert/signed_certificate_timestamp.h"
++#include "net/cert/x509_certificate.h"
++#include "net/ssl/ssl_connection_status_flags.h"
++#include "net/test/cert_builder.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless {
++namespace {
++
++using net::ct::CTPolicyCompliance;
++
++constexpr uint16_t kTls13Suite = 0x1301;        // AES_128_GCM
++constexpr uint16_t kTls12Suite = 0xc02f;        // ECDHE_RSA, AES_128_GCM
++constexpr uint16_t kTls12RsaCbcSuite = 0x002f;  // RSA, AES_128_CBC
++constexpr uint16_t kX25519 = 0x001d;
++constexpr uint16_t kRsaPssSha256 = 0x0804;
++
++class ConnectionTest : public testing::Test {
++ protected:
++  ConnectionTest() : now_(base::Time::Now()) {
++    auto [leaf, root] = net::CertBuilder::CreateSimpleChain2();
++    root->SetSubjectCommonName("Synthetic Root");
++    leaf->SetSubjectAltNames({"other.example", "*.shop.example"}, {});
++    leaf->SetValidity(now_ - base::Days(10),
++                      now_ + base::Days(20) + base::Hours(1));
++    certificate_ = leaf->GetX509CertificateFullChain();
++  }
++
++  content::SSLStatus Status(int version, uint16_t suite, bool public_root) {
++    content::SSLStatus ssl;
++    ssl.initialized = true;
++    ssl.certificate = certificate_;
++    net::SSLConnectionStatusSetVersion(version, &ssl.connection_status);
++    net::SSLConnectionStatusSetCipherSuite(suite, &ssl.connection_status);
++    ssl.key_exchange_group = kX25519;
++    ssl.peer_signature_algorithm = kRsaPssSha256;
++    ssl.is_issued_by_known_root = public_root;
++    ssl.ct_policy_compliance =
++        public_root ? CTPolicyCompliance::CT_POLICY_COMPLIES_VIA_SCTS
++                    : CTPolicyCompliance::CT_POLICY_NOT_ENOUGH_SCTS;
++    return ssl;
++  }
++
++  content::SSLStatus Modern(bool public_root = true) {
++    return Status(net::SSL_CONNECTION_VERSION_TLS1_3, kTls13Suite, public_root);
++  }
++
++  ConnectionFact Fact(const content::SSLStatus& ssl,
++                      const std::string& label,
++                      base::TimeDelta log_list_age = base::Days(1)) {
++    for (const ConnectionFact& fact :
++         DescribeConnection(kSite, ssl, now_ - log_list_age, now_)) {
++      if (fact.label == label) {
++        return fact;
++      }
++    }
++    ADD_FAILURE() << "No fact called " << label;
++    return {};
++  }
++
++  static bool Contains(const std::string& text, const std::string& part) {
++    return text.find(part) != std::string::npos;
++  }
++
++  const GURL kSite{"https://www.shop.example/"};
++  const base::Time now_;
++  scoped_refptr<net::X509Certificate> certificate_;
++};
++
++TEST_F(ConnectionTest, OrdinarySiteHasNoWarnings) {
++  content::SSLStatus ssl = Modern();
++  ssl.ct_policy_compliance = CTPolicyCompliance::CT_POLICY_COMPLIES_VIA_SCTS;
++  for (const ConnectionFact& fact :
++       DescribeConnection(kSite, ssl, now_, now_)) {
++    EXPECT_FALSE(fact.warning) << fact.label << ": " << fact.reason;
++    EXPECT_FALSE(fact.value.empty()) << fact.label;
++  }
++  const ConnectionFact encryption = Fact(ssl, "Encryption");
++  EXPECT_TRUE(Contains(encryption.value, "TLS 1.3")) << encryption.value;
++  EXPECT_TRUE(Contains(encryption.value, "X25519")) << encryption.value;
++  EXPECT_EQ(Fact(ssl, "Trusted because of").value, "Synthetic Root");
++  EXPECT_EQ(Fact(ssl, "Valid").reason, "Expires in 20 days.");
++}
++
++TEST_F(ConnectionTest, NamesTheRuleThatCoversTheSite) {
++  const ConnectionFact fact = Fact(Modern(), "Issued for");
++  EXPECT_EQ(fact.value, "*.shop.example, other.example");
++  EXPECT_EQ(fact.reason, "This site is covered by *.shop.example.");
++
++  content::SSLStatus wrong = Modern();
++  wrong.cert_status = net::CERT_STATUS_COMMON_NAME_INVALID;
++  // A wildcard covers one level only.
++  std::vector<ConnectionFact> facts =
++      DescribeConnection(GURL("https://a.b.shop.example/"), wrong, now_, now_);
++  EXPECT_TRUE(facts[2].warning);
++  EXPECT_EQ(facts[2].reason, "No name covers a.b.shop.example.");
++}
++
++TEST_F(ConnectionTest, AddedRootIsNotShownAsPublic) {
++  const ConnectionFact trust = Fact(Modern(false), "Trusted because of");
++  EXPECT_TRUE(trust.warning);
++  EXPECT_EQ(trust.value, "Synthetic Root");
++  EXPECT_TRUE(Contains(trust.reason, "Not a public")) << trust.reason;
++  EXPECT_EQ(Fact(Modern(false), "Public logs").value, "Does not apply");
++}
++
++TEST_F(ConnectionTest, CachedPageIsNotReportedAsAnAddedRoot) {
++  // What the HTTP cache keeps: no root kind and no transparency result.
++  content::SSLStatus cached =
++      Status(net::SSL_CONNECTION_VERSION_TLS1_2, kTls12Suite, false);
++  cached.ct_policy_compliance =
++      CTPolicyCompliance::CT_POLICY_COMPLIANCE_DETAILS_NOT_AVAILABLE;
++  EXPECT_FALSE(Fact(cached, "Trusted because of").warning);
++  EXPECT_TRUE(Contains(Fact(cached, "Trusted because of").reason, "Reload"));
++  EXPECT_EQ(Fact(cached, "Public logs").value, "Not available");
++
++  ConnectionHistory history;
++  history.Record(kSite, Modern());
++  EXPECT_TRUE(history.Record(kSite, cached).empty());
++}
++
++TEST_F(ConnectionTest, RejectedCertificateNamesTheError) {
++  content::SSLStatus ssl = Modern(false);
++  ssl.cert_status = net::CERT_STATUS_DATE_INVALID;
++  const ConnectionFact trust = Fact(ssl, "Trusted because of");
++  EXPECT_TRUE(trust.warning);
++  EXPECT_EQ(trust.reason, "ERR_CERT_DATE_INVALID");
++}
++
++TEST_F(ConnectionTest, OldCipherSaysWhichPartIsOutdated) {
++  const ConnectionFact fact =
++      Fact(Status(net::SSL_CONNECTION_VERSION_TLS1_2, kTls12RsaCbcSuite, true),
++           "Encryption");
++  EXPECT_TRUE(fact.warning);
++  EXPECT_EQ(fact.reason,
++            "Outdated by Chromium's current standard: key exchange, cipher.");
++}
++
++TEST_F(ConnectionTest, TransparencyListsLogsAndTheVerdict) {
++  auto sct = base::MakeRefCounted<net::ct::SignedCertificateTimestamp>();
++  sct->log_description = "Synthetic Log 2026";
++  sct->timestamp = now_;
++  content::SSLStatus ssl = Modern();
++  ssl.signed_certificate_timestamps = {
++      {sct, net::ct::SCT_STATUS_OK},
++      {base::MakeRefCounted<net::ct::SignedCertificateTimestamp>(),
++       net::ct::SCT_STATUS_LOG_UNKNOWN}};
++
++  ssl.ct_policy_compliance = CTPolicyCompliance::CT_POLICY_COMPLIES_VIA_SCTS;
++  ConnectionFact fact = Fact(ssl, "Public logs");
++  EXPECT_FALSE(fact.warning);
++  EXPECT_TRUE(base::StartsWith(fact.value, "Synthetic Log 2026 ("));
++  EXPECT_TRUE(Contains(fact.reason, "Unknown or invalid promises: 1."));
++
++  ssl.ct_policy_compliance = CTPolicyCompliance::CT_POLICY_NOT_ENOUGH_SCTS;
++  EXPECT_TRUE(Fact(ssl, "Public logs").warning);
++
++  ssl.ct_policy_compliance = CTPolicyCompliance::CT_POLICY_BUILD_NOT_TIMELY;
++  fact = Fact(ssl, "Public logs", base::Days(90));
++  EXPECT_FALSE(fact.warning);
++  EXPECT_TRUE(Contains(fact.reason, "90 days old")) << fact.reason;
++}
++
++TEST_F(ConnectionTest, MissingTransparencyIsReportedButNotRequired) {
++  auto delegate =
++      base::MakeRefCounted<certificate_transparency::ChromeRequireCTDelegate>();
++  EXPECT_EQ(net::RequireCTDelegate::CheckCTRequirements(
++                delegate.get(), "www.shop.example",
++                /*is_issued_by_known_root=*/true, {}, certificate_.get(),
++                CTPolicyCompliance::CT_POLICY_NOT_ENOUGH_SCTS),
++            net::ct::CTRequirementsStatus::CT_REQUIREMENT_OVERRIDDEN);
++}
++
++TEST_F(ConnectionTest, RevocationDoesNotClaimAnUnmadeCheck) {
++  EXPECT_EQ(Fact(Modern(), "Revocation").value,
++            "Not checked with the authority");
++  content::SSLStatus ssl = Modern();
++  ssl.cert_status = net::CERT_STATUS_REV_CHECKING_ENABLED;
++  EXPECT_EQ(Fact(ssl, "Revocation").value,
++            "Checked with the authority, not revoked");
++  ssl.cert_status |= net::CERT_STATUS_UNABLE_TO_CHECK_REVOCATION;
++  EXPECT_EQ(Fact(ssl, "Revocation").value, "Could not be checked");
++  ssl.cert_status = net::CERT_STATUS_REVOKED;
++  EXPECT_TRUE(Fact(ssl, "Revocation").warning);
++}
++
++TEST_F(ConnectionTest, InsecureContentIsListed) {
++  content::SSLStatus ssl = Modern();
++  ssl.content_status = content::SSLStatus::DISPLAYED_INSECURE_CONTENT |
++                       content::SSLStatus::DISPLAYED_FORM_WITH_INSECURE_ACTION;
++  const ConnectionFact fact = Fact(ssl, "Page content");
++  EXPECT_TRUE(fact.warning);
++  EXPECT_EQ(fact.value,
++            "This page shows content loaded without encryption, has a form "
++            "that sends data without encryption.");
++}
++
++TEST_F(ConnectionTest, HistoryReportsAWeakerProtocolUntilItRecovers) {
++  ConnectionHistory history;
++  const content::SSLStatus older =
++      Status(net::SSL_CONNECTION_VERSION_TLS1_2, kTls12Suite, true);
++  EXPECT_TRUE(history.Record(kSite, older).empty());
++  EXPECT_TRUE(history.Record(kSite, Modern()).empty());
++
++  std::vector<ConnectionNotice> notices = history.Record(kSite, older);
++  ASSERT_EQ(notices.size(), 1u);
++  EXPECT_EQ(notices[0].second,
++            u"This site now uses TLS 1.2. Earlier in this session it used TLS "
++            u"1.3.");
++  // Another host is not affected, and QUIC is not weaker than TLS 1.3.
++  EXPECT_TRUE(history.Record(GURL("https://other.example/"), older).empty());
++  EXPECT_TRUE(history
++                  .Record(kSite, Status(net::SSL_CONNECTION_VERSION_QUIC,
++                                        kTls13Suite, true))
++                  .empty());
++}
++
++TEST_F(ConnectionTest, HistoryReportsPlainHttpAfterHttps) {
++  ConnectionHistory history;
++  const GURL plain("http://www.shop.example/");
++  EXPECT_TRUE(history.Record(plain, content::SSLStatus()).empty());
++  history.Record(kSite, Modern());
++  std::vector<ConnectionNotice> notices =
++      history.Record(plain, content::SSLStatus());
++  ASSERT_EQ(notices.size(), 1u);
++  EXPECT_EQ(notices[0].first, u"This site was encrypted before");
++
++  // Another port is another service, and localhost does not use the network.
++  EXPECT_TRUE(
++      history
++          .Record(GURL("http://www.shop.example:8080/"), content::SSLStatus())
++          .empty());
++  history.Record(GURL("https://localhost/"), Modern());
++  EXPECT_TRUE(
++      history.Record(GURL("http://localhost/"), content::SSLStatus()).empty());
++}
++
++TEST_F(ConnectionTest, HistoryReportsAnAddedRootAndAChangeToOne) {
++  ConnectionHistory history;
++  std::vector<ConnectionNotice> notices = history.Record(kSite, Modern(false));
++  ASSERT_EQ(notices.size(), 1u);
++  EXPECT_EQ(notices[0].first, u"Trusted by a certificate added on this Mac");
++  EXPECT_NE(notices[0].second.find(u"Synthetic Root"), std::u16string::npos);
++
++  EXPECT_TRUE(history.Record(kSite, Modern(true)).empty());
++  notices = history.Record(kSite, Modern(false));
++  ASSERT_EQ(notices.size(), 1u);
++  EXPECT_EQ(notices[0].first, u"The certificate authority changed");
++}
++
++TEST_F(ConnectionTest, HistoryIgnoresRejectedCertificatesAndIsBounded) {
++  ConnectionHistory history;
++  content::SSLStatus rejected = Modern(false);
++  rejected.cert_status = net::CERT_STATUS_AUTHORITY_INVALID;
++  EXPECT_TRUE(history.Record(kSite, rejected).empty());
++  const GURL plain("http://www.shop.example/");
++  EXPECT_TRUE(history.Record(plain, content::SSLStatus()).empty());
++
++  history.Record(kSite, Modern());
++  for (size_t i = 0; i < ConnectionHistory::kMaxHosts; ++i) {
++    history.Record(GURL("https://site" + base::NumberToString(i) + ".example/"),
++                   Modern());
++  }
++  EXPECT_TRUE(history.Record(plain, content::SSLStatus()).empty());
++}
++
++}  // namespace
++}  // namespace stainless
+diff --git a/chrome/browser/ui/page_info/BUILD.gn b/chrome/browser/ui/page_info/BUILD.gn
+index 2dc75f54bbfcd9c579e5296173f5437fb2609ff0..95d90bcbe5a8106075ddd9f88c57bceed8d3af28 100644
+--- a/chrome/browser/ui/page_info/BUILD.gn
++++ b/chrome/browser/ui/page_info/BUILD.gn
+@@ -73,6 +73,7 @@ source_set("impl") {
+       "//chrome/browser:certificate_viewer",
+       "//chrome/browser/extensions",
+       "//chrome/browser/ui:chrome_pages",
++      "//chrome/browser/stainless_connection",
+       "//chrome/browser/ui/browser_web_contents_delegate",
+       "//chrome/browser/ui/tabs:tab_strip",
+       "//chrome/browser/ui/views/site_data",
+diff --git a/chrome/browser/ui/page_info/chrome_page_info_delegate.cc b/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
+index 648cdda158de265520cf0b54cedeb4f6f48192c1..1f11747dfeb6e40eed18fc9bc25680df2fe4f493 100644
+--- a/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
++++ b/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/ssl/chrome_security_state_util.h"
+ #include "chrome/browser/ssl/https_upgrades_util.h"
+ #include "chrome/browser/ssl/stateful_ssl_host_state_delegate_factory.h"
++#include "chrome/browser/stainless_connection/connection_tab_helper.h"
+ #include "chrome/browser/ui/url_identity.h"
+ #include "chrome/browser/ui/webui/webui_embedding_context.h"
+ #include "chrome/browser/usb/usb_chooser_context.h"
+@@ -602,6 +603,14 @@ ChromePageInfoDelegate::GetVisibleSecurityState() {
+   return *chrome_security_state::GetVisibleSecurityState(web_contents_);
+ }
+ 
++std::vector<std::pair<std::u16string, std::u16string>>
++ChromePageInfoDelegate::GetConnectionNotices() {
++  const auto* helper =
++      stainless::ConnectionTabHelper::FromWebContents(web_contents_);
++  return helper ? helper->notices()
++                : std::vector<stainless::ConnectionNotice>();
++}
++
+ void ChromePageInfoDelegate::OnCookiesPageOpened() {
+   auto* profile = GetProfile();
+   auto cookie_settings = CookieSettingsFactory::GetForProfile(profile);
+diff --git a/chrome/browser/ui/page_info/chrome_page_info_delegate.h b/chrome/browser/ui/page_info/chrome_page_info_delegate.h
+index 4cd041b75908772e5ced1365f5f17f70365fe761..4d8180e7c538548dc9f99d221cbd719c585ec1b3 100644
+--- a/chrome/browser/ui/page_info/chrome_page_info_delegate.h
++++ b/chrome/browser/ui/page_info/chrome_page_info_delegate.h
+@@ -114,6 +114,8 @@ class ChromePageInfoDelegate : public PageInfoDelegate {
+   bool IsContentDisplayedInVrHeadset() override;
+   security_state::SecurityLevel GetSecurityLevel() override;
+   security_state::VisibleSecurityState GetVisibleSecurityState() override;
++  std::vector<std::pair<std::u16string, std::u16string>> GetConnectionNotices()
++      override;
+   void OnCookiesPageOpened() override;
+   std::unique_ptr<content_settings::PageSpecificContentSettings::Delegate>
+   GetPageSpecificContentSettingsDelegate() override;
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+index 67a80222633fad82b802aa08fc642339d68510ae..a514b1bc4092ab4791544fb6cd63024ff6f50de3 100644
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -549,6 +549,7 @@ if (!is_android) {
+     }
+ 
+     deps = [
++      "//chrome/browser/stainless_connection",
+       "//chrome/browser/stainless_site_compatibility",
+       ":tab_group",
+       ":tab_model",
+diff --git a/chrome/browser/ui/tabs/tab_features.cc b/chrome/browser/ui/tabs/tab_features.cc
+index 897d3fcb9202c8d69a6b29aea7b169bd0e02760f..899782b8b108a8690cfac8498aa720f1a39a4f6c 100644
+--- a/chrome/browser/ui/tabs/tab_features.cc
++++ b/chrome/browser/ui/tabs/tab_features.cc
+@@ -96,6 +96,7 @@
+ #include "chrome/browser/sessions/session_tab_helper_factory.h"
+ #include "chrome/browser/signin/identity_manager_factory.h"
+ #include "chrome/browser/site_protection/site_protection_metrics_observer.h"
++#include "chrome/browser/stainless_connection/connection_tab_helper.h"
+ #include "chrome/browser/stainless_site_compatibility/site_compatibility_tab_helper.h"
+ #include "chrome/browser/ssl/ask_before_http_dialog_controller.h"
+ #include "chrome/browser/ssl/connection_help_tab_helper.h"
+@@ -443,6 +444,8 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+ 
+   infobars::ContentInfoBarManager::CreateForWebContents(tab.GetContents());
+ 
++  stainless::ConnectionTabHelper::CreateForWebContents(tab.GetContents());
++
+   if (!profile->IsOffTheRecord()) {
+     stainless::SiteCompatibilityTabHelper::CreateForWebContents(
+         tab.GetContents());
+@@ -1548,6 +1551,8 @@ void TabFeatures::WillDiscardContents(tabs::TabInterface* tab,
+ 
+   infobars::ContentInfoBarManager::CreateForWebContents(new_contents);
+ 
++  stainless::ConnectionTabHelper::CreateForWebContents(new_contents);
++
+   if (!profile->IsOffTheRecord()) {
+     stainless::SiteCompatibilityTabHelper::CreateForWebContents(new_contents);
+   }
+diff --git a/chrome/browser/ui/views/page_info/page_info_security_content_view.cc b/chrome/browser/ui/views/page_info/page_info_security_content_view.cc
+index 2f3b6bc08c9c959460386341e2b7d631781cac31..266d103ad01911fbbd1bca6e471547dbde94b121 100644
+--- a/chrome/browser/ui/views/page_info/page_info_security_content_view.cc
++++ b/chrome/browser/ui/views/page_info/page_info_security_content_view.cc
+@@ -111,6 +111,10 @@ void PageInfoSecurityContentView::SetIdentityInfo(
+   // old ones before recreating them. Re-adding them bumps them to the bottom
+   // of the container, but it's unlikely that the user will notice, since other
+   // things are changing too.
++  for (raw_ptr<SecurityInformationView>& view : notice_views_) {
++    RemoveChildViewT(view.ExtractAsDangling());
++  }
++  notice_views_.clear();
+   if (one_qwac_view_) {
+     RemoveChildViewT(one_qwac_view_.ExtractAsDangling());
+   }
+@@ -123,6 +127,27 @@ void PageInfoSecurityContentView::SetIdentityInfo(
+   certificate_ = identity_info.certificate;
+   two_qwac_ = nullptr;
+ 
++  for (const auto& [title, details] : identity_info.connection_notices) {
++    SecurityInformationView* view =
++        AddChildView(std::make_unique<SecurityInformationView>(
++            ChromeLayoutProvider::Get()
++                ->GetInsetsMetric(views::INSETS_DIALOG)
++                .left()));
++    view->SetIcon(ui::ImageModel::FromVectorIcon(
++        features::IsRoundedIconsEnabled()
++            ? vector_icons::kWarningFilledIcon
++            : vector_icons::kNotSecureWarningOldIcon,
++        ui::kColorAlertMediumSeverityIcon, icon_size));
++    view->SetSummary(title, views::style::STYLE_BODY_3_MEDIUM);
++    view->SetDetails(details);
++    // Not a control, so screen readers need a target that names it.
++    view->SetFocusBehavior(views::View::FocusBehavior::ACCESSIBLE_ONLY);
++    view->GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
++    view->GetViewAccessibility().SetName(
++        base::JoinString({title, details}, u"\n"));
++    notice_views_.push_back(view);
++  }
++
+   if (identity_info.certificate) {
+     // Show information about the page's certificate.
+     // The text of link to the Certificate Viewer varies depending on the
+diff --git a/chrome/browser/ui/views/page_info/page_info_security_content_view.h b/chrome/browser/ui/views/page_info/page_info_security_content_view.h
+index 1feea4939f47c90fdf90641a99c73cc32b5706ee..362503fb896b96dbde2b710e463b1ace95a9762a 100644
+--- a/chrome/browser/ui/views/page_info/page_info_security_content_view.h
++++ b/chrome/browser/ui/views/page_info/page_info_security_content_view.h
+@@ -45,6 +45,9 @@ class PageInfoSecurityContentView : public views::View, public PageInfoUI {
+   // The views that shows the status of the site's identity check.
+   raw_ptr<SecurityInformationView> security_view_ = nullptr;
+ 
++  // What is unusual about the page's connection.
++  std::vector<raw_ptr<SecurityInformationView>> notice_views_;
++
+   // The view that shows the QWAC status of the site, if it is a 1-QWAC.
+   raw_ptr<SecurityInformationView> one_qwac_view_ = nullptr;
+ 
+diff --git a/chrome/browser/ui/webui/certificate_viewer/BUILD.gn b/chrome/browser/ui/webui/certificate_viewer/BUILD.gn
+index 77fb0940f30933087b3574f2ec3d6a8c468b2811..ba9a34dc512f1ca00fdceca9823f28e1ee1eadef 100644
+--- a/chrome/browser/ui/webui/certificate_viewer/BUILD.gn
++++ b/chrome/browser/ui/webui/certificate_viewer/BUILD.gn
+@@ -20,6 +20,7 @@ if (enable_webui_certificate_viewer) {
+       "//chrome/browser:primitives",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/resources/certificate_viewer:resources",
++      "//chrome/browser/stainless_connection",
+       "//chrome/browser/ui:certificate_dialogs",
+       "//chrome/browser/ui/webui",
+       "//chrome/common",
+diff --git a/chrome/browser/ui/webui/certificate_viewer/certificate_viewer_webui.cc b/chrome/browser/ui/webui/certificate_viewer/certificate_viewer_webui.cc
+index f17a0ac22cbc7134441dde20c16dc5261e68d378..16d0ec55239d6e6baa02dcaa55ed7192e7e8daa9 100644
+--- a/chrome/browser/ui/webui/certificate_viewer/certificate_viewer_webui.cc
++++ b/chrome/browser/ui/webui/certificate_viewer/certificate_viewer_webui.cc
+@@ -28,6 +28,7 @@
+ #include "base/values.h"
+ #include "chrome/browser/certificate_viewer.h"
+ #include "chrome/browser/platform_util.h"
++#include "chrome/browser/stainless_connection/connection_facts.h"
+ #include "chrome/browser/ui/certificate_dialogs.h"
+ #include "chrome/browser/ui/webui/certificate_viewer/certificate_viewer_ui.h"
+ #include "chrome/browser/ui/webui/constrained_web_dialog_ui.h"
+@@ -260,7 +261,8 @@ std::string DialogArgsForCertList(
+     const std::optional<
+         chrome_browser_server_certificate_database::CertificateMetadata>&
+         cert_metadata,
+-    CertMetadataModificationsCallback modifications_callback) {
++    CertMetadataModificationsCallback modifications_callback,
++    base::ListValue connection) {
+   // Certificate information. The keys in this dictionary's general key
+   // correspond to the IDs in the Html page.
+   base::DictValue cert_info;
+@@ -351,6 +353,10 @@ std::string DialogArgsForCertList(
+     cert_info.Set("certMetadata", std::move(dict));
+   }
+ 
++  if (!connection.empty()) {
++    cert_info.Set("connection", std::move(connection));
++  }
++
+   return base::WriteJson(cert_info).value_or("");
+ }
+ 
+@@ -438,9 +444,20 @@ CertificateViewerDialog* CertificateViewerDialog::ShowConstrained(
+     return nullptr;
+   }
+ 
++  base::ListValue connection;
++  if (entrypoint == CertificateViewerEntrypoint::kPageInfo ||
++      entrypoint == CertificateViewerEntrypoint::kSslInterstitial) {
++    if (scoped_refptr<net::X509Certificate> certificate =
++            net::X509Certificate::CreateFromBuffer(bssl::UpRef(certs.front()),
++                                                   {})) {
++      connection =
++          stainless::ConnectionFactsForViewer(web_contents, *certificate);
++    }
++  }
++
+   CertificateViewerDialog* dialog_ptr = new CertificateViewerDialog(
+       entrypoint, std::move(certs), std::move(cert_metadata),
+-      std::move(modifications_callback));
++      std::move(modifications_callback), std::move(connection));
+ 
+   auto dialog = base::WrapUnique(dialog_ptr);
+ 
+@@ -473,7 +490,8 @@ CertificateViewerDialog::CertificateViewerDialog(
+     std::optional<
+         chrome_browser_server_certificate_database::CertificateMetadata>
+         cert_metadata,
+-    CertMetadataModificationsCallback modifications_callback)
++    CertMetadataModificationsCallback modifications_callback,
++    base::ListValue connection)
+     : entrypoint_(entrypoint) {
+   CHECK(!in_certs.empty());
+   if (cert_metadata) {
+@@ -492,8 +510,8 @@ CertificateViewerDialog::CertificateViewerDialog(
+   RegisterOnDialogClosedCallback(
+       base::BindOnce(&CertificateViewerDialog::OnDialogClosedCallback,
+                      base::Unretained(this)));
+-  set_dialog_args(
+-      DialogArgsForCertList(certs, cert_metadata, modifications_callback));
++  set_dialog_args(DialogArgsForCertList(
++      certs, cert_metadata, modifications_callback, std::move(connection)));
+   set_dialog_modal_type(ui::mojom::ModalType::kNone);
+   set_dialog_content_url(GURL(chrome::kChromeUICertificateViewerURL));
+   set_dialog_size(kDefaultSize);
+diff --git a/chrome/browser/ui/webui/certificate_viewer/certificate_viewer_webui.h b/chrome/browser/ui/webui/certificate_viewer/certificate_viewer_webui.h
+index becd47bb7ee2f7f5bae9cccba8f8a10873903a23..55ef33ca69efd6cd53e42e963f87c19aca2d47d4 100644
+--- a/chrome/browser/ui/webui/certificate_viewer/certificate_viewer_webui.h
++++ b/chrome/browser/ui/webui/certificate_viewer/certificate_viewer_webui.h
+@@ -98,7 +98,8 @@ class CertificateViewerDialog : public ui::WebDialogDelegate,
+       std::optional<
+           chrome_browser_server_certificate_database::CertificateMetadata>
+           cert_metadata,
+-      CertMetadataModificationsCallback modifications_callback);
++      CertMetadataModificationsCallback modifications_callback,
++      base::ListValue connection);
+ 
+   // Cleans up state and logs metrics when the dialog is closed.
+   void OnDialogClosedCallback(const std::string&);
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 4e82aa2761b31e120bda318799e8a1b2714f7c75..4d1f0261c25a1e783d718ef78211b935e704b79e 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1453,6 +1453,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_updates:unit_tests",
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
++        "//chrome/browser/stainless_connection:unit_tests",
+       ]
+     }
+   }
+diff --git a/components/certificate_transparency/chrome_require_ct_delegate.cc b/components/certificate_transparency/chrome_require_ct_delegate.cc
+index 38611b326c83716c1887101d3524ad884eac0dec..87aa2b9cec6fe5474a85717593d25a09ede09a17 100644
+--- a/components/certificate_transparency/chrome_require_ct_delegate.cc
++++ b/components/certificate_transparency/chrome_require_ct_delegate.cc
+@@ -190,9 +190,9 @@ ChromeRequireCTDelegate::IsCTRequiredForHost(
+     return CTRequirementLevel::NOT_REQUIRED;
+   }
+ 
+-  // CT is required since 2018-05-01, and no certificate issued before that
+-  // date could be valid anymore, so CT is unconditionally required.
+-  return CTRequirementLevel::REQUIRED;
++  // Stainless verifies Certificate Transparency to report it. Requiring it
++  // needs a log list that can be replaced faster than the browser itself.
++  return CTRequirementLevel::NOT_REQUIRED;
+ }
+ 
+ void ChromeRequireCTDelegate::UpdateCTPolicies(
+diff --git a/components/page_info/page_info.cc b/components/page_info/page_info.cc
+index 01753e067cc80fcad7be90968033f4ff159268b9..6e2140c3a67c17a0f4a1f7dad4d021dd54b77aca 100644
+--- a/components/page_info/page_info.cc
++++ b/components/page_info/page_info.cc
+@@ -1703,6 +1703,7 @@ void PageInfo::PresentSiteIdentity() {
+ 
+   info.connection_status = site_connection_status_;
+   info.connection_status_description = UTF16ToUTF8(site_connection_details_);
++  info.connection_notices = delegate_->GetConnectionNotices();
+   info.identity_status = site_identity_status_;
+   info.safe_browsing_status = safe_browsing_status_;
+   info.safe_browsing_details = safe_browsing_details_;
+diff --git a/components/page_info/page_info_delegate.h b/components/page_info/page_info_delegate.h
+index 7903bf7bb65c932812f25681503f01baac0a4f0a..64e765982e2bb54198cc768d855d76ddc8df56dd 100644
+--- a/components/page_info/page_info_delegate.h
++++ b/components/page_info/page_info_delegate.h
+@@ -7,6 +7,8 @@
+ 
+ #include <optional>
+ #include <string>
++#include <utility>
++#include <vector>
+ 
+ #include "build/build_config.h"
+ #include "components/content_settings/browser/page_specific_content_settings.h"
+@@ -125,6 +127,9 @@ class PageInfoDelegate {
+   virtual bool IsContentDisplayedInVrHeadset() = 0;
+   virtual security_state::SecurityLevel GetSecurityLevel() = 0;
+   virtual security_state::VisibleSecurityState GetVisibleSecurityState() = 0;
++  // Titles and explanations of what is unusual about the page's connection.
++  virtual std::vector<std::pair<std::u16string, std::u16string>>
++  GetConnectionNotices() = 0;
+   virtual void OnCookiesPageOpened() = 0;
+ #if BUILDFLAG(IS_ANDROID)
+   // Gets the name of the embedder.
+diff --git a/components/page_info/page_info_ui.h b/components/page_info/page_info_ui.h
+index 1e81e81abd24d8365b47c5bdfd61f4a815f578cc..1f1c9893bbd5347909ab75b43803f54a8747ae2b 100644
+--- a/components/page_info/page_info_ui.h
++++ b/components/page_info/page_info_ui.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/memory/raw_ref.h"
+@@ -139,6 +140,8 @@ class PageInfoUI {
+     // Textual description of the site's connection status that is displayed to
+     // the user.
+     std::string connection_status_description;
++    // Titles and explanations from PageInfoDelegate::GetConnectionNotices().
++    std::vector<std::pair<std::u16string, std::u16string>> connection_notices;
+     // Set when the user has explicitly bypassed an SSL error for this host
+     // and/or the user has explicitly bypassed an HTTP warning (from HTTPS-First
+     // Mode) for this host. When `show_ssl_decision_revoke_button` is true, the
+diff --git a/content/public/browser/ssl_status.cc b/content/public/browser/ssl_status.cc
+index 4a9ed77ecd25b79c01460401efac4928804ea55b..3ac38780ee83ffdb24b2e3bdfc0d6d86b6e6c97b 100644
+--- a/content/public/browser/ssl_status.cc
++++ b/content/public/browser/ssl_status.cc
+@@ -25,7 +25,10 @@ SSLStatus::SSLStatus(const net::SSLInfo& ssl_info)
+       peer_signature_algorithm(ssl_info.peer_signature_algorithm),
+       connection_status(ssl_info.connection_status),
+       content_status(NORMAL_CONTENT),
+-      pkp_bypassed(ssl_info.pkp_bypassed) {}
++      pkp_bypassed(ssl_info.pkp_bypassed),
++      is_issued_by_known_root(ssl_info.is_issued_by_known_root),
++      ct_policy_compliance(ssl_info.ct_policy_compliance),
++      signed_certificate_timestamps(ssl_info.signed_certificate_timestamps) {}
+ 
+ SSLStatus::SSLStatus(const SSLStatus& other) = default;
+ SSLStatus& SSLStatus::operator=(const SSLStatus& other) = default;
+diff --git a/content/public/browser/ssl_status.h b/content/public/browser/ssl_status.h
+index f07774c937df1c1855594012f104dd0d607f5df1..d3cfc8d68d020f721edceb9a5589b217b018f5b0 100644
+--- a/content/public/browser/ssl_status.h
++++ b/content/public/browser/ssl_status.h
+@@ -9,6 +9,8 @@
+ 
+ #include "content/common/content_export.h"
+ #include "net/cert/cert_status_flags.h"
++#include "net/cert/ct_policy_status.h"
++#include "net/cert/signed_certificate_timestamp_and_status.h"
+ #include "net/cert/x509_certificate.h"
+ 
+ namespace net {
+@@ -59,6 +61,14 @@ struct CONTENT_EXPORT SSLStatus {
+   int content_status;
+   // True if PKP was bypassed due to a local trust anchor.
+   bool pkp_bypassed;
++  // True if the accepted certificate chains to a public authority. False for a
++  // root added on this device, and for certificates with errors.
++  bool is_issued_by_known_root = false;
++  // The Certificate Transparency result. Stainless reports it without
++  // enforcing it.
++  net::ct::CTPolicyCompliance ct_policy_compliance =
++      net::ct::CTPolicyCompliance::CT_POLICY_COMPLIANCE_DETAILS_NOT_AVAILABLE;
++  net::SignedCertificateTimestampAndStatusList signed_certificate_timestamps;
+ 
+   // If you add new fields here, be sure to add them in the constructor
+   // definitions in ssl_status.cc.

@@ -441,6 +441,7 @@ impl Driver {
                     "capabilities": { "alwaysMatch": {
                         "browserName": "chrome",
                         "acceptInsecureCerts": false,
+                        "goog:loggingPrefs": { "browser": "WARNING" },
                         "goog:chromeOptions": {
                             "binary": app.join("Contents/MacOS/Stainless"),
                             "args": args,
@@ -2221,6 +2222,16 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         trusted_https == true,
         "Normal HTTPS did not load the public IANA example fixture"
     );
+    let console = driver.post(&session, "/se/log", json!({"type": "browser"}))?;
+    ensure!(
+        console
+            .as_array()
+            .context("ChromeDriver returned no console log")?
+            .iter()
+            .filter_map(|entry| entry["message"].as_str())
+            .all(|message| !message.contains("certificate added on this Mac")),
+        "A public certificate authority was reported as one added on this Mac: {console}"
+    );
     session.close()?;
     check_network_log(&profile)?;
     fixture.shutdown()?;
@@ -2269,6 +2280,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     });
     // Added here because one `json!` with every entry exceeds the macro recursion limit.
     record["ad_and_tracker_blocker"] = blocker;
+    record["public_root_not_reported_as_added"] = json!(true);
     fs::write(report, serde_json::to_vec_pretty(&record)?)?;
     println!("Synthetic full-browser smoke record: {}", report.display());
     Ok(())
