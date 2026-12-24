@@ -8,17 +8,25 @@ truth for published versions; the linked docs hold the detailed evidence.
 
 ## Published previews
 
-- The newest published download is **0.1.0-preview.14, build 14**, an unsigned, unnotarized
+- The newest published download is **0.1.0-preview.15, build 15**, an unsigned, unnotarized
   Apple Silicon prerelease built on official Mac Stable Chromium **160.0.8195.45**
+  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.15),
+  2026-12-19, source `e222df2`). It adds:
+  - A [What's New page](install-macos.md#whats-new) that opens once after an update, and a
+    **Restart to Update** button [in the browser](install-macos.md#restart-from-the-browser).
+  - A [separate encryption key](profile-isolation.md#moving-to-a-new-key) for profiles that
+    still shared one. Preview.14 and earlier refuse to start a profile that moved.
+  - The updater retries a failed recovery check instead of staying on "Update error".
+
+  Release CI re-verified checksums, SBOMs, source tag, license/security policy, current Chromium
+  Stable and dependency advisories.
+- **0.1.0-preview.14** is built on the same Chromium
   ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.14),
-  2026-12-19, source `741bf65`). It adds:
+  2026-12-19, source `741bf65`). It added:
   - The updater waits for an exiting browser to release its profile lock before installing.
   - [SPDX and CycloneDX SBOMs](sbom.md) with the release files.
   - A build with Xcode and SDK 27.3. whisper.cpp 1.9.5 ships with a reviewed, expiring
     [exception for CVE-2026-150756](local-services.md), which its runtime cannot reach.
-
-  Release CI re-verified checksums, SBOMs, source tag, license/security policy, current Chromium
-  Stable and dependency advisories.
 - **0.1.0-preview.13** is built on Chromium 160.0.8195.19
   ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.13),
   2026-12-13, source `5e55de0`). It is preview.12 with only the version changed, published as
@@ -80,8 +88,8 @@ truth for published versions; the linked docs hold the detailed evidence.
 - Preview.12 and preview.13 passed the built-app browser smoke during packaging in an
   isolated macOS VM. The installed preview.12 to preview.13 update passed on a clean macOS VM
   ([2026-12-13 run](update-verification.md#recorded-run-2026-12-13-preview12-to-preview13)).
-- Preview.14 passed the headless built-app smoke during packaging on the maintainer's Mac.
-  Its native browser GUI tests and an installed update to it have not been run.
+- Preview.14 and preview.15 passed the headless built-app smoke during packaging on the
+  maintainer's Mac. No native browser GUI test run or installed update is recorded for either.
 - **Known issue in preview.12 and preview.13:** an automatic installation can stop with
   "Chromium singleton ownership is present" if it starts as the browser quits; choose
   **Restart to Update** to retry ([details](install-macos.md#known-issue-chromium-singleton-ownership-is-present)).
@@ -97,14 +105,12 @@ A Homebrew cask is planned but not available yet; install from Releases.
 
 ## Current source
 
-The default branch is versioned **0.1.0-preview.14, build 14**
+The default branch is versioned **0.1.0-preview.15, build 15**
 ([`chromium/manifest.json`](../chromium/manifest.json)), the source of the newest release.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
-Unreleased so far: a [What's New page](install-macos.md#whats-new) that opens once after an
-update, a **Restart to Update** button [in the browser](install-macos.md#restart-from-the-browser),
-and a [separate encryption key](profile-isolation.md#moving-to-a-new-key) for profiles that still
-shared one.
+Unreleased so far: update checks without a token read GitHub's public release feed instead of
+its API, so they no longer share the API's anonymous rate limit.
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the
