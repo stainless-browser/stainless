@@ -25,11 +25,10 @@ reported; Stainless never installs an older build from it.
 
 ## Trust
 
-**A mirror is as trusted as GitHub.** Updates are not signed yet, so when GitHub is unreachable a
-mirror can offer a changed newer build with a matching hash. It can also hide a new version. Add
-only mirrors you or someone you trust runs. Signed update metadata
-([#95](https://github.com/stainless-browser/stainless/issues/95)) will remove the first risk. A
-mirror also sees your IP address and when you check.
+**Until a build has pinned update keys, a mirror is as trusted as GitHub:** when GitHub is
+unreachable, it can offer a changed newer build with a matching hash. With
+[update signing](update-signing.md) on, the updater refuses such a build. Either way a mirror can
+hide a new version, so add only mirrors you or someone you trust runs. A mirror also sees your IP address and when you check.
 
 ## Run a mirror
 
@@ -37,20 +36,22 @@ Any static HTTPS server works. Below the mirror's address it serves:
 
 ```text
 stainless-preview.json                                  feed of the newest preview
+stainless-preview.signed.json                           its signed feed, if the release has one
 stainless-preview-vVERSION/stainless-preview.json       the same feed, kept per release
+stainless-preview-vVERSION/stainless-preview.signed.json
 stainless-preview-vVERSION/SHA256SUMS
 stainless-preview-vVERSION/Stainless-VERSION-macos-arm64.zip
 ```
 
-To add a release, download it, check it, and replace the top-level feed last:
+To add a release, download it, check it, and replace the top-level feeds last:
 
 ```sh
 TAG=stainless-preview-vVERSION
 gh release download "$TAG" --repo stainless-browser/stainless --dir "mirror/$TAG" \
-  --pattern stainless-preview.json --pattern SHA256SUMS --pattern '*-macos-arm64.zip'
+  --pattern 'stainless-preview*.json' --pattern SHA256SUMS --pattern '*-macos-arm64.zip'
 (cd "mirror/$TAG" && shasum -a 256 -c --ignore-missing SHA256SUMS)
-cp "mirror/$TAG/stainless-preview.json" mirror/stainless-preview.json
+cp "mirror/$TAG"/stainless-preview*.json mirror/
 ```
 
-Upload the release folder before the top-level feed, so that no client reads a feed whose payload
+Upload the release folder before the top-level feeds, so that no client reads a feed whose payload
 is missing. Stainless does not run or endorse a public mirror.

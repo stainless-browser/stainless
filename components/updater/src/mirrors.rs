@@ -1,7 +1,7 @@
 use crate::write_json;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use stainless_release::{FEED_NAME, UpdateFeed};
+use stainless_release::UpdateFeed;
 use std::io::Read;
 use std::path::Path;
 use url::Url;
@@ -47,8 +47,8 @@ impl Mirror {
     }
 
     /// The feed of the newest preview on this mirror.
-    pub fn feed_url(&self) -> Result<Url> {
-        Ok(self.0.join(FEED_NAME)?)
+    pub fn feed_url(&self, name: &str) -> Result<Url> {
+        Ok(self.0.join(name)?)
     }
 
     /// Validating the feed first keeps both path parts plain file names.
@@ -123,7 +123,7 @@ mod tests {
         assert_eq!(
             Mirror::parse("https://mirror.example/stainless")
                 .unwrap()
-                .feed_url()
+                .feed_url(stainless_release::FEED_NAME)
                 .unwrap()
                 .as_str(),
             "https://mirror.example/stainless/stainless-preview.json"

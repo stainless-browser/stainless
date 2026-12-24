@@ -9,6 +9,7 @@ mod reapi;
 mod release_notes;
 mod sbom;
 mod smoke;
+mod update_keys;
 
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
@@ -957,6 +958,8 @@ fn execute() -> Result<()> {
             profiles        Opt-in profile registry, launch and cold migration tools\n\
             package         Bundle the app, DMG, update ZIP/feed, notices/manifests\n\
             smoke PATH      Exercise a full browser with synthetic local fixtures\n\
+            update-key create|check PATH  Make or test an update signing key (terminal only)\n\
+            sign-update PACKAGE KEY...  Sign a package's update feed with key files\n\
             publish PATH    Upload a verified package to a draft prerelease for release CI\n\
             verify-release PATH  Re-verify downloaded release assets (release CI)\n\
             security-status [--report PATH]  Check the pin against current Chromium stable\n\
@@ -977,7 +980,7 @@ fn execute() -> Result<()> {
     let workspace = Workspace::load()?;
     if !matches!(
         command.as_str(),
-        "publish" | "smoke" | "verify-release" | "security-status"
+        "publish" | "smoke" | "verify-release" | "security-status" | "update-key" | "sign-update"
     ) {
         ensure!(
             args.len() == 1,
@@ -1030,6 +1033,15 @@ fn execute() -> Result<()> {
             );
             let report = workspace.root.join("target/browser-smoke.json");
             smoke::check(&workspace, Path::new(&args[1]), &report)
+        }
+        "update-key" => update_keys::execute(&args[1..]),
+        "sign-update" => {
+            ensure!(
+                args.len() >= 3,
+                "sign-update requires a package directory and at least one key file"
+            );
+            let keys: Vec<_> = args[2..].iter().map(PathBuf::from).collect();
+            update_keys::sign_package(Path::new(&args[1]), &keys)
         }
         "publish" => {
             ensure!(

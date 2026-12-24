@@ -80,6 +80,11 @@ package)
         "$version" "$version" >"$out/stainless-preview.json"
     (cd "$out" && shasum -a 256 * >SHA256SUMS)
     ;;
+sign-update)
+    [[ ${FAKE_FAIL:-} != sign-update ]] || exit 1
+    printf 'synthetic signature\n' >"$2/stainless-preview.signed.json"
+    (cd "$2" && shasum -a 256 stainless-preview.signed.json >>SHA256SUMS)
+    ;;
 publish)
     tag=$(field "$2/stainless-preview.json" release_tag)
     gh release create "$tag" --repo "$FAKE_REPOSITORY" --draft --prerelease \
@@ -393,6 +398,58 @@ class ReleaseScriptTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("already published and verified", result.stderr)
         self.assertFalse([line for line in self.logged()[before:] if " create" in line or line.startswith("stainless")])
+
+    def pin_update_keys(self):
+        seed = self.base / "seed"
+        (seed / "components/release/update-trust.json").write_text(
+            json.dumps({"release_key": "a" * 64, "recovery_key": "b" * 64})
+        )
+        self.git(seed, "add", ".")
+        self.git(seed, "commit", "--quiet", "-m", "Pin synthetic update keys")
+        self.git(seed, "push", "--quiet", str(self.remote), "main")
+        key = self.base / "release.key"
+        key.write_text("synthetic")
+        return key
+
+    def test_pinned_update_keys_require_a_key_file_before_any_change(self):
+        key = self.pin_update_keys()
+        for arguments, message in [
+            ([], "pass --update-key"),
+            (["--update-key", f"{key}.missing"], "does not exist"),
+        ]:
+            with self.subTest(arguments=arguments):
+                result = self.release(*arguments, "0.1.0-preview.9")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        self.assertEqual(self.load_state()["prs"], [])
+        self.assertFalse([line for line in self.logged() if line.startswith("stainless")])
+        self.assert_clean()
+
+    def test_an_unused_update_key_is_refused(self):
+        key = self.base / "release.key"
+        key.write_text("synthetic")
+        result = self.release("--update-key", str(key), "0.1.0-preview.9")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pins no update keys", result.stderr)
+        self.assertEqual(self.load_state()["prs"], [])
+
+    def test_signs_after_packaging_and_resumes_a_failed_signature_without_rebuilding(self):
+        key = self.pin_update_keys()
+        arguments = ["--update-key", str(key), f"--update-key={key}", "0.1.0-preview.9"]
+        result = self.release(*arguments, FAKE_FAIL="sign-update")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.load_state()["releases"], {})
+        self.assert_clean()
+        before = len(self.logged())
+        result = self.release(*arguments)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        steps = [line for line in self.logged()[before:] if line.startswith("stainless")]
+        self.assertEqual([step.split()[1] for step in steps], ["sign-update", "publish"])
+        self.assertTrue(steps[0].endswith(f"{key} {key}"), steps[0])
+        release = self.load_state()["releases"]["stainless-preview-v0.1.0-preview.9"]
+        self.assertFalse(release["isDraft"])
+        self.assertIn("stainless-preview.signed.json", json.dumps(release))
+        self.assert_clean()
 
     def test_failed_checks_leave_the_pull_request_open_and_untagged(self):
         self.configure(checks="fail")

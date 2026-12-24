@@ -21,7 +21,7 @@ that match the schema but that Stainless still refuses.
   action's native default. Conflicts with other shortcuts, macOS and extensions depend on the Mac.
 - **Settings:** a value fixed by policy or an extension.
 - **Update feed:** the tag and payload name must match the version, and the payload must match its
-  size and SHA-256. The feed is [not signed](../update-mirrors.md#trust), so a valid feed is not
+  size and SHA-256. This file is not signed, so a valid feed is not
   proof of who published it.
 
 ## Compatibility

@@ -8,6 +8,7 @@ HELPER="$ROOT/scripts/release_helper.py"
 MANIFEST=chromium/manifest.json
 NOTES=chromium/release-notes.json
 WORKFLOW=release.yml
+SIGNED_FEED=stainless-preview.signed.json
 
 usage() {
     cat <<'EOF'
@@ -23,7 +24,9 @@ Release Stainless VERSION (MAJOR.MINOR.PATCH-preview.N, optional leading "v"):
      test and package launch AppKit helpers and the full browser smoke, so this
      stage requires --isolated-host or --this-mac
      (docs/build-macos.md#native-macos-gui-test-isolation).
-  4. Stage a draft prerelease (./tools/stainless publish) and push the
+  4. Sign the update feed when the source pins update keys (asks for each key's
+     passphrase; docs/update-signing.md), stage a draft prerelease
+     (./tools/stainless publish) and push the
      annotated stainless-preview-vVERSION tag.
   5. Watch the tag-triggered release workflow that re-verifies and publishes.
   6. Verify the published release, tag and asset digests.
@@ -44,6 +47,8 @@ Options:
       --keep-artifacts
                   Keep other Chromium revision caches and older dist packages
       --jobs N    Chromium build parallelism, 1-64 (default 8)
+      --update-key PATH
+                  Update signing key file; repeat it to sign with several keys
       --remote R  Git remote for the release repository (default origin)
       --base B    Release base branch (default main)
   -h, --help      Show this help
@@ -86,6 +91,8 @@ PKG=""
 RUN_URL=""
 RELEASE_URL=""
 PUSHED_TAG=0
+UPDATE_KEYS=()
+SIGNING=0
 
 positive() {
     [[ $2 =~ ^[1-9][0-9]{0,5}$ ]] || die "$1 must be a positive integer"
@@ -101,18 +108,20 @@ parse_args() {
         -n | --dry-run) DRY_RUN=1 ;;
         --isolated-host | --this-mac) HOST_CONFIRMED=1 ;;
         --keep-artifacts) KEEP_ARTIFACTS=1 ;;
-        --jobs | --remote | --base)
+        --jobs | --remote | --base | --update-key)
             (($# >= 2)) || die "$1 needs a value"
             case $1 in
             --jobs) JOBS=$2 ;;
             --remote) REMOTE=$2 ;;
             --base) BASE=$2 ;;
+            --update-key) UPDATE_KEYS+=("$2") ;;
             esac
             shift
             ;;
         --jobs=*) JOBS=${1#*=} ;;
         --remote=*) REMOTE=${1#*=} ;;
         --base=*) BASE=${1#*=} ;;
+        --update-key=*) UPDATE_KEYS+=("${1#*=}") ;;
         -*) die "Unknown option $1; see --help" ;;
         *)
             [[ -z $REQUESTED ]] || die "Expected exactly one VERSION; see --help"
@@ -656,6 +665,40 @@ build_package() {
     log "Package kept at $PKG"
 }
 
+# Signing runs in the foreground, not through run_long_in, because it asks for a passphrase.
+sign_package() {
+    ((SIGNING)) || return 0
+    ((${#UPDATE_KEYS[@]})) || [[ -f $PKG/$SIGNED_FEED ]] || die "Signing $TAG needs --update-key PATH"
+    if ((${#UPDATE_KEYS[@]})); then
+        log "Signing the update feed; enter the key passphrase when asked"
+        (cd -- "$1" && ./tools/stainless sign-update "$PKG" "${UPDATE_KEYS[@]}") ||
+            die "Signing failed; the package is kept, so a rerun continues here"
+        interrupted
+    fi
+}
+
+# Reads whether the release base pins update keys, before hours of building.
+check_update_keys() {
+    local policy index key
+    policy=$(git -C "$ROOT" show "$BASE_SHA:components/release/update-trust.json" 2>/dev/null) || policy=""
+    if [[ -n $policy ]]; then
+        SIGNING=$(python3 -c 'import json, sys; print(int(json.load(sys.stdin)["release_key"] is not None))' \
+            <<<"$policy") || die "Cannot read components/release/update-trust.json"
+    fi
+    if ((!SIGNING)); then
+        ((!${#UPDATE_KEYS[@]})) || die "The release base pins no update keys; see docs/update-signing.md"
+        return 0
+    fi
+    for index in ${UPDATE_KEYS[@]+"${!UPDATE_KEYS[@]}"}; do
+        key=${UPDATE_KEYS[index]}
+        [[ $key == /* ]] || key="$PWD/$key"
+        [[ -f $key ]] || die "Update key $key does not exist"
+        UPDATE_KEYS[index]=$key
+    done
+    [[ $PLAN_STATE != new ]] || ((DRY_RUN)) || ((${#UPDATE_KEYS[@]})) || [[ -f $PKG/$SIGNED_FEED ]] ||
+        die "The release base pins update keys; pass --update-key PATH (docs/update-signing.md)"
+}
+
 release_assets() {
     gh release view "$TAG" --repo "$REPOSITORY" --json assets \
         --jq '.assets[] | [.name, (.size | tostring), (.digest // "")] | @tsv' >"$WORK/assets.tsv" ||
@@ -686,6 +729,7 @@ stage_draft() {
     fi
     add_owned_worktree "$worktree" "$RC"
     build_package "$worktree"
+    sign_package "$worktree"
     ! gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1 ||
         die "A release for $TAG appeared during the build; rerun to reconcile it"
     run_long_in "$worktree" ./tools/stainless publish "$PKG" ||
@@ -833,6 +877,11 @@ dry_run_report() {
     if needs_build && ((!HOST_CONFIRMED)); then
         printf 'The build stage needs --isolated-host (dedicated host or VM) or --this-mac.\n'
     fi
+    if ((SIGNING)); then
+        printf 'Would sign the update feed with --update-key files and their passphrases.\n'
+    else
+        printf 'The update feed stays unsigned: the release base pins no update keys.\n'
+    fi
     printf 'commit, keep dist/%s, stage a draft, push %s, watch %s and verify publication.\n' \
         "$PLAN_VERSION" "$TAG" "$WORKFLOW"
     prune_artifacts "$WORK/base-manifest.json" 1 || warn "Cannot preview the cleanup"
@@ -850,6 +899,7 @@ main() {
     fetch_base
     check_script_freshness
     plan_release
+    check_update_keys
     if ((DRY_RUN)); then
         dry_run_report
         return

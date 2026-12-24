@@ -118,7 +118,8 @@ Tradeoffs to know about:
 - Without Safe Browsing you get fewer automated phishing and malware warnings. Current
   source blocks domains on public threat lists, but cannot scan downloads or recognize new
   dangerous pages.
-- Automatic updates trust HTTPS and GitHub, not signed update metadata. Published previews
+- Automatic updates trust HTTPS and GitHub. [Signed updates](docs/update-signing.md) are in
+  current source but off until their keys are pinned. Published previews
   need a read-only GitHub token; current source checks public releases without one.
 - Widevine and proprietary codecs are not included.
 - Removing Google services is not a complete privacy product. Encrypted profiles, privacy

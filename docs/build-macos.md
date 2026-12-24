@@ -1300,7 +1300,8 @@ STAINLESS_TEST_PACKAGE_DIR="$PWD/dist/0.1.0-preview.15" \
 ```
 
 The mirror is a loopback HTTPS server with a test-only certificate authority, and the health
-signal is injected. The download, checks, staging, app exchange and profile snapshot are real.
+signal is injected. The mirror serves only a feed [signed](update-signing.md) with synthetic
+keys. The download, signature and other checks, staging, app exchange and profile snapshot are real.
 It passed on 2026-12-24 with preview.15's published payload. The older app was a copy of
 preview.15 relabelled as preview.14, not the published preview.14.
 
