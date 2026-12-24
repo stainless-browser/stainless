@@ -62,7 +62,7 @@ fn is_markdown(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "md")
 }
 
-/// The docs, the top-level pages and everything they link to.
+/// The docs, the top-level pages and the files they link to. Linked folders hold source code.
 fn contents(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut pages: Vec<PathBuf> = Vec::new();
     for directory in ["", "docs"] {
@@ -89,7 +89,7 @@ fn contents(root: &Path) -> Result<BTreeSet<PathBuf>> {
             );
             if is_markdown(&linked) {
                 pages.push(linked);
-            } else {
+            } else if !root.join(&linked).is_dir() {
                 found.insert(linked);
             }
         }
@@ -224,7 +224,13 @@ mod tests {
         fs::create_dir(root.join("docs")).unwrap();
         fs::write(root.join("README.md"), "[docs](docs/a.md)").unwrap();
         fs::write(root.join("LICENSE"), "synthetic").unwrap();
-        fs::write(root.join("docs/a.md"), "[data](../data.json)").unwrap();
+        fs::write(
+            root.join("docs/a.md"),
+            "[data](../data.json) [code](../src)",
+        )
+        .unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/code.rs"), "").unwrap();
         fs::write(root.join("data.json"), "{}").unwrap();
         fs::write(root.join("private.txt"), "not linked").unwrap();
         for arguments in [
@@ -260,7 +266,7 @@ mod tests {
         for name in ["README.md", "LICENSE", "docs/a.md", "data.json"] {
             assert!(bytes.contains(&format!("stainless-docs/{name}")), "{name}");
         }
-        assert!(!bytes.contains("private.txt"));
+        assert!(!bytes.contains("private.txt") && !bytes.contains("code.rs"));
 
         let mut changed = fs::read(&archive).unwrap();
         changed.push(0);
