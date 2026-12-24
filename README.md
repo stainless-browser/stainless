@@ -118,9 +118,8 @@ Tradeoffs to know about:
 - Without Safe Browsing you get fewer automated phishing and malware warnings. Current
   source blocks domains on public threat lists, but cannot scan downloads or recognize new
   dangerous pages.
-- Published previews update on trust in HTTPS and GitHub. Current source also requires a
-  [Stainless signature](docs/update-signing.md). Published previews
-  need a read-only GitHub token; current source checks public releases without one.
+- From preview.16, updates need a [Stainless signature](docs/update-signing.md). Earlier previews
+  update on trust in HTTPS and GitHub. Preview.8 and earlier also need a read-only GitHub token.
 - Widevine and proprietary codecs are not included.
 - Removing Google services is not a complete privacy product. Encrypted profiles, privacy
   containers, fingerprint protection and Tor are later roadmap work.
@@ -154,10 +153,9 @@ publishing. See [releasing](docs/releasing.md) and the
 
 After installing a preview:
 
-- **Updates.** Click the **S** icon in the menu bar. Published previews need **Authorize
-  Private Updates** and a fine-grained GitHub token with **Contents: Read-only** access;
-  current source checks public releases without a token. Stainless checks at startup and
-  every four hours. See [automatic updates](docs/install-macos.md#automatic-updates).
+- **Updates.** Click the **S** icon in the menu bar. Stainless checks at
+  startup and every four hours. Preview.8 and earlier also need **Authorize Private Updates** and a
+  fine-grained GitHub token with **Contents: Read-only** access. See [automatic updates](docs/install-macos.md#automatic-updates).
 - **Search.** DuckDuckGo is the fallback until you choose a search engine in Settings.
 - **Your data.** The profile lives in `~/Library/Application Support/Stainless` and caches in
   `~/Library/Caches/Stainless`. See [backups and recovery](docs/install-macos.md#backups-and-recovery)
@@ -174,7 +172,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
 
 ## Features
 
-**In published previews** (newest: 0.1.0-preview.15):
+**In published previews** (newest: 0.1.0-preview.16):
 
 - Everyday Chromium browsing: tabs and windows, bookmarks, history, find and zoom, downloads,
   print and PDF, settings, Incognito and DevTools.

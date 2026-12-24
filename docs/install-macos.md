@@ -8,7 +8,7 @@ confirmed the new browser healthy. Preview.9 to preview.11 can't update automati
 [clean-user verification procedure](update-verification.md) holds the recorded runs and the
 gates that remain open.
 
-The newest published preview is **0.1.0-preview.15** (Chromium 160.0.8195.45); see
+The newest published preview is **0.1.0-preview.16** (Chromium 160.0.8195.45); see
 [project status](status.md#published-previews) for what each preview adds.
 **Google Safe Browsing, phishing/download reputation and password-leak checks are removed.**
 Preview.9 and later replace phishing and malware checks with on-device
@@ -20,9 +20,9 @@ enabled.
 
 ## Local development candidate
 
-Preview.15 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
+Preview.16 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
 see [project status](status.md) for what it adds. The default branch is still versioned
-0.1.0-preview.15, so a local package from it is a development build, not an update to an
+0.1.0-preview.16, so a local package from it is a development build, not an update to an
 installed copy. A newer preview needs a fresh version through the [release process](releasing.md).
 
 Local preview.5 to preview.7 candidates were built and checked locally but never published.
@@ -103,7 +103,7 @@ Verify the selected `.dmg.zip` or `.dmg` against its own `SHA256SUMS` entry.
 The additional download archive is separate from the existing automatic-update
 `.zip`; the updater format and feed are unchanged.
 
-From the first release after preview.15, `stainless-docs.zip` holds that version's complete
+From preview.16, `stainless-docs.zip` holds that version's complete
 documentation as Markdown for reading offline. Links between pages work; links to source
 folders need the repository. Start with `stainless-docs/docs/README.md`.
 
@@ -234,7 +234,7 @@ Previously verified staged updates remain available after relaunch even if the n
 is offline or denied. Installation failures remain visible in the menu without repeatedly
 retrying on a timer; use **Restart to Update** to retry after fixing the reported problem.
 
-In *current source* you can add [update mirrors](update-mirrors.md) that are tried when GitHub
+From preview.16 you can add [update mirrors](update-mirrors.md) that are tried when GitHub
 fails. Without them, the updater only accepts this repository's HTTPS API/release-asset sources. It validates normal
 certificates, limits redirects, matches version/channel/macOS/arm64/profile schema and verifies
 the complete ZIP's size and SHA-256. It rejects malformed, corrupt, stale/downgrade and
@@ -419,8 +419,8 @@ SHA-256 detects corruption; it does not independently authenticate the publisher
 a compromised release host/account or [mirror](update-mirrors.md#trust), or provide replay-resistant signed metadata. Local ad-hoc
 signatures are executable-integrity checks, not publisher identity.
 
-Current source adds [update signing](update-signing.md), which covers those gaps.
-Published previews do not have it. A public transparency log is later work. You
+Preview.16 adds [update signing](update-signing.md), which covers those gaps.
+Earlier previews do not have it. A public transparency log is later work. You
 need no signing key or notarization credential, and there is no telemetry or privileged always-on
 service.
 The packaged browser and archive integrity checks pass locally. The complete automatic

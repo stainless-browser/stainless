@@ -1,6 +1,6 @@
 # Update signing
 
-*Current source.* Stainless checks that an update comes from its publisher, not only from the right
+*From preview.16.* Stainless checks that an update comes from its publisher, not only from the right
 server. [`components/release/update-trust.json`](../components/release/update-trust.json) names the
 two public keys that a build trusts. A fork can set both to `null` to build with unsigned updates.
 
