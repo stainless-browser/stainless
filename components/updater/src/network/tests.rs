@@ -36,6 +36,10 @@ impl TestServer {
     }
 
     fn start_with_mirror(scenario: &str, mirror: &str) -> Result<Self> {
+        Self::start_with(scenario, &["--mirror".as_ref(), mirror.as_ref()])
+    }
+
+    fn start_with(scenario: &str, arguments: &[&std::ffi::OsStr]) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         fs::write(
             directory.path().join("certificate.conf"),
@@ -113,8 +117,7 @@ impl TestServer {
             .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github_https.py"))
             .arg("--scenario")
             .arg(scenario)
-            .arg("--mirror")
-            .arg(mirror)
+            .args(arguments)
             .current_dir(directory.path())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log))
@@ -529,5 +532,93 @@ fn a_rolled_back_build_is_refused_from_every_source() -> Result<()> {
         assert!(format!("{error:#}").contains("Build 2 was rolled back"));
         assert!(!server.directory.path().join("mirror-0.zip").exists());
     }
+    Ok(())
+}
+
+/// Everything but the certificate authority, the unreachable GitHub and the health signal is real.
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "Requires an actual older app and an actual newer release package"]
+fn real_app_updates_from_a_mirror_while_github_is_unreachable() -> Result<()> {
+    let input = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .with_context(|| format!("Set {name}"))
+    };
+    let previous = input("STAINLESS_TEST_PREVIOUS_APP")?;
+    let package = input("STAINLESS_TEST_PACKAGE_DIR")?;
+    let feed: UpdateFeed = serde_json::from_slice(&fs::read(package.join(FEED_NAME))?)?;
+
+    // Lay the mirror out as docs/update-mirrors.md describes.
+    let directory = tempfile::tempdir()?;
+    let mirror = directory.path().join("mirror");
+    let release = mirror.join(&feed.release_tag);
+    fs::create_dir_all(&release)?;
+    fs::copy(package.join(FEED_NAME), mirror.join(FEED_NAME))?;
+    fs::copy(
+        package.join(&feed.asset.name),
+        release.join(&feed.asset.name),
+    )?;
+
+    let applications = directory.path().join("Applications");
+    let locations = crate::Locations {
+        app: applications.join("Stainless.app"),
+        profile: directory.path().join("synthetic-profile"),
+        state: directory.path().join("state"),
+    };
+    for path in [&applications, &locations.profile, &locations.state] {
+        fs::create_dir(path)?;
+    }
+    // A clone, so the given app is only read.
+    let status = Command::new("/bin/cp")
+        .arg("-Rc")
+        .args([&previous, &locations.app])
+        .status()?;
+    ensure!(status.success(), "Cannot clone the older app");
+    let installed = crate::bundle::product(&locations.app)?;
+    crate::bundle::validate(&locations.app, &installed)?;
+    fs::write(locations.profile.join("Bookmarks"), b"synthetic bookmarks")?;
+
+    let server =
+        TestServer::start_with("offline", &["--mirror-root".as_ref(), mirror.as_os_str()])?;
+    let os_version = crate::install::os_version()?;
+    let check = |installed: &Product, name: &str| {
+        let download = directory.path().join(name);
+        fs::create_dir(&download)?;
+        server.client(true)?.check(
+            installed,
+            &os_version,
+            &mirrors()[..1],
+            &download,
+            |build| crate::install::reject_failed_build(&locations, build),
+        )
+    };
+    let result = check(&installed, "download")?;
+    ensure!(result.failures.len() == 1, "{:?}", result.failures);
+    let update = result.update.context("The mirror offered no update")?;
+    ensure!(
+        update.mirror.as_ref() == mirrors().first(),
+        "The update did not come from the mirror"
+    );
+    crate::install::stage(&locations, &update.feed, &update.payload)?;
+    ensure!(crate::install::install(&locations)?.state == "awaiting_launch");
+    crate::bundle::validate(&locations.app, &feed.release)?;
+    ensure!(fs::read(locations.profile.join("Bookmarks"))? == b"synthetic bookmarks");
+
+    fs::create_dir(locations.state.join("health"))?;
+    fs::write(
+        locations
+            .state
+            .join("health")
+            .join(feed.release.build.to_string()),
+        b"ready\n",
+    )?;
+    ensure!(crate::install::reconcile(&locations, true)?.state == "healthy");
+    let result = check(&feed.release, "second-download")?;
+    ensure!(result.update.is_none(), "The updated app updated again");
+    println!(
+        "Updated {} to {} from a mirror only",
+        installed.version, feed.release.version
+    );
     Ok(())
 }

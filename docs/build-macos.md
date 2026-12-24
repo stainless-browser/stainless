@@ -1289,6 +1289,20 @@ STAINLESS_TEST_PACKAGE_DIR="$PWD/dist/0.1.0-preview.2" \
 These tests inject startup success/failure signals explicitly. They do not claim a real
 network download, native browser restart or user-configured private authorization.
 
+Another opt-in test updates an older app from an [update mirror](update-mirrors.md) alone, with
+GitHub unreachable. It clones the given app, so the original is only read:
+
+```sh
+STAINLESS_TEST_PREVIOUS_APP="/path/to/older/Stainless.app" \
+STAINLESS_TEST_PACKAGE_DIR="$PWD/dist/0.1.0-preview.15" \
+  cargo test --locked -p stainless-updater --lib real_app_updates -- --ignored --nocapture
+```
+
+The mirror is a loopback HTTPS server with a test-only certificate authority, and the health
+signal is injected. The download, checks, staging, app exchange and profile snapshot are real.
+It passed on 2026-12-24 with preview.15's published payload. The older app was a copy of
+preview.15 relabelled as preview.14, not the published preview.14.
+
 The ordinary Rust suite also exercises the production HTTPS discovery/download client through
 a loopback-only synthetic GitHub proxy. It generates an ephemeral CA/certificate using the
 existing macOS OpenSSL and system Python, trusts that CA only in the individual test client,
