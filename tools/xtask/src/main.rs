@@ -2,6 +2,8 @@ mod chromium;
 mod local_services;
 mod package;
 mod profiles;
+#[cfg(test)]
+mod public_formats;
 mod reapi;
 mod release_notes;
 mod sbom;

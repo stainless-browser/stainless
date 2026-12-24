@@ -51,7 +51,7 @@ Import is unavailable in private windows, which would not keep the values, and i
 
 ## Version 1 format
 
-UTF-8 JSON with exactly three elements: the tag, version `1` and 1 to 15 records of
+A [JSON Schema](schemas/README.md) describes this format. UTF-8 JSON with exactly three elements: the tag, version `1` and 1 to 15 records of
 `[identifier, value]`:
 
 ```json
