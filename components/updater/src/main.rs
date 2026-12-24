@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
+use stainless_audit::bundle::Environment;
 use stainless_profiles::native;
 use stainless_updater::{
-    Locations, Status, bundle, history, install, mirrors, network, offline, state_folder, trust,
-    write_json,
+    Locations, Status, activity, bundle, history, install, mirrors, network, offline, state_folder,
+    trust, write_json,
 };
 use std::io::Read;
 use std::path::Path;
@@ -203,7 +204,17 @@ fn execute() -> Result<Status> {
                     },
                 )
             }
-            "history" => history::report(&locations.state)?,
+            "activity" => {
+                let request = activity::Request::read(std::io::stdin())?;
+                let browser = stainless_profiles::app::browser(&locations.app)?;
+                let environment = Environment {
+                    stainless: browser.product.version.to_string(),
+                    build: browser.product.build,
+                    chromium: browser.chromium_version,
+                    macos: install::os_version()?,
+                };
+                activity::perform(&history::open(&locations.state)?, request, environment)?
+            }
             "install" => install::install(&locations)?,
             "reconcile" => install::reconcile(
                 &locations,
@@ -216,7 +227,7 @@ fn execute() -> Result<Status> {
     let status = match result {
         Ok(status) => status,
         Err(error) => {
-            if !matches!(operation, "status" | "reconcile" | "mirrors" | "history") {
+            if !matches!(operation, "status" | "reconcile" | "mirrors" | "activity") {
                 write_json(
                     &locations.state.join("status.json"),
                     &Status::new("error", format!("{error:#}")),
@@ -226,7 +237,7 @@ fn execute() -> Result<Status> {
             return Err(error);
         }
     };
-    if !matches!(operation, "status" | "mirrors" | "history") {
+    if !matches!(operation, "status" | "mirrors" | "activity") {
         write_json(&locations.state.join("status.json"), &status)?;
     }
     Ok(status)

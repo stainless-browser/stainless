@@ -293,9 +293,10 @@ rejected.
 
 1. Build the encrypted audit/event/redaction foundation in #10 on #4. It does not depend on
    completion of every privacy feature in #9; privacy adapters can follow the core store.
-   A first slice exists in source: a hash-chained, redacted [audit log](audit-log.md) of updater
-   decisions and managed profile changes, with bounded size. Encryption, per-profile stores, signed checkpoints, evidence and
-   export remain.
+   The foundation exists in source: an encrypted, signed and redacted [audit log](audit-log.md) of
+   updater decisions and managed profile changes, with evidence files, retention, signed bundles and
+   OTLP export. Per-profile and per-workspace logs, automatic capture and replay remain, and need
+   the agents, developer tools and workspaces of later phases.
 2. Build #9 on the profile/mode and audit foundations: blocking, permission ledger, firewall,
    proxy/DNS controls, explicit boundary transfers, quarantine, panic, and expiring exceptions.
    Add passive TLS/certificate visibility in #28 without weakening Chromium validation. A first

@@ -7,15 +7,8 @@ private struct Reply: Decodable, Sendable {
     let message: String
     let version: String?
     let mirrors: [String]?
-    let events: [Event]?
-
-    struct Event: Decodable, Sendable {
-        let time: UInt64
-        let source: String
-        let action: String
-        let result: String
-        let detail: String
-    }
+    let events: [ActivityEvent]?
+    let recording: RecordingSettings?
 }
 
 private struct Runner: Sendable {
@@ -67,7 +60,8 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
     private let authorizationItem = NSMenuItem(title: "Add Optional GitHub Token...", action: #selector(authorize), keyEquivalent: "")
     private let restartItem = NSMenuItem(title: "Restart to Update", action: #selector(restart), keyEquivalent: "")
     private let forgetItem = NSMenuItem(title: "Remove GitHub Token", action: #selector(forget), keyEquivalent: "")
-    private let historyItem = NSMenuItem(title: "Activity History...", action: #selector(showHistory), keyEquivalent: "")
+    private let activityItem = NSMenuItem(title: "Activity", action: nil, keyEquivalent: "")
+    private var activity: ActivityMenu?
     private let importItem = NSMenuItem(title: "Update From File...", action: #selector(importUpdate), keyEquivalent: "")
     private let mirrorsItem = NSMenuItem(title: "Update Mirrors...", action: #selector(editMirrors), keyEquivalent: "")
     private let profilesItem = NSMenuItem(title: "Managed Profiles...", action: #selector(showProfiles), keyEquivalent: "")
@@ -115,10 +109,22 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         menu.addItem(.separator())
-        for item in [checkItem, importItem, authorizationItem, restartItem, forgetItem, mirrorsItem, historyItem] {
+        for item in [checkItem, importItem, authorizationItem, restartItem, forgetItem, mirrorsItem] {
             item.target = self
             menu.addItem(item)
         }
+        let activity = ActivityMenu { [weak self] request, completion in
+            self?.perform("activity", input: request) { reply in
+                // Let the finished operation re-enable the controls before a dialog blocks.
+                DispatchQueue.main.async {
+                    completion(ActivityReply(failed: reply.state == "error", message: reply.message,
+                        events: reply.events ?? [], recording: reply.recording))
+                }
+            }
+        }
+        self.activity = activity
+        activityItem.submenu = activity.menu
+        menu.addItem(activityItem)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit Stainless Updates", action: #selector(quitUpdater), keyEquivalent: "")
         quit.target = self
@@ -212,8 +218,10 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                 }.value
                 busy = false
                 if operation == "reconcile" && reply.state == "error" { recovery.fail(at: Date()) }
-                // Reading a list says nothing about the state of updates.
-                if !["mirrors", "history"].contains(operation) || reply.state == "error" { apply(reply) }
+                // Neither says anything about the state of updates.
+                if operation != "activity" && (operation != "mirrors" || reply.state == "error") {
+                    apply(reply)
+                }
                 completion?(reply)
             } catch {
                 busy = false
@@ -292,7 +300,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         restartItem.isEnabled = !busy && staged && !restartRequested && !profileRecovery
         forgetItem.isEnabled = !busy && runner != nil && !profileRecovery
         mirrorsItem.isEnabled = !busy && runner != nil && !profileRecovery
-        historyItem.isEnabled = !busy && runner != nil && !profileRecovery
+        activityItem.isEnabled = !busy && runner != nil && !profileRecovery
     }
 
     private func checkAutomatically() {
@@ -405,46 +413,6 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                 alert.runModal()
             }
         }
-    }
-
-    @objc private func showHistory() {
-        perform("history") { reply in
-            guard let events = reply.events else { return }
-            DispatchQueue.main.async { self.presentHistory(events, summary: reply.message) }
-        }
-    }
-
-    private func presentHistory(_ events: [Reply.Event], summary: String) {
-        let alert = NSAlert()
-        alert.messageText = "Activity history"
-        alert.informativeText = summary
-        let dates = DateFormatter()
-        dates.dateStyle = .medium
-        dates.timeStyle = .short
-        let lines = events.reversed().map { event in
-            let date = dates.string(from: Date(timeIntervalSince1970: TimeInterval(event.time)))
-            return "\(date)  \(event.source) \(event.action): \(event.result)\n\(event.detail)"
-        }
-        let (scroll, text) = textBox(size: NSSize(width: 520, height: 280))
-        text.isEditable = false
-        text.string = lines.joined(separator: "\n\n")
-        text.setAccessibilityLabel("Activity history, newest first")
-        alert.accessoryView = scroll
-        alert.addButton(withTitle: "Close")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
-    }
-
-    private func textBox(size: NSSize) -> (NSScrollView, NSTextView) {
-        let scroll = NSScrollView(frame: NSRect(origin: .zero, size: size))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        let text = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
-        text.isRichText = false
-        text.autoresizingMask = .width
-        text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        scroll.documentView = text
-        return (scroll, text)
     }
 
     @objc private func editMirrors() {

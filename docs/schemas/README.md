@@ -5,7 +5,8 @@ that Stainless reads or writes, so that other tools can create and check them.
 
 | Format | Schema | Conformance cases | Guide |
 | --- | --- | --- | --- |
-| Audit log, one line of `audit.jsonl` | [`audit-event-v1`](audit-event-v1.schema.json) | [cases](../../tests/fixtures/public-formats/audit-event-v1.json) | [Audit log](../audit-log.md#format) |
+| Audit bundle, `manifest.json` | [`audit-bundle-v1`](audit-bundle-v1.schema.json) | [cases](../../tests/fixtures/public-formats/audit-bundle-v1.json) | [Audit log](../audit-log.md#bundles) |
+| Audit event, one line of `events.jsonl` in a bundle | [`audit-event-v1`](audit-event-v1.schema.json) | [cases](../../tests/fixtures/public-formats/audit-event-v1.json) | [Audit log](../audit-log.md#event-format) |
 | Keyboard shortcuts | [`keymap-v1`](keymap-v1.schema.json) | [cases](../../tests/fixtures/public-formats/keymap-v1.json) | [Portable keymaps](../keymaps.md#version-1-json-format) |
 | Browser settings | [`settings-v1`](settings-v1.schema.json) | [cases](../../tests/fixtures/public-formats/settings-v1.json) | [Settings transfer](../settings-transfer.md#version-1-format) |
 | Update feed, `stainless-preview.json` | [`update-feed-v1`](update-feed-v1.schema.json) | [cases](../../tests/fixtures/public-formats/update-feed-v1.json) | [Update mirrors](../update-mirrors.md#run-a-mirror) |
@@ -19,6 +20,7 @@ that match the schema but that Stainless still refuses.
   Write whole numbers without a fraction: JSON Schema accepts `18.0` as an integer, the browser
   does not.
 - **Audit event:** its hash, its place in the chain, key order and spacing.
+- **Audit bundle:** signatures, hashes, and whether the listed evidence is what the events name.
 - **Keymap:** a combination outside Command with a letter or digit works only if it is that
   action's native default. Conflicts with other shortcuts, macOS and extensions depend on the Mac.
 - **Settings:** a value fixed by policy or an extension.
