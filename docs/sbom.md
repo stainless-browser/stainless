@@ -33,9 +33,9 @@ jq -r '.components[] | [.name, .version, .hashes[0].content // ""] | @tsv' stain
 
 The documents are a pure function of the package's `stainless-build.json` and `Cargo.lock`,
 the tagged source's `chromium/services-inputs.json` and the tagged commit's time. `package`
-writes them without network access. For preview.13's inputs that is 505 components, and both
-documents validate against the official SPDX 2.3 and CycloneDX 1.6 JSON schemas; the test
-suite checks the required fields but does not bundle those schemas. `publish` and release CI's `verify-release` regenerate
+writes them without network access. The test
+suite validates both documents against the official SPDX 2.3 and CycloneDX 1.6 JSON schemas,
+offline, from [unmodified copies](../tests/fixtures/sbom-schemas/README.md). `publish` and release CI's `verify-release` regenerate
 them and refuse a package whose SBOMs are missing, unlisted in `SHA256SUMS` or different by a
 single byte, or whose `Cargo.lock` is not the one the build manifest recorded.
 
@@ -64,5 +64,5 @@ STAINLESS_SBOM_PACKAGE=/tmp/package STAINLESS_SBOM_OUTPUT=/tmp/package \
   cargo test --locked -p xtask published_package -- --ignored --nocapture
 ```
 
-This opt-in test writes both documents beside the inputs. They use the current source's
+This opt-in test validates both documents and writes them beside the inputs. They use the current source's
 local-service inputs and a fixed time, so they are not that release's SBOMs.
