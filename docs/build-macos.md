@@ -305,7 +305,8 @@ inside-out, runs that local browser smoke against the staged app, and produces:
 - `SHA256SUMS`, `stainless-build.json`, `Cargo.lock`, SPDX and CycloneDX [SBOMs](sbom.md),
   Chromium/Rust notices, Rust dependency sources,
   installation instructions, `profile-isolation.md` with native chooser/ownership/recovery limits,
-  `degoogling.md` with unavailable features/replacement gaps,
+  `degoogling.md` with unavailable features/replacement gaps, `stainless-docs.zip` with all
+  documentation of the source revision for offline reading,
   and explicit unverified release status.
 
 The DMG retains a 720-by-480 icon-view layout, 128-point app/Applications icons,

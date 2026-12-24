@@ -1,4 +1,5 @@
 mod chromium;
+mod docs;
 mod local_services;
 mod package;
 mod profiles;
