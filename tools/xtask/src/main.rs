@@ -1,5 +1,6 @@
 mod chromium;
 mod docs;
+mod filter_lists;
 mod local_services;
 mod package;
 mod profiles;
@@ -547,7 +548,7 @@ impl Workspace {
 
     // The checked-in GN args plus the product version and build that the
     // browser's About and version pages show ahead of Chromium's version, and
-    // the release notes for its What's New page.
+    // the release notes for its What's New page, and the pinned filter lists.
     fn gn_args(&self) -> Result<String> {
         let mut args = fs::read_to_string(self.root.join("chromium/args.gn"))?;
         if !args.is_empty() && !args.ends_with('\n') {
@@ -560,6 +561,7 @@ impl Workspace {
             product.build,
             release_notes::encoded(&self.root, product)?
         ));
+        args.push_str(&filter_lists::Manifest::load(&self.root)?.gn_args(&self.root)?);
         Ok(args)
     }
 
@@ -665,6 +667,7 @@ impl Workspace {
             "product_revision": output(Command::new("git").current_dir(&self.root).args(["rev-parse", "HEAD"]))?.trim(),
             "dirty": !output(Command::new("git").current_dir(&self.root).args(["status", "--porcelain"]))?.is_empty(),
             "patches": patches?,
+            "filter_lists": filter_lists::Manifest::load(&self.root)?.provenance(),
             "gn_args_sha256": sha256(&self.output().join("args.gn"))?,
             "xcode": output(self.command("xcodebuild").arg("-version"))?.trim(),
             "sdk": output(self.command("xcrun").args(["--sdk", "macosx", "--show-sdk-version"]))?.trim(),
@@ -962,6 +965,7 @@ fn execute() -> Result<()> {
             sign-update PACKAGE KEY...  Sign a package's update feed with key files\n\
             publish PATH    Upload a verified package to a draft prerelease for release CI\n\
             verify-release PATH  Re-verify downloaded release assets (release CI)\n\
+            update-filter-lists  Pin the newest ad and tracker lists\n\
             security-status [--report PATH]  Check the pin against current Chromium stable\n\
             \n\
             Set STAINLESS_REAPI_ADDRESS=127.0.0.1:PORT to compile/build into out/StainlessCache\n\
@@ -1003,6 +1007,7 @@ fn execute() -> Result<()> {
         }
         "fetch" => workspace.fetch(jobs),
         "patch-check" => workspace.apply_patches(),
+        "update-filter-lists" => filter_lists::update(&workspace.root),
         "compile" => workspace.compile(jobs, native_tests),
         "build" => workspace.build(jobs, native_tests),
         "test" => {
@@ -1310,10 +1315,14 @@ mod tests {
         assert_eq!(
             args,
             format!(
-                "{checked_in}stainless_product_version = \"{}\"\nstainless_product_build = {}\nstainless_release_notes = \"{}\"\n",
+                "{checked_in}stainless_product_version = \"{}\"\nstainless_product_build = {}\nstainless_release_notes = \"{}\"\n{}",
                 product.version,
                 product.build,
-                release_notes::encoded(&workspace.root, product).unwrap()
+                release_notes::encoded(&workspace.root, product).unwrap(),
+                filter_lists::Manifest::load(&workspace.root)
+                    .unwrap()
+                    .gn_args(&workspace.root)
+                    .unwrap()
             )
         );
         assert!(

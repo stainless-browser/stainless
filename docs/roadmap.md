@@ -300,7 +300,10 @@ rejected.
    proxy/DNS controls, explicit boundary transfers, quarantine, panic, and expiring exceptions.
    Add passive TLS/certificate visibility in #28 without weakening Chromium validation.
    On-device [threat-list blocking](threat-protection.md) already replaces part of the removed
-   Safe Browsing protection (#42); #9's blocking and block-reason inspection build on it.
+   Safe Browsing protection (#42). A first blocker slice exists in source:
+   [ad and tracker blocking](ad-tracker-blocking.md) with bundled lists, 30-day site exceptions
+   and the matching rule in the console. Element hiding, custom rules, regional lists,
+   scriptlets and a per-page list of blocked requests remain.
 3. Implement the vault in #11, including origin-bound autofill, the existing opt-in
    [password breach checks](threat-protection.md#password-breach-checks), locking/recovery, revocable secret
    handles, and explicitly approved imports. Ordinary nonsecret browsing stays usable while locked.

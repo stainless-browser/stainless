@@ -16,6 +16,7 @@ preview.15 carries [its own offline copy](install-macos.md) as `stainless-docs.z
 | [Update signing](update-signing.md) | What signed updates prove, key setup, signing, rotation and recovery (*current source*) |
 | [Feature availability](degoogling.md) | Removed Google services, replacement gaps and compatibility |
 | [Threat lists and breach checks](threat-protection.md) | On-device phishing/malware domain blocking and opt-in password breach checks (*current source*) |
+| [Ad and tracker blocking](ad-tracker-blocking.md) | Built-in EasyList and EasyPrivacy rules, 30-day site exceptions, and which rule blocked a request (*current source*) |
 | [Profiles, modes and recovery](profile-isolation.md) | Managed Standard/Incognito profiles, memory-only Guest, per-root Safe Storage keys, manual and automatic startup Safe Mode, backups and update recovery (*current source*) |
 | [Session restore](session-restore.md) | Loading restored tabs only when selected, and reviewing the previous session in Safe Mode (*current source*) |
 | [First-run setup](first-run-setup.md) | Optional, account-free setup for search, privacy, default browser and import (*current source*) |

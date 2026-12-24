@@ -1,5 +1,5 @@
 use crate::{Workspace, output, run};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -955,6 +955,108 @@ fn validate_builtin_policy(name: &str, policy: &Value, expected: &Value) -> Resu
             && policy.get("level").and_then(Value::as_u64) == Some(MANDATORY_LEVEL)
             && policy.get("scope").and_then(Value::as_u64) == Some(MACHINE_SCOPE),
         "Missing effective Stainless restriction {name} with value {expected}: {policy}"
+    );
+    Ok(())
+}
+
+/// Loads a script that EasyList blocks by its path, and one that no rule matches.
+/// Returns whether each of them loaded.
+fn blocker_probe(driver: &Driver, session: &str, fixture: &Fixture) -> Result<(bool, bool)> {
+    driver.post(session, "/url", json!({"url": fixture.url("/second")}))?;
+    let loaded = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+                const done = arguments[arguments.length - 1];
+                const load = path => new Promise(resolve => {
+                    const script = document.createElement('script');
+                    script.onload = () => resolve(true);
+                    script.onerror = () => resolve(false);
+                    script.src = path;
+                    document.head.append(script);
+                });
+                Promise.all([load('/pagead/conversion.js'), load('/plain.js')]).then(done);
+            "#,
+            "args": []
+        }),
+    )?;
+    match (loaded[0].as_bool(), loaded[1].as_bool()) {
+        (Some(listed), Some(plain)) => Ok((listed, plain)),
+        _ => bail!("The blocker probe returned {loaded}"),
+    }
+}
+
+/// Blocking is on by default, one site can be allowed, and the settings page is there.
+fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Value> {
+    // The rules are opened in the background when the browser starts.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (listed, plain) = blocker_probe(driver, session, fixture)?;
+        ensure!(plain, "The blocker stopped a script that no rule matches");
+        if !listed {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "A script that EasyList blocks was loaded"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "chrome://settings/content/ads"}),
+    )?;
+    let page = driver.post(session, "/execute/async", json!({
+        "script": r#"
+            const [origin, done] = arguments;
+            const deadline = Date.now() + 15000;
+            function roots(root) {
+                return [root, ...Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot).flatMap(e => roots(e.shadowRoot))];
+            }
+            function check() {
+                const page = roots(document).map(r => r.querySelector('settings-ads-page')).find(Boolean);
+                if (page && page.getBoundingClientRect().height > 0) {
+                    chrome.send('setCategoryPermissionForPattern', [origin, '', 'ads', 'allow', false]);
+                    done({shown: true});
+                } else if (Date.now() > deadline) {
+                    done({error: 'The ads and trackers settings did not load'});
+                } else {
+                    setTimeout(check, 100);
+                }
+            }
+            check();
+        "#,
+        "args": [fixture.url("")]
+    }))?;
+    ensure!(
+        page["shown"] == true,
+        "Cannot use the blocker settings: {page}"
+    );
+    ensure!(
+        blocker_probe(driver, session, fixture)? == (true, true),
+        "Allowing ads on one site did not load the listed script"
+    );
+    Ok(json!({"blocked_by_default": true, "site_exception": true}))
+}
+
+/// The browser must not save which sites it filtered.
+fn check_blocker_storage(profile: &Path) -> Result<()> {
+    let preferences: Value =
+        serde_json::from_slice(&fs::read(profile.join("Default/Preferences"))?)?;
+    let exceptions = &preferences["profile"]["content_settings"]["exceptions"];
+    ensure!(
+        exceptions["subresource_filter"]
+            .as_object()
+            .is_some_and(|sites| sites.len() == 1),
+        "The site exception is not in the profile"
+    );
+    ensure!(
+        exceptions["subresource_filter_data"]
+            .as_object()
+            .is_none_or(|sites| sites.is_empty()),
+        "The profile lists sites that the blocker filtered"
     );
     Ok(())
 }
@@ -1946,6 +2048,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         "Print/PDF did not return a PDF"
     );
     let threat_protection = check_threat_protection(&driver, &session, &fixture)?;
+    let blocker = check_blocker(&driver, &session, &fixture)?;
     check_second_window(&driver, &session, &fixture.url("/normal"))?;
     let engine = default_search_engine(&driver, &session)?;
     ensure!(
@@ -1967,6 +2070,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         bookmarks_bar_addresses(&saved, SYNTHETIC_BOOKMARK) == [bookmarked.as_str()],
         "The synthetic bookmark was not written to the normal profile"
     );
+    check_blocker_storage(&profile)?;
 
     let session =
         driver.start_session(app, &profile, &downloads, BrowserMode::InheritedIncognito)?;
@@ -2120,9 +2224,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     session.close()?;
     check_network_log(&profile)?;
     fixture.shutdown()?;
-    fs::write(
-        report,
-        serde_json::to_vec_pretty(&json!({
+    let mut record = json!({
             "schema_version":1,
             "chromium_revision":workspace.manifest.chromium.revision,
             "product_version":workspace.manifest.product.version,
@@ -2164,8 +2266,10 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
             "clean_host_install":false,
             "installed_n_to_n_plus_one":false,
             "manual_native_browser_gates":"not_recorded"
-        }))?,
-    )?;
+    });
+    // Added here because one `json!` with every entry exceeds the macro recursion limit.
+    record["ad_and_tracker_blocker"] = blocker;
+    fs::write(report, serde_json::to_vec_pretty(&record)?)?;
     println!("Synthetic full-browser smoke record: {}", report.display());
     Ok(())
 }

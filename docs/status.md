@@ -74,7 +74,8 @@ truth for published versions; the linked docs hold the detailed evidence.
 - **0.1.0-preview.10** (2026-11-25, source `618cace`) is preview.9 with the repository's links
   and model downloads pointed at `stainless-browser/stainless`.
 - **0.1.0-preview.9** (2026-11-25, source `b6fdeea`) added on-device
-  [threat-list blocking and opt-in password breach checks](threat-protection.md), token-free
+  [threat-list blocking and opt-in password breach checks](threat-protection.md),
+  token-free
   updates from public releases, a [memory-only managed Guest](profile-isolation.md#memory-only-guest),
   a one-color S in the menu bar and llama.cpp b12603 for CVE-2026-133710. Its updater lists
   releases by the repository's numeric GitHub ID, so it follows the move to
@@ -120,7 +121,8 @@ The default branch is versioned **0.1.0-preview.16, build 16**
 ([`chromium/manifest.json`](../chromium/manifest.json)), the source of the newest release.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
-Unreleased so far: [updates from a file](offline-updates.md) for Macs without internet access, a
+Unreleased so far: [built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by
+default, [updates from a file](offline-updates.md) for Macs without internet access, a
 [network rate per process](resource-overview.md#metrics-and-attribution) in the
 resource overview, an [audit log](audit-log.md) of update decisions, and an
 [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after
