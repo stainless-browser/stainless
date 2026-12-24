@@ -1275,3 +1275,61 @@ fn native_guest_needs_no_profile_runs_from_a_ram_disk_and_erases_it_on_exit() {
         b"synthetic saved browsing content"
     );
 }
+
+#[test]
+fn profile_changes_are_recorded_by_id_but_names_and_launches_are_not() {
+    let fixture = Fixture::new();
+    let folder = fixture
+        .home
+        .path()
+        .join("Library/Application Support/Stainless Updater");
+    let events = || stainless_audit::Log::new(&folder, None).read().unwrap();
+    let id = fixture.seeded_profile("Synthetic private name");
+    let backup =
+        succeeded(fixture.recovery(json!({"operation":"backup","profile_id":id,"confirmed":true})))
+            ["backup_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let restored = succeeded(fixture.recovery(json!({
+        "operation":"restore","backup_id":backup,"label":"Another private name","confirmed":true
+    })))["metadata"]["profiles"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let details: Vec<_> = events()
+        .into_iter()
+        .map(|event| (event.source, event.action, event.result, event.detail))
+        .collect();
+    let expected = [
+        ("create-profile", format!("Created profile {id}.")),
+        (
+            "back-up-profile",
+            format!("Backed up profile {id} as {backup}."),
+        ),
+        (
+            "restore-profile",
+            format!("Restored backup {backup} as new profile {restored}."),
+        ),
+    ]
+    .map(|(action, detail)| ("profiles".into(), action.into(), "committed".into(), detail));
+    assert_eq!(details, expected);
+
+    // Reading, launching and unconfirmed requests leave no trace.
+    fixture.metadata(json!({"operation":"list"}));
+    succeeded(fixture.recovery(json!({"operation":"list","after":null})));
+    for mode in ["standard", "incognito"] {
+        let (mut child, _output) = fixture.start(&id, mode);
+        child.wait().unwrap();
+    }
+    fixture.recovery(json!({"operation":"backup","profile_id":id,"confirmed":false}));
+    assert_eq!(events().len(), 3);
+
+    fs::remove_dir_all(fixture.data(&id)).unwrap();
+    let output = fixture.recovery(json!({"operation":"backup","profile_id":id,"confirmed":true}));
+    assert!(!output.status.success());
+    let failure = events().pop().unwrap();
+    assert_eq!(failure.outcome, stainless_audit::Outcome::Failed);
+    let log = fs::read_to_string(folder.join(stainless_audit::FILE_NAME)).unwrap();
+    assert!(!log.contains("private name"), "{log}");
+}

@@ -2,7 +2,8 @@ use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use stainless_profiles::native;
 use stainless_updater::{
-    Locations, Status, bundle, history, install, mirrors, network, offline, trust, write_json,
+    Locations, Status, bundle, history, install, mirrors, network, offline, state_folder, trust,
+    write_json,
 };
 use std::io::Read;
 use std::path::Path;
@@ -49,14 +50,20 @@ fn native_profiles(operation: native::Operation) -> Result<()> {
         "Native profile operations require only --app and one typed request on stdin"
     );
     let home = std::env::var_os("HOME").context("HOME is unset")?;
-    native::execute(
+    let mut decision = None;
+    let result = native::execute(
         operation,
         Path::new(&args[2]),
         &std::env::current_exe()?,
         Path::new(&home),
         std::io::stdin(),
         &mut std::io::stdout(),
-    )
+        &mut decision,
+    );
+    if let Some(decision) = decision {
+        history::record_profile_change(&state_folder(Path::new(&home)), &decision, &result);
+    }
+    result
 }
 
 fn execute() -> Result<Status> {

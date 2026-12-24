@@ -13,6 +13,10 @@ use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+pub fn state_folder(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Stainless Updater")
+}
+
 #[derive(Clone, Debug)]
 pub struct Locations {
     pub app: PathBuf,
@@ -33,7 +37,7 @@ impl Locations {
             app.starts_with("/Applications") || app.starts_with(home.join("Applications")),
             "Automatic updates require Stainless.app in /Applications or ~/Applications"
         );
-        let state = home.join("Library/Application Support/Stainless Updater");
+        let state = state_folder(&home);
         fs::create_dir_all(&state)?;
         ensure!(
             !state.symlink_metadata()?.file_type().is_symlink(),

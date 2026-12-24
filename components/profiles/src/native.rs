@@ -1,5 +1,5 @@
 use crate::modes::{LaunchRequest, Mode};
-use crate::protocol::{MAX_REQUEST_BYTES, MetadataRequest, MetadataResponse};
+use crate::protocol::{MAX_REQUEST_BYTES, MetadataOperation, MetadataRequest, MetadataResponse};
 use crate::{BackupCatalog, BackupId, ProfileId, REGISTRY_VERSION, Store, app};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,30 @@ impl Operation {
             "profile-recovery" => Some(Self::Recovery),
             _ => None,
         }
+    }
+}
+
+/// A request to change managed profiles, for the audit log. Launches are left out: a record of
+/// them would reveal when someone browses, and Guest and Incognito must leave no trace.
+pub struct Decision {
+    pub action: &'static str,
+    /// What was changed, by random ID and never by the name that the user chose. Set even if
+    /// reporting the result failed afterwards.
+    pub committed: Option<String>,
+}
+
+impl Decision {
+    fn requested(action: &'static str) -> Option<Self> {
+        Some(Self {
+            action,
+            committed: None,
+        })
+    }
+}
+
+fn commit(decision: &mut Option<Decision>, detail: String) {
+    if let Some(decision) = decision {
+        decision.committed = Some(detail);
     }
 }
 
@@ -113,6 +137,7 @@ pub fn report_error(output: &mut impl Write, error: &anyhow::Error) -> Result<()
 }
 
 /// One local native invocation, never an ambient renderer or metadata launch capability.
+/// Sets `decision` once a valid request asks for a change.
 pub fn execute(
     operation: Operation,
     app_path: &Path,
@@ -120,6 +145,7 @@ pub fn execute(
     home: &Path,
     input: impl Read,
     output: &mut impl Write,
+    decision: &mut Option<Decision>,
 ) -> Result<()> {
     let mut bytes = Vec::new();
     input
@@ -185,6 +211,14 @@ pub fn execute(
             }
             Some(recovery.request)
         }
+        _ => None,
+    };
+    *decision = match (&metadata, &recovery) {
+        (Some(request), _) if matches!(request.request, MetadataOperation::Create { .. }) => {
+            Decision::requested("create-profile")
+        }
+        (_, Some(RecoveryOperation::Backup { .. })) => Decision::requested("back-up-profile"),
+        (_, Some(RecoveryOperation::Restore { .. })) => Decision::requested("restore-profile"),
         _ => None,
     };
     let store = Store::at_home(home)?;
@@ -255,10 +289,15 @@ pub fn execute(
     }
     store.initialize_locked()?;
     if let Some(request) = metadata {
+        let creating = decision.is_some();
+        let metadata = store.metadata(request)?;
+        if let Some(profile) = metadata.profiles.first().filter(|_| creating) {
+            commit(decision, format!("Created profile {}.", profile.id));
+        }
         write_reply(
             output,
             Reply {
-                metadata: Some(store.metadata(request)?),
+                metadata: Some(metadata),
                 ..Reply::new("metadata", "Local profile metadata.")
             },
         )?;
@@ -278,6 +317,10 @@ pub fn execute(
             RecoveryOperation::Backup { profile_id, .. } => {
                 let id = store.backup_locked(&profile_id)?;
                 let committed = id.to_string();
+                commit(
+                    decision,
+                    format!("Backed up profile {profile_id} as {committed}."),
+                );
                 write_reply(
                     output,
                     Reply {
@@ -293,6 +336,10 @@ pub fn execute(
             } => {
                 let profile = store.restore_locked(&backup_id, &label, Some(&browser))?;
                 let committed = profile.id.to_string();
+                commit(
+                    decision,
+                    format!("Restored backup {backup_id} as new profile {committed}."),
+                );
                 write_reply(
                     output,
                     Reply {

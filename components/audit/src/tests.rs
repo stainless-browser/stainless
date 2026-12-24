@@ -34,7 +34,35 @@ fn records_redacted_private_events_in_order() -> Result<()> {
     assert_eq!(details(&log)?, ["one", "in ~/x with [hidden]"]);
     let mode = fs::metadata(log.path())?.permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+    assert_eq!(fs::read_dir(folder.path())?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn simultaneous_writers_keep_one_intact_chain() -> Result<()> {
+    let (folder, log) = log_with(&[])?;
+    std::thread::scope(|scope| {
+        for writer in 0..4 {
+            let folder = folder.path();
+            scope.spawn(move || {
+                let log = Log::new(folder, None);
+                for number in 0..10 {
+                    log.record(entry(&format!("{writer}-{number}"))).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(log.read()?.len(), 40);
+    Ok(())
+}
+
+#[test]
+fn a_held_lock_is_an_error_instead_of_a_hang() -> Result<()> {
+    let (_folder, log) = log_with(&["one"])?;
+    let held = log.lock()?;
+    assert!(log.record(entry("two")).is_err());
+    drop(held);
+    assert_eq!(details(&log)?, ["one"]);
     Ok(())
 }
 
@@ -107,7 +135,7 @@ fn a_damaged_log_is_kept_and_a_new_one_says_so() -> Result<()> {
     assert_eq!(events[1].detail, "three");
     let kept: Vec<_> = fs::read_dir(folder.path())?
         .map(|entry| entry.unwrap().path())
-        .filter(|path| *path != log.path())
+        .filter(|path| *path != log.path() && !path.ends_with(LOCK_NAME))
         .collect();
     assert_eq!(kept.len(), 1);
     assert!(

@@ -67,7 +67,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
     private let authorizationItem = NSMenuItem(title: "Add Optional GitHub Token...", action: #selector(authorize), keyEquivalent: "")
     private let restartItem = NSMenuItem(title: "Restart to Update", action: #selector(restart), keyEquivalent: "")
     private let forgetItem = NSMenuItem(title: "Remove GitHub Token", action: #selector(forget), keyEquivalent: "")
-    private let historyItem = NSMenuItem(title: "Update History...", action: #selector(showHistory), keyEquivalent: "")
+    private let historyItem = NSMenuItem(title: "Activity History...", action: #selector(showHistory), keyEquivalent: "")
     private let importItem = NSMenuItem(title: "Update From File...", action: #selector(importUpdate), keyEquivalent: "")
     private let mirrorsItem = NSMenuItem(title: "Update Mirrors...", action: #selector(editMirrors), keyEquivalent: "")
     private let profilesItem = NSMenuItem(title: "Managed Profiles...", action: #selector(showProfiles), keyEquivalent: "")
@@ -416,7 +416,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
 
     private func presentHistory(_ events: [Reply.Event], summary: String) {
         let alert = NSAlert()
-        alert.messageText = "Update history"
+        alert.messageText = "Activity history"
         alert.informativeText = summary
         let dates = DateFormatter()
         dates.dateStyle = .medium
@@ -428,7 +428,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         let (scroll, text) = textBox(size: NSSize(width: 520, height: 280))
         text.isEditable = false
         text.string = lines.joined(separator: "\n\n")
-        text.setAccessibilityLabel("Update history, newest first")
+        text.setAccessibilityLabel("Activity history, newest first")
         alert.accessoryView = scroll
         alert.addButton(withTitle: "Close")
         NSApp.activate(ignoringOtherApps: true)
