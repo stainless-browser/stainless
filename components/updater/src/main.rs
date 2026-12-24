@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use stainless_profiles::native;
 use stainless_updater::{
-    Locations, Status, bundle, history, install, mirrors, network, trust, write_json,
+    Locations, Status, bundle, history, install, mirrors, network, offline, trust, write_json,
 };
 use std::io::Read;
 use std::path::Path;
@@ -142,6 +142,24 @@ fn execute() -> Result<Status> {
                     );
                 }
                 status
+            }
+            "import" => {
+                let feed_file = offline::chosen_path(std::io::stdin())?;
+                let current = bundle::product(&locations.app)?;
+                let copy = tempfile::tempdir_in(&locations.state)?;
+                let update = offline::read(
+                    &feed_file,
+                    &trust::Trust::compiled_in(&locations.state)?,
+                    &current,
+                    &install::os_version()?,
+                    copy.path(),
+                    |build| install::reject_failed_build(&locations, build),
+                )?;
+                match update {
+                    Some(update) => install::stage(&locations, &update.feed, &update.payload)?,
+                    None => Status::new("current", "This file holds the installed version."),
+                }
+                .with_warning(trust::security_warning(&locations.state, current.build))
             }
             "mirrors" => {
                 // An unreadable list still opens the editor, so that it can be replaced.

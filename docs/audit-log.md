@@ -13,7 +13,7 @@ It never leaves the Mac.
 | Operation | Recorded |
 | --- | --- |
 | Update check, recovery check at start | Only when the result differs from the last one of that kind, so an unchanged check every four hours adds nothing |
-| Install, GitHub token saved or removed, mirrors changed | Every time, whether it worked or failed |
+| Install, update from a file, GitHub token saved or removed, mirrors changed | Every time, whether it worked or failed |
 | Reading the status, mirrors or history | Never |
 
 Each event has a time, the operation, its result and the message that the updater showed. A refused

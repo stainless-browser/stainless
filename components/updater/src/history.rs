@@ -14,7 +14,7 @@ fn log(state: &Path) -> Log {
 pub fn record(state: &Path, operation: &str, result: &Result<Status>) {
     let routine = match operation {
         "check" | "reconcile" => true,
-        "authorize" | "forget" | "install" | "set-mirrors" => false,
+        "authorize" | "forget" | "import" | "install" | "set-mirrors" => false,
         // Reading something decides nothing, and an unknown name is not an operation.
         _ => return,
     };

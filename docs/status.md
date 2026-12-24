@@ -120,7 +120,8 @@ The default branch is versioned **0.1.0-preview.16, build 16**
 ([`chromium/manifest.json`](../chromium/manifest.json)), the source of the newest release.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
-Unreleased so far: a [network rate per process](resource-overview.md#metrics-and-attribution) in the
+Unreleased so far: [updates from a file](offline-updates.md) for Macs without internet access, a
+[network rate per process](resource-overview.md#metrics-and-attribution) in the
 resource overview, an [audit log](audit-log.md) of update decisions, and an
 [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after
 the update bar is closed. The native browser tests for the network rate and the update notice are
