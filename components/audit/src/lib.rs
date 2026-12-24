@@ -3,6 +3,7 @@
 mod redact;
 
 use anyhow::{Context, Result, ensure};
+use fs2::FileExt;
 pub use redact::redact;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,9 +12,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const FILE_NAME: &str = "audit.jsonl";
+const LOCK_NAME: &str = "audit.lock";
+const LOCK_ATTEMPTS: u32 = 100;
+const LOCK_PAUSE: Duration = Duration::from_millis(20);
 const SCHEMA_VERSION: u32 = 1;
 const DOMAIN: &[u8] = b"stainless-audit-event-v1\n";
 const FIRST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -176,7 +180,7 @@ pub struct Log {
 }
 
 impl Log {
-    /// The caller must hold its own lock while it uses a log. Paths in `home` are shortened.
+    /// `folder` must exist. Paths in `home` are shortened.
     pub fn new(folder: &Path, home: Option<&Path>) -> Self {
         Self {
             folder: folder.into(),
@@ -190,6 +194,7 @@ impl Log {
     }
 
     pub fn read(&self) -> Result<Vec<Event>> {
+        let _lock = self.lock()?;
         self.parse(&self.bytes()?)
     }
 
@@ -203,6 +208,7 @@ impl Log {
     }
 
     fn write(&self, entry: Entry, only_changes: bool) -> Result<()> {
+        let _lock = self.lock()?;
         let entry = Entry {
             detail: redact(&entry.detail, self.home.as_deref()),
             ..entry
@@ -236,6 +242,30 @@ impl Log {
         self.append(&event)?;
         events.push(event);
         self.enforce_retention(events)
+    }
+
+    /// Keeps the updater and profile helpers, which are separate processes, from mixing their
+    /// events. Gives up after a while, because no operation may hang on its log.
+    fn lock(&self) -> Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.folder.join(LOCK_NAME))
+            .context("Cannot open the audit log's lock")?;
+        for _ in 0..LOCK_ATTEMPTS {
+            match FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(file),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(LOCK_PAUSE);
+                }
+                Err(error) => return Err(error).context("Cannot lock the audit log"),
+            }
+        }
+        anyhow::bail!("Another Stainless process is using the audit log")
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Vec<Event>> {

@@ -1,6 +1,7 @@
 use crate::Status;
 use anyhow::Result;
 use stainless_audit::{Entry, Log, Outcome};
+use stainless_profiles::native::Decision;
 use std::path::{Path, PathBuf};
 
 const MAX_SHOWN: usize = 200;
@@ -38,11 +39,31 @@ pub fn record(state: &Path, operation: &str, result: &Result<Status>) {
         },
     };
     let log = log(state);
-    let written = if routine {
+    warn(if routine {
         log.record_change(entry)
     } else {
         log.record(entry)
+    });
+}
+
+/// Records a change to managed profiles, which happened if it was committed, even when the
+/// helper then failed to report it.
+pub fn record_profile_change(state: &Path, decision: &Decision, result: &Result<()>) {
+    let (outcome, name, detail) = match (&decision.committed, result) {
+        (Some(detail), _) => (Outcome::Completed, "committed", detail.clone()),
+        (None, Err(error)) => (Outcome::Failed, "error", format!("{error:#}")),
+        (None, Ok(())) => (Outcome::Failed, "error", "Nothing was changed.".into()),
     };
+    warn(log(state).record(Entry {
+        source: "profiles".into(),
+        action: decision.action.into(),
+        outcome,
+        result: name.into(),
+        detail,
+    }));
+}
+
+fn warn(written: Result<()>) {
     if let Err(error) = written {
         eprintln!("Stainless updater: cannot record this operation: {error:#}");
     }
@@ -66,7 +87,7 @@ pub fn report(state: &Path) -> Result<Status> {
             "Events {} to {}, all intact. Older events were deleted to limit the size.",
             first.sequence, last.sequence
         ),
-        _ => "No updater operation has been recorded yet.".into(),
+        _ => "Nothing has been recorded yet.".into(),
     };
     if events.len() > MAX_SHOWN {
         events.drain(..events.len() - MAX_SHOWN);

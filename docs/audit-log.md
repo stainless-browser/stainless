@@ -1,10 +1,11 @@
 # Audit log
 
-*Current source.* Stainless keeps a local record of what its updater decided. It is the first part of
+*Current source.* Stainless keeps a local record of update decisions and of changes to
+managed profiles. It is the first part of
 the audit foundation in [#10](https://github.com/stainless-browser/stainless/issues/10). Browsing is
 not recorded.
 
-Choose **Update History...** in the S menu to read it, newest first. The file is
+Choose **Activity History...** in the S menu to read it, newest first. The file is
 `~/Library/Application Support/Stainless Updater/audit.jsonl`, readable only by your macOS account.
 It never leaves the Mac.
 
@@ -14,15 +15,18 @@ It never leaves the Mac.
 | --- | --- |
 | Update check, recovery check at start | Only when the result differs from the last one of that kind, so an unchanged check every four hours adds nothing |
 | Install, update from a file, GitHub token saved or removed, mirrors changed | Every time, whether it worked or failed |
-| Reading the status, mirrors or history | Never |
+| [Managed profile](profile-isolation.md) created, backed up or restored | Every confirmed request, whether it worked or failed |
+| Opening a profile, Guest or Incognito | Never, because it would show when you browse |
+| Reading the status, mirrors, profiles or history | Never |
 
 Each event has a time, the operation, its result and the message that the updater showed. A refused
 update says why, for example a wrong signature. Before an event is written, Stainless hides GitHub
 tokens, bearer tokens, and names, passwords and queries in web addresses, and shortens your home
-folder to `~`. Mirror addresses stay visible.
+folder to `~`. Mirror addresses stay visible. Profiles and backups appear under their random IDs, not
+the names you gave them.
 
-If the log cannot be written, the update continues and the updater reports the problem on its error
-output.
+If the log cannot be written, the operation continues and the problem is reported on its error output.
+The updater and the profile helper take turns through `audit.lock`.
 
 ## Format
 

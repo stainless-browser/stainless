@@ -28,7 +28,7 @@ its name.
 - The unpacked app, as for every update.
 
 If a check fails, Stainless says which one and the installed app stays as it is. Every attempt is
-recorded in the [update history](audit-log.md).
+recorded in the [activity history](audit-log.md).
 
 ## Limits
 
