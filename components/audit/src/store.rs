@@ -277,7 +277,6 @@ impl Store {
         attachments: Vec<Attachment>,
         only_changes: bool,
     ) -> Result<Vec<Finding>> {
-        let _lock = self.lock()?;
         let settings = self.settings_or_default();
         if !settings.accepts(&entry) {
             ensure!(
@@ -291,6 +290,13 @@ impl Store {
             MAX_DETAIL,
         );
         let entry = Entry { detail, ..entry };
+        // Searching a large file takes seconds, and must not keep others from the log.
+        let mut redactor = self.redactor("evidence")?;
+        let evidence = attachments
+            .into_iter()
+            .map(|attachment| self.prepare(attachment, &settings, &mut redactor))
+            .collect::<Result<Vec<_>>>()?;
+        let _lock = self.lock()?;
         let mut events = match self.events() {
             Ok(events) => events,
             Err(error) => {
@@ -311,27 +317,25 @@ impl Store {
                 .iter()
                 .rfind(|event| event.source == entry.source && event.action == entry.action)
                 .is_some_and(|event| event.repeats(&entry));
-        let mut findings = Vec::new();
         if !repeated {
-            let mut redactor = self.redactor("evidence")?;
-            let mut evidence = Vec::new();
-            for attachment in attachments {
-                evidence.push(self.keep(attachment, &settings, &mut redactor)?);
+            let mut references = Vec::new();
+            for (reference, bytes) in evidence {
+                self.keep(&reference, &bytes)?;
+                references.push(reference);
             }
-            findings = redactor.findings();
-            self.append(&mut events, entry, evidence)?;
+            self.append(&mut events, entry, references)?;
         }
         self.enforce_retention(events, &settings)?;
-        Ok(findings)
+        Ok(redactor.findings())
     }
 
-    /// Cleans, encrypts and stores one attachment. Equal content is stored once.
-    fn keep(
+    /// Removes secrets from one attachment and names the result.
+    fn prepare(
         &self,
         attachment: Attachment,
         settings: &Settings,
         redactor: &mut Redactor,
-    ) -> Result<EvidenceRef> {
+    ) -> Result<(EvidenceRef, Vec<u8>)> {
         ensure!(
             settings.accepts_evidence(attachment.kind),
             "Video is recorded only at the level full_session"
@@ -353,17 +357,22 @@ impl Store {
             name,
             inspected,
         };
-        if !matches!(self.evidence(&reference), Ok(Some(_))) {
+        Ok((reference, bytes))
+    }
+
+    /// Encrypts and stores evidence. Equal content is stored once.
+    fn keep(&self, reference: &EvidenceRef, bytes: &[u8]) -> Result<()> {
+        if !matches!(self.evidence(reference), Ok(Some(_))) {
             let sealed = self
                 .keys
-                .seal(&self.context("evidence", &reference.sha256), &bytes)?;
+                .seal(&self.context("evidence", &reference.sha256), bytes)?;
             replace_file(
                 &self.folder.join(EVIDENCE),
                 &self.keys.file_name(&reference.sha256),
                 &sealed,
             )?;
         }
-        Ok(reference)
+        Ok(())
     }
 
     fn evidence_path(&self, content: &str) -> PathBuf {
