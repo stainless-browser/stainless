@@ -5,6 +5,7 @@ that Stainless reads or writes, so that other tools can create and check them.
 
 | Format | Schema | Conformance cases | Guide |
 | --- | --- | --- | --- |
+| Audit log, one line of `audit.jsonl` | [`audit-event-v1`](audit-event-v1.schema.json) | [cases](../../tests/fixtures/public-formats/audit-event-v1.json) | [Audit log](../audit-log.md#format) |
 | Keyboard shortcuts | [`keymap-v1`](keymap-v1.schema.json) | [cases](../../tests/fixtures/public-formats/keymap-v1.json) | [Portable keymaps](../keymaps.md#version-1-json-format) |
 | Browser settings | [`settings-v1`](settings-v1.schema.json) | [cases](../../tests/fixtures/public-formats/settings-v1.json) | [Settings transfer](../settings-transfer.md#version-1-format) |
 | Update feed, `stainless-preview.json` | [`update-feed-v1`](update-feed-v1.schema.json) | [cases](../../tests/fixtures/public-formats/update-feed-v1.json) | [Update mirrors](../update-mirrors.md#run-a-mirror) |
@@ -17,6 +18,7 @@ that match the schema but that Stainless still refuses.
 - **All:** file size limits, and JSON that is not strict, such as comments or repeated object keys.
   Write whole numbers without a fraction: JSON Schema accepts `18.0` as an integer, the browser
   does not.
+- **Audit event:** its hash, its place in the chain, key order and spacing.
 - **Keymap:** a combination outside Command with a letter or digit works only if it is that
   action's native default. Conflicts with other shortcuts, macOS and extensions depend on the Mac.
 - **Settings:** a value fixed by policy or an extension.
@@ -40,5 +42,5 @@ Stainless is a preview, and these formats are not declared stable.
 
 `tools/xtask/src/public_formats.rs` runs with `./tools/stainless test`. It checks the schemas against
 the cases and the guides' examples, compares the actions, settings, values and ranges with the
-browser source in `chromium/patches`, and runs the update-feed cases through the updater's own
+browser source in `chromium/patches`, and runs the audit and update-feed cases through the updater's own
 validation. The keymap and settings cases do not run through the browser's parser.
