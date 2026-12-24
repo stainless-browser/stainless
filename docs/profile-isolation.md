@@ -131,6 +131,28 @@ A remaining `SingletonLock` is treated as ambiguous ownership, even if a PID app
 Inspect it with every browser closed; the tool never deletes it or guesses which process to kill.
 Actual Chromium singleton cleanup is inherited from the pinned POSIX/macOS implementation.
 
+### Live-storage denial between roots
+
+The [built-app smoke](build-macos.md) runs two browsers at once, with roots laid out like the
+original root and a managed root. In both directions it asks macOS (`sandbox_check` with a path)
+whether each running child process of one browser may read, write or delete each file, or list or
+create files in each directory, of the other live root. Any allowed access or unsandboxed child
+fails the smoke. The result is `live_storage_denied_between_roots` in `browser-smoke.json`.
+
+A missing file or an exited process also looks denied, so neither is counted. The check also
+requires a renderer and a network service in each browser, `Local State`, preferences, history and
+cookies in each root, that every child may read its own executable, and that the network service
+may read its own root's cookies.
+
+It does not show that:
+
+- **the browser processes are separated.** They are not sandboxed, and each can read the other
+  root. The report records this as `browser_process_can_read_other_root`.
+- metadata is hidden. Chromium's policies let every child look up the size and dates of a path it
+  already knows.
+- a browser never hands a child an open file. macOS answers for paths, not for open handles.
+- processes that were not running, such as the local worker, are denied.
+
 ### Per-root Safe Storage keys
 
 *Current source* (`0048-per-root-safe-storage-keys.patch`). Chromium encrypts cookies, saved

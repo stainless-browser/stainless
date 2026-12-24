@@ -272,7 +272,10 @@ It never uses `--no-sandbox` or disables TLS validation. Browser-command automat
 is not proof of desktop-input isolation; see
 [where each command may run](#native-macos-gui-test-isolation).
 The extended smoke also checks an actual cross-origin out-of-process iframe and native
-`sandbox_check` status for its own renderer children. Native UI, session restoration
+`sandbox_check` status for its own renderer children. It runs two roots at once and checks that
+no child process of one browser can reach
+[the other live root](profile-isolation.md#live-storage-denial-between-roots); those two
+disposable roots are under `target/`. Native UI, session restoration
 and clean-host install checks remain separate release gates. The synthetic TLS fixture needs the macOS `openssl` command.
 Its HTTPS server uses the pinned Python standard library and binds only to loopback,
 including on Macs whose bundled LibreSSL cannot bind `s_server` to a specific host.
