@@ -152,10 +152,9 @@ publishing. See [releasing](docs/releasing.md) and the
 
 After installing a preview:
 
-- **Updates.** Click the **S** icon in the menu bar. Published previews need **Authorize
-  Private Updates** and a fine-grained GitHub token with **Contents: Read-only** access;
-  current source checks public releases without a token. Stainless checks at startup and
-  every four hours. See [automatic updates](docs/install-macos.md#automatic-updates).
+- **Updates.** Click the **S** icon in the menu bar. Stainless checks at
+  startup and every four hours. Preview.8 and earlier also need **Authorize Private Updates** and a
+  fine-grained GitHub token with **Contents: Read-only** access. See [automatic updates](docs/install-macos.md#automatic-updates).
 - **Search.** DuckDuckGo is the fallback until you choose a search engine in Settings.
 - **Your data.** The profile lives in `~/Library/Application Support/Stainless` and caches in
   `~/Library/Caches/Stainless`. See [backups and recovery](docs/install-macos.md#backups-and-recovery)
