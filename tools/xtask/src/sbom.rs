@@ -530,6 +530,9 @@ pub(super) fn verify(directory: &Path, services: &Path, created: u64) -> Result<
 mod tests {
     use super::*;
 
+    const SPDX_SCHEMA: &str = "spdx-2.3.schema.json";
+    const CYCLONEDX_SCHEMA: &str = "bom-1.6.schema.json";
+
     const LOCK: &str = "# generated\nversion = 4\n\n\
         [[package]]\nname = \"fixture-crate\"\nversion = \"1.2.3\"\n\
         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
@@ -684,6 +687,93 @@ mod tests {
             listed[1]["externalReferences"][0],
             json!({"type": "vcs", "url": format!("https://deps.invalid/fixture.git@{}", "c".repeat(40))})
         );
+    }
+
+    fn schema(name: &str) -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/sbom-schemas")
+            .join(name);
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Lists where a document breaks its official schema, including string formats.
+    fn violations(schema_name: &str, document: &Value) -> Vec<String> {
+        // The CycloneDX schema refers to these two by relative URL.
+        let registry = jsonschema::Registry::new()
+            .add(
+                "http://cyclonedx.org/schema/spdx.schema.json",
+                schema("spdx.schema.json"),
+            )
+            .unwrap()
+            .add(
+                "http://cyclonedx.org/schema/jsf-0.82.schema.json",
+                schema("jsf-0.82.schema.json"),
+            )
+            .unwrap()
+            .prepare()
+            .unwrap();
+        jsonschema::options()
+            .with_registry(&registry)
+            .should_validate_formats(true)
+            .build(&schema(schema_name))
+            .unwrap()
+            .iter_errors(document)
+            .map(|error| format!("{}: {error}", error.instance_path()))
+            .collect()
+    }
+
+    fn assert_official_schemas(spdx: &Value, cyclonedx: &Value) {
+        assert_eq!(violations(SPDX_SCHEMA, spdx), [""; 0]);
+        assert_eq!(violations(CYCLONEDX_SCHEMA, cyclonedx), [""; 0]);
+    }
+
+    #[test]
+    fn documents_validate_against_the_official_schemas() {
+        let (spdx, cyclonedx) = documents(&build(), LOCK, &services()).unwrap();
+        assert_official_schemas(&spdx, &cyclonedx);
+
+        // The repository's own crates and local-service inputs, with their real licenses.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+        let services =
+            serde_json::from_slice(&fs::read(root.join("chromium/services-inputs.json")).unwrap())
+                .unwrap();
+        let mut build = build();
+        build["cargo_lock_sha256"] = json!(sha256_reader(lock.as_bytes()).unwrap());
+        let (spdx, cyclonedx) = documents(&build, &lock, &services).unwrap();
+        assert_official_schemas(&spdx, &cyclonedx);
+    }
+
+    #[test]
+    fn official_schemas_reject_broken_documents() {
+        let (spdx, cyclonedx) = documents(&build(), LOCK, &services()).unwrap();
+        for (schema_name, document, pointer, invalid) in [
+            (SPDX_SCHEMA, &spdx, "/packages/0/SPDXID", json!(7)),
+            (
+                SPDX_SCHEMA,
+                &spdx,
+                "/relationships/0/relationshipType",
+                json!("SHIPS"),
+            ),
+            (CYCLONEDX_SCHEMA, &cyclonedx, "/serialNumber", json!("1")),
+            (
+                CYCLONEDX_SCHEMA,
+                &cyclonedx,
+                "/metadata/timestamp",
+                json!("yesterday"),
+            ),
+            // Resolved through the separate license schema.
+            (
+                CYCLONEDX_SCHEMA,
+                &cyclonedx,
+                "/components/8/licenses/0/license/id",
+                json!("Synthetic-1.0"),
+            ),
+        ] {
+            let mut document = document.clone();
+            *document.pointer_mut(pointer).unwrap() = invalid;
+            assert!(!violations(schema_name, &document).is_empty(), "{pointer}");
+        }
     }
 
     #[test]
@@ -982,6 +1072,9 @@ mod tests {
             .count();
         let cyclonedx: Value =
             serde_json::from_slice(&fs::read(output.join(CYCLONEDX_NAME)).unwrap()).unwrap();
+        let spdx: Value =
+            serde_json::from_slice(&fs::read(output.join(SPDX_NAME)).unwrap()).unwrap();
+        assert_official_schemas(&spdx, &cyclonedx);
         let listed = cyclonedx["components"].as_array().unwrap();
         let count = |prefix: &str| {
             listed
