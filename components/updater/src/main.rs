@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use stainless_profiles::native;
-use stainless_updater::{Locations, Status, bundle, install, mirrors, network, write_json};
+use stainless_updater::{Locations, Status, bundle, install, mirrors, network, trust, write_json};
 use std::io::Read;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -94,7 +94,10 @@ fn execute() -> Result<Status> {
             "status" => install::status(&locations)?,
             "check" => {
                 let current = bundle::product(&locations.app)?;
-                let client = network::PreviewClient::new(network::token()?)?;
+                let client = network::PreviewClient::new(
+                    network::token()?,
+                    trust::Trust::compiled_in(&locations.state)?,
+                )?;
                 let download = tempfile::tempdir_in(&locations.state)?;
                 // Damaged mirrors must not stop updates from GitHub.
                 let (mirrors, damaged) = match mirrors::load(&locations.state) {
@@ -125,8 +128,10 @@ fn execute() -> Result<Status> {
                     None if mirror_only => {
                         Status::new("current", "The mirror lists no newer preview.")
                     }
-                    None => Status::new("current", "No newer preview is available."),
-                };
+                    None => Status::new("current", "No newer preview is available.")
+                        .with_warning(trust::freshness_warning(&locations.state)),
+                }
+                .with_warning(trust::security_warning(&locations.state, current.build));
                 if !check.failures.is_empty() {
                     status.message = format!(
                         "{} Sources that failed: {}",

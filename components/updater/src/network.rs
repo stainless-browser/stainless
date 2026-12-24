@@ -1,11 +1,12 @@
 use crate::mirrors::Mirror;
+use crate::trust::Trust;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use stainless_release::{
-    API_ROOT, FEED_NAME, MAX_METADATA_BYTES, Product, REPOSITORY_ID, UpdateFeed, WEB_ROOT,
+    API_ROOT, MAX_METADATA_BYTES, Product, REPOSITORY_ID, SIGNED_FEED_NAME, UpdateFeed, WEB_ROOT,
     preview_tag_version, validate_api_url, validate_asset_url, validate_redirect, validate_web_url,
     verify_asset, web_download_url,
 };
@@ -41,6 +42,7 @@ pub struct PreviewClient {
     // Separate, so that a mirror gets neither GitHub's redirect allowlist nor its token.
     mirror_client: Client,
     token: Option<Zeroizing<String>>,
+    trust: Trust,
 }
 
 /// A downloaded payload that matches its feed.
@@ -147,7 +149,7 @@ impl PreviewClient {
         })
     }
 
-    pub fn new(token: Option<Zeroizing<String>>) -> Result<Self> {
+    pub fn new(token: Option<Zeroizing<String>>, trust: Trust) -> Result<Self> {
         let build = |redirects| {
             Self::client_builder()
                 .redirect(redirects)
@@ -158,6 +160,7 @@ impl PreviewClient {
             client: build(Self::github_redirects())?,
             mirror_client: build(Self::mirror_redirects())?,
             token,
+            trust,
         })
     }
 
@@ -190,6 +193,10 @@ impl PreviewClient {
             .map_err(|_| anyhow::anyhow!("HTTPS request failed. Check connectivity, system certificates, and release access"))?;
         let status = response.status();
         if !status.is_success() {
+            ensure!(
+                status.as_u16() != 404 || !url.path().ends_with(SIGNED_FEED_NAME),
+                "The newest preview has no signed update feed, so it was not installed. Wait for a signed release"
+            );
             let rate_limited = status.as_u16() == 429
                 || response
                     .headers()
@@ -229,7 +236,10 @@ impl PreviewClient {
         let Some(tag) = newest_feed_tag(&atom, current)? else {
             return Ok(None);
         };
-        let feed: UpdateFeed = bounded_json(self.get(&web_download_url(&tag, FEED_NAME)?, true)?)?;
+        let feed_url = web_download_url(&tag, self.trust.feed_name())?;
+        let feed = self
+            .trust
+            .read(&bounded_body(self.get(&feed_url, true)?)?)?;
         accept_feed(&feed, &tag, current, os_version)?;
         let asset = ReleaseAsset {
             url: web_download_url(&tag, &feed.asset.name)?,
@@ -259,7 +269,7 @@ impl PreviewClient {
             let metadata = release
                 .assets
                 .iter()
-                .find(|asset| asset.name == FEED_NAME)
+                .find(|asset| asset.name == self.trust.feed_name())
                 .context(
                     "Newer preview is missing its update feed; publisher must repair the release",
                 )?;
@@ -267,7 +277,9 @@ impl PreviewClient {
                 metadata.size <= MAX_METADATA_BYTES,
                 "Update feed is too large"
             );
-            let feed: UpdateFeed = bounded_json(self.get(&metadata.url, true)?)?;
+            let feed = self
+                .trust
+                .read(&bounded_body(self.get(&metadata.url, true)?)?)?;
             accept_feed(&feed, &release.tag_name, current, os_version)?;
             let asset = release
                 .assets
@@ -366,7 +378,8 @@ impl PreviewClient {
         if let Some(feed) = announced {
             return Ok(Some(feed.clone()));
         }
-        let feed: UpdateFeed = bounded_json(self.get_mirror(&mirror.feed_url()?)?)?;
+        let url = mirror.feed_url(self.trust.feed_name())?;
+        let feed = self.trust.read(&bounded_body(self.get_mirror(&url)?)?)?;
         feed.validate()?;
         if feed.release == *current {
             return Ok(None);
@@ -479,4 +492,4 @@ fn bounded_json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T>
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod tests;
+pub(crate) mod tests;

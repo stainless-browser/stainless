@@ -1,7 +1,7 @@
 use super::{Workspace, output, reapi, run, run_output};
 use anyhow::{Context, Result, ensure};
 use stainless_release::{
-    Asset, BUNDLE_ID, FEED_NAME, REPOSITORY, UpdateFeed, sha256, sha256_reader,
+    Asset, BUNDLE_ID, FEED_NAME, REPOSITORY, SIGNED_FEED_NAME, UpdateFeed, sha256, sha256_reader,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -1159,6 +1159,8 @@ struct VerifiedPackage {
     feed: UpdateFeed,
     revision: String,
     files: Vec<PathBuf>,
+    /// Whether a pinned update key signed the feed.
+    signed: bool,
 }
 
 fn verify_package(workspace: &Workspace, directory: &Path) -> Result<VerifiedPackage> {
@@ -1169,6 +1171,14 @@ fn verify_package(workspace: &Workspace, directory: &Path) -> Result<VerifiedPac
         feed.release == workspace.manifest.product,
         "Package/product manifest mismatch"
     );
+    let signed = crate::update_keys::verify(directory, &feed)?;
+    ensure!(
+        !signed || files.contains(&directory.join(SIGNED_FEED_NAME)),
+        "Package lacks {SIGNED_FEED_NAME} in SHA256SUMS; delete that file and sign the package again"
+    );
+    if !signed {
+        eprintln!("Warning: this source pins no update keys, so its update feed is unsigned");
+    }
     let build: serde_json::Value =
         serde_json::from_slice(&fs::read(directory.join("stainless-build.json"))?)?;
     ensure!(
@@ -1216,6 +1226,7 @@ fn verify_package(workspace: &Workspace, directory: &Path) -> Result<VerifiedPac
         feed,
         revision,
         files,
+        signed,
     })
 }
 
@@ -1237,9 +1248,15 @@ pub(super) fn publish(workspace: &Workspace, directory: &Path) -> Result<()> {
         feed,
         revision,
         files,
+        signed,
     } = verify_package(workspace, directory)?;
     let revision = revision.as_str();
     let tag = feed.release_tag;
+    let updates = if signed {
+        "The update feed, including the payload's SHA-256, is signed with a Stainless update key; the app itself has no Apple Developer ID signature."
+    } else {
+        "Payloads are checked by SHA-256, not by an independent publisher signature."
+    };
     let notes = format!(
         "Unsigned/unnotarized Apple Silicon macOS preview candidate.\n\n\
         Product `{}`; source `{revision}`; Chromium `{}` (`{}`). Built and packaged on the maintainer's build Mac; \
@@ -1252,7 +1269,7 @@ pub(super) fn publish(workspace: &Workspace, directory: &Path) -> Result<()> {
         Google Safe Browsing is replaced by on-device matching against downloaded HaGeZi TIF mini and CERT Polska domain lists (on by default, no per-site lookups). \
         Opt-in password breach checks use Have I Been Pwned k-anonymity ranges. Download reputation has no replacement. See the attached degoogling.md. \
         Ordinary TLS validation, site isolation and renderer sandboxing remain required.\n\n\
-        Automatic unsigned updates use HTTPS, anonymous public GitHub release metadata (an optional read-only token only raises rate limits) and SHA-256, not independently authenticated publisher signatures. No browsing/crash telemetry is added. \
+        Automatic updates use HTTPS and anonymous public GitHub release metadata (an optional read-only token only raises rate limits). {updates} No browsing/crash telemetry is added. \
         Gatekeeper may require a per-app exception. See INSTALL.md and PREVIEW-LIMITATIONS.md.\n\n\
         **Phase 1 is not complete until actual clean-host download/install, baseline browsing, and installed N-to-N+1/recovery evidence is recorded in #1.**",
         feed.release.version, feed.chromium_version, feed.chromium_revision

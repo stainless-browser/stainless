@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::bail;
-use stainless_release::verify_asset;
+use stainless_release::signing::Keys;
+use stainless_release::{FEED_NAME, SIGNED_FEED_NAME, verify_asset};
 use std::fs;
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -30,6 +31,96 @@ impl Drop for TestServer {
     }
 }
 
+type Files = Vec<(&'static str, Vec<u8>)>;
+
+/// Made once per test binary, because creating them starts several processes.
+fn certificates() -> Result<Files> {
+    static FILES: std::sync::Mutex<Option<Files>> = std::sync::Mutex::new(None);
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(files) = files.as_ref() {
+        return Ok(files.clone());
+    }
+    let directory = tempfile::tempdir()?;
+    fs::write(
+        directory.path().join("certificate.conf"),
+        "[req]\nprompt=no\ndistinguished_name=subject\n\
+         [subject]\nCN=Stainless synthetic update fixture\n\
+         [ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n\
+         [server]\nbasicConstraints=critical,CA:FALSE\n\
+         keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n\
+         subjectAltName=DNS:api.github.com,DNS:github.com,\
+         DNS:release-assets.githubusercontent.com,DNS:mirror.example,DNS:backup.example\n",
+    )?;
+    for args in [
+        vec![
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-config",
+            "certificate.conf",
+            "-extensions",
+            "ca",
+            "-keyout",
+            "ca-key.pem",
+            "-out",
+            "ca.pem",
+        ],
+        vec![
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-config",
+            "certificate.conf",
+            "-keyout",
+            "server-key.pem",
+            "-out",
+            "server.csr",
+        ],
+        vec![
+            "x509",
+            "-req",
+            "-in",
+            "server.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca-key.pem",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "certificate.conf",
+            "-extensions",
+            "server",
+            "-out",
+            "server.pem",
+        ],
+    ] {
+        let _exclusive = crate::no_other_process_starts();
+        let output = Command::new("/usr/bin/openssl")
+            .args(args)
+            .current_dir(directory.path())
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Cannot generate synthetic HTTPS certificates: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let created = ["ca.pem", "server.pem", "server-key.pem"]
+        .into_iter()
+        .map(|name| Ok((name, fs::read(directory.path().join(name))?)))
+        .collect::<Result<Files>>()?;
+    *files = Some(created.clone());
+    Ok(created)
+}
+
 impl TestServer {
     fn start(scenario: &str) -> Result<Self> {
         Self::start_with_mirror(scenario, "healthy")
@@ -41,78 +132,11 @@ impl TestServer {
 
     fn start_with(scenario: &str, arguments: &[&std::ffi::OsStr]) -> Result<Self> {
         let directory = tempfile::tempdir()?;
-        fs::write(
-            directory.path().join("certificate.conf"),
-            "[req]\nprompt=no\ndistinguished_name=subject\n\
-             [subject]\nCN=Stainless synthetic update fixture\n\
-             [ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n\
-             [server]\nbasicConstraints=critical,CA:FALSE\n\
-             keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n\
-             subjectAltName=DNS:api.github.com,DNS:github.com,\
-             DNS:release-assets.githubusercontent.com,DNS:mirror.example,DNS:backup.example\n",
-        )?;
-        for args in [
-            vec![
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "1",
-                "-config",
-                "certificate.conf",
-                "-extensions",
-                "ca",
-                "-keyout",
-                "ca-key.pem",
-                "-out",
-                "ca.pem",
-            ],
-            vec![
-                "req",
-                "-new",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-config",
-                "certificate.conf",
-                "-keyout",
-                "server-key.pem",
-                "-out",
-                "server.csr",
-            ],
-            vec![
-                "x509",
-                "-req",
-                "-in",
-                "server.csr",
-                "-CA",
-                "ca.pem",
-                "-CAkey",
-                "ca-key.pem",
-                "-CAcreateserial",
-                "-days",
-                "1",
-                "-extfile",
-                "certificate.conf",
-                "-extensions",
-                "server",
-                "-out",
-                "server.pem",
-            ],
-        ] {
-            let output = Command::new("/usr/bin/openssl")
-                .args(args)
-                .current_dir(directory.path())
-                .output()?;
-            ensure!(
-                output.status.success(),
-                "Cannot generate synthetic HTTPS certificates: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        for (name, bytes) in certificates()? {
+            fs::write(directory.path().join(name), bytes)?;
         }
         let log = File::create(directory.path().join("server.log"))?;
+        let exclusive = crate::no_other_process_starts();
         let process = Command::new("/usr/bin/python3")
             .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github_https.py"))
             .arg("--scenario")
@@ -122,6 +146,7 @@ impl TestServer {
             .stdout(Stdio::null())
             .stderr(Stdio::from(log))
             .spawn()?;
+        drop(exclusive);
         let mut server = Self {
             process,
             directory,
@@ -158,6 +183,15 @@ impl TestServer {
     }
 
     fn client_with(&self, trust_fixture: bool, token: Option<&str>) -> Result<PreviewClient> {
+        self.client_trusting(None, trust_fixture, token)
+    }
+
+    fn client_trusting(
+        &self,
+        keys: Option<Keys>,
+        trust_fixture: bool,
+        token: Option<&str>,
+    ) -> Result<PreviewClient> {
         let build = |redirects| -> Result<Client> {
             let mut builder = PreviewClient::client_builder()
                 .redirect(redirects)
@@ -178,6 +212,7 @@ impl TestServer {
             client: build(PreviewClient::github_redirects())?,
             mirror_client: build(PreviewClient::mirror_redirects())?,
             token: token.map(|value| Zeroizing::new(value.into())),
+            trust: Trust::new(keys, self.directory.path()),
         })
     }
 }
@@ -535,6 +570,8 @@ fn a_rolled_back_build_is_refused_from_every_source() -> Result<()> {
     Ok(())
 }
 
+pub(crate) mod signed;
+
 /// Everything but the certificate authority, the unreachable GitHub and the health signal is real.
 #[test]
 #[cfg(target_os = "macos")]
@@ -554,7 +591,12 @@ fn real_app_updates_from_a_mirror_while_github_is_unreachable() -> Result<()> {
     let mirror = directory.path().join("mirror");
     let release = mirror.join(&feed.release_tag);
     fs::create_dir_all(&release)?;
-    fs::copy(package.join(FEED_NAME), mirror.join(FEED_NAME))?;
+    // Synthetic keys: published packages are signed with keys that no test may use.
+    let statement = signed::statement_for(&feed, signed::now());
+    fs::write(
+        mirror.join(SIGNED_FEED_NAME),
+        statement.sign(&[signed::pair(1)])?,
+    )?;
     fs::copy(
         package.join(&feed.asset.name),
         release.join(&feed.asset.name),
@@ -585,7 +627,8 @@ fn real_app_updates_from_a_mirror_while_github_is_unreachable() -> Result<()> {
     let check = |installed: &Product, name: &str| {
         let download = directory.path().join(name);
         fs::create_dir(&download)?;
-        server.client(true)?.check(
+        let client = server.client_trusting(Some(signed::keys()), true, None)?;
+        client.check(
             installed,
             &os_version,
             &mirrors()[..1],
@@ -617,7 +660,7 @@ fn real_app_updates_from_a_mirror_while_github_is_unreachable() -> Result<()> {
     let result = check(&feed.release, "second-download")?;
     ensure!(result.update.is_none(), "The updated app updated again");
     println!(
-        "Updated {} to {} from a mirror only",
+        "Updated {} to {} from a signed mirror only",
         installed.version, feed.release.version
     );
     Ok(())

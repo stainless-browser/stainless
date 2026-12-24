@@ -1,3 +1,5 @@
+pub mod signing;
+
 use anyhow::{Context, Result, bail, ensure};
 pub use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,8 @@ pub const API_ROOT: &str = "https://api.github.com/repositories/1305167953";
 pub const WEB_ROOT: &str = "https://github.com/stainless-browser/stainless";
 pub const RELEASE_TAG_PREFIX: &str = "stainless-preview-v";
 pub const FEED_NAME: &str = "stainless-preview.json";
+/// The same feed inside a signed statement. Previews without pinned keys read only FEED_NAME.
+pub const SIGNED_FEED_NAME: &str = "stainless-preview.signed.json";
 pub const MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 
@@ -69,7 +73,7 @@ pub fn preview_tag_version(tag: &str) -> Option<Version> {
         .filter(|version| version.build.is_empty())
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Asset {
     pub name: String,
@@ -77,7 +81,7 @@ pub struct Asset {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateFeed {
     pub schema_version: u32,
@@ -325,7 +329,7 @@ mod tests {
         }
     }
 
-    fn feed() -> UpdateFeed {
+    pub(crate) fn feed() -> UpdateFeed {
         UpdateFeed {
             schema_version: 1,
             product: "stainless".into(),

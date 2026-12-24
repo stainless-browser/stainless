@@ -2,6 +2,7 @@ pub mod bundle;
 pub mod install;
 pub mod mirrors;
 pub mod network;
+pub mod trust;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,14 @@ impl Status {
         }
     }
 
+    /// Adds a sentence to the message, if there is one.
+    pub fn with_warning(mut self, warning: Option<String>) -> Self {
+        if let Some(warning) = warning {
+            self.message = format!("{} {warning}", self.message);
+        }
+        self
+    }
+
     pub fn for_release(
         state: &str,
         message: impl Into<String>,
@@ -84,4 +93,14 @@ impl Status {
             ..Self::new(state, message)
         }
     }
+}
+
+/// Held while a test starts a process or depends on updater locks: a process that starts at
+/// the wrong moment briefly inherits the open lock files of every other test in this binary.
+#[cfg(test)]
+pub(crate) fn no_other_process_starts() -> std::sync::MutexGuard<'static, ()> {
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    STARTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

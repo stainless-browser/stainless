@@ -43,7 +43,7 @@ single byte, or whose `Cargo.lock` is not the one the build manifest recorded.
 
 - They are unsigned. Like the checksums, they come from the release host, so they describe
   what the build host recorded, not an independently authenticated build
-  ([signed feed, #95](https://github.com/stainless-browser/stainless/issues/95)).
+  (an [update signature](update-signing.md) covers the update ZIP, not these files).
 - They are not SLSA provenance, an attestation or evidence of a reproducible build.
 - `Cargo.lock` covers the whole workspace, so it also lists crates used only by build and
   release tooling.

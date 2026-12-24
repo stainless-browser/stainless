@@ -54,6 +54,7 @@ Then release on the build host:
 | `--isolated-host` | Confirm a dedicated build host. This or `--this-mac` is required when a build will run |
 | `--this-mac` | Accept building and smoke-testing on the maintainer's own Mac, which is not isolated |
 | `--keep-artifacts` | Keep other Chromium revision caches and older `dist/` packages after the release |
+| `--update-key PATH` | [Update signing key](update-signing.md#sign-a-release) file, required while the source pins keys. Repeat it for several keys |
 | `--jobs N` | Chromium build parallelism, 1 to 64 (default 8) |
 | `--remote R`, `--base B` | Release remote and base branch (defaults `origin`, `main`) |
 
@@ -104,7 +105,8 @@ for example `0.1.0-preview.4` to `0.1.0-preview.8` (previews 5 to 7 were never p
    `security-status`, `cargo audit --deny warnings`, `test`, `build --jobs N` and `package`.
    `test` runs before `build` because it rebuilds the updater UI whose hash `build` records.
    The package moves to `dist/VERSION` in your checkout.
-4. **Stage.** `./tools/stainless publish dist/VERSION` re-verifies the package (checksums,
+4. **Sign and stage.** When the source [pins update keys](update-signing.md), signs the feed in the
+   foreground and asks for each key's passphrase; the script waits there. `./tools/stainless publish dist/VERSION` re-verifies the package (checksums,
    clean source revision equal to the release commit, license and security policy, current
    Chromium stable, RustSec) and uploads it to a **draft** prerelease targeting that commit.
 5. **Tag.** Creates and pushes the annotated `stainless-preview-vVERSION` tag at the release
@@ -159,7 +161,7 @@ that job. Runs for the same tag never cancel each other. It:
 1. Requires an annotated tag on `main` that matches the source manifest version.
 2. Requires a staged prerelease; a draft must target the tagged commit.
 3. Downloads every asset and runs `./tools/stainless verify-release`: `SHA256SUMS` and no
-   unlisted assets, the update feed, a clean build from the tagged commit, the packaged
+   unlisted assets, the update feed and its signature when keys are pinned, a clean build from the tagged commit, the packaged
    license and `SECURITY.md`, both [SBOMs](sbom.md) regenerated from the package's own
    inputs, `stainless-docs.zip` rebuilt from the tagged commit, **current Mac Stable Chromium** and `cargo audit`.
 4. Checks the uploaded asset digests reported by GitHub against `SHA256SUMS`.
@@ -199,6 +201,7 @@ Without the script, from a clean checkout of the release commit on the build hos
 ./tools/stainless test
 ./tools/stainless build --jobs 8
 ./tools/stainless package
+./tools/stainless sign-update dist/VERSION KEY   # only when update keys are pinned
 ./tools/stainless publish dist/VERSION   # uploads a draft only
 git tag -a stainless-preview-vVERSION -m "release: VERSION" && git push origin stainless-preview-vVERSION
 ```

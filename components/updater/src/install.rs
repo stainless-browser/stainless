@@ -1,3 +1,4 @@
+use crate::trust::security_warning;
 use crate::{Locations, Status, bundle, write_json};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
@@ -168,7 +169,8 @@ pub fn status(locations: &Locations) -> Result<Status> {
                 "rolled_back",
                 "Previous app/profile restored after an unsuccessful update; failed state retained.",
                 &transaction.old,
-            ),
+            )
+            .with_warning(security_warning(&locations.state, transaction.old.build)),
             _ => anyhow::bail!("Unexpected nonterminal transaction"),
         });
     }
@@ -362,7 +364,8 @@ pub fn reconcile(locations: &Locations, observed_start: bool) -> Result<Status> 
                 "rolled_back",
                 "Interrupted update left the original browser in place.",
                 &transaction.old,
-            ),
+            )
+            .with_warning(security_warning(&locations.state, transaction.old.build)),
         );
     }
     ensure!(
@@ -483,7 +486,8 @@ pub fn reconcile(locations: &Locations, observed_start: bool) -> Result<Status> 
             "rolled_back",
             "New browser did not complete startup. Previous app, preview, managed profiles and compatibility metadata restored; failed state retained for inspection.",
             &transaction.old,
-        ),
+        )
+        .with_warning(security_warning(&locations.state, transaction.old.build)),
     )
 }
 
@@ -553,7 +557,21 @@ mod tests {
         fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn fixture(root: &Path) -> Locations {
+    struct Fixture {
+        locations: Locations,
+        _exclusive: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl std::ops::Deref for Fixture {
+        type Target = Locations;
+
+        fn deref(&self) -> &Locations {
+            &self.locations
+        }
+    }
+
+    fn fixture(root: &Path) -> Fixture {
+        let exclusive = crate::no_other_process_starts();
         let support = root.join("Library/Application Support");
         let locations = Locations {
             app: root.join("Applications/Stainless.app"),
@@ -583,7 +601,10 @@ mod tests {
             },
         };
         write_json(&locations.state.join("ready.json"), &feed).unwrap();
-        locations
+        Fixture {
+            locations,
+            _exclusive: exclusive,
+        }
     }
 
     fn managed_root(store: &Store, locations: &Locations, label: &str) -> PathBuf {

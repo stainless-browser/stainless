@@ -19,6 +19,8 @@ ATOM_ID = "tag:github.com,2008:Repository/{}/{}"
 AUTHORIZATION = "Bearer synthetic-update-authorization"
 MAX_METADATA_BYTES = 1024 * 1024
 PAYLOAD = b"abc"
+# Written by a test to add a signed feed to every source.
+SIGNED = Path("signed.json")
 # Update mirrors chosen by the user. The backup mirror is always healthy.
 MIRROR = "mirror.example"
 BACKUP = "backup.example"
@@ -177,6 +179,14 @@ class Handler(BaseHTTPRequestHandler):
                     },
                 ],
             }
+            if SIGNED.is_file():
+                release["assets"].append(
+                    {
+                        "name": "stainless-preview.signed.json",
+                        "url": api + "/assets/3",
+                        "size": SIGNED.stat().st_size,
+                    }
+                )
             body = json.dumps([release]).encode()
             if scenario == "bad_json":
                 body = b"{"
@@ -186,6 +196,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(body)
         elif path == ROOT + "/assets/1":
             self.reply(metadata)
+        elif path == ROOT + "/assets/3" and SIGNED.is_file():
+            self.reply(SIGNED.read_bytes())
         elif path == ROOT + "/assets/2":
             if scenario == "redirect":
                 self.reply(
@@ -239,6 +251,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(b"Synthetic mirror outage", 503)
         elif self.path == "/stainless/stainless-preview.json":
             self.reply(json.dumps(feed).encode())
+        elif self.path == "/stainless/stainless-preview.signed.json" and SIGNED.is_file():
+            self.reply(SIGNED.read_bytes())
         elif self.path == path and scenario == "same_origin_redirect":
             self.reply(b"", 302, location="/stainless/moved.zip")
         elif self.path == path and scenario == "foreign_redirect":
@@ -273,6 +287,11 @@ class Handler(BaseHTTPRequestHandler):
             self.reply((body + "</feed>\n").encode())
         elif path == "{}/download/{}/stainless-preview.json".format(WEB_ROOT, tag):
             self.reply(json.dumps(feed).encode())
+        elif (
+            path == "{}/download/{}/stainless-preview.signed.json".format(WEB_ROOT, tag)
+            and SIGNED.is_file()
+        ):
+            self.reply(SIGNED.read_bytes())
         elif path == "{}/download/{}/{}".format(WEB_ROOT, tag, feed["asset"]["name"]):
             self.reply(
                 b"", 302,
