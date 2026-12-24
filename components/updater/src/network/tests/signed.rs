@@ -125,7 +125,13 @@ fn only_a_valid_signature_updates_from_any_source() -> Result<()> {
                 .any(|line| line.ends_with(".zip") || line.ends_with("/assets/2"))
         };
         // The release has only the unsigned feed.
-        refusal(&server, token);
+        let message = refusal(&server, token);
+        let expected = match scenario {
+            "healthy" => "missing its update feed",
+            "public_only" => "no signed update feed",
+            _ => "The mirror returned HTTP 404",
+        };
+        assert!(message.contains(expected), "{scenario}: {message}");
         for (issued, signer, expected) in [
             (now(), 9, "not signed by a trusted"),
             (now() - VALIDITY, 1, "expired"),

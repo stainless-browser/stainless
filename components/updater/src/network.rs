@@ -6,7 +6,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use stainless_release::{
-    API_ROOT, MAX_METADATA_BYTES, Product, REPOSITORY_ID, UpdateFeed, WEB_ROOT,
+    API_ROOT, MAX_METADATA_BYTES, Product, REPOSITORY_ID, SIGNED_FEED_NAME, UpdateFeed, WEB_ROOT,
     preview_tag_version, validate_api_url, validate_asset_url, validate_redirect, validate_web_url,
     verify_asset, web_download_url,
 };
@@ -193,6 +193,10 @@ impl PreviewClient {
             .map_err(|_| anyhow::anyhow!("HTTPS request failed. Check connectivity, system certificates, and release access"))?;
         let status = response.status();
         if !status.is_success() {
+            ensure!(
+                status.as_u16() != 404 || !url.path().ends_with(SIGNED_FEED_NAME),
+                "The newest preview has no signed update feed, so it was not installed. Wait for a signed release"
+            );
             let rate_limited = status.as_u16() == 429
                 || response
                     .headers()
