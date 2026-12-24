@@ -1,0 +1,80 @@
+# Ad and tracker blocking
+
+*Current source.* Installed previews up to preview.16 do not have this feature.
+
+Stainless blocks requests to advertising and tracking services inside the browser engine, in
+every profile, from the first page load. There is no extension to install, no list to
+download and no "acceptable ads" program.
+
+## What it blocks
+
+The rules are [EasyList](https://easylist.to/) and [EasyPrivacy](https://easylist.to/), as
+published by their authors. Scripts, images, frames, fetches, WebSockets and other requests
+that match a rule are stopped before they leave this Mac.
+
+This first version has limits:
+
+- **Empty spaces stay.** Element-hiding rules are not applied, so a page can show the gap
+  where an ad was.
+- **Pages themselves always open.** Rules that would block a whole page or a popup window
+  are not used. [Threat lists](threat-protection.md) cover dangerous sites.
+- **A few rules are left out.** The engine has no regular-expression matching, and no
+  redirect or response-rewriting rules. In the pinned lists the converter rejects 622 of about 117,000
+  network rules for unsupported options, three of them exceptions.
+- There are no custom rules, regional lists, scriptlets or list of blocked requests per page yet.
+
+## When a site does not work
+
+An icon in the address bar shows that something was blocked. Click it and choose
+**Allow ads and trackers on this site for 30 days**, then reload. The same choice is in the
+site information panel next to the address. After 30 days the site is filtered again.
+
+**Settings > Privacy and security > Site settings > Additional content settings > Ads and
+trackers** lists every exception, removes them, and turns blocking off for the whole profile.
+An exception added by hand on that page does not expire.
+
+## Which rule blocked a request
+
+Open Developer Tools and look at the console. Each blocked request has a message with its
+address and the rule that matched:
+
+```text
+Stainless blocked https://cdn.example/pagead/conversion.js: it matches the ad or tracker rule /pagead/conversion.js|$script
+```
+
+A blocked frame is listed too, without its rule.
+
+## Privacy
+
+- Matching happens on this Mac. No address is sent anywhere, and the lists are not downloaded
+  by the browser.
+- Chromium's own version of this feature remembers for a week which sites it filtered. Since
+  Stainless filters every site, that would be a second browsing history, so it is not saved.
+  Only exceptions you make are stored, in the profile.
+- Blocking reduces tracking. It does not make you anonymous: sites can still see your IP
+  address and use tracking that no rule covers.
+
+## The rules and their updates
+
+The unmodified lists are in [`chromium/filter-lists`](../chromium/filter-lists), with their
+version, upstream revision and SHA-256 in `manifest.json`. The build checks the hashes,
+compiles the lists into one index and puts it in the app, so the rules are covered by the
+same [signed update](update-signing.md) as the browser and change only when the app is
+updated. The browser checks the index against a checksum compiled into it. If the file is
+missing or damaged, it logs an error and pages load without blocking.
+
+To pin the newest lists, run this, review the diff and build:
+
+```sh
+./tools/stainless update-filter-lists
+```
+
+It reads `easylist/easylist` on GitHub, and refuses truncated, renamed or older lists.
+
+## License
+
+EasyList and EasyPrivacy are by [The EasyList authors](https://easylist.to/), under
+GPL-3.0-or-later or CC BY-SA 3.0-or-later. Stainless uses them, and offers the compiled index,
+under [CC BY-SA 3.0](../chromium/filter-lists/LICENSE.txt). The text is in the app beside the
+index, and both lists are in the [SBOMs](sbom.md). The Apache-2.0 license of Stainless does not
+cover them.

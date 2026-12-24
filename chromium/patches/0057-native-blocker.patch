@@ -1,0 +1,1202 @@
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+index 6149578b26303588af89e5f9230b3f65fc727296..fcaaba9edc88616184458b02f3b625c5587de251 100644
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -1062,6 +1062,7 @@ if (is_win) {
+     public_deps = [
+       ":packed_resources",
+       "//chrome/app_shim:app_mode_loader_plist_bundle_data",
++      "//chrome/browser/stainless_blocker:bundled_rules",
+       "//chrome/browser/mac:install",
+     ]
+ 
+diff --git a/chrome/app/generated_resources.grd b/chrome/app/generated_resources.grd
+index abee8d241a993c49deb55c27054ccdf465261a44..61c44afc1fb6fb16761ea117f786bac3ed02b3b6 100644
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -16202,7 +16202,7 @@ Please help our engineers fix this problem. Tell us what happened right before y
+ 
+     <!-- Ad Blocking UI strings. -->
+     <message name="IDS_BLOCKED_ADS_PROMPT_TOOLTIP" desc="Explanation that Chrome blocked ads on this site. To be shown as a tooltip on the Ads blocked desktop bubble">
+-      Ads blocked on this site
++      Ads and trackers blocked on this site
+     </message>
+ 
+     <if expr="is_win">
+diff --git a/chrome/app/settings_strings.grdp b/chrome/app/settings_strings.grdp
+index 8f7d6226778275eaff87696dec9e9d20202e4808..619e7904a3fff3976868363a045b06172410c92f 100644
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -2080,19 +2080,19 @@
+       Sites listed below follow a custom setting
+     </message>
+     <message name="IDS_SETTINGS_SITE_SETTINGS_ADS_DESCRIPTION" desc="Description of the ads content setting. In order to comply with the ND4C regulations the translations for this message should use one of the legally approved terms as an alternative to 'free'.">
+-      Sites usually show ads so they can provide content or services free of charge. But, some sites are known to show intrusive or misleading ads.
++      Stainless blocks requests to ad and tracking services with the EasyList and EasyPrivacy rules (easylist.to). The rules are part of the app and change only when it is updated. If a site stops working, allow ads and trackers there: the choice ends after 30 days.
+     </message>
+     <message name="IDS_SETTINGS_SITE_SETTINGS_ADS_ALLOWED" desc="1 of 2 states for the 'Intrusive ads' setting.">
+-      Any site you visit can show any ad to you
++      Allow ads and trackers on all sites
+     </message>
+     <message name="IDS_SETTINGS_SITE_SETTINGS_ADS_BLOCKED" desc="2 of 2 states for the 'intrusive ads' setting.">
+-      Ads are blocked on sites known to show intrusive or misleading ads
++      Block ads and trackers
+     </message>
+     <message name="IDS_SETTINGS_SITE_SETTINGS_ADS_ALLOWED_EXCEPTIONS" desc="Label for the allowed exceptions site list of the ads content setting.">
+-      Allowed to show any ads
++      Allowed to load ads and trackers
+     </message>
+     <message name="IDS_SETTINGS_SITE_SETTINGS_ADS_BLOCKED_EXCEPTIONS" desc="Label for the blocked exceptions site list of the ads content setting.">
+-      Not allowed to show intrusive or misleading ads
++      Not allowed to load ads and trackers
+     </message>
+     <message name="IDS_SETTINGS_SITE_SETTINGS_AR_DESCRIPTION" desc="Description of the augmented reality content setting.">
+       Sites usually track your camera position for AR features, like games or heads-up directions
+@@ -2941,10 +2941,10 @@
+       Allowlisted internally
+     </message>
+     <message name="IDS_SETTINGS_SITE_SETTINGS_ADS_BLOCK_BLOCKLISTED_SINGULAR" desc="A subtitle for the ‘Ads’ setting, shown if a website is known to show ads that have a poor user experience (intrusive, misleading) and is blocked from showing ads by Chrome.">
+-      Site shows intrusive or misleading ads
++      Blocked by the built-in ad and tracker rules
+     </message>
+     <message name="IDS_SETTINGS_SITE_SETTINGS_ADS_BLOCK_NOT_BLOCKLISTED_SINGULAR" desc="A subtitle for the ‘Ads’ setting, shown if user chooses to Block ads. ‘Block’ refers to the blocking of ads.">
+-      Block if site shows intrusive or misleading ads
++      Blocked by the built-in ad and tracker rules
+     </message>
+     <message name="IDS_SETTINGS_SITE_SETTINGS_SOURCE_KILL_SWITCH" desc="A label shown when a permission on the Site Details page is temporarily blocked for the user's safety.">
+       Temporarily blocked to protect your security
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 996e28e04486528704a0ae317d8b8b209d168e5e..00b9ca0ab45df6ae0f95b9d4a2792ff189fe69c7 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1857,6 +1857,7 @@ source_set("core") {
+       "//chrome/browser/stainless_search:engine",
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_startup",
++      "//chrome/browser/stainless_blocker",
+       "//chrome/browser/stainless_threats",
+       "//chrome/browser/stainless_updates",
+       "//chrome/browser/stainless_updates:update_prompt",
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+index 03db7a9da566caa0519e6e7f01bd67678e6597df..4f16950bc758c6c2d959e053922c96d92c85f979 100644
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -71,6 +71,7 @@
+ #include "chrome/browser/segmentation_platform/chrome_browser_main_extra_parts_segmentation_platform.h"
+ #include "chrome/browser/sessions/chrome_serialized_navigation_driver.h"
+ #include "chrome/browser/shell_integration.h"
++#include "chrome/browser/stainless_blocker/bundled_rules.h"
+ #include "chrome/browser/stainless_startup/startup_recovery.h"
+ #include "chrome/browser/startup_data.h"
+ #include "chrome/browser/translate/chrome_translate_client.h"
+@@ -1765,7 +1766,8 @@ void ChromeBrowserMainParts::PreBrowserStart() {
+   // immediately after its construction, provided that the rules are already
+   // available at no cost in an indexed format. This enables activating
+   // subresource filtering, if needed, also for page loads on start-up.
+-  g_browser_process->subresource_filter_ruleset_service();
++  stainless_blocker::PublishBundledRules(
++      g_browser_process->subresource_filter_ruleset_service());
+ 
+ #if BUILDFLAG(IS_WIN)
+   StartupLaunchManager::From(g_browser_process)->CommitLaunchOnStartupState();
+diff --git a/chrome/browser/permissions/chrome_permissions_client.cc b/chrome/browser/permissions/chrome_permissions_client.cc
+index b8b3bf7d6a330692d8e913cbcbe6e300a986f359..9bf44afc9d6f0b3b9bfd944fb2f84a6f2b20ddc4 100644
+--- a/chrome/browser/permissions/chrome_permissions_client.cc
++++ b/chrome/browser/permissions/chrome_permissions_client.cc
+@@ -44,7 +44,6 @@
+ #include "chrome/browser/search_engines/ui_thread_search_terms_data.h"
+ #include "chrome/browser/serial/serial_chooser_context.h"
+ #include "chrome/browser/serial/serial_chooser_context_factory.h"
+-#include "chrome/browser/subresource_filter/subresource_filter_profile_context_factory.h"
+ #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+ #include "chrome/browser/ui/hats/hats_service.h"
+ #include "chrome/browser/ui/hats/hats_service_factory.h"
+@@ -79,8 +78,6 @@
+ #include "components/permissions/resolvers/permission_prompt_options.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/site_engagement/content/site_engagement_service.h"
+-#include "components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h"
+-#include "components/subresource_filter/content/browser/subresource_filter_profile_context.h"
+ #include "components/unified_consent/pref_names.h"
+ #include "components/version_info/version_info.h"
+ #include "content/public/browser/navigation_controller.h"
+@@ -302,10 +299,7 @@ ChromePermissionsClient::GetCookieSettings(
+ bool ChromePermissionsClient::IsSubresourceFilterActivated(
+     content::BrowserContext* browser_context,
+     const GURL& url) {
+-  return SubresourceFilterProfileContextFactory::GetForProfile(
+-             Profile::FromBrowserContext(browser_context))
+-      ->settings_manager()
+-      ->GetSiteActivationFromMetadata(url);
++  return url.SchemeIsHTTPOrHTTPS();
+ }
+ 
+ permissions::ObjectPermissionContextBase*
+diff --git a/chrome/browser/resources/settings/privacy_page/privacy_page_index.html b/chrome/browser/resources/settings/privacy_page/privacy_page_index.html
+index 2d38d29e8b13ab0c21541dcdf7492329dceb848c..8914944898d989a2942de03bce44b3799b7c5744 100644
+--- a/chrome/browser/resources/settings/privacy_page/privacy_page_index.html
++++ b/chrome/browser/resources/settings/privacy_page/privacy_page_index.html
+@@ -113,6 +113,15 @@
+     </settings-auto-picture-in-picture-page>
+   </template>
+ 
++  <template is="dom-if" if="[[renderView_(
++      routes_.SITE_SETTINGS_ADS, currentRoute, inSearchMode)]]"
++      update-when-false>
++    <settings-ads-page slot="view" id="siteSettingsAds"
++        data-parent-view-id="privacy"
++        route-path$="[[routes_.SITE_SETTINGS_ADS.path]]">
++    </settings-ads-page>
++  </template>
++
+   <template is="dom-if" if="[[renderView_(
+       routes_.SITE_SETTINGS_AUTOMATIC_DOWNLOADS, currentRoute, inSearchMode)]]"
+       update-when-false>
+diff --git a/chrome/browser/resources/settings/route.ts b/chrome/browser/resources/settings/route.ts
+index 7b7f8bd19954c3080e9078ddc53321b94e6b30fc..ed94a791b0e3c86f54485f40275efb9fddd54677 100644
+--- a/chrome/browser/resources/settings/route.ts
++++ b/chrome/browser/resources/settings/route.ts
+@@ -61,6 +61,7 @@ function addPrivacyChildRoutes(r: Partial<SettingsRoutes>) {
+ 
+   // TODO(tommycli): Find a way to refactor these repetitive category
+   // routes.
++  r.SITE_SETTINGS_ADS = r.SITE_SETTINGS.createChild('ads', 'privacy:web-asset');
+   r.SITE_SETTINGS_AR = r.SITE_SETTINGS.createChild('ar', 'privacy:cardboard');
+   r.SITE_SETTINGS_AUTOMATIC_DOWNLOADS =
+       r.SITE_SETTINGS.createChild('automaticDownloads', 'cr:download');
+diff --git a/chrome/browser/resources/settings/site_settings/site_details.html b/chrome/browser/resources/settings/site_settings/site_details.html
+index 3f19714edb55b87fd2b2e6a9ff028ec8b6b0a37e..cb62d60c0e725ebf29cd094c94ba61e9df803ca7 100644
+--- a/chrome/browser/resources/settings/site_settings/site_details.html
++++ b/chrome/browser/resources/settings/site_settings/site_details.html
+@@ -157,6 +157,9 @@
+       <site-details-permission category="[[contentSettingsTypesEnum_.POPUPS]]"
+           icon="cr:open-in-new" label="$i18n{siteSettingsPopups}">
+       </site-details-permission>
++      <site-details-permission category="[[contentSettingsTypesEnum_.ADS]]"
++          icon="privacy:web-asset" label="$i18n{siteSettingsAds}">
++      </site-details-permission>
+       <site-details-permission
+           category="[[contentSettingsTypesEnum_.BACKGROUND_SYNC]]"
+           icon="cr:sync" label="$i18n{siteSettingsBackgroundSync}">
+diff --git a/chrome/browser/resources/settings/site_settings/site_settings_page.ts b/chrome/browser/resources/settings/site_settings/site_settings_page.ts
+index 8bf6955a1c7f28f9fc20dbf75862e49e9d646434..0945868777d9c479c5f9e8de046be1be0c824e77 100644
+--- a/chrome/browser/resources/settings/site_settings/site_settings_page.ts
++++ b/chrome/browser/resources/settings/site_settings/site_settings_page.ts
+@@ -53,6 +53,14 @@ function getCategoryItemMap(): Map<ContentSettingsTypes, CategoryListItem> {
+   // The following list is ordered alphabetically by |id|. The order in which
+   // these appear in the UI is determined elsewhere in this file.
+   const categoryList: CategoryListItem[] = [
++    {
++      route: routes.SITE_SETTINGS_ADS,
++      id: Id.ADS,
++      label: 'siteSettingsAds',
++      icon: 'privacy:web-asset',
++      enabledLabel: 'siteSettingsAdsAllowed',
++      disabledLabel: 'siteSettingsAdsBlocked',
++    },
+     {
+       route: routes.SITE_SETTINGS_AUTO_VERIFY,
+       id: Id.ANTI_ABUSE,
+@@ -536,6 +544,7 @@ export class SettingsSiteSettingsPageElement extends
+               Id.POPUPS,
+             ]),
+             contentAdvanced: buildItemListFromIds([
++              Id.ADS,
+               Id.SOUND,
+               Id.ZOOM_LEVELS,
+               Id.PDF_DOCUMENTS,
+diff --git a/chrome/browser/stainless_blocker/BUILD.gn b/chrome/browser/stainless_blocker/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..d602bd00348b216a090944f440f7f23a2c5a2062
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/BUILD.gn
+@@ -0,0 +1,121 @@
++# Copyright 2026 Synctune Open
++
++import("//build/compiled_action.gni")
++
++declare_args() {
++  # Absolute path of the directory with the pinned filter lists, and their
++  # version. Both are set by the Stainless coordinator from
++  # chromium/filter-lists/manifest.json, after it has checked their hashes.
++  stainless_filter_lists_dir = ""
++  stainless_filter_lists_version = ""
++}
++
++_have_lists = stainless_filter_lists_dir != ""
++_unindexed = "$target_gen_dir/unindexed_rules"
++_metadata = "$target_gen_dir/rules_metadata.json"
++_rules = "$target_gen_dir/Stainless Blocker Rules"
++
++if (_have_lists) {
++  _lists = [
++    "$stainless_filter_lists_dir/easylist.txt",
++    "$stainless_filter_lists_dir/easyprivacy.txt",
++  ]
++
++  compiled_action("convert_rules") {
++    tool = "//components/subresource_filter/tools:ruleset_converter"
++    inputs = _lists
++    outputs = [ _unindexed ]
++    args = [
++      "--input_format=filter-list",
++      "--output_format=unindexed-ruleset",
++      "--input_files=" + string_join(",", rebase_path(_lists, root_build_dir)),
++      "--output_file=" + rebase_path(_unindexed, root_build_dir),
++    ]
++  }
++
++  # Indexing at build time means the rules apply from the first page load, in
++  # every profile, without an indexing step or a copy in the user's folder.
++  compiled_action("index_rules") {
++    tool = "//components/subresource_filter/tools:subresource_indexing_tool"
++    inputs = [ _unindexed ]
++    outputs = [
++      _rules,
++      _metadata,
++    ]
++    args = [
++      rebase_path(_unindexed, root_build_dir),
++      rebase_path(_rules, root_build_dir),
++      "--version_output=" + rebase_path(_metadata, root_build_dir),
++      "--content_version=$stainless_filter_lists_version",
++      "--ruleset_id=$stainless_filter_lists_version",
++    ]
++    deps = [ ":convert_rules" ]
++  }
++
++  bundle_data("rules") {
++    sources = [ _rules ]
++    outputs = [ "{{bundle_resources_dir}}/{{source_file_part}}" ]
++    public_deps = [ ":index_rules" ]
++  }
++
++  bundle_data("license") {
++    sources = [ "$stainless_filter_lists_dir/LICENSE.txt" ]
++    outputs = [ "{{bundle_resources_dir}}/Stainless Blocker Rules License.txt" ]
++  }
++
++  group("bundled_rules") {
++    public_deps = [
++      ":license",
++      ":rules",
++    ]
++  }
++} else {
++  group("bundled_rules") {
++  }
++}
++
++action("rules_header") {
++  script = "write_rules_header.py"
++  outputs = [ "$target_gen_dir/bundled_rules_metadata.h" ]
++  args = [ rebase_path(outputs[0], root_build_dir) ]
++  if (_have_lists) {
++    inputs = [ _metadata ]
++    deps = [ ":index_rules" ]
++    args += [ rebase_path(_metadata, root_build_dir) ]
++  }
++}
++
++source_set("stainless_blocker") {
++  sources = [
++    "bundled_rules.cc",
++    "bundled_rules.h",
++  ]
++  deps = [
++    ":rules_header",
++    "//base",
++    "//components/subresource_filter/content/browser",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "blocker_unittest.cc" ]
++  deps = [
++    ":rules_header",
++    "//base",
++    "//base/test:test_support",
++    "//components/content_settings/core/browser",
++    "//components/content_settings/core/common",
++    "//components/subresource_filter/content/browser",
++    "//components/subresource_filter/core/browser",
++    "//components/subresource_filter/core/common",
++    "//components/sync_preferences:test_support",
++    "//components/url_pattern_index",
++    "//components/url_pattern_index/proto:url_pattern_index",
++    "//testing/gtest",
++    "//url",
++  ]
++  if (_have_lists) {
++    data_deps = [ ":index_rules" ]
++  }
++}
+diff --git a/chrome/browser/stainless_blocker/blocker_unittest.cc b/chrome/browser/stainless_blocker/blocker_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c20e788c54484d405c9f2774ae814eeebd8c277c
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/blocker_unittest.cc
+@@ -0,0 +1,159 @@
++// Copyright 2026 Synctune Open
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/base_paths.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/path_service.h"
++#include "base/test/simple_test_clock.h"
++#include "base/test/task_environment.h"
++#include "chrome/browser/stainless_blocker/bundled_rules_metadata.h"
++#include "components/content_settings/core/browser/host_content_settings_map.h"
++#include "components/content_settings/core/common/content_settings.h"
++#include "components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h"
++#include "components/subresource_filter/core/browser/subresource_filter_features.h"
++#include "components/subresource_filter/core/common/first_party_origin.h"
++#include "components/subresource_filter/core/common/indexed_ruleset.h"
++#include "components/sync_preferences/testing_pref_service_syncable.h"
++#include "components/url_pattern_index/proto/rules.pb.h"
++#include "components/url_pattern_index/url_rule_util.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace stainless_blocker {
++namespace {
++
++namespace proto = url_pattern_index::proto;
++using subresource_filter::Configuration;
++using subresource_filter::IndexedRulesetMatcher;
++using subresource_filter::SubresourceFilterContentSettingsManager;
++
++class BundledRulesTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    ASSERT_NE(kBundledRulesChecksum, 0) << "Built without filter lists";
++    base::FilePath path;
++    ASSERT_TRUE(base::PathService::Get(base::DIR_GEN_TEST_DATA_ROOT, &path));
++    std::optional<std::vector<uint8_t>> rules = base::ReadFileToBytes(
++        path.AppendASCII("chrome/browser/stainless_blocker")
++            .AppendASCII("Stainless Blocker Rules"));
++    ASSERT_TRUE(rules);
++    rules_ = std::move(*rules);
++    ASSERT_TRUE(
++        IndexedRulesetMatcher::Verify(rules_, kBundledRulesChecksum, ""));
++  }
++
++  // The list text of the rule that blocks `url`, or "" if it may load.
++  std::string BlockedBy(const std::string& page,
++                        const std::string& url,
++                        proto::ElementType type) {
++    IndexedRulesetMatcher matcher(rules_);
++    const url_pattern_index::flat::UrlRule* rule = nullptr;
++    auto policy = matcher.GetLoadPolicyForResourceLoad(
++        GURL(url),
++        subresource_filter::FirstPartyOrigin(url::Origin::Create(GURL(page))),
++        type, /*disable_generic_rules=*/false, &rule);
++    if (policy != subresource_filter::LoadPolicy::DISALLOW) {
++      return "";
++    }
++    return url_pattern_index::FlatUrlRuleToFilterlistString(rule);
++  }
++
++  std::vector<uint8_t> rules_;
++};
++
++TEST_F(BundledRulesTest, BlocksAdsAndTrackersAndNamesTheRule) {
++  // EasyList.
++  EXPECT_NE(BlockedBy("https://news.example/",
++                      "https://cdn.example/pagead/conversion.js",
++                      proto::ELEMENT_TYPE_SCRIPT)
++                .find("/pagead/conversion.js"),
++            std::string::npos);
++  // EasyPrivacy.
++  EXPECT_NE(BlockedBy("https://news.example/",
++                      "https://sb.scorecardresearch.com/beacon.js",
++                      proto::ELEMENT_TYPE_SCRIPT)
++                .find("scorecardresearch.com"),
++            std::string::npos);
++}
++
++TEST_F(BundledRulesTest, KeepsOrdinaryRequests) {
++  for (const char* url :
++       {"https://news.example/main.js", "https://cdn.example/jquery.min.js"}) {
++    EXPECT_EQ(
++        BlockedBy("https://news.example/", url, proto::ELEMENT_TYPE_SCRIPT),
++        "");
++  }
++  // The rule for this service covers third-party requests only.
++  EXPECT_EQ(BlockedBy("https://www.scorecardresearch.com/",
++                      "https://www.scorecardresearch.com/site.js",
++                      proto::ELEMENT_TYPE_SCRIPT),
++            "");
++}
++
++TEST(BlockerConfigurationTest, FiltersEverySiteByDefault) {
++  const Configuration expected = Configuration::MakePresetForStainless();
++  EXPECT_EQ(expected.activation_conditions.activation_scope,
++            subresource_filter::ActivationScope::ALL_SITES);
++  EXPECT_EQ(expected.activation_options.activation_level,
++            subresource_filter::mojom::ActivationLevel::kEnabled);
++  EXPECT_TRUE(subresource_filter::HasEnabledConfiguration(expected));
++  // Nothing outranks it, so no other preset can turn blocking off.
++  EXPECT_EQ(subresource_filter::GetEnabledConfigurations()
++                ->configs_by_decreasing_priority()
++                .front(),
++            expected);
++}
++
++class BlockerExceptionTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    HostContentSettingsMap::RegisterProfilePrefs(prefs_.registry());
++    map_ = base::MakeRefCounted<HostContentSettingsMap>(
++        &prefs_, /*is_off_the_record=*/false, /*store_last_modified=*/false,
++        /*restore_session=*/false, /*should_record_metrics=*/false);
++    clock_.SetNow(base::Time::Now());
++    map_->SetClockForTesting(&clock_);
++    manager_ =
++        std::make_unique<SubresourceFilterContentSettingsManager>(map_.get());
++  }
++
++  void TearDown() override {
++    manager_.reset();
++    map_->ShutdownOnUIThread();
++  }
++
++  base::test::TaskEnvironment task_environment_;
++  sync_preferences::TestingPrefServiceSyncable prefs_;
++  scoped_refptr<HostContentSettingsMap> map_;
++  base::SimpleTestClock clock_;
++  std::unique_ptr<SubresourceFilterContentSettingsManager> manager_;
++};
++
++TEST_F(BlockerExceptionTest, AllowedSiteIsBlockedAgainAfterThirtyDays) {
++  const GURL site("https://news.example/");
++  EXPECT_EQ(manager_->GetSitePermission(site), CONTENT_SETTING_BLOCK);
++
++  manager_->AllowlistSite(site);
++  EXPECT_EQ(manager_->GetSitePermission(site), CONTENT_SETTING_ALLOW);
++  EXPECT_EQ(manager_->GetSitePermission(GURL("https://other.example/")),
++            CONTENT_SETTING_BLOCK);
++
++  clock_.Advance(base::Days(29));
++  EXPECT_EQ(manager_->GetSitePermission(site), CONTENT_SETTING_ALLOW);
++  clock_.Advance(base::Days(2));
++  EXPECT_EQ(manager_->GetSitePermission(site), CONTENT_SETTING_BLOCK);
++}
++
++TEST_F(BlockerExceptionTest, ShowingTheBlockedNoticeSavesNoSite) {
++  manager_->OnDidShowUI(GURL("https://news.example/"));
++  EXPECT_TRUE(
++      map_->GetSettingsForOneType(ContentSettingsType::ADS_DATA).empty());
++}
++
++}  // namespace
++}  // namespace stainless_blocker
+diff --git a/chrome/browser/stainless_blocker/bundled_rules.cc b/chrome/browser/stainless_blocker/bundled_rules.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..89ce3959ca95e17bb68f7a02c17ad4197b8b3b5b
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/bundled_rules.cc
+@@ -0,0 +1,24 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_blocker/bundled_rules.h"
++
++#include "base/apple/bundle_locations.h"
++#include "base/files/file_path.h"
++#include "base/logging.h"
++#include "chrome/browser/stainless_blocker/bundled_rules_metadata.h"
++#include "components/subresource_filter/content/browser/ruleset_service.h"
++
++namespace stainless_blocker {
++
++void PublishBundledRules(subresource_filter::RulesetService* service) {
++  if (!service || kBundledRulesChecksum == 0) {
++    LOG(ERROR) << "Ads and trackers are not blocked: this build has no rules";
++    return;
++  }
++  service->PublishBundledRuleset(base::apple::FrameworkBundlePath()
++                                     .Append("Resources")
++                                     .Append("Stainless Blocker Rules"),
++                                 kBundledRulesChecksum);
++}
++
++}  // namespace stainless_blocker
+diff --git a/chrome/browser/stainless_blocker/bundled_rules.h b/chrome/browser/stainless_blocker/bundled_rules.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a5042a2ee7dc519d0875abb93ef430a11dabb9f
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/bundled_rules.h
+@@ -0,0 +1,18 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_BLOCKER_BUNDLED_RULES_H_
++#define CHROME_BROWSER_STAINLESS_BLOCKER_BUNDLED_RULES_H_
++
++namespace subresource_filter {
++class RulesetService;
++}  // namespace subresource_filter
++
++namespace stainless_blocker {
++
++// Makes the ad and tracker rules in the signed app available to every page.
++// They change only when the app is updated; nothing is downloaded.
++void PublishBundledRules(subresource_filter::RulesetService* service);
++
++}  // namespace stainless_blocker
++
++#endif  // CHROME_BROWSER_STAINLESS_BLOCKER_BUNDLED_RULES_H_
+diff --git a/chrome/browser/stainless_blocker/write_rules_header.py b/chrome/browser/stainless_blocker/write_rules_header.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4aa159d583f7eece802cc021367992071f6f2eb
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/write_rules_header.py
+@@ -0,0 +1,28 @@
++#!/usr/bin/env python3
++# Copyright 2026 Synctune Open
++"""Writes the checksum of the bundled blocker rules into a C++ header."""
++
++import json
++import sys
++
++
++def main():
++  output = sys.argv[1]
++  checksum = 0
++  if len(sys.argv) > 2:
++    with open(sys.argv[2], encoding='utf-8') as metadata:
++      version = json.load(metadata)['subresource_filter']['ruleset_version']
++    checksum = version['checksum']
++    if not checksum:
++      sys.exit('The blocker rules have no checksum')
++  with open(output, 'w', encoding='utf-8') as header:
++    header.write('// Generated by write_rules_header.py. Do not edit.\n'
++                 '#pragma once\n'
++                 'namespace stainless_blocker {\n'
++                 '// 0 when this build has no filter lists.\n'
++                 f'inline constexpr int kBundledRulesChecksum = {checksum};\n'
++                 '}  // namespace stainless_blocker\n')
++
++
++if __name__ == '__main__':
++  main()
+diff --git a/chrome/browser/ui/content_settings/content_setting_bubble_model.cc b/chrome/browser/ui/content_settings/content_setting_bubble_model.cc
+index 6f9bc518e0b0d5415e4566ee86451ee925dc18c5..6d42ea07fb86d26434e582a4aa7a81dc6eb4dd55 100644
+--- a/chrome/browser/ui/content_settings/content_setting_bubble_model.cc
++++ b/chrome/browser/ui/content_settings/content_setting_bubble_model.cc
+@@ -1615,7 +1615,6 @@ ContentSettingSubresourceFilterBubbleModel::
+   SetMessage();
+   SetManageText();
+   set_done_button_text(l10n_util::GetStringUTF16(IDS_OK));
+-  set_show_learn_more(true);
+   subresource_filter::ContentSubresourceFilterThrottleManager::LogAction(
+       subresource_filter::SubresourceFilterAction::kDetailsShown);
+ }
+diff --git a/chrome/browser/ui/page_info/chrome_page_info_delegate.cc b/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
+index 77e8eaefe990db00dbaf100e0cc9fd8f7c53bdc7..648cdda158de265520cf0b54cedeb4f6f48192c1 100644
+--- a/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
++++ b/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
+@@ -28,7 +28,6 @@
+ #include "chrome/browser/ssl/chrome_security_state_util.h"
+ #include "chrome/browser/ssl/https_upgrades_util.h"
+ #include "chrome/browser/ssl/stateful_ssl_host_state_delegate_factory.h"
+-#include "chrome/browser/subresource_filter/subresource_filter_profile_context_factory.h"
+ #include "chrome/browser/ui/url_identity.h"
+ #include "chrome/browser/ui/webui/webui_embedding_context.h"
+ #include "chrome/browser/usb/usb_chooser_context.h"
+@@ -48,8 +47,6 @@
+ #include "components/safe_browsing/buildflags.h"
+ #include "components/safe_browsing/content/browser/interstitials/ui_manager.h"
+ #include "components/security_interstitials/content/stateful_ssl_host_state_delegate.h"
+-#include "components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h"
+-#include "components/subresource_filter/content/browser/subresource_filter_profile_context.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/permission_controller.h"
+@@ -569,12 +566,7 @@ HostContentSettingsMap* ChromePageInfoDelegate::GetContentSettings() {
+ 
+ bool ChromePageInfoDelegate::IsSubresourceFilterActivated(
+     const GURL& site_url) {
+-  subresource_filter::SubresourceFilterContentSettingsManager*
+-      settings_manager =
+-          SubresourceFilterProfileContextFactory::GetForProfile(GetProfile())
+-              ->settings_manager();
+-
+-  return settings_manager->GetSiteActivationFromMetadata(site_url);
++  return site_url.SchemeIsHTTPOrHTTPS();
+ }
+ 
+ bool ChromePageInfoDelegate::HasAutoPictureInPictureBeenRegistered() {
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 4bf043261d4ef8309905249d9a4d1668a0c9070e..4e82aa2761b31e120bda318799e8a1b2714f7c75 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1446,6 +1446,7 @@ if (!is_android) {
+     test("stainless_privacy_unittests") {
+       deps = [
+         "//base/test:run_all_unittests",
++        "//chrome/browser/stainless_blocker:unit_tests",
+         "//chrome/browser/stainless_search:unit_tests",
+         "//chrome/browser/stainless_startup:unit_tests",
+         "//chrome/browser/stainless_threats:unit_tests",
+diff --git a/components/page_info/BUILD.gn b/components/page_info/BUILD.gn
+index 172e58ae464af7ef2fd24159ee9c1ff9d3b69784..f6e5ecd5de16d90ae87b44c97f22139816a5f24b 100644
+--- a/components/page_info/BUILD.gn
++++ b/components/page_info/BUILD.gn
+@@ -35,6 +35,7 @@ static_library("page_info") {
+     "//components/ssl_errors",
+     "//components/strings:components_branded_strings_grit",
+     "//components/strings:components_strings_grit",
++    "//components/subresource_filter/content/browser",
+     "//components/subresource_filter/core/browser",
+     "//components/ukm/content",
+     "//components/url_formatter",
+diff --git a/components/page_info/page_info.cc b/components/page_info/page_info.cc
+index ec1e85ea44e2b14d669ee59ff1b06218efdf4f6a..01753e067cc80fcad7be90968033f4ff159268b9 100644
+--- a/components/page_info/page_info.cc
++++ b/components/page_info/page_info.cc
+@@ -62,6 +62,7 @@
+ #include "components/security_interstitials/content/stateful_ssl_host_state_delegate.h"
+ #include "components/ssl_errors/error_info.h"
+ #include "components/strings/grit/components_strings.h"
++#include "components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h"
+ #include "components/subresource_filter/core/browser/subresource_filter_features.h"
+ #include "components/url_formatter/elide_url.h"
+ #include "content/public/browser/browser_context.h"
+@@ -763,6 +764,12 @@ void PageInfo::OnSitePermissionChanged(
+     constraints.set_lifetime(
+         permissions::kStorageAccessAPIExplicitPermissionLifetime);
+   }
++  if (type == ContentSettingsType::ADS &&
++      setting == PermissionSetting(CONTENT_SETTING_ALLOW)) {
++    constraints.set_lifetime(
++        subresource_filter::SubresourceFilterContentSettingsManager::
++            kAllowlistedSiteLifetime);
++  }
+   // Enable last-visit tracking for eligible permissions granted from
+   // Site Settings UI. This allows Safety Hub to auto-revoke the permission
+   // if the site is not visited for a finite amount of time.
+diff --git a/components/page_info_strings.grdp b/components/page_info_strings.grdp
+index 3d28cece5c98fb02cf81726a38d55c5a38a16375..b3c8e8e458a6b3a2c15ffd0ac6f820e4e1e2d43e 100644
+--- a/components/page_info_strings.grdp
++++ b/components/page_info_strings.grdp
+@@ -477,7 +477,7 @@
+       Automatically blocked
+     </message>
+     <message name="IDS_PAGE_INFO_PERMISSION_ADS_SUBTITLE" desc="A subtitle shown under the ‘Ads’ setting indicating that a site has, in the past, shown intrusive or misleading ads. Shown when user clicks/taps the lock/'Danger' icon in the address bar. Used on both desktop and Android platforms" formatter_data="android_java">
+-      Site shows intrusive or misleading ads
++      Blocked by the built-in ad and tracker rules
+     </message>
+     <message name="IDS_PAGE_INFO_PERMISSION_MANAGED_BY_POLICY" desc="The label used in the toolip for a permission listed in the Page Info bubble if the permission was explicitly set by the user's enterprise policy.">
+       Managed by your organization
+diff --git a/components/site_settings_strings.grdp b/components/site_settings_strings.grdp
+index 9c66589c4dced18e7cf199212aa69527e0752fb1..d3b886787e03515819a0d58c7d774b8e5d07469b 100644
+--- a/components/site_settings_strings.grdp
++++ b/components/site_settings_strings.grdp
+@@ -2,10 +2,10 @@
+ <grit-part>
+   <!-- Site Settings common -->
+   <message name="IDS_SITE_SETTINGS_TYPE_ADS" desc="This string is the name of the intrusive ads setting (visit chrome://settings/content and click 'Additional content settings').">
+-    Intrusive ads
++    Ads and trackers
+   </message>
+   <message name="IDS_SITE_SETTINGS_TYPE_ADS_MID_SENTENCE" desc="This string is the name of the intrusive ads setting (visit chrome://settings/content and click 'Additional content settings') when used mid-sentence.">
+-    intrusive ads
++    ads and trackers
+   </message>
+   <message name="IDS_SITE_SETTINGS_TYPE_ANTI_ABUSE" desc="The label used for the anti-abuse site settings controls.">
+     Auto-verify
+diff --git a/components/subresource_filter/content/browser/profile_interaction_manager.cc b/components/subresource_filter/content/browser/profile_interaction_manager.cc
+index 63e1b6c386490a418d39c8bbe92ebac9de250820..292ff6ad67a15a8922c9cb735a900ed608e4feaa 100644
+--- a/components/subresource_filter/content/browser/profile_interaction_manager.cc
++++ b/components/subresource_filter/content/browser/profile_interaction_manager.cc
+@@ -5,6 +5,7 @@
+ #include "components/subresource_filter/content/browser/profile_interaction_manager.h"
+ 
+ #include "base/check.h"
++#include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+@@ -15,6 +16,7 @@
+ #include "components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h"
+ #include "components/subresource_filter/content/browser/subresource_filter_profile_context.h"
+ #include "components/subresource_filter/content/browser/utils.h"
++#include "components/subresource_filter/core/browser/subresource_filter_features.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/page.h"
+@@ -59,6 +61,11 @@ void ProfileInteractionManager::OnReloadRequested() {
+ void ProfileInteractionManager::OnAdsViolationTriggered(
+     content::RenderFrameHost* rfh,
+     mojom::AdsViolation triggered_violation) {
++  // Recording a violation would save the visited site for a week.
++  if (!base::FeatureList::IsEnabled(kAdsInterventionsEnforced)) {
++    return;
++  }
++
+   // Only trigger violations once per navigation. The ads intervention
+   // manager ignores all interventions after recording an intervention
+   // for the intervention duration, however, a page that began a navigation
+@@ -110,13 +117,8 @@ mojom::ActivationLevel ProfileInteractionManager::OnPageActivationComputed(
+   }
+ 
+   const GURL& url(navigation_handle->GetURL());
+-  if (url.SchemeIsHTTPOrHTTPS()) {
+-    profile_context_->settings_manager()->SetSiteMetadataBasedOnActivation(
+-        url, effective_activation_level == mojom::ActivationLevel::kEnabled,
+-        SubresourceFilterContentSettingsManager::ActivationSource::
+-            kSafeBrowsing);
+-  }
+-
++  // Stainless filters every site, so it does not save which sites were
++  // filtered: that would be a list of visited sites in the profile.
+   if (profile_context_->settings_manager()->GetSitePermission(url) ==
+       CONTENT_SETTING_ALLOW) {
+     if (effective_activation_level == mojom::ActivationLevel::kEnabled) {
+diff --git a/components/subresource_filter/content/browser/ruleset_service.cc b/components/subresource_filter/content/browser/ruleset_service.cc
+index 0e6ecd18ab6b8a64599c40ac001fc4554b347f76..19ffc24f537e491b2be2a1d2e01115e01e4637b2 100644
+--- a/components/subresource_filter/content/browser/ruleset_service.cc
++++ b/components/subresource_filter/content/browser/ruleset_service.cc
+@@ -16,6 +16,7 @@
+ #include "base/files/scoped_temp_dir.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
++#include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/rand_util.h"
+@@ -51,8 +52,8 @@ namespace {
+ void RecordIndexAndWriteRulesetResult(
+     std::string_view uma_tag,
+     RulesetService::IndexAndWriteRulesetResult result) {
+-  base::UmaHistogramEnumeration(
+-      base::StrCat({uma_tag, ".WriteRuleset.Result"}), result);
++  base::UmaHistogramEnumeration(base::StrCat({uma_tag, ".WriteRuleset.Result"}),
++                                result);
+ }
+ 
+ // Implements operations on a `sentinel file`, which is used as a safeguard to
+@@ -278,6 +279,25 @@ void RulesetService::IndexAndStoreAndPublishRulesetIfNeeded(
+                                       weak_ptr_factory_.GetWeakPtr()));
+ }
+ 
++void RulesetService::PublishBundledRuleset(const base::FilePath& path,
++                                           int checksum) {
++  publisher_->TryOpenAndSetRulesetFile(
++      path, checksum,
++      base::BindOnce(
++          [](base::WeakPtr<RulesetService> service, RulesetFilePtr file) {
++            if (!service) {
++              return;
++            }
++            if (!file->IsValid()) {
++              LOG(ERROR) << "Ads and trackers are not blocked: the rules in "
++                            "the app are missing or damaged";
++              return;
++            }
++            service->publisher_->PublishNewRulesetVersion(std::move(file));
++          },
++          weak_ptr_factory_.GetWeakPtr()));
++}
++
+ IndexedRulesetVersion RulesetService::GetMostRecentlyIndexedVersion() const {
+   IndexedRulesetVersion version(config_.filter_tag);
+   version.ReadFromPrefs(local_state_);
+diff --git a/components/subresource_filter/content/browser/ruleset_service.h b/components/subresource_filter/content/browser/ruleset_service.h
+index 6d4fc7fb0317477264781bc94713a4528a4473d5..578013ff8757f3acef017cccb34121a169492619 100644
+--- a/components/subresource_filter/content/browser/ruleset_service.h
++++ b/components/subresource_filter/content/browser/ruleset_service.h
+@@ -186,6 +186,10 @@ class RulesetService {
+   virtual void IndexAndStoreAndPublishRulesetIfNeeded(
+       const UnindexedRulesetInfo& unindexed_ruleset_info);
+ 
++  // Publishes an already indexed ruleset that ships inside the signed app. It
++  // is not copied to the user data directory or recorded in preferences.
++  void PublishBundledRuleset(const base::FilePath& path, int checksum);
++
+   // Get the ruleset version associated with the current local_state_.
+   IndexedRulesetVersion GetMostRecentlyIndexedVersion() const;
+ 
+diff --git a/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.cc b/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.cc
+index 436bc657d6ec7a45cf991e3a11c6ce67fd9150c0..438458b135b66abaf28bb7b27747a2f868a51d46 100644
+--- a/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.cc
++++ b/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.cc
+@@ -70,11 +70,17 @@ ContentSetting SubresourceFilterContentSettingsManager::GetSitePermission(
+ void SubresourceFilterContentSettingsManager::AllowlistSite(const GURL& url) {
+   ContentSubresourceFilterThrottleManager::LogAction(
+       SubresourceFilterAction::kAllowlistedSite);
++  content_settings::ContentSettingConstraints constraints;
++  constraints.set_lifetime(kAllowlistedSiteLifetime);
+   settings_map_->SetContentSettingDefaultScope(
+-      url, GURL(), ContentSettingsType::ADS, CONTENT_SETTING_ALLOW);
++      url, GURL(), ContentSettingsType::ADS, CONTENT_SETTING_ALLOW,
++      constraints);
+ }
+ 
+ void SubresourceFilterContentSettingsManager::OnDidShowUI(const GURL& url) {
++  if (!should_use_smart_ui()) {
++    return;
++  }
+   std::optional<base::DictValue> dict = GetSiteMetadata(url);
+   if (!dict) {
+     dict = CreateMetadataDictWithActivation(true /* is_activated */);
+diff --git a/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h b/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h
+index 80f478e05b86925104dcbad83332a251dac04aff..3cbc23145933aeac1acdd21cecade095fa70a607 100644
+--- a/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h
++++ b/components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h
+@@ -67,7 +67,8 @@ class SubresourceFilterContentSettingsManager {
+   ContentSetting GetSitePermission(const GURL& url) const;
+ 
+   // Only called via direct user action on via the subresource filter UI. Sets
+-  // the content setting to turn off the subresource filter.
++  // the content setting to turn off the subresource filter for
++  // `kAllowlistedSiteLifetime`.
+   void AllowlistSite(const GURL& url);
+ 
+   // Public for testing.
+@@ -121,6 +122,9 @@ class SubresourceFilterContentSettingsManager {
+   static constexpr base::TimeDelta kDelayBeforeShowingInfobarAgain =
+       base::Hours(24);
+ 
++  // How long the user's choice to allow ads on one site lasts.
++  static constexpr base::TimeDelta kAllowlistedSiteLifetime = base::Days(30);
++
+   // Maximum duration to persist metadata for.
+   static constexpr base::TimeDelta kMaxPersistMetadataDuration = base::Days(7);
+ 
+diff --git a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
+index 6be3923384c4b37b41e09f488ef2cfdb596bdbbb..deb50a13bd7711f3db33303e6c794de45acfd0c4 100644
+--- a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
++++ b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
+@@ -78,15 +78,17 @@ WebLoadPolicy WebDocumentSubresourceFilterImpl::GetLoadPolicy(
+ 
+ WebLoadPolicy
+ WebDocumentSubresourceFilterImpl::GetLoadPolicyForWebSocketConnect(
+-    const blink::WebURL& url) {
++    const blink::WebURL& url,
++    ScopedRule* out_rule) {
+   CHECK(url.ProtocolIs("ws") || url.ProtocolIs("wss"));
+-  return getLoadPolicyImpl(url, proto::ELEMENT_TYPE_WEBSOCKET);
++  return getLoadPolicyImpl(url, proto::ELEMENT_TYPE_WEBSOCKET, out_rule);
+ }
+ 
+ WebLoadPolicy
+ WebDocumentSubresourceFilterImpl::GetLoadPolicyForWebTransportConnect(
+-    const blink::WebURL& url) {
+-  return getLoadPolicyImpl(url, proto::ELEMENT_TYPE_WEBTRANSPORT);
++    const blink::WebURL& url,
++    ScopedRule* out_rule) {
++  return getLoadPolicyImpl(url, proto::ELEMENT_TYPE_WEBTRANSPORT, out_rule);
+ }
+ 
+ void WebDocumentSubresourceFilterImpl::GetDomainSelectors(
+diff --git a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
+index a362e277ce1982b2deab3a7845e7177f1fed73ad..7a7745f3e53c6f5b0daa20a4f15be1f9f2bfc504 100644
+--- a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
++++ b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
+@@ -73,10 +73,10 @@ class WebDocumentSubresourceFilterImpl final
+   LoadPolicy GetLoadPolicy(const blink::WebURL& resourceUrl,
+                            network::mojom::RequestDestination,
+                            ScopedRule* out_rule) override;
+-  LoadPolicy GetLoadPolicyForWebSocketConnect(
+-      const blink::WebURL& url) override;
+-  LoadPolicy GetLoadPolicyForWebTransportConnect(
+-      const blink::WebURL& url) override;
++  LoadPolicy GetLoadPolicyForWebSocketConnect(const blink::WebURL& url,
++                                              ScopedRule* out_rule) override;
++  LoadPolicy GetLoadPolicyForWebTransportConnect(const blink::WebURL& url,
++                                                 ScopedRule* out_rule) override;
+   void ReportDisallowedLoad() override;
+   bool ShouldLogToConsole() override;
+   void GetDomainSelectors(
+diff --git a/components/subresource_filter/core/browser/subresource_filter_constants.h b/components/subresource_filter/core/browser/subresource_filter_constants.h
+index 7edd28bc58340524fe437df9427074269405af4b..58cc3c22dd3617e5a2f061b2e479cff79137e55b 100644
+--- a/components/subresource_filter/core/browser/subresource_filter_constants.h
++++ b/components/subresource_filter/core/browser/subresource_filter_constants.h
+@@ -65,9 +65,7 @@ constexpr char kActivationWarningConsoleMessage[] =
+ 
+ // Console message to be displayed on disallowing subframe.
+ constexpr char kDisallowChildFrameConsoleMessageFormat[] =
+-    "Chrome blocked resource %s on this site because this site tends to show "
+-    "ads that interrupt, distract, mislead, or prevent user control. Learn "
+-    "more at https://www.chromestatus.com/feature/5738264052891648";
++    "Stainless blocked the frame %s: it matches an ad or tracker rule.";
+ 
+ constexpr char kLearnMoreLink[] =
+     "https://support.google.com/chrome/?p=blocked_ads";
+diff --git a/components/subresource_filter/core/browser/subresource_filter_features.cc b/components/subresource_filter/core/browser/subresource_filter_features.cc
+index 888b6549b864a5e2c0d552204fcab350a1763026..7df081df13b0badd376104e98ddf7ac9f1b289c4 100644
+--- a/components/subresource_filter/core/browser/subresource_filter_features.cc
++++ b/components/subresource_filter/core/browser/subresource_filter_features.cc
+@@ -129,7 +129,8 @@ std::vector<Configuration> FillEnabledPresetConfigurations(
+       {kPresetPerformanceTestingDryRunOnAllSites, ad_tagging_enabled,
+        &Configuration::MakePresetForPerformanceTestingDryRunOnAllSites},
+       {kPresetLiveRunForBetterAds, true,
+-       &Configuration::MakePresetForLiveRunForBetterAds}};
++       &Configuration::MakePresetForLiveRunForBetterAds},
++      {kPresetStainless, true, &Configuration::MakePresetForStainless}};
+ 
+   CommaSeparatedStrings enabled_presets(
+       TakeVariationParamOrReturnEmpty(params, kEnablePresetsParameterName));
+@@ -276,6 +277,7 @@ const char kPresetPerformanceTestingDryRunOnAllSites[] =
+     "performance_testing_dryrun_on_all_sites";
+ const char kPresetLiveRunForBetterAds[] =
+     "liverun_on_better_ads_violating_sites";
++const char kPresetStainless[] = "stainless_all_sites";
+ 
+ // Configuration --------------------------------------------------------------
+ 
+@@ -306,6 +308,16 @@ Configuration Configuration::MakePresetForLiveRunForBetterAds() {
+   return config;
+ }
+ 
++// static
++Configuration Configuration::MakePresetForStainless() {
++  // Blocks on every site. The "ads" site setting turns it off for one site or
++  // for a whole profile.
++  Configuration config(mojom::ActivationLevel::kEnabled,
++                       ActivationScope::ALL_SITES);
++  config.activation_conditions.priority = 2000;
++  return config;
++}
++
+ Configuration::Configuration() = default;
+ Configuration::Configuration(mojom::ActivationLevel activation_level,
+                              ActivationScope activation_scope,
+diff --git a/components/subresource_filter/core/browser/subresource_filter_features.h b/components/subresource_filter/core/browser/subresource_filter_features.h
+index f1935c1bfaf4f42ece628ca58d5adc2fe8fb3877..4caba2296afc8e7afcdc6fcb86cef01326698f57 100644
+--- a/components/subresource_filter/core/browser/subresource_filter_features.h
++++ b/components/subresource_filter/core/browser/subresource_filter_features.h
+@@ -125,6 +125,7 @@ struct Configuration {
+   static Configuration MakePresetForLiveRunOnPhishingSites();
+   static Configuration MakePresetForPerformanceTestingDryRunOnAllSites();
+   static Configuration MakePresetForLiveRunForBetterAds();
++  static Configuration MakePresetForStainless();
+ 
+   ActivationConditions activation_conditions;
+   ActivationOptions activation_options;
+@@ -229,6 +230,7 @@ extern const char kDisablePresetsParameterName[];
+ extern const char kPresetLiveRunOnPhishingSites[];
+ extern const char kPresetPerformanceTestingDryRunOnAllSites[];
+ extern const char kPresetLiveRunForBetterAds[];
++extern const char kPresetStainless[];
+ 
+ }  // namespace subresource_filter
+ 
+diff --git a/components/subresource_filter/tools/BUILD.gn b/components/subresource_filter/tools/BUILD.gn
+index 840895de5971578f74586c161b8c72e7e2d415cb..42dd15cac9710daa777d5a55815249a087a93f52 100644
+--- a/components/subresource_filter/tools/BUILD.gn
++++ b/components/subresource_filter/tools/BUILD.gn
+@@ -54,8 +54,6 @@ if (use_blink) {
+   }
+ 
+   executable("subresource_indexing_tool") {
+-    # Production code should not depend on this.
+-    testonly = true
+     sources = [ "indexing_tool_main.cc" ]
+     deps = [
+       ":tools_lib",
+diff --git a/components/subresource_filter_strings.grdp b/components/subresource_filter_strings.grdp
+index aedd61acf43fbf0834e54ba670a4db27e8860439..6bbeadbe76983c3ee99b469bcbc9ea2d19790e79 100644
+--- a/components/subresource_filter_strings.grdp
++++ b/components/subresource_filter_strings.grdp
+@@ -1,15 +1,15 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <grit-part>
+   <message name="IDS_ALWAYS_ALLOW_ADS" desc="Explanation associated with a toggle to allow ads after ads have been blocked on the page. To be used on pages where the ad blocking UI is governed by a persistent permissions-based allowlist.">
+-    Always allow ads on this site
++    Allow ads and trackers on this site for 30 days
+   </message>
+   <message name="IDS_BLOCKED_ADS_PROMPT_EXPLANATION" desc="A warning that a site has, in the past, shown intrusive or misleading ads. To be shown in an expanded infobar / bubble">
+-    This site shows intrusive or misleading ads.
++    Stainless blocked requests that match its ad and tracker rules. If this page does not work, allow them here.
+   </message>
+ 
+   <if expr="not is_android">
+     <message name="IDS_BLOCKED_ADS_PROMPT_TITLE" desc="Title of the prompt shown to users in the omnibox or infobar when Chrome has blocked ads on the site because the site tends to show intrusive ads. The title will stand alone next to an icon so there is no need for a period." formatter_data="android_java">
+-      Ads blocked
++      Ads and trackers blocked
+     </message>
+   </if>
+ 
+diff --git a/third_party/blink/public/platform/web_document_subresource_filter.h b/third_party/blink/public/platform/web_document_subresource_filter.h
+index 8322625cb9cac661fbb8d27712551de42c2a903a..debd1af32558a9c2945832c477ec590240a830cb 100644
+--- a/third_party/blink/public/platform/web_document_subresource_filter.h
++++ b/third_party/blink/public/platform/web_document_subresource_filter.h
+@@ -34,8 +34,12 @@ class WebDocumentSubresourceFilter {
+       const WebURL& resource_url,
+       network::mojom::RequestDestination,
+       subresource_filter::ScopedRule* out_rule) = 0;
+-  virtual LoadPolicy GetLoadPolicyForWebSocketConnect(const WebURL&) = 0;
+-  virtual LoadPolicy GetLoadPolicyForWebTransportConnect(const WebURL&) = 0;
++  virtual LoadPolicy GetLoadPolicyForWebSocketConnect(
++      const WebURL&,
++      subresource_filter::ScopedRule* out_rule) = 0;
++  virtual LoadPolicy GetLoadPolicyForWebTransportConnect(
++      const WebURL&,
++      subresource_filter::ScopedRule* out_rule) = 0;
+ 
+   // Returns the style selectors that apply to the current document's
+   // domain/origin. These are rules that are restricted to specific domains
+diff --git a/third_party/blink/renderer/core/exported/web_document_subresource_filter_test.cc b/third_party/blink/renderer/core/exported/web_document_subresource_filter_test.cc
+index e0851bb4cb0e43d19ed37d1912dd284e4ebed88b..28bd04c63ab050bd165cd60721a8cd698b384802 100644
+--- a/third_party/blink/renderer/core/exported/web_document_subresource_filter_test.cc
++++ b/third_party/blink/renderer/core/exported/web_document_subresource_filter_test.cc
+@@ -49,11 +49,15 @@ class TestDocumentSubresourceFilter : public WebDocumentSubresourceFilter {
+     return LoadPolicy::kAllow;
+   }
+ 
+-  LoadPolicy GetLoadPolicyForWebSocketConnect(const WebURL& url) override {
++  LoadPolicy GetLoadPolicyForWebSocketConnect(
++      const WebURL&,
++      subresource_filter::ScopedRule*) override {
+     return kAllow;
+   }
+ 
+-  LoadPolicy GetLoadPolicyForWebTransportConnect(const WebURL&) override {
++  LoadPolicy GetLoadPolicyForWebTransportConnect(
++      const WebURL&,
++      subresource_filter::ScopedRule*) override {
+     return kAllow;
+   }
+ 
+diff --git a/third_party/blink/renderer/core/loader/frame_fetch_context_test.cc b/third_party/blink/renderer/core/loader/frame_fetch_context_test.cc
+index 6e00a45cd178af6651d3ffc25302aebc4f4ffab2..1ad9f7c1f3f3080c0a070d9de53c319f8c0c8a85 100644
+--- a/third_party/blink/renderer/core/loader/frame_fetch_context_test.cc
++++ b/third_party/blink/renderer/core/loader/frame_fetch_context_test.cc
+@@ -171,11 +171,15 @@ class FixedPolicySubresourceFilter : public WebDocumentSubresourceFilter {
+     return policy_;
+   }
+ 
+-  LoadPolicy GetLoadPolicyForWebSocketConnect(const WebURL& url) override {
++  LoadPolicy GetLoadPolicyForWebSocketConnect(
++      const WebURL&,
++      subresource_filter::ScopedRule*) override {
+     return policy_;
+   }
+ 
+-  LoadPolicy GetLoadPolicyForWebTransportConnect(const WebURL&) override {
++  LoadPolicy GetLoadPolicyForWebTransportConnect(
++      const WebURL&,
++      subresource_filter::ScopedRule*) override {
+     return policy_;
+   }
+ 
+diff --git a/third_party/blink/renderer/core/loader/subresource_filter.cc b/third_party/blink/renderer/core/loader/subresource_filter.cc
+index b348a476d95a7aa440d806d2973dd08fc6ac9ed8..0182e3f107e88e8261331324c2afe463324d4845 100644
+--- a/third_party/blink/renderer/core/loader/subresource_filter.cc
++++ b/third_party/blink/renderer/core/loader/subresource_filter.cc
+@@ -24,14 +24,15 @@ namespace blink {
+ 
+ namespace {
+ 
+-String GetErrorStringForDisallowedLoad(const KURL& url) {
++String GetErrorStringForDisallowedLoad(
++    const KURL& url,
++    const subresource_filter::ScopedRule& rule) {
+   StringBuilder builder;
+-  builder.Append("Chrome blocked resource ");
++  builder.Append("Stainless blocked ");
+   builder.Append(url.GetString());
+-  builder.Append(
+-      " on this site because this site tends to show ads that interrupt, "
+-      "distract, mislead, or prevent user control. Learn more at "
+-      "https://www.chromestatus.com/feature/5738264052891648");
++  builder.Append(": it matches the ad or tracker rule ");
++  builder.Append(rule.IsValid() ? String::FromUtf8(rule.ToString())
++                                : String("in the built-in lists"));
+   return builder.ToString();
+ }
+ 
+@@ -59,7 +60,7 @@ bool SubresourceFilter::AllowLoad(
+                                          /*out_rule=*/&rule);
+ 
+   if (reporting_disposition == ReportingDisposition::kReport) {
+-    ReportLoad(resource_url, load_policy);
++    ReportLoad(resource_url, load_policy, rule);
+   }
+ 
+   last_resource_check_result_ = std::make_pair(
+@@ -71,7 +72,8 @@ bool SubresourceFilter::AllowLoad(
+ 
+ void SubresourceFilter::ReportLoadAsync(
+     const KURL& resource_url,
+-    WebDocumentSubresourceFilter::LoadPolicy load_policy) {
++    WebDocumentSubresourceFilter::LoadPolicy load_policy,
++    const subresource_filter::ScopedRule& rule) {
+   // Post a task to notify this load to avoid unduly blocking the worker
+   // thread. Note that this unconditionally calls reportLoad unlike allowLoad,
+   // because there aren't developer-invisible connections (like speculative
+@@ -81,22 +83,24 @@ void SubresourceFilter::ReportLoadAsync(
+   DCHECK(task_runner->RunsTasksInCurrentSequence());
+   task_runner->PostTask(
+       FROM_HERE, BindOnce(&SubresourceFilter::ReportLoad, WrapPersistent(this),
+-                          resource_url, load_policy));
++                          resource_url, load_policy, rule));
+ }
+ 
+ bool SubresourceFilter::AllowWebSocketConnection(const KURL& url) {
++  subresource_filter::ScopedRule rule;
+   WebDocumentSubresourceFilter::LoadPolicy load_policy =
+-      subresource_filter_->GetLoadPolicyForWebSocketConnect(url);
++      subresource_filter_->GetLoadPolicyForWebSocketConnect(url, &rule);
+ 
+-  ReportLoadAsync(url, load_policy);
++  ReportLoadAsync(url, load_policy, rule);
+   return load_policy != WebDocumentSubresourceFilter::kDisallow;
+ }
+ 
+ bool SubresourceFilter::AllowWebTransportConnection(const KURL& url) {
++  subresource_filter::ScopedRule rule;
+   WebDocumentSubresourceFilter::LoadPolicy load_policy =
+-      subresource_filter_->GetLoadPolicyForWebTransportConnect(url);
++      subresource_filter_->GetLoadPolicyForWebTransportConnect(url, &rule);
+ 
+-  ReportLoadAsync(url, load_policy);
++  ReportLoadAsync(url, load_policy, rule);
+   return load_policy != WebDocumentSubresourceFilter::kDisallow;
+ }
+ 
+@@ -121,7 +125,8 @@ bool SubresourceFilter::IsAdResource(
+ 
+ void SubresourceFilter::ReportLoad(
+     const KURL& resource_url,
+-    WebDocumentSubresourceFilter::LoadPolicy load_policy) {
++    WebDocumentSubresourceFilter::LoadPolicy load_policy,
++    const subresource_filter::ScopedRule& rule) {
+   switch (load_policy) {
+     case WebDocumentSubresourceFilter::kAllow:
+       break;
+@@ -138,7 +143,7 @@ void SubresourceFilter::ReportLoad(
+             MakeGarbageCollected<ConsoleMessage>(
+                 mojom::ConsoleMessageSource::kOther,
+                 mojom::ConsoleMessageLevel::kError,
+-                GetErrorStringForDisallowedLoad(resource_url)));
++                GetErrorStringForDisallowedLoad(resource_url, rule)));
+       }
+       [[fallthrough]];
+     case WebDocumentSubresourceFilter::kWouldDisallow:
+diff --git a/third_party/blink/renderer/core/loader/subresource_filter.h b/third_party/blink/renderer/core/loader/subresource_filter.h
+index 0c75bd5471a8018454673a357c1a24b88d7d129e..691fc292d53f9855cbde435ba8d57709f079490f 100644
+--- a/third_party/blink/renderer/core/loader/subresource_filter.h
++++ b/third_party/blink/renderer/core/loader/subresource_filter.h
+@@ -48,9 +48,11 @@ class CORE_EXPORT SubresourceFilter final
+ 
+  private:
+   void ReportLoad(const KURL& resource_url,
+-                  WebDocumentSubresourceFilter::LoadPolicy);
++                  WebDocumentSubresourceFilter::LoadPolicy,
++                  const subresource_filter::ScopedRule& rule);
+   void ReportLoadAsync(const KURL& resource_url,
+-                       WebDocumentSubresourceFilter::LoadPolicy);
++                       WebDocumentSubresourceFilter::LoadPolicy,
++                       const subresource_filter::ScopedRule& rule);
+ 
+   Member<ExecutionContext> execution_context_;
+   std::unique_ptr<WebDocumentSubresourceFilter> subresource_filter_;

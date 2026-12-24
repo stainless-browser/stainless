@@ -24,6 +24,7 @@ enum Kind {
     Patch,
     Crate,
     LocalService,
+    FilterList,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -166,6 +167,31 @@ fn patches(build: &Value) -> Result<Vec<Component>> {
         .collect()
 }
 
+/// The ad and tracker lists. Packages from before Stainless had them record none.
+fn filter_lists(build: &Value) -> Result<Vec<Component>> {
+    let Some(lists) = build.get("filter_lists") else {
+        return Ok(Vec::new());
+    };
+    lists
+        .as_array()
+        .context("SBOM input has an invalid list of filter lists")?
+        .iter()
+        .map(|list| {
+            let name = text(&list["name"], "a filter list name")?;
+            Ok(Component {
+                kind: Kind::FilterList,
+                name: name.into(),
+                version: text(&list["version"], name)?.into(),
+                location: Some(text(&list["url"], name)?.into()),
+                sha256: Some(digest(&list["sha256"], name)?.into()),
+                license: Some(text(&list["license"], name)?.into()),
+                purl: None,
+                shipped: true,
+            })
+        })
+        .collect()
+}
+
 /// Reads the `[[package]]` tables of a version 4 `Cargo.lock`. Workspace members have no
 /// `source`; every other package must come from crates.io with a checksum.
 fn crates(lock: &str) -> Result<Vec<Component>> {
@@ -255,6 +281,7 @@ fn components(inputs: &Inputs) -> Result<Vec<Component>> {
     all.extend(patches(inputs.build)?);
     all.extend(crates(inputs.cargo_lock)?);
     all.extend(local_services(inputs.services)?);
+    all.extend(filter_lists(inputs.build)?);
     let mut seen = BTreeSet::new();
     for component in &all {
         ensure!(
@@ -411,7 +438,11 @@ fn cyclonedx(inputs: &Inputs, product: &Product, components: &[Component]) -> Va
     for (index, component) in components.iter().enumerate() {
         let reference = identifier(index, &component.name);
         let mut entry = json!({
-            "type": if component.kind == Kind::Patch { "file" } else { "library" },
+            "type": match component.kind {
+                Kind::Patch => "file",
+                Kind::FilterList => "data",
+                _ => "library",
+            },
             "bom-ref": reference,
             "name": component.name,
             "version": component.version,
@@ -558,6 +589,12 @@ mod tests {
             "patches": [
                 {"path": "chromium/patches/0001-fixture.patch", "sha256": "3".repeat(64)},
             ],
+            "filter_lists": [
+                {
+                    "name": "Fixture List", "version": "202601020304", "license": "CC-BY-SA-3.0",
+                    "url": "https://lists.invalid/fixture.txt", "sha256": "7".repeat(64),
+                },
+            ],
             "resolved_dependencies": format!(
                 "src: https://chromium.invalid/src.git@{}\n\
                  src/third_party/fixture: https://deps.invalid/fixture.git@{}\n\
@@ -645,6 +682,12 @@ mod tests {
                 Some("6".repeat(64)),
                 true,
             ),
+            (
+                "Fixture List",
+                "202601020304".into(),
+                Some("7".repeat(64)),
+                true,
+            ),
         ];
         let packages = spdx["packages"].as_array().unwrap();
         let listed = cyclonedx["components"].as_array().unwrap();
@@ -675,6 +718,8 @@ mod tests {
             "GPL-3.0-or-later"
         );
         assert_eq!(listed[4]["type"], "file");
+        assert_eq!(listed[10]["type"], "data");
+        assert_eq!(listed[10]["licenses"][0]["license"]["id"], "CC-BY-SA-3.0");
         assert_eq!(
             listed[2]["externalReferences"][0]["url"],
             "https://packages.invalid/p/fixture/mac-arm64/+/Instance-12"
