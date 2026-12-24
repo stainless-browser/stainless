@@ -532,6 +532,11 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
         temporary.path().join("LICENSE"),
     )
     .context("Cannot copy the Stainless LICENSE into the package")?;
+    crate::docs::write(
+        &workspace.root,
+        "HEAD",
+        &temporary.path().join(crate::docs::NAME),
+    )?;
     fs::write(
         temporary.path().join("release-status.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
@@ -1191,6 +1196,12 @@ fn verify_package(workspace: &Workspace, directory: &Path) -> Result<VerifiedPac
             "Package lacks {name} in SHA256SUMS; repackage from a revision that generates SBOMs"
         );
     }
+    ensure!(
+        files.contains(&directory.join(crate::docs::NAME)),
+        "Package lacks {} in SHA256SUMS; repackage from a revision that packages the documentation",
+        crate::docs::NAME
+    );
+    crate::docs::verify(&workspace.root, &revision, directory)?;
     crate::sbom::verify(
         directory,
         &services_inputs(workspace),
