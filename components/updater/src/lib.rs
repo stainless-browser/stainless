@@ -1,5 +1,6 @@
 pub mod bundle;
 pub mod install;
+pub mod mirrors;
 pub mod network;
 
 use anyhow::{Context, Result, ensure};
@@ -59,6 +60,8 @@ pub struct Status {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirrors: Option<Vec<String>>,
 }
 
 impl Status {
@@ -67,6 +70,7 @@ impl Status {
             state: state.into(),
             message: message.into(),
             version: None,
+            mirrors: None,
         }
     }
 

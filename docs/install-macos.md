@@ -230,7 +230,8 @@ Previously verified staged updates remain available after relaunch even if the n
 is offline or denied. Installation failures remain visible in the menu without repeatedly
 retrying on a timer; use **Restart to Update** to retry after fixing the reported problem.
 
-The updater only accepts this repository's HTTPS API/release-asset sources, validates normal
+In *current source* you can add [update mirrors](update-mirrors.md) that are tried when GitHub
+fails. Without them, the updater only accepts this repository's HTTPS API/release-asset sources. It validates normal
 certificates, limits redirects, matches version/channel/macOS/arm64/profile schema and verifies
 the complete ZIP's size and SHA-256. It rejects malformed, corrupt, stale/downgrade and
 incompatible-schema payloads without replacing the app. Download credentials are not forwarded
@@ -408,7 +409,7 @@ Backups contain sensitive plaintext Chromium profile data and are not an encrypt
 
 HTTPS plus release-host/account authorization is the initial update trust boundary.
 SHA-256 detects corruption; it does not independently authenticate the publisher, defeat
-a compromised release host/account, or provide replay-resistant signed metadata. Local ad-hoc
+a compromised release host/account or [mirror](update-mirrors.md#trust), or provide replay-resistant signed metadata. Local ad-hoc
 signatures are executable-integrity checks, not publisher identity.
 
 No signing key, notarization credential, telemetry or privileged always-on service is needed.

@@ -32,6 +32,10 @@ impl Drop for TestServer {
 
 impl TestServer {
     fn start(scenario: &str) -> Result<Self> {
+        Self::start_with_mirror(scenario, "healthy")
+    }
+
+    fn start_with_mirror(scenario: &str, mirror: &str) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         fs::write(
             directory.path().join("certificate.conf"),
@@ -41,7 +45,7 @@ impl TestServer {
              [server]\nbasicConstraints=critical,CA:FALSE\n\
              keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n\
              subjectAltName=DNS:api.github.com,DNS:github.com,\
-             DNS:release-assets.githubusercontent.com\n",
+             DNS:release-assets.githubusercontent.com,DNS:mirror.example,DNS:backup.example\n",
         )?;
         for args in [
             vec![
@@ -109,6 +113,8 @@ impl TestServer {
             .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github_https.py"))
             .arg("--scenario")
             .arg(scenario)
+            .arg("--mirror")
+            .arg(mirror)
             .current_dir(directory.path())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log))
@@ -149,20 +155,25 @@ impl TestServer {
     }
 
     fn client_with(&self, trust_fixture: bool, token: Option<&str>) -> Result<PreviewClient> {
-        let mut builder = PreviewClient::client_builder()
-            .proxy(reqwest::Proxy::https(format!(
-                "http://127.0.0.1:{}",
-                self.port
-            ))?)
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(10));
-        if trust_fixture {
-            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&fs::read(
-                self.directory.path().join("ca.pem"),
-            )?)?);
-        }
+        let build = |redirects| -> Result<Client> {
+            let mut builder = PreviewClient::client_builder()
+                .redirect(redirects)
+                .proxy(reqwest::Proxy::https(format!(
+                    "http://127.0.0.1:{}",
+                    self.port
+                ))?)
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(10));
+            if trust_fixture {
+                builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&fs::read(
+                    self.directory.path().join("ca.pem"),
+                )?)?);
+            }
+            Ok(builder.build()?)
+        };
         Ok(PreviewClient {
-            client: builder.build()?,
+            client: build(PreviewClient::github_redirects())?,
+            mirror_client: build(PreviewClient::mirror_redirects())?,
             token: token.map(|value| Zeroizing::new(value.into())),
         })
     }
@@ -380,5 +391,143 @@ fn downloaded_bad_hash_is_rejected_without_changing_the_app_or_profile() -> Resu
         b"synthetic bookmarks"
     );
     assert!(!locations.state.join("ready.json").exists());
+    Ok(())
+}
+
+fn mirrors() -> Vec<Mirror> {
+    [
+        "https://mirror.example/stainless/",
+        "https://backup.example/stainless/",
+    ]
+    .map(|url| Mirror::parse(url).unwrap())
+    .to_vec()
+}
+
+fn check(server: &TestServer, token: Option<&str>, mirrors: &[Mirror]) -> Result<Check> {
+    server.client_with(true, token)?.check(
+        &current(),
+        "26.6",
+        mirrors,
+        server.directory.path(),
+        |_| Ok(()),
+    )
+}
+
+fn requested(server: &TestServer, host: &str) -> bool {
+    fs::read_to_string(server.directory.path().join("requests.log"))
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.starts_with(host))
+}
+
+#[test]
+fn mirrors_are_not_contacted_while_github_works() -> Result<()> {
+    let server = TestServer::start("public_only")?;
+    let result = check(&server, None, &mirrors())?;
+    let update = result.update.context("Missing GitHub update")?;
+    assert!(update.mirror.is_none() && result.failures.is_empty());
+    assert_eq!(fs::read(update.payload)?, b"abc");
+    let newest = update.feed.release;
+    let result = server.client_with(true, None)?.check(
+        &newest,
+        "26.6",
+        &mirrors(),
+        server.directory.path(),
+        |_| Ok(()),
+    )?;
+    assert!(result.update.is_none() && result.failures.is_empty());
+    assert!(!requested(&server, "mirror.example") && !requested(&server, "backup.example"));
+    Ok(())
+}
+
+#[test]
+fn a_mirror_updates_when_github_is_down_and_never_gets_the_token() -> Result<()> {
+    for mirror in ["healthy", "same_origin_redirect"] {
+        let server = TestServer::start_with_mirror("offline", mirror)?;
+        // The fixture refuses a mirror request that carries any credential.
+        let result = check(&server, Some("synthetic-update-authorization"), &mirrors())?;
+        let update = result.update.context("Missing mirror update")?;
+        assert_eq!(update.mirror.as_ref(), mirrors().first());
+        assert_eq!(fs::read(update.payload)?, b"abc");
+        assert_eq!(result.failures.len(), 1);
+        assert!(result.failures[0].starts_with("GitHub: "));
+        assert!(!requested(&server, "backup.example"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failing_mirror_is_reported_and_the_next_one_is_tried() -> Result<()> {
+    for (scenario, expected) in [
+        ("down", "HTTP 503"),
+        ("stale", "out of date"),
+        ("wrong_target", "Wrong update target"),
+        ("bad_payload", "SHA-256 mismatch"),
+        ("foreign_redirect", "HTTPS request failed"),
+    ] {
+        let server = TestServer::start_with_mirror("offline", scenario)?;
+        let result = check(&server, None, &mirrors())?;
+        assert!(
+            result.failures[1].starts_with("https://mirror.example/stainless/: ")
+                && result.failures[1].contains(expected),
+            "{scenario}: {:?}",
+            result.failures
+        );
+        let update = result.update.context("Missing backup update")?;
+        assert_eq!(update.mirror.as_ref(), mirrors().last());
+
+        let server = TestServer::start_with_mirror("offline", scenario)?;
+        let message = format!("{:#}", check(&server, None, &mirrors()[..1]).unwrap_err());
+        assert!(
+            message.contains("GitHub: ") && message.contains(expected),
+            "{scenario}: {message}"
+        );
+        assert!(!requested(&server, "backup.example"), "{scenario}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mirror_without_a_newer_preview_still_reports_the_github_failure() -> Result<()> {
+    let server = TestServer::start_with_mirror("offline", "current")?;
+    let result = check(&server, None, &mirrors())?;
+    assert!(result.update.is_none());
+    assert_eq!(result.failures.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_mirror_cannot_replace_the_release_that_github_announced() -> Result<()> {
+    let token = Some("synthetic-update-authorization");
+    let server = TestServer::start_with_mirror("truncated", "healthy")?;
+    let update = check(&server, token, &mirrors())?
+        .update
+        .context("Mirror did not supply the announced payload")?;
+    assert_eq!(update.mirror.as_ref(), mirrors().first());
+
+    // Its own feed matches its payload, so only GitHub's hash can reveal the change.
+    let server = TestServer::start_with_mirror("truncated", "replaced")?;
+    let message = format!("{:#}", check(&server, token, &mirrors()[..1]).unwrap_err());
+    assert!(message.contains("SHA-256 mismatch"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn a_rolled_back_build_is_refused_from_every_source() -> Result<()> {
+    for scenario in ["public_only", "offline"] {
+        let server = TestServer::start(scenario)?;
+        let error = server
+            .client_with(true, None)?
+            .check(
+                &current(),
+                "26.6",
+                &mirrors(),
+                server.directory.path(),
+                |build| bail!("Build {build} was rolled back"),
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Build 2 was rolled back"));
+        assert!(!server.directory.path().join("mirror-0.zip").exists());
+    }
     Ok(())
 }

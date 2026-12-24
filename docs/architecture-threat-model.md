@@ -22,7 +22,7 @@ windows: run it only in the
 `./tools/stainless smoke APP` ([`tools/xtask/src/smoke.rs`](../tools/xtask/src/smoke.rs)).
 "Rust" tests run in `./tools/stainless test` and CI.
 
-## Architecture version 5
+## Architecture version 6
 
 ```mermaid
 flowchart LR
@@ -61,6 +61,7 @@ flowchart LR
     Push["User-configured Autopush server, opt-in"]
     Packs["Model packs on GitHub releases, consented"]
     GitHub["github.com, api.github.com and release-asset hosts"]
+    Mirrors["User-chosen update mirrors, optional"]
   end
 
   Browser <-->|"Mojo"| Renderer
@@ -84,6 +85,7 @@ flowchart LR
   Tool --> Snapshots
   Tool -->|"Security framework"| Token
   Tool -->|"HTTPS, repository allowlist"| GitHub
+  Tool -->|"HTTPS, only after GitHub fails"| Mirrors
   Network -->|"HTTPS"| Sites
   Network -->|"HTTPS"| Lists
   Network -->|"HTTPS"| HIBP
@@ -124,6 +126,7 @@ only; this whole-system map has its own version.
 | Browser to updater health | File `health/BUILD` with `ready`, written 30 seconds after a default-root start | Malformed markers rejected; ignored once rollback starts | `0003-macos-updater.patch`, `components/updater/src/install.rs` |
 | Browser to AppKit helper restart request | File `restart-request`, written when the user selects **Restart to Update** in the browser | Used once, regular file only, dropped after 90 seconds and ignored unless an update is staged. The helper only runs its normal quit and verified install | `0053-whats-new-and-update-prompt.patch`, `components/updater/macos/restart_request.swift` |
 | Updater to GitHub | HTTPS from Rust (reqwest) | Host and repository-ID allowlist, redirect limit, no cross-origin credential forwarding, size and SHA-256 | `components/release/src/lib.rs`, `components/updater/src/network.rs` |
+| Updater to a user-chosen [mirror](update-mirrors.md) | HTTPS from Rust (reqwest), separate client | Only after GitHub fails; same-origin redirects, no credentials, size and SHA-256 | `components/updater/src/mirrors.rs`, `components/updater/src/network.rs` |
 | Browser to the network | HTTPS and WSS through the network service | See [network egress](#network-egress) | Patches 0015, 0019, 0032, 0033 |
 
 ### Key boundaries
@@ -154,7 +157,7 @@ for reading; nothing retires them yet. No vault key or encrypted-database key ex
 | Disk caches | `~/Library/Caches/Stainless` or a managed `cache/` | HTTP and other caches; not backed up | Browser |
 | Local model packs | `~/Library/Caches/Stainless/LocalModels/BINDING/` or `CACHE/StainlessLocalModels/BINDING/` | Hash-verified packs bound to one user-data root, 4 GiB budget | Browser after consent; the worker reads handles only |
 | Crashpad database | Under the default user-data root, even for managed launches; Guest redirects it | Local crash dumps that can contain page memory | Crashpad handler |
-| Updater state | `~/Library/Application Support/Stainless Updater/` | `install.lock`, `state.lock`, `status.json`, `ready.json`, `transaction.json`, `restart-request`, `staged/`, `health/`, `runners/` | Updater, AppKit helper; browser reads `ready.json` and writes `health/` and `restart-request` |
+| Updater state | `~/Library/Application Support/Stainless Updater/` | `install.lock`, `state.lock`, `status.json`, `ready.json`, `transaction.json`, `restart-request`, `mirrors.json`, `staged/`, `health/`, `runners/` | Updater, AppKit helper; browser reads `ready.json` and writes `health/` and `restart-request` |
 | Update snapshots and retained apps | `Stainless Updater/backups/TRANSACTION/`, `.Stainless.previous-TRANSACTION.app` | Plaintext root snapshots, captured registry, recovery plan, previous app | Updater |
 | Failed roots | `.Stainless.failed-profile-TRANSACTION`, `profiles/p-ID/failed-TRANSACTION/` | Plaintext data kept after rollback | Updater |
 
@@ -164,6 +167,7 @@ for reading; nothing retires them yet. No vault key or encrypted-database key ex
 | --- | --- | --- | --- |
 | Websites, DNS, certificate and revocation checks | Browser | User browsing | [Network baseline](phase-one.md#network-and-privacy-baseline) |
 | `github.com` (anonymous), `api.github.com` (with a token), `release-assets.githubusercontent.com`, `objects.githubusercontent.com` | `stainless-update` | Startup and every 4 hours while the helper runs; anonymous unless a token exists | [Automatic updates](install-macos.md#automatic-updates) |
+| User-entered HTTPS [update mirrors](update-mirrors.md) | `stainless-update` | Only when GitHub or an earlier mirror fails; credential-free `GET`s | [Update mirrors](update-mirrors.md) |
 | `cdn.jsdelivr.net`, `raw.githubusercontent.com`, `codeberg.org`, `gitlab.com`, `hole.cert.pl` | Browser | About 30 seconds after start, then every 6 hours while threat protection is on (default) | [Threat lists](threat-protection.md#threat-lists) |
 | `api.pwnedpasswords.com` | Browser | Opt-in, after a sign-in, a password edit or Checkup | [Breach checks](threat-protection.md#password-breach-checks) |
 | User-configured Autopush server | Browser | Opt-in Web Push in regular profiles | [Web Push](web-push-self-hosting.md) |
@@ -184,6 +188,7 @@ for reading; nothing retires them yet. No vault key or encrypted-database key ex
 | Network attacker / browsing traffic | TLS interception or downgrade | Inherited certificate validation and interstitials; no certificate-ignoring path | Smoke `self_signed_tls_rejected` (`ERR_CERT_AUTHORITY_INVALID`) and a trusted HTTPS load | Plain HTTP and DNS stay visible to the network. Passive TLS visibility and pinning are #28; network controls are #9. |
 | Network attacker / background downloads | Tamper with or redirect update, list or model downloads | Updater: HTTPS only, repository-ID API, fixed asset hosts, limited redirects, no credential forwarding, size and SHA-256. Lists: HTTPS only, HTTP redirects refused, size and minimum-entry limits. Models: compiled hashes, reviewed redirect hosts. | Rust `rejects_https_downgrades_and_untrusted_redirects`, `metadata_at_the_limit_is_accepted_but_an_untrusted_certificate_is_not`, `interrupted_or_oversized_downloads_and_untrusted_redirects_fail`, `discovers_and_downloads_over_validated_https_without_forwarding_credentials`; `StainlessThreatListTest.ParseRequiresMinimumValidEntries`; `StainlessLocalModelsBrowserTest.UnpublishedAndForeignRedirectFailuresStayExplicit` | Trust rests on TLS and the hosts. A list host can serve a valid but wrong list. #6, #42 |
 | Compromised release host or GitHub account / installed app | Ship a malicious or older build | Newer version and build, channel, macOS, arm64 and schema checks; ZIP size and SHA-256; ZIP traversal and link rejection; atomic exchange keeping the previous app ([trust limits](install-macos.md#trust-and-current-limitations)) | Rust `rejects_same_version_and_downgrades`, `rejects_lower_build_even_with_newer_semver`, `rejects_wrong_targets_and_channels`, `rejects_profile_schema_changes_before_migrations_exist`, `downloaded_bad_hash_is_rejected_without_changing_the_app_or_profile`, `rejects_zip_traversal_and_extra_roots`; release CI `verify-release` (`refuses_tampered_release_assets`) | Feeds and payloads are unsigned; the hash comes from the same host, so it detects corruption only. A compromised account can publish a malicious newer build. No transparency or replay protection; ad-hoc signatures are not publisher identity. #6, #26 |
+| Compromised or stale update mirror / installed app | Ship a malicious newer build, hide updates or capture the GitHub token | None by default; only the user can add one, in the local `mirrors.json`. Used only after GitHub fails, with the same feed, size and SHA-256 checks. GitHub's announced hash wins when known. Same-origin redirects only, no credentials ([update mirrors](update-mirrors.md), `components/updater/src/mirrors.rs`) | Rust `mirrors_are_not_contacted_while_github_works`, `a_mirror_updates_when_github_is_down_and_never_gets_the_token`, `a_failing_mirror_is_reported_and_the_next_one_is_tried`, `a_mirror_cannot_replace_the_release_that_github_announced`, `setting_keeps_order_drops_repeats_and_refuses_damage` | With GitHub unreachable, a chosen mirror can offer a malicious newer build or withhold one, because feeds are unsigned. Same-user processes can edit the setting. #95, #96 |
 | Failed or interrupted update / profile data | Data loss or a broken app | Shared and exclusive `install.lock`, journal, snapshots of every registered root, health marker, rollback ([update boundaries](phase-one.md#update-and-rollback-boundaries)) | Rust `refuses_replacement_while_a_browser_holds_its_shared_lock`, `rolls_back_every_registered_root_and_its_browser_compatibility_floor`, `recovers_power_interruption_between_swap_and_journal_update`, `rejects_tampered_recovery_paths_without_touching_app`; opt-in `components/updater/tests/release_payload.rs` | The marker proves a responsive launch, not full health. Installed N-to-N+1 and clean-host recovery are unverified. #6, #37 |
 | Supply chain / Chromium, depot_tools, Rust, native and fixture sources | Stale or tampered upstream inputs | Pins in `chromium/manifest.json`; `security-status` checks official Mac Stable metadata and source `VERSION`; patch-check refuses extra edits; locked `Cargo.lock`; local-service inputs pinned by SHA-256 in `chromium/services-inputs.json` with advisory checks; Push fixture pinned with its own `cargo audit` ([sources and pins](build-macos.md#sources-caches-and-pins)) | CI `cargo audit --deny warnings` ([CI](build-macos.md#continuous-integration)); Rust `requires_a_complete_unambiguous_official_source_version`, `refuses_missing_wrong_channel_or_oversized_upstream_evidence`, `accepts_overlapping_patches_and_rejects_extra_edits`; `tests/local_services_test.py` (`test_upstream_advisory_ranges_fail_closed_at_patch_boundaries`, `test_verified_tree_preserves_and_rejects_local_source_edits`) | Trust in Chromium's source hosting and DEPS, crates.io, GitHub and the build host. Builds are repeatable, not bit-for-bit reproducible or SLSA. #6, #26, #5 |
 | Local unprivileged same-user process / every store | Read or change profiles, backups, snapshots, registry, model cache or updater state; run the bundled helper | None beyond macOS user separation. Owner-only permissions and no-follow checks stop accidental aliasing, not same-user access ([versioned ownership](profile-isolation.md#versioned-ownership)). OSCrypt values need the Keychain item. | No automated test: this boundary does not exist. `rejects_aliases_corrupt_registries_and_missing_registry_reinitialization` covers aliasing only. | Full access to plaintext stores, backups, snapshots and crash dumps, including changing data and inventories together. Keychain items are per user. #4, #11 |
@@ -268,3 +273,4 @@ This page covers #4's first two acceptance criteria. Still open:
 | 3 | 2026-11-28 | Local worker `Summarize` request and summary runtime entry point; threat row for page and search-result text reaching local summaries (patch 0050) |
 | 4 | 2026-12-11 | Stainless Search page, its egress row and threat row (patch 0051) |
 | 5 | 2026-12-19 | Safe Storage key rotation: older roots move to their own key, stored values are rewritten and old keys stay for reading (patch 0054) |
+| 6 | 2026-12-24 | User-chosen update mirrors: a new egress row, a threat row and the updater's `mirrors.json` |

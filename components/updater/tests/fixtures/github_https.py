@@ -19,6 +19,9 @@ ATOM_ID = "tag:github.com,2008:Repository/{}/{}"
 AUTHORIZATION = "Bearer synthetic-update-authorization"
 MAX_METADATA_BYTES = 1024 * 1024
 PAYLOAD = b"abc"
+# Update mirrors chosen by the user. The backup mirror is always healthy.
+MIRROR = "mirror.example"
+BACKUP = "backup.example"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -33,6 +36,8 @@ class Handler(BaseHTTPRequestHandler):
             "api.github.com:443",
             "github.com:443",
             "release-assets.githubusercontent.com:443",
+            MIRROR + ":443",
+            BACKUP + ":443",
         ):
             self.send_error(502, "Fixture refuses external destinations")
             return
@@ -91,7 +96,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         scenario = self.server.scenario
         authorization = self.headers.get("Authorization")
-        if self.headers.get("Host") == "release-assets.githubusercontent.com":
+        host = self.headers.get("Host")
+        with open("requests.log", "a", encoding="ascii") as log:
+            log.write(host + self.path + "\n")
+        if host in (MIRROR, BACKUP):
+            if authorization is not None:
+                self.reply(b"Credential was sent to a mirror", 400)
+            else:
+                self.mirror("healthy" if host == BACKUP else self.server.mirror)
+            return
+        if host == "release-assets.githubusercontent.com":
             if authorization is not None:
                 self.reply(b"Credential was forwarded to the CDN", 400)
             else:
@@ -196,6 +210,36 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(b"Unknown synthetic endpoint", 404)
 
+    def mirror(self, scenario):
+        """Serves the documented mirror layout below /stainless/."""
+        feed = self.feed()
+        payload = PAYLOAD
+        if scenario in ("current", "stale"):
+            build = 1 if scenario == "current" else 0
+            version = "0.1.0-preview.{}".format(build)
+            feed["release"].update(version=version, build=1)
+            feed["release_tag"] = "stainless-preview-v" + version
+            feed["asset"]["name"] = "Stainless-{}-macos-arm64.zip".format(version)
+        elif scenario == "wrong_target":
+            feed["arch"] = "x86_64"
+        elif scenario in ("bad_payload", "replaced"):
+            payload = b"abd"
+            if scenario == "replaced":
+                feed["asset"]["sha256"] = hashlib.sha256(payload).hexdigest()
+        path = "/stainless/{}/{}".format(feed["release_tag"], feed["asset"]["name"])
+        if scenario == "down":
+            self.reply(b"Synthetic mirror outage", 503)
+        elif self.path == "/stainless/stainless-preview.json":
+            self.reply(json.dumps(feed).encode())
+        elif self.path == path and scenario == "same_origin_redirect":
+            self.reply(b"", 302, location="/stainless/moved.zip")
+        elif self.path == path and scenario == "foreign_redirect":
+            self.reply(b"", 302, location="https://" + BACKUP + self.path)
+        elif self.path in (path, "/stainless/moved.zip"):
+            self.reply(payload)
+        else:
+            self.reply(b"Unknown synthetic endpoint", 404)
+
     def web(self, path):
         """Serves github.com's public release feed and download redirects."""
         scenario = self.server.scenario
@@ -232,10 +276,12 @@ class Handler(BaseHTTPRequestHandler):
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--scenario", required=True)
+parser.add_argument("--mirror", default="healthy")
 args = parser.parse_args()
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 server.daemon_threads = True
 server.scenario = args.scenario
+server.mirror = args.mirror
 server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 server.tls.load_cert_chain("server.pem", "server-key.pem")
 Path("port.tmp").write_text(str(server.server_port), encoding="ascii")
