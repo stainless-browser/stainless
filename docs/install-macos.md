@@ -8,7 +8,7 @@ confirmed the new browser healthy. Preview.9 to preview.11 can't update automati
 [clean-user verification procedure](update-verification.md) holds the recorded runs and the
 gates that remain open.
 
-The newest published preview is **0.1.0-preview.14** (Chromium 160.0.8195.45); see
+The newest published preview is **0.1.0-preview.15** (Chromium 160.0.8195.45); see
 [project status](status.md#published-previews) for what each preview adds.
 **Google Safe Browsing, phishing/download reputation and password-leak checks are removed.**
 Preview.9 and later replace phishing and malware checks with on-device
@@ -20,9 +20,9 @@ enabled.
 
 ## Local development candidate
 
-Preview.14 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
+Preview.15 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
 see [project status](status.md) for what it adds. The default branch is still versioned
-0.1.0-preview.14, so a local package from it is a development build, not an update to an
+0.1.0-preview.15, so a local package from it is a development build, not an update to an
 installed copy. A newer preview needs a fresh version through the [release process](releasing.md).
 
 Local preview.5 to preview.7 candidates were built and checked locally but never published.
@@ -258,7 +258,7 @@ Stainless asks you to relaunch so it can load encrypted profile data such as coo
 
 ### Restart from the browser
 
-*Current source.* When a newer preview is staged, every browser window shows a bar with a
+*From preview.15.* When a newer preview is staged, every browser window shows a bar with a
 **Restart to Update** button. It asks the updater to do the same as its menu item: Stainless
 quits normally, the update is installed and your tabs reopen. Incognito windows don't come
 back. If a download or unsaved page keeps Stainless open, the bar returns about two minutes
@@ -272,7 +272,7 @@ after 90 seconds.
 
 ### What's New
 
-*Current source.* The first normal launch after an update opens `stainless://whats-new` in a
+*From preview.15.* The first normal launch after an update opens `stainless://whats-new` in a
 tab, once per version. Open it any time with **What's new** in the app menu or the Help menu.
 The notes are built into the browser, so the page loads nothing from the network. It does not
 open by itself on a first run, in Safe Mode, in Incognito or after a crash.
@@ -314,7 +314,7 @@ updating from preview.12 or preview.13.
 Up to preview.14, replacing the app by hand while an update awaits confirmation can leave the
 S menu on "Update error" with this message. The helper from before the replacement keeps
 running and does not check again. Choose **Quit Stainless Updates**, then quit and reopen
-Stainless; the installed preview starts its own helper. Current source repeats a failed
+Stainless; the installed preview starts its own helper. Preview.15 and later repeat a failed
 check, after 30 seconds at first and at most 10 minutes apart.
 
 ## Backups and recovery
