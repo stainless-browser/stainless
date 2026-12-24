@@ -1,9 +1,8 @@
 # Update signing
 
-*Current source, off until the maintainer pins keys.* Stainless can check that an update comes
-from its publisher, not only from the right server. Signing turns on for a build when
-[`components/release/update-trust.json`](../components/release/update-trust.json) names two public
-keys. While both are `null`, updates stay unsigned and work as before.
+*Current source.* Stainless checks that an update comes from its publisher, not only from the right
+server. [`components/release/update-trust.json`](../components/release/update-trust.json) names the
+two public keys that a build trusts. A fork can set both to `null` to build with unsigned updates.
 
 ## What a signature proves
 
@@ -41,7 +40,8 @@ The updater keeps what it has seen in
 
 ## Set up the keys
 
-Do this once, in a terminal on the build Mac. Two keys are needed:
+Stainless pinned its keys on 2026-12-24. These steps are for a fork or a replacement key. Work in a
+terminal on the build Mac. Two keys are needed:
 
 - The **release key** signs every release.
 - The **recovery key** is the spare. It can also sign releases, and only it can revoke the release
@@ -69,7 +69,12 @@ Do this once, in a terminal on the build Mac. Two keys are needed:
 
 Key files are encrypted with AES-256-GCM under a key derived from the passphrase (PBKDF2,
 1,000,000 rounds) and are readable only by you. The tool asks for passphrases in the terminal only.
-Never put a key file or passphrase in GitHub, CI or a chat.
+Never put a passphrase in GitHub, CI or a chat, or beside its key file.
+
+The encrypted key files are also in the repository's Actions secrets
+`STAINLESS_UPDATE_RELEASE_KEY` and `STAINLESS_UPDATE_RECOVERY_KEY`. No workflow uses them, and
+without the passphrases, which are not in GitHub, they cannot sign. GitHub does not show a secret
+again, so they are not a backup.
 
 ## Sign a release
 

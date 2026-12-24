@@ -25,10 +25,9 @@ reported; Stainless never installs an older build from it.
 
 ## Trust
 
-**Until a build has pinned update keys, a mirror is as trusted as GitHub:** when GitHub is
-unreachable, it can offer a changed newer build with a matching hash. With
-[update signing](update-signing.md) on, the updater refuses such a build. Either way a mirror can
-hide a new version, so add only mirrors you or someone you trust runs. A mirror also sees your IP address and when you check.
+**A mirror cannot change a build:** the updater installs only releases with a valid
+[Stainless signature](update-signing.md). A mirror can still hide a new version while GitHub is
+unreachable, so add only mirrors you or someone you trust runs. A mirror also sees your IP address and when you check.
 
 ## Run a mirror
 

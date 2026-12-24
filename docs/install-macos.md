@@ -416,8 +416,8 @@ SHA-256 detects corruption; it does not independently authenticate the publisher
 a compromised release host/account or [mirror](update-mirrors.md#trust), or provide replay-resistant signed metadata. Local ad-hoc
 signatures are executable-integrity checks, not publisher identity.
 
-Current source adds [update signing](update-signing.md), which covers those gaps for builds that
-pin update keys. Published previews do not have it. A public transparency log is later work. You
+Current source adds [update signing](update-signing.md), which covers those gaps.
+Published previews do not have it. A public transparency log is later work. You
 need no signing key or notarization credential, and there is no telemetry or privileged always-on
 service.
 The packaged browser and archive integrity checks pass locally. The complete automatic
