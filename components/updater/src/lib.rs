@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod bundle;
 pub mod history;
 pub mod install;
@@ -71,6 +72,8 @@ pub struct Status {
     pub mirrors: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<stainless_audit::Event>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<stainless_audit::Settings>,
 }
 
 impl Status {
@@ -81,6 +84,7 @@ impl Status {
             version: None,
             mirrors: None,
             events: None,
+            recording: None,
         }
     }
 

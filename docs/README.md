@@ -11,7 +11,7 @@ preview.15 carries [its own offline copy](install-macos.md) as `stainless-docs.z
 | [Project status](status.md) | Published previews, unreleased source and open release gates |
 | [Install, update and remove](install-macos.md) | Download, checksum, unsigned-app guidance, automatic updates, backups, recovery and removal |
 | [Update mirrors](update-mirrors.md) | Optional HTTPS mirrors for updates when GitHub fails, their trust limits and how to run one (*current source*) |
-| [Audit log](audit-log.md) | What the updater records on this Mac, the format, and what its integrity check proves (*current source*) |
+| [Audit log](audit-log.md) | What Stainless records on this Mac, how it is encrypted and searched for secrets, signed bundles, and what the checks prove (*current source*) |
 | [Update from a file](offline-updates.md) | Updating a Mac without internet access from downloaded, signed files (*current source*) |
 | [Update signing](update-signing.md) | What signed updates prove, key setup, signing, rotation and recovery (*current source*) |
 | [Feature availability](degoogling.md) | Removed Google services, replacement gaps and compatibility |

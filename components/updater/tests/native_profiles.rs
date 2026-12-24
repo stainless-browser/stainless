@@ -66,7 +66,8 @@ impl Fixture {
             .args([operation, "--app"])
             .arg(&self.app)
             .env_clear()
-            .env("HOME", self.home.path())
+            // The temporary folder is behind a symbolic link, which the updater refuses.
+            .env("HOME", self.home.path().canonicalize().unwrap())
             .env("PATH", self.home.path().join("no-developer-tools"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1276,14 +1277,48 @@ fn native_guest_needs_no_profile_runs_from_a_ram_disk_and_erases_it_on_exit() {
     );
 }
 
+/// A Keychain file inside the fixture's home. The helper never looks for another one.
+struct TestKeychain<'a>(&'a Fixture);
+
+impl<'a> TestKeychain<'a> {
+    fn new(fixture: &'a Fixture) -> Self {
+        for folder in ["Library/Keychains", "Library/Preferences"] {
+            fs::create_dir_all(fixture.home.path().join(folder)).unwrap();
+        }
+        let keychain = Self(fixture);
+        keychain.security(&["create-keychain", "-p", "synthetic"]);
+        keychain
+    }
+
+    fn security(&self, arguments: &[&str]) {
+        let home = self.0.home.path();
+        let status = Command::new("/usr/bin/security")
+            .args(arguments)
+            .arg(home.join("Library/Keychains/login.keychain-db"))
+            .env("HOME", home)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+impl Drop for TestKeychain<'_> {
+    fn drop(&mut self) {
+        self.security(&["delete-keychain"]);
+    }
+}
+
 #[test]
 fn profile_changes_are_recorded_by_id_but_names_and_launches_are_not() {
     let fixture = Fixture::new();
-    let folder = fixture
-        .home
-        .path()
-        .join("Library/Application Support/Stainless Updater");
-    let events = || stainless_audit::Log::new(&folder, None).read().unwrap();
+    let _keychain = TestKeychain::new(&fixture);
+    let activity = |request: Value| {
+        let output = fixture.invoke("activity", &request);
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{reply}");
+        reply["events"].as_array().cloned().unwrap_or_default()
+    };
+    let history = || activity(json!({"operation": "show"}));
     let id = fixture.seeded_profile("Synthetic private name");
     let backup =
         succeeded(fixture.recovery(json!({"operation":"backup","profile_id":id,"confirmed":true})))
@@ -1297,10 +1332,6 @@ fn profile_changes_are_recorded_by_id_but_names_and_launches_are_not() {
         .as_str()
         .unwrap()
         .to_owned();
-    let details: Vec<_> = events()
-        .into_iter()
-        .map(|event| (event.source, event.action, event.result, event.detail))
-        .collect();
     let expected = [
         ("create-profile", format!("Created profile {id}.")),
         (
@@ -1311,9 +1342,15 @@ fn profile_changes_are_recorded_by_id_but_names_and_launches_are_not() {
             "restore-profile",
             format!("Restored backup {backup} as new profile {restored}."),
         ),
-    ]
-    .map(|(action, detail)| ("profiles".into(), action.into(), "committed".into(), detail));
-    assert_eq!(details, expected);
+    ];
+    let events = history();
+    assert_eq!(events.len(), expected.len());
+    for (event, (action, detail)) in events.iter().zip(expected) {
+        assert_eq!(event["source"], "profiles");
+        assert_eq!(event["action"], action);
+        assert_eq!(event["result"], "committed");
+        assert_eq!(event["detail"], detail);
+    }
 
     // Reading, launching and unconfirmed requests leave no trace.
     fixture.metadata(json!({"operation":"list"}));
@@ -1323,13 +1360,24 @@ fn profile_changes_are_recorded_by_id_but_names_and_launches_are_not() {
         child.wait().unwrap();
     }
     fixture.recovery(json!({"operation":"backup","profile_id":id,"confirmed":false}));
-    assert_eq!(events().len(), 3);
+    assert_eq!(history().len(), 3);
 
     fs::remove_dir_all(fixture.data(&id)).unwrap();
     let output = fixture.recovery(json!({"operation":"backup","profile_id":id,"confirmed":true}));
     assert!(!output.status.success());
-    let failure = events().pop().unwrap();
-    assert_eq!(failure.outcome, stainless_audit::Outcome::Failed);
-    let log = fs::read_to_string(folder.join(stainless_audit::FILE_NAME)).unwrap();
-    assert!(!log.contains("private name"), "{log}");
+    let events = history();
+    assert_eq!(events.last().unwrap()["outcome"], "failed");
+    assert!(!json!(events).to_string().contains("private name"));
+
+    // The bundle that the real helper writes can be opened, and the log itself is encrypted.
+    let bundle = fixture.home.path().join("report.stainless-bundle");
+    activity(json!({
+        "operation":"export","path":bundle,"recipients":[],"include_uninspected":false
+    }));
+    assert_eq!(activity(json!({"operation":"open","path":bundle})).len(), 4);
+    let log = fixture
+        .home
+        .path()
+        .join("Library/Application Support/Stainless Updater/audit/events.log");
+    assert!(!fs::read_to_string(log).unwrap().contains(&id));
 }

@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const FORMATS: [&str; 4] = [
+const FORMATS: [&str; 5] = [
+    "audit-bundle-v1",
     "audit-event-v1",
     "keymap-v1",
     "settings-v1",
@@ -132,13 +133,33 @@ fn audit_log_agrees_with_its_cases_and_the_guides_example() {
         }
     }
     let page = fs::read_to_string(root().join("docs/audit-log.md")).unwrap();
-    let line = page.lines().find(|line| line.starts_with('{')).unwrap();
+    let line = page
+        .lines()
+        .find(|line| line.starts_with(r#"{"schema_version""#))
+        .unwrap();
     assert_eq!(
         stainless_audit::parse(format!("{line}\n").as_bytes())
             .unwrap()
             .len(),
         1
     );
+}
+
+#[test]
+fn bundles_agree_with_the_manifest_cases() {
+    let accepts = |document: Value| {
+        serde_json::from_value::<stainless_audit::bundle::Manifest>(document).is_ok_and(
+            |manifest| manifest.schema_version == 1 && manifest.checkpoint.verify().is_ok(),
+        )
+    };
+    for (name, document) in cases("audit-bundle-v1", "valid") {
+        assert!(accepts(document), "{name}");
+    }
+    for group in ["invalid", "rejected_only_by_the_app"] {
+        for (name, document) in cases("audit-bundle-v1", group) {
+            assert!(!accepts(document), "{name}");
+        }
+    }
 }
 
 #[test]

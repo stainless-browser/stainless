@@ -103,6 +103,11 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
         .arg(
             workspace
                 .root
+                .join("components/updater/macos/activity.swift"),
+        )
+        .arg(
+            workspace
+                .root
                 .join("components/updater/macos/branding.swift"),
         )
         .arg(
@@ -164,6 +169,7 @@ pub(super) fn build_ui(workspace: &Workspace, profile_runtime: &Path) -> Result<
         .arg(destination.join("updater-branding-fixture.png")))?;
     for name in [
         "github_token_template",
+        "activity",
         "launch_observation",
         "restart_request",
     ] {
