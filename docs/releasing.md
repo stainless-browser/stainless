@@ -161,7 +161,7 @@ that job. Runs for the same tag never cancel each other. It:
 3. Downloads every asset and runs `./tools/stainless verify-release`: `SHA256SUMS` and no
    unlisted assets, the update feed, a clean build from the tagged commit, the packaged
    license and `SECURITY.md`, both [SBOMs](sbom.md) regenerated from the package's own
-   inputs, **current Mac Stable Chromium** and `cargo audit`.
+   inputs, `stainless-docs.zip` rebuilt from the tagged commit, **current Mac Stable Chromium** and `cargo audit`.
 4. Checks the uploaded asset digests reported by GitHub against `SHA256SUMS`.
 5. Publishes the draft as a prerelease and confirms the tag still points to the commit.
 

@@ -1,6 +1,7 @@
 # Stainless docs
 
-Start with the [project README](../README.md) for an overview and quickstart. Pages marked
+Start with the [project README](../README.md) for an overview and quickstart. Each release after
+preview.15 carries [its own offline copy](install-macos.md) as `stainless-docs.zip`. Pages marked
 *current source* describe unreleased work that installed previews do not have yet.
 
 ## For users

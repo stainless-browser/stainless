@@ -103,6 +103,10 @@ Verify the selected `.dmg.zip` or `.dmg` against its own `SHA256SUMS` entry.
 The additional download archive is separate from the existing automatic-update
 `.zip`; the updater format and feed are unchanged.
 
+From the first release after preview.15, `stainless-docs.zip` holds that version's complete
+documentation as Markdown, with working links between pages, for reading offline. Start with
+`stainless-docs/docs/README.md`.
+
 The deployment target is Apple Silicon macOS 13.0 or newer; the locally verified OS is macOS
 26.6. Do not treat the minimum deployment target as a tested support matrix. Actual tested OS
 versions are recorded on each release. Intel/universal packages are not provided.
