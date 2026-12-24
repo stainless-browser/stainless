@@ -9,7 +9,7 @@ This source slice does not update the installed preview or publish a browser.
 ## Metrics and attribution
 
 The view reuses Chromium's task-manager providers, process groups and background
-CPU/memory sampling. It does not scrape the OS process list or inspect other apps.
+CPU/memory sampling and network byte counts. It does not scrape the OS process list or inspect other apps.
 There is one row per represented process, even when multiple visible tabs share it.
 
 | Column | Meaning |
@@ -19,6 +19,7 @@ There is one row per represented process, even when multiple visible tabs share 
 | Attribution | Browser/GPU/utility totals are shared across this browser instance. Renderer totals are shared process measurements with approximate tab attribution, never evenly divided among tabs. |
 | CPU (%) | Chromium's last completed background sample for the whole process. 100% represents one CPU core; multithreaded processes can exceed 100%. |
 | Memory footprint (MiB) | Chromium's process footprint in mebibytes, rounded to one decimal place. 1 MiB is 1,048,576 bytes. It is not an exact tab allocation, JS heap, or total physical RAM impact. |
+| Network (KiB/s) | Data the whole process sent and received during Chromium's last sample, in kibibytes per second, rounded to one decimal place. 1 KiB is 1,024 bytes. It is a rate, not a running total. |
 
 Renderer rows can include out-of-process frames and cached renderers associated
 with an owned tab. Their process totals can also include other tabs, workers and
@@ -26,6 +27,12 @@ engine overhead. Browser, GPU and utility processes cannot be allocated reliably
 to individual windows or profiles. No complete profile/browser total is claimed;
 unrepresented background/extension/worker processes are not silently counted as
 zero. Dedicated extension, workspace, agent and model attribution remains later work.
+
+Network traffic follows the tab that asked for it. Chromium credits traffic it cannot link to
+a tab, such as the browser's own requests, to the Browser row, which can include other
+profiles. The first network sample can contain data counted before the overview asked for
+rates, for example while the background tab memory limit was sampling. The overview skips that
+sample, so network readings can appear a moment after CPU and memory.
 
 **Collecting...** means no completed Chromium sample has reached the view yet.
 **Unavailable** means there is no valid measurement, not zero. A tab without a
@@ -54,8 +61,8 @@ same-user isolation claim.
 
 Everything stays in the browser process and transient native view state. There
 is no history persistence, export, telemetry, account, cloud endpoint, helper
-protocol, root privilege or new runtime service. The view requests only CPU and
-memory refreshes at Chromium's one-second observer cadence. Closing it or its
+protocol, root privilege or new runtime service. The view requests only CPU,
+memory and network-rate refreshes at Chromium's one-second observer cadence. Closing it or its
 owner removes its tab/provider observers and clears its rows. If another resource
 view or Chromium Task Manager is open, Chromium retains only the refresh work
 required by those remaining observers.
@@ -188,7 +195,7 @@ Headers, the table name and unavailable status use native accessibility and
 localized resources. New Stainless labels follow the existing untranslated
 resource convention; physical keyboard/VoiceOver evidence remains separate.
 
-The view does not activate tabs. Network, storage, battery, extension, workspace, agent and model
+The view does not activate tabs. Storage, battery, extension, workspace, agent and model
 metrics and dashboard adapters are not implemented here. No numerical performance or
 reliability gate is introduced.
 Ordinary browsing is unchanged. Chromium's existing Task Manager keeps its
@@ -204,6 +211,10 @@ owned headless Chromium profiles and the real task-manager providers, not a
 mock table, installed Chrome, desktop input or the real Keychain.
 See the [native build/run commands](build-macos.md#browser-command-palette).
 Use `--gtest_filter='StainlessResourceOverview*:StainlessResourceControls*'` for just this slice.
+
+**Network column, 2026-12-24:** the 55-patch browser and native fixture compile on Chromium
+160.0.8195.45. The new `NetworkRatesCoverOnlyTrafficWhileOpen` journey and the extended ones have
+not been run yet; they need an isolated macOS session.
 
 **Verified tab sleep, 2026-12-12:** the 52-patch browser and native fixture passed the three
 tab sleep journeys in an isolated Tart macOS 26.6 VM with no viewer or forwarded input. Tabs

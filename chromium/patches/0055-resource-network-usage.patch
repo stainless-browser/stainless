@@ -1,0 +1,363 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 022b3e2a2daf18a0adad060e721c6ca827509acc..9ad213d41e9a55566268030db8a9af9ba598efa3 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4339,7 +4339,7 @@ If this page isn’t working as expected, try allowing optimization.
+         Only this Incognito window's tab details are shown. Normal windows, other Chromium profiles and other private windows are hidden.
+       </message>
+       <message name="IDS_STAINLESS_RESOURCES_EXPLANATION" desc="Honest local process-level units, shared attribution and measurement boundaries." translateable="false">
+-        One row per process. CPU and memory are Chromium process measurements, not per-tab allocations. 100% CPU is one core and can exceed 100%; memory is footprint in MiB (1 MiB = 1,048,576 bytes). Renderer totals include shared tabs, frames, cached pages and workers. Browser, GPU and utility totals may include this browser instance's other normal or private profiles; their details stay hidden. This is not a complete profile total.
++        One row per process. CPU, memory and network are Chromium process measurements, not per-tab allocations. 100% CPU is one core and can exceed 100%; memory is footprint in MiB (1 MiB = 1,048,576 bytes); network is data sent and received in the last sample, in KiB per second (1 KiB = 1,024 bytes). Traffic that Chromium cannot link to a tab counts toward the browser process. Renderer totals include shared tabs, frames, cached pages and workers. Browser, GPU and utility totals may include this browser instance's other normal or private profiles; their details stay hidden. This is not a complete profile total.
+       </message>
+       <message name="IDS_STAINLESS_RESOURCES_TASK" desc="Owned tab titles or generic shared process type column." translateable="false">
+         Process / this window's tabs
+@@ -4356,6 +4356,9 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_RESOURCES_MEMORY" desc="Chromium process memory footprint, displayed in mebibytes." translateable="false">
+         Memory footprint (MiB)
+       </message>
++      <message name="IDS_STAINLESS_RESOURCES_NETWORK" desc="Bytes sent and received per second by a whole process, displayed in kibibytes." translateable="false">
++        Network (KiB/s)
++      </message>
+       <message name="IDS_STAINLESS_RESOURCES_TABLE" desc="Accessible name of the native resource table." translateable="false">
+         Local tab and process resource overview
+       </message>
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm b/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm
+index c4dacb67e414378dcea0fa6583e803a150c86344..27cc39f265ee25cec534e55f7d187bdd600c22aa 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm
++++ b/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <limits>
+ #include <set>
++#include <string>
+ #include <string_view>
+ 
+ #include "base/command_line.h"
+@@ -29,6 +30,7 @@
+ #include "chrome/browser/task_manager/sampling/task_group.h"
+ #include "chrome/browser/task_manager/sampling/task_group_sampler.h"
+ #include "chrome/browser/task_manager/task_manager_interface.h"
++#include "chrome/browser/task_manager/task_manager_observer.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_actions.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
+@@ -67,6 +69,26 @@
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/window/dialog_delegate.h"
+ 
++namespace {
++
++constexpr size_t kBulkBytes = 4 * 1024 * 1024;
++
++// Keeps Chromium's sampler running without network rates, as the background
++// tab memory limit does.
++class MemoryOnlyObserver : public task_manager::TaskManagerObserver {
++ public:
++  MemoryOnlyObserver()
++      : TaskManagerObserver(base::Seconds(10),
++                            task_manager::REFRESH_TYPE_MEMORY_FOOTPRINT) {
++    task_manager::TaskManagerInterface::GetTaskManager()->AddObserver(this);
++  }
++  ~MemoryOnlyObserver() override {
++    observed_task_manager()->RemoveObserver(this);
++  }
++};
++
++}  // namespace
++
+ class StainlessResourceOverviewBrowserTest : public InProcessBrowserTest {
+  public:
+   void SetUpCommandLine(base::CommandLine* command) override {
+@@ -80,11 +102,17 @@ class StainlessResourceOverviewBrowserTest : public InProcessBrowserTest {
+     ASSERT_TRUE(display::Screen::Get()->IsHeadless());
+     host_resolver()->AddRule("*.test", "127.0.0.1");
+     embedded_test_server()->RegisterRequestHandler(base::BindRepeating(
+-        [](const net::test_server::HttpRequest&)
++        [](const net::test_server::HttpRequest& request)
+             -> std::unique_ptr<net::test_server::HttpResponse> {
+           auto response =
+               std::make_unique<net::test_server::BasicHttpResponse>();
+           response->set_code(net::HTTP_OK);
++          if (request.relative_url.starts_with("/bulk")) {
++            response->AddCustomHeader("Cache-Control", "no-store");
++            response->set_content_type("application/octet-stream");
++            response->set_content(std::string(kBulkBytes, 'x'));
++            return response;
++          }
+           response->set_content_type("text/html");
+           response->set_content(
+               "<title>Resource fixture</title><p>Fictional local workload</p>");
+@@ -166,7 +194,21 @@ class StainlessResourceOverviewBrowserTest : public InProcessBrowserTest {
+       return false;
+     }
+     const auto& row = view->rows_[*index];
+-    return row.sampled && row.cpu && std::isfinite(*row.cpu) && row.memory;
++    return row.sampled && row.cpu && std::isfinite(*row.cpu) && row.memory &&
++           row.network;
++  }
++
++  std::optional<base::ByteSize> Network(StainlessResourceOverviewView* view,
++                                        base::ProcessId pid) {
++    auto index = RowForProcess(view, pid);
++    return index ? view->rows_[*index].network : std::nullopt;
++  }
++
++  void FetchBulk(content::WebContents* contents) {
++    ASSERT_EQ(static_cast<int>(kBulkBytes),
++              content::EvalJs(contents,
++                              "fetch('/bulk').then(r => r.arrayBuffer())"
++                              ".then(b => b.byteLength)"));
+   }
+ 
+   void VerifyMeasurements(StainlessResourceOverviewView* view) {
+@@ -194,6 +236,12 @@ class StainlessResourceOverviewBrowserTest : public InProcessBrowserTest {
+           EXPECT_EQ(base::FormatDouble(row.memory->InMiBF(), 1),
+                     view->GetText(index, IDS_STAINLESS_RESOURCES_MEMORY));
+         }
++        if (row.network) {
++          EXPECT_EQ(row.network,
++                    manager->GetProcessTotalNetworkUsage(row.task_id));
++          EXPECT_EQ(base::FormatDouble(row.network->InKiBF(), 1),
++                    view->GetText(index, IDS_STAINLESS_RESOURCES_NETWORK));
++        }
+         LOG(INFO) << "RESOURCE_FIXTURE task=" << row.task_id
+                   << " pid=" << *row.process_id << " cpu_percent=" << *row.cpu
+                   << " memory_bytes="
+@@ -230,6 +278,16 @@ class StainlessResourceOverviewBrowserTest : public InProcessBrowserTest {
+     EXPECT_EQ(base::FormatDouble(1.5, 1),
+               StainlessResourceOverviewView::FormatMemory(
+                   base::ByteSize(1572864), true));
++    EXPECT_EQ(unavailable,
++              StainlessResourceOverviewView::FormatNetwork(std::nullopt, true));
++    EXPECT_EQ(collecting, StainlessResourceOverviewView::FormatNetwork(
++                              base::ByteSize(0), false));
++    EXPECT_EQ(
++        base::FormatDouble(0, 1),
++        StainlessResourceOverviewView::FormatNetwork(base::ByteSize(0), true));
++    EXPECT_EQ(base::FormatDouble(1.5, 1),
++              StainlessResourceOverviewView::FormatNetwork(base::ByteSize(1536),
++                                                           true));
+   }
+ 
+   void VerifySamplerFailure() {
+@@ -410,6 +468,48 @@ IN_PROC_BROWSER_TEST_F(StainlessResourceOverviewBrowserTest,
+       manager->IsResourceRefreshEnabled(task_manager::REFRESH_TYPE_CPU));
+   EXPECT_FALSE(manager->IsResourceRefreshEnabled(
+       task_manager::REFRESH_TYPE_MEMORY_FOOTPRINT));
++  EXPECT_FALSE(manager->IsResourceRefreshEnabled(
++      task_manager::REFRESH_TYPE_NETWORK_USAGE));
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessResourceOverviewBrowserTest,
++                       NetworkRatesCoverOnlyTrafficWhileOpen) {
++  auto* contents = browser()->GetTabStripModel()->GetActiveWebContents();
++  const auto pid = Pid(contents);
++  auto* manager = task_manager::TaskManagerInterface::GetTaskManager();
++  MemoryOnlyObserver earlier;
++  EXPECT_FALSE(manager->IsResourceRefreshEnabled(
++      task_manager::REFRESH_TYPE_NETWORK_USAGE));
++  auto counted = [&] {
++    base::ByteSize total;
++    for (auto id : manager->GetTaskIdsList()) {
++      if (manager->GetProcessId(id) == pid) {
++        total += manager->GetCumulativeNetworkUsage(id);
++      }
++    }
++    return total;
++  };
++  FetchBulk(contents);
++  // The bytes are counted before the view opens, so they are not its traffic.
++  ASSERT_TRUE(base::test::RunUntil(
++      [&] { return counted() >= base::ByteSize(kBulkBytes); }));
++
++  auto* view = Open(browser());
++  ASSERT_TRUE(view);
++  ASSERT_TRUE(
++      base::test::RunUntil([&] { return Network(view, pid).has_value(); }));
++  EXPECT_LT(*Network(view, pid), base::KiB(64));
++
++  FetchBulk(contents);
++  ASSERT_TRUE(base::test::RunUntil([&] {
++    auto rate = Network(view, pid);
++    return rate && *rate > base::KiB(256);
++  }));
++  VerifyMeasurements(view);
++  // An idle page returns to zero, which is a reading and not "Unavailable".
++  ASSERT_TRUE(base::test::RunUntil(
++      [&] { return Network(view, pid) == base::ByteSize(0); }));
++  Close(view);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(StainlessResourceOverviewBrowserTest,
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_view.cc b/chrome/browser/ui/views/stainless_resource_overview_view.cc
+index 0813f95dc545dc0570d61bee02d20d154aa56b32..eccf67a63ad3577c367e89951ac4064fc5464063 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_view.cc
++++ b/chrome/browser/ui/views/stainless_resource_overview_view.cc
+@@ -178,7 +178,8 @@ StainlessResourceOverviewView::StainlessResourceOverviewView(
+     : task_manager::TaskManagerObserver(
+           base::Seconds(1),
+           task_manager::REFRESH_TYPE_CPU |
+-              task_manager::REFRESH_TYPE_MEMORY_FOOTPRINT),
++              task_manager::REFRESH_TYPE_MEMORY_FOOTPRINT |
++              task_manager::REFRESH_TYPE_NETWORK_USAGE),
+       browser_(browser->GetWeakPtr()),
+       return_focus_(std::make_unique<views::ViewTracker>()) {
+   registration_.emplace(browser->GetUnownedUserDataHost(), *this);
+@@ -209,6 +210,7 @@ StainlessResourceOverviewView::StainlessResourceOverviewView(
+       {IDS_STAINLESS_RESOURCES_ATTRIBUTION, ui::TableColumn::LEFT, 230, 0},
+       {IDS_STAINLESS_RESOURCES_CPU, ui::TableColumn::RIGHT, 100, 0},
+       {IDS_STAINLESS_RESOURCES_MEMORY, ui::TableColumn::RIGHT, 180, 0},
++      {IDS_STAINLESS_RESOURCES_NETWORK, ui::TableColumn::RIGHT, 130, 0},
+   };
+   auto table = std::make_unique<views::TableView>(
+       this, columns, views::TableType::kTextOnly, true);
+@@ -311,7 +313,7 @@ StainlessResourceOverviewView::StainlessResourceOverviewView(
+         views::ViewAccessibility::LiveRegionStatus::kPolite);
+   }
+   table_->SetObserver(this);
+-  SetPreferredSize(gfx::Size(980, 760));
++  SetPreferredSize(gfx::Size(1100, 760));
+ }
+ 
+ StainlessResourceOverviewView::~StainlessResourceOverviewView() {
+@@ -345,6 +347,22 @@ std::u16string StainlessResourceOverviewView::FormatMemory(
+                : Text(IDS_STAINLESS_RESOURCES_UNAVAILABLE);
+ }
+ 
++std::u16string StainlessResourceOverviewView::FormatNetwork(
++    std::optional<base::ByteSize> value,
++    bool sampled) {
++  if (!sampled) {
++    return Text(IDS_STAINLESS_RESOURCES_COLLECTING);
++  }
++  return value ? base::FormatDouble(value->InKiBF(), 1)
++               : Text(IDS_STAINLESS_RESOURCES_UNAVAILABLE);
++}
++
++bool StainlessResourceOverviewView::NetworkSampled(
++    task_manager::TaskId id) const {
++  auto samples = network_samples_.find(id);
++  return samples != network_samples_.end() && samples->second >= 2;
++}
++
+ std::u16string StainlessResourceOverviewView::GetText(size_t row,
+                                                       int column_id) const {
+   const auto& item = rows_.at(row);
+@@ -360,6 +378,9 @@ std::u16string StainlessResourceOverviewView::GetText(size_t row,
+       return FormatCPU(item.cpu, item.sampled || item.task_id == -1);
+     case IDS_STAINLESS_RESOURCES_MEMORY:
+       return FormatMemory(item.memory, item.sampled || item.task_id == -1);
++    case IDS_STAINLESS_RESOURCES_NETWORK:
++      return FormatNetwork(item.network,
++                           item.network_sampled || item.task_id == -1);
+     default:
+       NOTREACHED();
+   }
+@@ -371,7 +392,9 @@ std::u16string StainlessResourceOverviewView::GetTooltip(size_t row) const {
+          Text(IDS_STAINLESS_RESOURCES_CPU) + u": " +
+          GetText(row, IDS_STAINLESS_RESOURCES_CPU) + u"\n" +
+          Text(IDS_STAINLESS_RESOURCES_MEMORY) + u": " +
+-         GetText(row, IDS_STAINLESS_RESOURCES_MEMORY);
++         GetText(row, IDS_STAINLESS_RESOURCES_MEMORY) + u"\n" +
++         Text(IDS_STAINLESS_RESOURCES_NETWORK) + u": " +
++         GetText(row, IDS_STAINLESS_RESOURCES_NETWORK);
+ }
+ 
+ void StainlessResourceOverviewView::SetObserver(
+@@ -456,6 +479,10 @@ void StainlessResourceOverviewView::RefreshRows(
+         row.cpu = manager->GetPlatformIndependentCPUUsageIfAvailable(id);
+         row.memory = manager->GetMemoryFootprintUsage(id);
+       }
++      row.network_sampled = NetworkSampled(id);
++      if (row.network_sampled) {
++        row.network = manager->GetProcessTotalNetworkUsage(id);
++      }
+       rows.push_back(std::move(row));
+     }
+     if (!title_message) {
+@@ -514,7 +541,8 @@ void StainlessResourceOverviewView::RefreshRows(
+                                        [](const Row& row) {
+                                          return !row.sampled || !row.cpu ||
+                                                 !std::isfinite(*row.cpu) ||
+-                                                *row.cpu < 0 || !row.memory;
++                                                *row.cpu < 0 || !row.memory ||
++                                                !row.network;
+                                        })
+                        ? Text(IDS_STAINLESS_RESOURCES_PARTIAL)
+                        : std::u16string());
+@@ -930,17 +958,28 @@ void StainlessResourceOverviewView::EndProcess() {
+ 
+ void StainlessResourceOverviewView::OnTaskAdded(task_manager::TaskId id) {
+   sampled_tasks_.erase(id);
++  network_samples_.erase(id);
+   RefreshRows();
+ }
+ 
+ void StainlessResourceOverviewView::OnTaskToBeRemoved(task_manager::TaskId id) {
+   sampled_tasks_.erase(id);
++  network_samples_.erase(id);
+   RefreshRows(id);
+ }
+ 
+ void StainlessResourceOverviewView::OnTasksRefreshedWithBackgroundCalculations(
+     const task_manager::TaskIdList& task_ids) {
+   sampled_tasks_ = std::set(task_ids.begin(), task_ids.end());
++  if (auto* manager = observed_task_manager()) {
++    for (auto id : task_ids) {
++      if (manager->GetProcessTotalNetworkUsage(id)) {
++        ++network_samples_[id];
++      } else {
++        network_samples_.erase(id);
++      }
++    }
++  }
+   RefreshRows();
+ }
+ 
+@@ -962,6 +1001,7 @@ void StainlessResourceOverviewView::StopObserving() {
+     manager->RemoveObserver(this);
+   }
+   sampled_tasks_.clear();
++  network_samples_.clear();
+   rows_.clear();
+   if (model_observer_) {
+     model_observer_->OnModelChanged();
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_view.h b/chrome/browser/ui/views/stainless_resource_overview_view.h
+index 0965b1aa266093324998d79d850c15153092a499..fe7db04c07bcc667f5a3a9111bf1c8f82c7cc3ef 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_view.h
++++ b/chrome/browser/ui/views/stainless_resource_overview_view.h
+@@ -3,6 +3,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_STAINLESS_RESOURCE_OVERVIEW_VIEW_H_
+ #define CHROME_BROWSER_UI_VIEWS_STAINLESS_RESOURCE_OVERVIEW_VIEW_H_
+ 
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <set>
+@@ -93,11 +94,16 @@ class StainlessResourceOverviewView : public views::View,
+     bool sampled = false;
+     std::optional<double> cpu;
+     std::optional<base::ByteSize> memory;
++    bool network_sampled = false;
++    std::optional<base::ByteSize> network;
+   };
+ 
+   static std::u16string FormatCPU(std::optional<double> value, bool sampled);
+   static std::u16string FormatMemory(std::optional<base::ByteSize> value,
+                                      bool sampled);
++  static std::u16string FormatNetwork(std::optional<base::ByteSize> value,
++                                      bool sampled);
++  bool NetworkSampled(task_manager::TaskId id) const;
+   void RefreshRows(std::optional<task_manager::TaskId> removing = std::nullopt);
+   const Row* SelectedRow() const;
+   std::vector<content::WebContents*> OwnedContents(const Row& row) const;
+@@ -141,6 +147,9 @@ class StainlessResourceOverviewView : public views::View,
+   raw_ptr<ui::TableModelObserver> model_observer_ = nullptr;
+   std::vector<Row> rows_;
+   std::set<task_manager::TaskId> sampled_tasks_;
++  // The first network sample can hold bytes counted before this view asked for
++  // rates, so a rate is shown only from the second one.
++  std::map<task_manager::TaskId, int> network_samples_;
+   std::unique_ptr<views::ViewTracker> return_focus_;
+   std::optional<ui::ScopedUnownedUserData<StainlessResourceOverviewView>>
+       registration_;
