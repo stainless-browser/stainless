@@ -184,8 +184,10 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    [Per-root Safe Storage keys](profile-isolation.md#per-root-safe-storage-keys) give each new
    root its own Keychain item for the values Chromium encrypts, with a test that another root's
    key cannot decrypt them. Older roots [move to their own key](profile-isolation.md#moving-to-a-new-key),
-   and any root can rotate its key. Live-storage read-denial tests, encryption at rest, retiring
-   old keys and the coordinator remain open in #4.
+   and any root can rotate its key. The smoke checks that sandboxed child processes are
+   [denied another live root](profile-isolation.md#live-storage-denial-between-roots); the
+   unsandboxed browser processes are not. Encryption at rest, retiring old keys and the
+   coordinator remain open in #4.
 2. Add profile/space primitives and the policy matrix in #7. Ship Standard, Incognito, and Guest
    first. Keep future Privacy Container, Developer, Agent Sandbox, and Tor modes unavailable
    until their capability owners implement and verify them.

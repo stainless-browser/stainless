@@ -1007,6 +1007,7 @@ fn execute() -> Result<()> {
                 .args(["test", "--locked", "--workspace"]))?;
             for script in [
                 "tests/local_services_test.py",
+                "tests/browser_sandbox_test.py",
                 "tools/push_fixture/test_fixture.py",
                 "tests/release_script_test.py",
                 "tests/chromium_monitor_test.py",

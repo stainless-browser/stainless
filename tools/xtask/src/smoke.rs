@@ -1653,6 +1653,99 @@ fn displayed_version(workspace: &Workspace) -> String {
 
 // Release builds must not apply Chromium's bot-only field-trial testing config,
 // and they present the Stainless identity by default.
+fn inspect_sandbox(
+    workspace: &Workspace,
+    session: &Session,
+    profile: &Path,
+    other_root: Option<&Path>,
+) -> Result<Value> {
+    let mut command = workspace.chromium_command("python-bin/python3")?;
+    command
+        .arg(
+            workspace
+                .root
+                .join("tests/fixtures/inspect_browser_sandbox.py"),
+        )
+        .arg("--browser-pid")
+        .arg(session.browser_pid.to_string())
+        .arg("--profile")
+        .arg(profile);
+    if let Some(root) = other_root {
+        command.arg("--other-root").arg(root);
+    }
+    Ok(serde_json::from_str(&output(&mut command)?)?)
+}
+
+/// Runs two roots at once and checks that no sandboxed process of either browser can read or
+/// change the other root. The browser processes themselves are not sandboxed.
+fn check_live_storage_denial(
+    workspace: &Workspace,
+    driver: &Driver,
+    app: &Path,
+    downloads: &Path,
+    fixture: &Fixture,
+) -> Result<Value> {
+    // Chromium's GPU sandbox may open the user's temporary directory, where no real root lives.
+    let target = workspace.root.join("target");
+    fs::create_dir_all(&target)?;
+    let base = tempfile::Builder::new()
+        .prefix("live-storage-")
+        .tempdir_in(target)?;
+    // Same layout as the original preview root and a managed root.
+    let original = base.path().join("Stainless");
+    let managed = base
+        .path()
+        .join("Stainless Profiles/profiles/p-synthetic/data");
+    fs::create_dir_all(&managed)?;
+    let first = driver.start_session(app, &original, downloads, BrowserMode::Standard)?;
+    let second = driver.start_session(app, &managed, downloads, BrowserMode::ManagedStandard)?;
+    for session in [&first, &second] {
+        driver.post(session, "/url", json!({"url": fixture.url("/normal")}))?;
+        driver.post(
+            session,
+            "/execute/sync",
+            json!({"script": "document.cookie='fixture=live; path=/; Max-Age=3600'; return true;", "args": []}),
+        )?;
+    }
+    for root in [&original, &managed] {
+        wait_for_live_stores(root)?;
+    }
+    let evidence = json!({
+        "original_root_browser": inspect_sandbox(workspace, &first, &original, Some(&managed))?,
+        "managed_root_browser": inspect_sandbox(workspace, &second, &managed, Some(&original))?,
+    });
+    second.close()?;
+    first.close()?;
+    for root in [&original, &managed] {
+        check_network_log(root)?;
+    }
+    Ok(evidence)
+}
+
+/// Chromium writes these stores some time after the first page loads.
+fn wait_for_live_stores(root: &Path) -> Result<()> {
+    let profile = root.join("Default");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let cookies = ["Network/Cookies", "Cookies"]
+            .iter()
+            .any(|path| profile.join(path).is_file());
+        if cookies
+            && root.join("Local State").is_file()
+            && profile.join("Preferences").is_file()
+            && profile.join("History").is_file()
+        {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "The live root {} has no complete set of stores",
+            root.display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn check_release_identity(release: &Value, chromium_version: Option<&str>) -> Result<()> {
     ensure!(
         release["variationsSource"]
@@ -1806,19 +1899,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
                 .any(|target| target["type"] == "iframe" && target["url"] == cross_origin)),
         "Cross-origin fixture was not placed in an out-of-process iframe"
     );
-    let sandbox: Value = serde_json::from_str(&output(
-        workspace
-            .chromium_command("python-bin/python3")?
-            .arg(
-                workspace
-                    .root
-                    .join("tests/fixtures/inspect_browser_sandbox.py"),
-            )
-            .arg("--browser-pid")
-            .arg(session.browser_pid.to_string())
-            .arg("--profile")
-            .arg(&profile),
-    )?)?;
+    let sandbox = inspect_sandbox(workspace, &session, &profile, None)?;
     ensure!(
         sandbox["native_sandboxed_renderers"]
             .as_u64()
@@ -1984,6 +2065,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &downloads,
         &fixture,
     )?;
+    let live_storage = check_live_storage_denial(workspace, &driver, app, &downloads, &fixture)?;
     let session = driver.start_session(app, &profile, &downloads, BrowserMode::Standard)?;
     driver.post(&session, "/url", json!({"url":fixture.url("/normal")}))?;
     let restored_cookie = driver.post(
@@ -2074,6 +2156,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
             "first_run_idle_observation_seconds":30,
             "chromedriver_background_network_suppression_excluded":true,
             "native_renderer_sandbox":sandbox,
+            "live_storage_denied_between_roots":live_storage,
             "cross_origin_out_of_process_iframe":true,
             "threat_list_warning_and_session_exception":true,
             "threat_protection_default_on_and_breach_checks_opt_in":threat_protection,
