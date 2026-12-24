@@ -23,6 +23,7 @@ Start with the [project README](../README.md) for an overview and quickstart. Pa
 | [Resource benchmark](benchmarks.md) | Memory, CPU and page-load comparison with Google Chrome on the same tabs, with the harness to reproduce it |
 | [Settings transfer](settings-transfer.md) | Exporting and importing an allowlist of settings with a preview (*current source*) |
 | [Portable keymaps](keymaps.md) | Keyboard shortcut export, import and format (*current source*) |
+| [File format schemas](schemas/README.md) | JSON Schemas, conformance cases and compatibility rules for keymaps, settings files and the update feed (*current source*) |
 | [Self-hosted Web Push](web-push-self-hosting.md) | Optional, user-controlled push server fixture (*experimental*) |
 | [Accessibility](../ACCESSIBILITY.md) | Guidelines, known limitations and how to report barriers |
 | [Security policy](../SECURITY.md) | Supported versions and private vulnerability reporting |

@@ -71,7 +71,7 @@ subprocess or arbitrary filesystem authority.
 
 ## Version 1 JSON format
 
-UTF-8 JSON, at most **65,536 bytes inclusive**, with this exact root tuple:
+A [JSON Schema](schemas/README.md) describes this format. UTF-8 JSON, at most **65,536 bytes inclusive**, with this exact root tuple:
 
 ```json
 [
