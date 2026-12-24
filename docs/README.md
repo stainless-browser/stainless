@@ -11,6 +11,7 @@ preview.15 carries [its own offline copy](install-macos.md) as `stainless-docs.z
 | [Project status](status.md) | Published previews, unreleased source and open release gates |
 | [Install, update and remove](install-macos.md) | Download, checksum, unsigned-app guidance, automatic updates, backups, recovery and removal |
 | [Update mirrors](update-mirrors.md) | Optional HTTPS mirrors for updates when GitHub fails, their trust limits and how to run one (*current source*) |
+| [Audit log](audit-log.md) | What the updater records on this Mac, the format, and what its integrity check proves (*current source*) |
 | [Update signing](update-signing.md) | What signed updates prove, key setup, signing, rotation and recovery (*current source*) |
 | [Feature availability](degoogling.md) | Removed Google services, replacement gaps and compatibility |
 | [Threat lists and breach checks](threat-protection.md) | On-device phishing/malware domain blocking and opt-in password breach checks (*current source*) |

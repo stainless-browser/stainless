@@ -135,6 +135,7 @@ Chromium's source lives outside this repository. Stainless maintains a small lay
 | [`chromium/patches/`](chromium/patches/) | Downstream patches: identity, branding, Google-service removal and Stainless features |
 | [`tools/stainless`](tools/stainless) | Entry point for the Rust build and release coordinator in [`tools/xtask`](tools/xtask/) |
 | [`components/updater`](components/updater/) | Rust updater and the native macOS menu-bar helper |
+| [`components/audit`](components/audit/) | Tamper-evident [audit log](docs/audit-log.md) |
 | [`components/release`](components/release/), [`components/profiles`](components/profiles/) | Shared update-feed validation and managed-profile ownership |
 
 `bootstrap` fetches the pinned Chromium into `~/Library/Caches/StainlessBuild` and applies

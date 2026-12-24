@@ -6,7 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const FORMATS: [&str; 3] = ["keymap-v1", "settings-v1", "update-feed-v1"];
+const FORMATS: [&str; 4] = [
+    "audit-event-v1",
+    "keymap-v1",
+    "settings-v1",
+    "update-feed-v1",
+];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -110,6 +115,33 @@ fn updater_agrees_with_the_update_feed_cases() {
 }
 
 #[test]
+fn audit_log_agrees_with_its_cases_and_the_guides_example() {
+    let accepts = |document: Value| {
+        serde_json::from_value::<stainless_audit::Event>(document).is_ok_and(|event| {
+            let line = serde_json::to_string(&event).unwrap() + "\n";
+            stainless_audit::parse(line.as_bytes()).is_ok()
+        })
+    };
+    for (name, document) in cases("audit-event-v1", "valid") {
+        // One line on its own is a whole log only if it starts one or explains the gap.
+        assert!(accepts(document), "{name}");
+    }
+    for group in ["invalid", "rejected_only_by_the_app"] {
+        for (name, document) in cases("audit-event-v1", group) {
+            assert!(!accepts(document), "{name}");
+        }
+    }
+    let page = fs::read_to_string(root().join("docs/audit-log.md")).unwrap();
+    let line = page.lines().find(|line| line.starts_with('{')).unwrap();
+    assert_eq!(
+        stainless_audit::parse(format!("{line}\n").as_bytes())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn keymap_schema_lists_the_browsers_actions() {
     let actions: BTreeSet<_> = patched_lines("stainless_browser_actions.h")
         .iter()
@@ -175,6 +207,7 @@ fn settings_schema_lists_the_browsers_settings_and_values() {
 #[test]
 fn documented_examples_are_valid() {
     for (format, page) in [
+        ("audit-event-v1", "docs/audit-log.md"),
         ("keymap-v1", "docs/keymaps.md"),
         ("settings-v1", "docs/settings-transfer.md"),
     ] {

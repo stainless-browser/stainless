@@ -218,7 +218,7 @@ These actors have no runtime surface in current source. Nothing below is a mitig
 | Agents and tools | Not implemented; gated by #21 (disposable sandboxes, ceilings, policy) and #31 (skills). No agent receives the profile runtime, Keychain items or browsing data. |
 | MCP servers and automation interfaces | Not implemented; gated by #22. Chromium's own DevTools protocol is inherited; smoke uses ChromeDriver only with synthetic profiles. |
 | Repositories and workspaces | Not implemented; gated by #17 and #18. |
-| Sync servers | Not implemented; gated by #12 after the vault (#11) and audit store (#10). No sync traffic exists. |
+| Sync servers | Not implemented; gated by #12 after the vault (#11) and the encrypted audit store (#10; only the updater's [audit log](audit-log.md) exists). No sync traffic exists. |
 | Cloud AI providers and AI context sharing | Not implemented; gated by #23 and #24. Only the consented local models above exist. |
 | Extension capability runtime and package verification | Not implemented; gated by #16, with MV3 review in #15. |
 | Credential vault and scoped secret handles | Not implemented; gated by #11 on #4. |

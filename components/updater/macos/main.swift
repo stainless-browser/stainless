@@ -6,6 +6,15 @@ private struct Reply: Decodable, Sendable {
     let message: String
     let version: String?
     let mirrors: [String]?
+    let events: [Event]?
+
+    struct Event: Decodable, Sendable {
+        let time: UInt64
+        let source: String
+        let action: String
+        let result: String
+        let detail: String
+    }
 }
 
 private struct Runner: Sendable {
@@ -57,6 +66,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
     private let authorizationItem = NSMenuItem(title: "Add Optional GitHub Token...", action: #selector(authorize), keyEquivalent: "")
     private let restartItem = NSMenuItem(title: "Restart to Update", action: #selector(restart), keyEquivalent: "")
     private let forgetItem = NSMenuItem(title: "Remove GitHub Token", action: #selector(forget), keyEquivalent: "")
+    private let historyItem = NSMenuItem(title: "Update History...", action: #selector(showHistory), keyEquivalent: "")
     private let mirrorsItem = NSMenuItem(title: "Update Mirrors...", action: #selector(editMirrors), keyEquivalent: "")
     private let profilesItem = NSMenuItem(title: "Managed Profiles...", action: #selector(showProfiles), keyEquivalent: "")
     private var runner: Runner?
@@ -103,7 +113,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         menu.addItem(.separator())
-        for item in [checkItem, authorizationItem, restartItem, forgetItem, mirrorsItem] {
+        for item in [checkItem, authorizationItem, restartItem, forgetItem, mirrorsItem, historyItem] {
             item.target = self
             menu.addItem(item)
         }
@@ -200,8 +210,8 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
                 }.value
                 busy = false
                 if operation == "reconcile" && reply.state == "error" { recovery.fail(at: Date()) }
-                // Reading the mirror list says nothing about the state of updates.
-                if operation != "mirrors" || reply.state == "error" { apply(reply) }
+                // Reading a list says nothing about the state of updates.
+                if !["mirrors", "history"].contains(operation) || reply.state == "error" { apply(reply) }
                 completion?(reply)
             } catch {
                 busy = false
@@ -279,6 +289,7 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         restartItem.isEnabled = !busy && staged && !restartRequested && !profileRecovery
         forgetItem.isEnabled = !busy && runner != nil && !profileRecovery
         mirrorsItem.isEnabled = !busy && runner != nil && !profileRecovery
+        historyItem.isEnabled = !busy && runner != nil && !profileRecovery
     }
 
     private func checkAutomatically() {
@@ -370,6 +381,46 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func forget() { perform("forget") }
 
+    @objc private func showHistory() {
+        perform("history") { reply in
+            guard let events = reply.events else { return }
+            DispatchQueue.main.async { self.presentHistory(events, summary: reply.message) }
+        }
+    }
+
+    private func presentHistory(_ events: [Reply.Event], summary: String) {
+        let alert = NSAlert()
+        alert.messageText = "Update history"
+        alert.informativeText = summary
+        let dates = DateFormatter()
+        dates.dateStyle = .medium
+        dates.timeStyle = .short
+        let lines = events.reversed().map { event in
+            let date = dates.string(from: Date(timeIntervalSince1970: TimeInterval(event.time)))
+            return "\(date)  \(event.source) \(event.action): \(event.result)\n\(event.detail)"
+        }
+        let (scroll, text) = textBox(size: NSSize(width: 520, height: 280))
+        text.isEditable = false
+        text.string = lines.joined(separator: "\n\n")
+        text.setAccessibilityLabel("Update history, newest first")
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "Close")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    private func textBox(size: NSSize) -> (NSScrollView, NSTextView) {
+        let scroll = NSScrollView(frame: NSRect(origin: .zero, size: size))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let text = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+        text.isRichText = false
+        text.autoresizingMask = .width
+        text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        scroll.documentView = text
+        return (scroll, text)
+    }
+
     @objc private func editMirrors() {
         perform("mirrors") { reply in
             guard let mirrors = reply.mirrors else { return }
@@ -382,21 +433,14 @@ private final class UpdaterDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.messageText = "Update mirrors"
         alert.informativeText = (problem.isEmpty ? "" : problem + "\n\n")
-            + "Stainless updates from GitHub. If GitHub fails, it tries these HTTPS addresses in order, one per line. Updates are not signed yet, so add only mirrors you trust as much as GitHub. Leave empty to use GitHub only."
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 96))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        let text = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
-        text.isRichText = false
+            + "Stainless updates from GitHub. If GitHub fails, it tries these HTTPS addresses in order, one per line. Every update must carry a valid Stainless signature, but a mirror can hide new versions, so add only mirrors you trust. Leave empty to use GitHub only."
+        let (scroll, text) = textBox(size: NSSize(width: 360, height: 96))
         text.isAutomaticQuoteSubstitutionEnabled = false
         text.isAutomaticDashSubstitutionEnabled = false
         text.isAutomaticTextReplacementEnabled = false
         text.isAutomaticSpellingCorrectionEnabled = false
-        text.autoresizingMask = .width
-        text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         text.string = mirrors.joined(separator: "\n")
         text.setAccessibilityLabel("Update mirror addresses, one per line")
-        scroll.documentView = text
         alert.accessoryView = scroll
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")

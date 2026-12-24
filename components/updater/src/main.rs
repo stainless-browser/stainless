@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use stainless_profiles::native;
-use stainless_updater::{Locations, Status, bundle, install, mirrors, network, trust, write_json};
+use stainless_updater::{
+    Locations, Status, bundle, history, install, mirrors, network, trust, write_json,
+};
 use std::io::Read;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -176,6 +178,7 @@ fn execute() -> Result<Status> {
                     },
                 )
             }
+            "history" => history::report(&locations.state)?,
             "install" => install::install(&locations)?,
             "reconcile" => install::reconcile(
                 &locations,
@@ -184,10 +187,11 @@ fn execute() -> Result<Status> {
             _ => anyhow::bail!("Unknown updater operation"),
         })
     })();
+    history::record(&locations.state, operation, &result);
     let status = match result {
         Ok(status) => status,
         Err(error) => {
-            if !matches!(operation, "status" | "reconcile" | "mirrors") {
+            if !matches!(operation, "status" | "reconcile" | "mirrors" | "history") {
                 write_json(
                     &locations.state.join("status.json"),
                     &Status::new("error", format!("{error:#}")),
@@ -197,7 +201,7 @@ fn execute() -> Result<Status> {
             return Err(error);
         }
     };
-    if !matches!(operation, "status" | "mirrors") {
+    if !matches!(operation, "status" | "mirrors" | "history") {
         write_json(&locations.state.join("status.json"), &status)?;
     }
     Ok(status)
