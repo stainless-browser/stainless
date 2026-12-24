@@ -1,0 +1,415 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 9ad213d41e9a55566268030db8a9af9ba598efa3..83fd47bb07f8a535bcd048be444236cc134922f9 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3615,6 +3615,9 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_RESTART_TO_UPDATE" desc="Button that quits the browser, installs the update and opens the browser again." translateable="false">
+         Restart to Update
+       </message>
++      <message name="IDS_STAINLESS_RESTART_TO_UPDATE_MENU" desc="App menu item that quits the browser, installs the update and opens the browser again. In sentence case, like the rest of that menu." translateable="false">
++        Restart to update
++      </message>
+       <message name="IDS_STAINLESS_ONBOARDING_TITLE" desc="Title of the optional, account-free first-run setup dialog." translateable="false">
+         Welcome to Stainless
+       </message>
+diff --git a/chrome/browser/stainless_updates/BUILD.gn b/chrome/browser/stainless_updates/BUILD.gn
+index 9c0fcd4a20fe5fb0cc84e616cb06c4939300321b..fb8ad8e5b57f6a62cfc57b39728db67c31399be7 100644
+--- a/chrome/browser/stainless_updates/BUILD.gn
++++ b/chrome/browser/stainless_updates/BUILD.gn
+@@ -15,6 +15,8 @@ buildflag_header("release_notes_buildflags") {
+ 
+ source_set("core") {
+   sources = [
++    "ready_update.cc",
++    "ready_update.h",
+     "release_notes.cc",
+     "release_notes.h",
+     "staged_update.cc",
+diff --git a/chrome/browser/stainless_updates/ready_update.cc b/chrome/browser/stainless_updates/ready_update.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0818e78d6e79efb314cad8c44b1dbabcb0362b2a
+--- /dev/null
++++ b/chrome/browser/stainless_updates/ready_update.cc
+@@ -0,0 +1,45 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_updates/ready_update.h"
++
++#include <utility>
++
++namespace stainless_updates {
++
++// static
++ReadyUpdate& ReadyUpdate::Get() {
++  static base::NoDestructor<ReadyUpdate> instance;
++  return *instance;
++}
++
++ReadyUpdate::ReadyUpdate() = default;
++ReadyUpdate::~ReadyUpdate() = default;
++
++void ReadyUpdate::Offer(base::RepeatingClosure restart) {
++  const bool was_available = available();
++  restart_ = std::move(restart);
++  if (!was_available) {
++    changed_.Notify();
++  }
++}
++
++void ReadyUpdate::Withdraw() {
++  if (available()) {
++    restart_.Reset();
++    changed_.Notify();
++  }
++}
++
++void ReadyUpdate::Restart() {
++  // A copy, because the callback may withdraw the update.
++  if (const auto restart = restart_) {
++    restart.Run();
++  }
++}
++
++base::CallbackListSubscription ReadyUpdate::AddChangedCallback(
++    base::RepeatingClosure changed) {
++  return changed_.Add(std::move(changed));
++}
++
++}  // namespace stainless_updates
+diff --git a/chrome/browser/stainless_updates/ready_update.h b/chrome/browser/stainless_updates/ready_update.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..748a8a02c53cd3ca7c372d203a9b0865bc933b3f
+--- /dev/null
++++ b/chrome/browser/stainless_updates/ready_update.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_UPDATES_READY_UPDATE_H_
++#define CHROME_BROWSER_STAINLESS_UPDATES_READY_UPDATE_H_
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/no_destructor.h"
++
++namespace stainless_updates {
++
++// Tells the app menu button and the app menu of every window that an update is
++// ready to install. Unlike the bar, they keep showing it after the user closed
++// the bar. Used on the UI thread only.
++class ReadyUpdate {
++ public:
++  static ReadyUpdate& Get();
++
++  ReadyUpdate(const ReadyUpdate&) = delete;
++  ReadyUpdate& operator=(const ReadyUpdate&) = delete;
++
++  // `restart` installs the update. It must stay safe to run until Withdraw().
++  void Offer(base::RepeatingClosure restart);
++  void Withdraw();
++
++  bool available() const { return !restart_.is_null(); }
++  // Does nothing without an update.
++  void Restart();
++
++  // Runs `changed` when an update becomes available or unavailable.
++  base::CallbackListSubscription AddChangedCallback(
++      base::RepeatingClosure changed);
++
++ private:
++  friend base::NoDestructor<ReadyUpdate>;
++  ReadyUpdate();
++  ~ReadyUpdate();
++
++  base::RepeatingClosure restart_;
++  base::RepeatingClosureList changed_;
++};
++
++}  // namespace stainless_updates
++
++#endif  // CHROME_BROWSER_STAINLESS_UPDATES_READY_UPDATE_H_
+diff --git a/chrome/browser/stainless_updates/update_prompt.cc b/chrome/browser/stainless_updates/update_prompt.cc
+index 112d6bc6c6de5cf6d0bdec9078268625778713e5..b5ed7ed4e288a32dbef1654fca3423551d612a59 100644
+--- a/chrome/browser/stainless_updates/update_prompt.cc
++++ b/chrome/browser/stainless_updates/update_prompt.cc
+@@ -12,6 +12,7 @@
+ #include "base/task/thread_pool.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/devtools/global_confirm_info_bar.h"
++#include "chrome/browser/stainless_updates/ready_update.h"
+ #include "chrome/grit/branded_strings.h"
+ #include "components/infobars/core/confirm_infobar_delegate.h"
+ #include "ui/base/l10n/l10n_util.h"
+@@ -74,6 +75,7 @@ UpdatePrompt::UpdatePrompt(base::FilePath directory,
+            base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})) {}
+ 
+ UpdatePrompt::~UpdatePrompt() {
++  ReadyUpdate::Get().Withdraw();
+   Hide();
+ }
+ 
+@@ -89,6 +91,12 @@ void UpdatePrompt::Check() {
+ }
+ 
+ void UpdatePrompt::OnChecked(std::optional<StagedUpdate> update) {
++  if (update) {
++    ReadyUpdate::Get().Offer(base::BindRepeating(&UpdatePrompt::RestartFromMenu,
++                                                 weak_.GetWeakPtr()));
++  } else {
++    ReadyUpdate::Get().Withdraw();
++  }
+   if (!update || update->build == dismissed_build_) {
+     Hide();
+     return;
+@@ -122,6 +130,11 @@ void UpdatePrompt::Restart() {
+       base::BindOnce(&UpdatePrompt::OnRestartRequested, weak_.GetWeakPtr()));
+ }
+ 
++void UpdatePrompt::RestartFromMenu() {
++  Hide();
++  Restart();
++}
++
+ void UpdatePrompt::OnRestartRequested(bool written) {
+   if (!written) {
+     LOG(ERROR) << "Cannot ask the Stainless updater to restart; use Restart to "
+diff --git a/chrome/browser/stainless_updates/update_prompt.h b/chrome/browser/stainless_updates/update_prompt.h
+index 93f442cfc8ec655f06e303590d42ae69b8c8da59..e9352201a270537a8a122096eb177751b935b415 100644
+--- a/chrome/browser/stainless_updates/update_prompt.h
++++ b/chrome/browser/stainless_updates/update_prompt.h
+@@ -20,7 +20,8 @@ namespace stainless_updates {
+ // Shows a bar with a Restart to Update button in every window while the
+ // Stainless updater has a newer build staged. The updater still does the work:
+ // it quits the browser normally, installs the update and opens the browser
+-// again. Closing the bar hides it for that build until the next launch.
++// again. Closing the bar hides it for that build until the next launch; the app
++// menu button and the app menu keep offering the update.
+ class UpdatePrompt {
+  public:
+   // `directory` is the updater's state directory. `start_updater` opens the
+@@ -40,6 +41,7 @@ class UpdatePrompt {
+   void OnChecked(std::optional<StagedUpdate> update);
+   void Hide();
+   void Restart();
++  void RestartFromMenu();
+   void OnRestartRequested(bool written);
+   void Dismiss();
+ 
+diff --git a/chrome/browser/stainless_updates/updates_unittest.cc b/chrome/browser/stainless_updates/updates_unittest.cc
+index a3f49c8b9e8395710b9422633e8f4ea74117d31d..80b70e6ed1c33e0e5e0d98835d91e5a14e85ed70 100644
+--- a/chrome/browser/stainless_updates/updates_unittest.cc
++++ b/chrome/browser/stainless_updates/updates_unittest.cc
+@@ -8,7 +8,10 @@
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/files/scoped_temp_dir.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/test/bind.h"
++#include "chrome/browser/stainless_updates/ready_update.h"
+ #include "chrome/browser/stainless_updates/release_notes.h"
+ #include "chrome/browser/stainless_updates/staged_update.h"
+ #include "chrome/browser/stainless_updates/whats_new_state.h"
+@@ -22,6 +25,33 @@ constexpr char kNotes[] = R"({"schema_version":1,"releases":[
+   {"version":"9.9.9-preview.2","changes":["Second <b>one</b>","Another"]},
+   {"version":"9.9.9-preview.1","changes":["First"]}]})";
+ 
++TEST(StainlessReadyUpdateTest, AnnouncesEachChangeOnceAndRunsTheRestart) {
++  auto& update = ReadyUpdate::Get();
++  int changes = 0;
++  int restarts = 0;
++  const auto subscription = update.AddChangedCallback(
++      base::BindLambdaForTesting([&] { ++changes; }));
++  update.Restart();
++  update.Withdraw();
++  EXPECT_FALSE(update.available());
++  EXPECT_EQ(changes, 0);
++
++  update.Offer(base::DoNothing());
++  update.Offer(base::BindLambdaForTesting([&] {
++    ++restarts;
++    update.Withdraw();
++  }));
++  EXPECT_TRUE(update.available());
++  EXPECT_EQ(changes, 1);
++
++  update.Restart();
++  EXPECT_EQ(restarts, 1);
++  EXPECT_FALSE(update.available());
++  EXPECT_EQ(changes, 2);
++  update.Restart();
++  EXPECT_EQ(restarts, 1);
++}
++
+ TEST(StainlessReleaseNotesTest, ReadsReleasesInOrder) {
+   const auto notes = DecodeReleaseNotes(base::Base64Encode(kNotes));
+   ASSERT_EQ(notes.size(), 2u);
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index f86fc7b1ac48c576c9beac7eb1c492e792aac1fe..1d38735095c7bf73b09d0195b8beb7d379f09c61 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -836,6 +836,7 @@ if (!is_android) {
+       "//chrome/browser/sessions",
+       "//chrome/browser/signin",
+       "//chrome/browser/ssl",
++      "//chrome/browser/stainless_updates:core",
+       "//chrome/browser/sync",
+       "//chrome/browser/task_manager",
+       "//chrome/browser/translate",
+diff --git a/chrome/browser/ui/browser_commands.cc b/chrome/browser/ui/browser_commands.cc
+index 9d29638d02116480699362140d96b3a911f6401a..452a343d1816359aa6c64b43f16496e02d03d485 100644
+--- a/chrome/browser/ui/browser_commands.cc
++++ b/chrome/browser/ui/browser_commands.cc
+@@ -62,6 +62,7 @@
+ #include "chrome/browser/sessions/session_service_lookup.h"
+ #include "chrome/browser/sessions/tab_restore_service_factory.h"
+ #include "chrome/browser/sharing_hub/sharing_hub_features.h"
++#include "chrome/browser/stainless_updates/ready_update.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/translate/chrome_translate_client.h"
+ #include "chrome/browser/ttc/core/entrypoint_controller.h"
+@@ -2909,6 +2910,11 @@ void ShowAvatarMenu(BrowserWindowInterface* browser) {
+ }
+ 
+ void MaybeUpdateChrome(BrowserWindowInterface* browser) {
++  auto& ready_update = stainless_updates::ReadyUpdate::Get();
++  if (ready_update.available()) {
++    ready_update.Restart();
++    return;
++  }
+   UpgradeDetector* detector = UpgradeDetector::GetInstance();
+   if (detector->is_outdated_install()) {
+     ShowOutdatedUpgradeBubble(browser, browser,
+diff --git a/chrome/browser/ui/toolbar/BUILD.gn b/chrome/browser/ui/toolbar/BUILD.gn
+index be10612ca8e33880899a1b673ee9cd22a6de5a6f..e35179fa41827de9a699eebb6d830d0f3a2cd1e1 100644
+--- a/chrome/browser/ui/toolbar/BUILD.gn
++++ b/chrome/browser/ui/toolbar/BUILD.gn
+@@ -154,6 +154,7 @@ source_set("impl") {
+       "//chrome/browser/send_tab_to_self",
+       "//chrome/browser/sharing_hub",
+       "//chrome/browser/signin",
++      "//chrome/browser/stainless_updates:core",
+       "//chrome/browser/sync",
+       "//chrome/browser/sync:factories",
+       "//chrome/browser/themes",
+diff --git a/chrome/browser/ui/toolbar/app_menu_icon_controller.cc b/chrome/browser/ui/toolbar/app_menu_icon_controller.cc
+index de4701c4c90d8dfcb6f0e63a6c81bd99ab7130ef..4f439351f00a49d08c7d124ffa114a397d8a2f6c 100644
+--- a/chrome/browser/ui/toolbar/app_menu_icon_controller.cc
++++ b/chrome/browser/ui/toolbar/app_menu_icon_controller.cc
+@@ -9,6 +9,7 @@
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/defaults.h"
++#include "chrome/browser/stainless_updates/ready_update.h"
+ #include "chrome/browser/ui/global_error/global_error.h"
+ #include "chrome/browser/ui/global_error/global_error_service_factory.h"
+ #include "chrome/browser/ui/ui_features.h"
+@@ -137,6 +138,10 @@ AppMenuIconController::AppMenuIconController(UpgradeDetector* upgrade_detector,
+   }
+ #endif
+ 
++  ready_update_subscription_ =
++      stainless_updates::ReadyUpdate::Get().AddChangedCallback(
++          base::BindRepeating(&AppMenuIconController::UpdateDelegate,
++                              base::Unretained(this)));
+   upgrade_detector_->AddObserver(this);
+ }
+ 
+@@ -150,6 +155,9 @@ void AppMenuIconController::UpdateDelegate() {
+ 
+ AppMenuIconController::TypeAndSeverity
+ AppMenuIconController::GetTypeAndSeverity() const {
++  if (stainless_updates::ReadyUpdate::Get().available()) {
++    return {IconType::kUpgradeNotification, Severity::kLow};
++  }
+ #if !BUILDFLAG(IS_CHROMEOS)
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+   // Display the badge immediately if a restart is scheduled. By default in
+diff --git a/chrome/browser/ui/toolbar/app_menu_icon_controller.h b/chrome/browser/ui/toolbar/app_menu_icon_controller.h
+index 7b0df9ff6154efbcc02a8bac550744165643067f..7757f081d1d4ef8d3ef09efa5f78f0349fe2ccaa 100644
+--- a/chrome/browser/ui/toolbar/app_menu_icon_controller.h
++++ b/chrome/browser/ui/toolbar/app_menu_icon_controller.h
+@@ -111,6 +111,7 @@ class AppMenuIconController : public GlobalErrorObserver,
+   base::ScopedObservation<GlobalErrorService, GlobalErrorObserver>
+       global_error_observation_{this};
+   base::CallbackListSubscription schedule_subscription_;
++  base::CallbackListSubscription ready_update_subscription_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_TOOLBAR_APP_MENU_ICON_CONTROLLER_H_
+diff --git a/chrome/browser/ui/toolbar/app_menu_model.cc b/chrome/browser/ui/toolbar/app_menu_model.cc
+index b55d89a6a5929472f1e845408f5591bdefba6acc..e3e6229ec08b254b4c98b2d1120d09f6d47dcaca 100644
+--- a/chrome/browser/ui/toolbar/app_menu_model.cc
++++ b/chrome/browser/ui/toolbar/app_menu_model.cc
+@@ -52,6 +52,7 @@
+ #include "chrome/browser/signin/identity_manager_factory.h"
+ #include "chrome/browser/signin/signin_ui_util.h"
+ #include "chrome/browser/signin/signin_util.h"
++#include "chrome/browser/stainless_updates/ready_update.h"
+ #include "chrome/browser/sync/sync_service_factory.h"
+ #include "chrome/browser/sync/sync_ui_util.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
+@@ -1257,6 +1258,9 @@ AlertMenuItem AppMenuModel::GetAlertItemForRunningTutorial(
+ 
+ // static
+ std::u16string AppMenuModel::GetUpgradeDialogTitleText() {
++  if (stainless_updates::ReadyUpdate::Get().available()) {
++    return l10n_util::GetStringUTF16(IDS_STAINLESS_RESTART_TO_UPDATE_MENU);
++  }
+   if (UpgradeDetector::GetInstance()->is_outdated_install() ||
+       UpgradeDetector::GetInstance()->is_outdated_install_no_au()) {
+     return l10n_util::GetStringUTF16(IDS_UPGRADE_BUBBLE_MENU_ITEM);
+diff --git a/chrome/browser/ui/views/stainless_updates_browsertest.cc b/chrome/browser/ui/views/stainless_updates_browsertest.cc
+index 4c0f06f99c75462b73421720d36fb9d2b02fc8ef..ee207309c583aa52fe3b73361dec04da133f4fc5 100644
+--- a/chrome/browser/ui/views/stainless_updates_browsertest.cc
++++ b/chrome/browser/ui/views/stainless_updates_browsertest.cc
+@@ -14,6 +14,9 @@
+ #include "chrome/browser/ui/browser.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/toolbar/app_menu_icon_controller.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/browser/ui/webui/version/stainless_version_buildflags.h"
+ #include "chrome/test/base/in_process_browser_test.h"
+ #include "chrome/test/base/ui_test_utils.h"
+@@ -63,6 +66,15 @@ class StainlessUpdatesBrowserTest : public InProcessBrowserTest {
+     return nullptr;
+   }
+ 
++  // The text beside the app menu button, empty without an update.
++  std::u16string MenuButtonLabel() {
++    const auto state = BrowserView::GetBrowserViewForBrowser(browser())
++                           ->toolbar()
++                           ->app_menu_icon_controller()
++                           ->GetTypeAndSeverity();
++    return AppMenuIconController::GetIconLabel(state.type, state.severity);
++  }
++
+   bool RestartRequested() {
+     base::ScopedAllowBlockingForTesting allow_blocking;
+     return base::PathExists(directory_.GetPath().Append("restart-request"));
+@@ -125,4 +137,24 @@ IN_PROC_BROWSER_TEST_F(StainlessUpdatesBrowserTest,
+   EXPECT_FALSE(RestartRequested());
+ }
+ 
++IN_PROC_BROWSER_TEST_F(StainlessUpdatesBrowserTest,
++                       MenuKeepsOfferingTheUpdateAfterTheBarIsClosed) {
++  EXPECT_EQ(MenuButtonLabel(), u"");
++  {
++    stainless_updates::UpdatePrompt prompt(directory_.GetPath(), 1,
++                                           base::DoNothing());
++    prompt.Start();
++    ASSERT_TRUE(base::test::RunUntil([&] { return UpdateBar(0) != nullptr; }));
++    auto* bar = UpdateBar(0);
++    bar->delegate()->InfoBarDismissed();
++    bar->RemoveSelf();
++    EXPECT_EQ(MenuButtonLabel(), u"Update");
++
++    EXPECT_FALSE(RestartRequested());
++    ASSERT_TRUE(chrome::ExecuteCommand(browser(), IDC_UPGRADE_DIALOG));
++    EXPECT_TRUE(base::test::RunUntil([&] { return RestartRequested(); }));
++  }
++  EXPECT_EQ(MenuButtonLabel(), u"");
++}
++
+ }  // namespace

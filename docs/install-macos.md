@@ -271,6 +271,9 @@ later. Closing the bar hides it for that version until the next launch; the upda
 installs after a normal quit. The bar does not appear in managed profiles, which have no
 updater of their own.
 
+*Current source.* The app menu button (⋮) also shows **Update** in every window, and its menu starts
+with **Restart to update**. Both stay after you close the bar, until the update is installed.
+
 The browser passes the request as a file, `restart-request`, in
 `~/Library/Application Support/Stainless Updater`. The updater uses it once and ignores it
 after 90 seconds.
