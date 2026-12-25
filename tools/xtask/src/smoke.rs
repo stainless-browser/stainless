@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const THREAT_TEST_HOST: &str = "threat-test.example.com";
 /// EasyList turns its general hiding rules off for 127.0.0.1 and localhost.
 const BLOCKER_TEST_HOST: &str = "blocker-test.example.com";
+/// First byte of a TLS connection.
+const TLS_HANDSHAKE: u8 = 0x16;
 
 /// Stops a smoke helper and every process it started. Wrappers such as depot_tools'
 /// `python-bin/python3` run their interpreter as a child rather than exec'ing it, so killing
@@ -114,14 +116,20 @@ impl Fixture {
                 workers.push(std::thread::spawn(move || -> Result<()> {
                 stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                 let mut reader = BufReader::new(stream);
-                let mut request = String::new();
-                match reader.read_line(&mut request) {
-                    Ok(0) => return Ok(()),
+                match reader.fill_buf() {
+                    Ok([]) => return Ok(()),
+                    // The browser tries HTTPS first. Answer in plain text, as an HTTP-only site does.
+                    Ok([TLS_HANDSHAKE, ..]) => {
+                        reader.get_mut().write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                        return Ok(());
+                    }
                     Ok(_) => {}
                     Err(error) if matches!(error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(()),
                     Err(error) => return Err(error.into()),
                 }
+                let mut request = String::new();
+                reader.read_line(&mut request)?;
                 let mut header_bytes = request.len();
                 loop {
                     let mut line = String::new();
@@ -1450,10 +1458,11 @@ fn check_private_mode(
         "http://{BLOCKER_TEST_HOST}:{}/normal",
         fixture.address.port()
     );
+    // Chromium asks in a native dialog over an empty error page, which scripts cannot see.
     let page = open_warning(driver, session, &plain)?;
     ensure!(
-        page["warning"] == true && page["canProceed"] == true,
-        "A private mode opened an unencrypted site without a warning: {page}"
+        page["address"] == "chrome-error://chromewebdata/" && page["text"] == "",
+        "A private mode opened an unencrypted site without asking: {page}"
     );
     check_certificate_warning(driver, session, tls_port, false)
 }
@@ -1479,7 +1488,8 @@ fn open_warning(driver: &Driver, session: &str, url: &str) -> Result<Value> {
                     canProceed: [link, button].some(e =>
                         e && e.textContent.trim() !== '' && !e.classList.contains('hidden')),
                     errorCode: document.querySelector('#error-code')?.textContent.trim() ?? '',
-                    title: document.title,
+                    address: location.href,
+                    text: document.body?.innerText.slice(0, 200) ?? '',
                 };
             "#,
             "args": []

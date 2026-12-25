@@ -73,7 +73,7 @@ Chromium blocks the key in its code. The **Revocation** line does not claim a ch
 
 Managed Incognito and Guest use stricter rules, which cannot be turned off in those windows:
 
-- **Unencrypted sites:** a warning is shown before every one, and you can continue. Pages on this Mac
+- **Unencrypted sites:** the browser asks before opening every one, and you can continue. Pages on this Mac
   (`localhost`) are exempt.
 - **Certificate errors:** the page is refused, with no link to continue.
 - **Unencrypted content in an encrypted page:** no site can be allowed to load it.
@@ -94,5 +94,5 @@ settings decide. An Incognito window opened from a Standard window follows Stand
 `stainless_privacy_unittests --gtest_filter='ConnectionTest.*'` (built with
 `./tools/stainless build --native-tests`) covers each line and warning with synthetic certificates,
 including downgrades, added roots and cached pages. The browser smoke test checks that a public site is
-not reported as using an added root, that managed Incognito and Guest warn before an unencrypted site, and
+not reported as using an added root, that managed Incognito and Guest hold back an unencrypted site, and
 that only Standard offers to continue past a self-signed certificate.

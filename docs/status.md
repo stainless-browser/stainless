@@ -150,7 +150,8 @@ Open for the current source:
   mode. They compile.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
-- On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
+- On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the question before an
+  unencrypted site in private modes, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
   import dialog and the update notice.
 

@@ -233,7 +233,7 @@ and the absence of a managed proxy. A Rust test keeps every unavailable mode, an
 all modes, denied.
 
 Managed Incognito and Guest also use [stricter encryption rules](connection-details.md#stricter-rules-in-private-modes):
-a warning before every unencrypted site, and no way past a certificate error. In Standard your
+a question before every unencrypted site, and no way past a certificate error. In Standard your
 settings decide.
 
 AI, agents and the custom vault are unavailable in every mode. Standard inherits Chromium's
