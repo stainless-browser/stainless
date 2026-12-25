@@ -8,11 +8,35 @@ truth for published versions; the linked docs hold the detailed evidence.
 
 ## Published previews
 
-- The newest published download is **0.1.0-preview.16, build 16**, an Apple Silicon prerelease
+- The newest published download is **0.1.0-preview.17, build 17**, an Apple Silicon prerelease
   built on official Mac Stable Chromium **160.0.8195.45**
-  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.16),
-  2026-12-24, source `dccebeb`). The app is unsigned and unnotarized; its update feed is signed.
+  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.17),
+  2026-12-25, source `1c217ab`). The app is unsigned and unnotarized; its update feed is signed.
   It adds:
+  - [Built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by default, with your own rules,
+    optional [regional lists](ad-tracker-blocking.md#regional-lists) and a list of what was blocked on each page.
+  - [Certificate and connection details](connection-details.md) with warnings for weaker connections.
+  - An encrypted [audit log](audit-log.md) of update decisions, profile changes and changed privacy settings,
+    with signed export.
+  - [Updates from a file](offline-updates.md) for Macs without internet access.
+  - The [network rate per process](resource-overview.md#metrics-and-attribution) in the resource overview.
+  - An [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after the
+    update bar is closed.
+  - Estimated battery use and site storage in the [resource overview](resource-overview.md#metrics-and-attribution).
+  - An optional, local [dashboard](new-tab-dashboard.md) on new tabs.
+  - [Stricter connection rules](connection-details.md#stricter-rules-in-private-modes) in managed Incognito and Guest.
+  - One [list of what you allowed sites to do](permission-list.md).
+  - Downloaded [programs, installers and scripts](risky-downloads.md) wait until you keep them, and the
+    downloads page shows each file's SHA-256.
+  - [Your own proxy](proxy-dns.md) for each profile.
+  - [Firewall rules](firewall.md) for each profile.
+  - [Spaces](spaces.md): named windows that you can switch between and reopen.
+
+  Release CI re-verified checksums, the feed signature, SBOMs, source tag, license/security policy,
+  current Chromium Stable and dependency advisories.
+- **0.1.0-preview.16** is built on the same Chromium
+  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.16),
+  2026-12-24, source `dccebeb`). It added:
   - [Signed updates](update-signing.md). It is the first preview that refuses an update without a
     valid Stainless signature. The step from preview.15 or earlier to it is not protected that way.
   - Optional [update mirrors](update-mirrors.md), used only when GitHub fails. The mirror dialog
@@ -20,9 +44,6 @@ truth for published versions; the linked docs hold the detailed evidence.
   - Update checks without a token read GitHub's public release feed instead of its API, so they no
     longer share the API's anonymous rate limit.
   - The version's [documentation as an offline file](install-macos.md), `stainless-docs.zip`.
-
-  Release CI re-verified checksums, the feed signature, SBOMs, source tag, license/security policy,
-  current Chromium Stable and dependency advisories.
 - **0.1.0-preview.15** is built on the same Chromium
   ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.15),
   2026-12-19, source `e222df2`). It added:
@@ -100,7 +121,7 @@ truth for published versions; the linked docs hold the detailed evidence.
 - Preview.12 and preview.13 passed the built-app browser smoke during packaging in an
   isolated macOS VM. The installed preview.12 to preview.13 update passed on a clean macOS VM
   ([2026-12-13 run](update-verification.md#recorded-run-2026-12-13-preview12-to-preview13)).
-- Preview.14, preview.15 and preview.16 passed the headless built-app smoke during packaging on
+- Preview.14 to preview.17 passed the headless built-app smoke during packaging on
   the maintainer's Mac. No native browser GUI test run or installed update is recorded for them.
 - **Known issue in preview.12 and preview.13:** an automatic installation can stop with
   "Chromium singleton ownership is present" if it starts as the browser quits; choose
@@ -118,40 +139,22 @@ A Homebrew cask is planned but not available yet; install from Releases.
 ## Current source
 
 The default branch is versioned **0.1.0-preview.17, build 17**
-([`chromium/manifest.json`](../chromium/manifest.json)), prepared for release but not published.
+([`chromium/manifest.json`](../chromium/manifest.json)), the same as the newest preview.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 
-New since preview.16:
+New since preview.17: nothing that shows in the app. The first parts of the [vault](vault-design.md#order-of-work)
+are in the source.
 
-- [Built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by default, with your own rules,
-  optional [regional lists](ad-tracker-blocking.md#regional-lists) and a list of what was blocked on each page.
-- [Certificate and connection details](connection-details.md) with warnings for weaker connections.
-- An encrypted [audit log](audit-log.md) of update decisions, profile changes and changed privacy settings,
-  with signed export.
-- [Updates from a file](offline-updates.md) for Macs without internet access.
-- The [network rate per process](resource-overview.md#metrics-and-attribution) in the resource overview.
-- An [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after the
-  update bar is closed.
-- Estimated battery use and site storage in the [resource overview](resource-overview.md#metrics-and-attribution).
-- An optional, local [dashboard](new-tab-dashboard.md) on new tabs.
-- [Stricter connection rules](connection-details.md#stricter-rules-in-private-modes) in managed Incognito and Guest.
-- One [list of what you allowed sites to do](permission-list.md).
-- Downloaded [programs, installers and scripts](risky-downloads.md) wait until you keep them, and the
-  downloads page shows each file's SHA-256.
-- [Your own proxy](proxy-dns.md) for each profile.
-- [Firewall rules](firewall.md) for each profile.
-- [Spaces](spaces.md): named windows that you can switch between and reopen.
-
-The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
-25 December 2026, including ad blocking with a site exception. What was not run is
+The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
+25 December 2026. What was not run is
 listed under [tests not run](#tests-not-run).
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the
 [managed mode policy matrix](profile-isolation.md#managed-browsing-modes). The versioned
 [architecture and threat model](architecture-threat-model.md) maps the current source.
-Publishing it follows the [release process](releasing.md).
+The next preview follows the [release process](releasing.md).
 
 ## Tests not run
 

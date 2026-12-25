@@ -1,7 +1,7 @@
 # Vault: design and threat model
 
-*Design reviewed on 25 December 2026. Step 1 of the [order of work](#order-of-work) is in the source; the app
-does not use it yet.* It covers
+*Design reviewed on 25 December 2026. Steps 1 and 2 of the [order of work](#order-of-work) are in the source;
+the app does not use them yet.* It covers
 [#11](https://github.com/stainless-browser/stainless/issues/11) and follows the
 [maintainer's decisions](#decisions-from-the-review). The [order of work](#order-of-work) says what is built first.
 
@@ -78,22 +78,31 @@ network service cannot get it.
 
 | Request | Returns |
 | --- | --- |
-| `Unlock(slot, slot secret, header, items)` | Success or a reason |
-| `Lock()` | Nothing. The process ends even if it does not answer |
-| `Find(origin, kind)` | Handles with title and user name |
-| `Put(item)`, `Remove(item)` | Ciphertext to write |
-| `Use(handle, action)` | Only what the action needs |
-| `Import(bytes, format)`, `Export(passphrase)` | A preview without secrets; an encrypted file |
+| `Create(passphrase, enclave key)` | The recovery key to show once, and the new file |
+| `Unlock(slot secret, header, index)`, `Load(items)` | A reason if it fails; the items that cannot be read |
+| `List()` | Titles, user names and sites, without secrets |
+| `Put(item)`, `Remove(item)`, `ReplaceSlots(…)` | Ciphertext to write |
+| `FindPasswords(origin)`, `GetHandle(item, field, action)` | Handles |
+| `Use(handle, action, origin)` | Only what the action needs |
+| *Later:* `Import(bytes, format)`, `Export(passphrase)` | A preview without secrets; an encrypted file |
 
-Actions are `fill`, `sign` (passkey, SSH, client certificate), `code` (one-time code), `header` (an API token
-for one HTTPS origin), `copy` and `reveal`. For `sign` and `code` the stored key never leaves the worker.
+There is no request for locking: the browser process closes the connection and the process ends, also when it
+does not answer. If the file cannot be written, the vault locks, because the worker already uses the new state.
+
+Actions are `fill`, `copy` and `reveal`. Later steps add `sign` (passkey, SSH, client certificate), `code`
+(one-time code) and `header` (an API token for one HTTPS origin). For `sign` and `code` the stored key never
+leaves the worker. An API token cannot be used yet, only copied and shown.
+
+Items stay encrypted in the worker too. Only what the list shows is kept readable; a secret is decrypted when a
+handle is used. Copies that messages and libraries make are not overwritten one by one. They are gone when the
+process ends.
 
 ### Handles
 
 A handle is a random 128-bit number that the worker maps to one item, field, action, origin and
-connection. It has an expiry and a number of uses, by default 60 seconds and one use. It means nothing on
-another connection, in another profile or after a restart. Locking ends the worker, so every handle is gone
-at once, without a list to clean up.
+connection. It works once and for 60 seconds. A try with another action or origin uses it up, and
+changing the item drops it. It means nothing on another connection, in another profile or after a
+restart. Locking ends the worker, so every handle is gone at once, without a list to clean up.
 
 ## Keys
 
@@ -256,7 +265,9 @@ dumps. The Touch ID prompt needs a person at an isolated Mac and stays on the li
 
 What exists so far runs with `stainless_privacy_unittests --gtest_filter='StainlessVault*'`
 ([how to build it](build-macos.md)). It covers changed bits in every field, wrong secrets, slots added by
-someone else, failed writes, damaged and newer files, and replacing the recovery key. The fuzz tests run for one
+someone else, failed writes, damaged and newer files, replacing the recovery key, and handles that are expired,
+used twice or used for something else. The worker runs inside the test there; its own sandboxed process
+starts for the first time in step 4. The fuzz tests run for one
 second each there. The expected values in `vault_test_vectors.h` come from a separate Python program,
 `vault_test_vectors.py`, which does not share code with the vault.
 
@@ -265,7 +276,7 @@ second each there. The expected values in `vault_test_vectors.h` come from a sep
 Each step is one pull request that is useful or harmless on its own. Nothing shows in the app before step 4.
 
 1. File format, keys and slots as a library, with known answers and a fuzzer. *Done:* `components/stainless_vault`
-2. The worker, its interface and handles
+2. The worker, its interface and handles. *Done:* `components/stainless_vault/worker`
 3. The Secure Enclave slot with a prototype of the prompt, checked by a person
 4. Create, unlock, lock, recover and delete a vault, with secure notes
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium
