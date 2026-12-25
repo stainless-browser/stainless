@@ -72,6 +72,22 @@ gets one only when you choose it. Locking the vault removes them, but not what w
 
 Chromium's password manager page, its export and **Delete browsing data** do not show or change the vault.
 
+## Sign in with passkeys
+
+A website that supports passkeys offers to make one. Choose **Stainless vault** in the dialog that opens. Touch ID or
+your password confirms it, every time you make or use a passkey.
+
+- When you sign in, the dialog lists the vault's passkeys for exactly that site. They are also in the list of the
+  user name field, if the site supports it.
+- While the vault is locked, the dialog lists **Stainless vault** instead. It does not know whether there is a
+  passkey for the site. Choosing it opens the vault and signs in with one prompt.
+- If you unlock the vault from a login field, reload the page to see its passkeys in that field.
+- If the vault opens only with a passphrase or the recovery key, unlock it before you make or use a passkey.
+- The passkeys are in the vault's file, so the recovery key and an export recover them.
+- Remove a passkey on the vault's page. The website is not told: remove it in your account there too.
+- A site can see that this browser can keep passkeys, not whether you have one.
+- Private windows and Guest do not use the vault.
+
 ## Import from another password manager
 
 1. Export your passwords there as **CSV**, or as an unencrypted **CXF** file, FIDO's exchange format.
@@ -84,8 +100,7 @@ Chromium's password manager page, its export and **Delete browsing data** do not
 - Items without a site are imported too. Those whose only site is plain HTTP or an app are not.
 - From CXF, API keys are read too, and custom fields go into the note. The list names what cannot be imported yet,
   such as cards.
-- Passkeys are read from CXF too. The vault lists them with their site, and exports them. **It cannot sign in with
-  them yet**, so keep them in the other password manager.
+- Passkeys are read from CXF too. Sign in with one before you remove it from the other password manager.
 - Folders, tags and files are not imported, nor custom fields and cards from CSV. Check before you delete anything
   in the other password manager.
 - Nothing in the vault is replaced.
