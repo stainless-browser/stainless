@@ -1,0 +1,1877 @@
+diff --git a/chrome/browser/stainless_vault/vault_authenticator.cc b/chrome/browser/stainless_vault/vault_authenticator.cc
+index ee985972862f0f9f537047cb4f5d7f56a9c0af9a..e0828bf8da05e46cd5049709685eb7fce4b4edad 100644
+--- a/chrome/browser/stainless_vault/vault_authenticator.cc
++++ b/chrome/browser/stainless_vault/vault_authenticator.cc
+@@ -66,15 +66,18 @@ std::vector<uint8_t> FromPrf(const mojom::PrfValues& values) {
+ }
+ 
+ // The vault can be copied to other Macs, so its passkeys count as backed up,
+-// and have no counter.
++// unless they are only on this one. They have no counter.
+ AuthenticatorData MakeAuthenticatorData(
+     const std::string& rp_id,
++    bool only_this_mac,
+     std::optional<device::AttestedCredentialData> created) {
+   using Flag = AuthenticatorData::Flag;
+   uint8_t flags = base::strict_cast<uint8_t>(Flag::kTestOfUserPresence) |
+-                  base::strict_cast<uint8_t>(Flag::kTestOfUserVerification) |
+-                  base::strict_cast<uint8_t>(Flag::kBackupEligible) |
+-                  base::strict_cast<uint8_t>(Flag::kBackupState);
++                  base::strict_cast<uint8_t>(Flag::kTestOfUserVerification);
++  if (!only_this_mac) {
++    flags |= base::strict_cast<uint8_t>(Flag::kBackupEligible) |
++             base::strict_cast<uint8_t>(Flag::kBackupState);
++  }
+   if (created) {
+     flags |= base::strict_cast<uint8_t>(Flag::kAttestation);
+   }
+@@ -90,8 +93,9 @@ device::PublicKeyCredentialUserEntity ToUser(const mojom::ItemSummary& item) {
+ 
+ }  // namespace
+ 
+-VaultAuthenticator::VaultAuthenticator(base::WeakPtr<VaultService> vault)
+-    : vault_(std::move(vault)) {}
++VaultAuthenticator::VaultAuthenticator(base::WeakPtr<VaultService> vault,
++                                       bool only_this_mac)
++    : vault_(std::move(vault)), only_this_mac_(only_this_mac) {}
+ 
+ VaultAuthenticator::~VaultAuthenticator() {
+   Cancel();
+@@ -123,7 +127,7 @@ void VaultAuthenticator::MakeCredential(
+       request.rp.id,
+       {request.user.id, request.user.name.value_or(""),
+        request.user.display_name.value_or("")},
+-      GetIds(request.exclude_list),
++      GetIds(request.exclude_list), only_this_mac_,
+       request.prf && request.prf_input ? ToSalts(*request.prf_input) : nullptr,
+       base::BindOnce(&VaultAuthenticator::OnCreated, weak_factory_.GetWeakPtr(),
+                      request.rp.id, request.prf, std::move(callback)));
+@@ -153,7 +157,7 @@ void VaultAuthenticator::OnCreated(
+   device::AuthenticatorMakeCredentialResponse response(
+       FidoTransportProtocol::kInternal,
+       device::AttestationObject(
+-          MakeAuthenticatorData(rp_id, std::move(credential)),
++          MakeAuthenticatorData(rp_id, only_this_mac_, std::move(credential)),
+           std::make_unique<device::NoneAttestationStatement>()));
+   response.is_resident_key = true;
+   response.transports.emplace({FidoTransportProtocol::kInternal});
+@@ -180,8 +184,14 @@ void VaultAuthenticator::GetAssertion(device::CtapGetAssertionRequest request,
+   asking_ = true;
+   vault_->SignWithPasskeys(
+       request.rp_id, GetIds(request.allow_list),
+-      MakeAuthenticatorData(request.rp_id, std::nullopt).SerializeToByteArray(),
+-      base::ToVector(request.client_data_hash), std::move(salts),
++      {MakeAuthenticatorData(request.rp_id, /*only_this_mac=*/false,
++                             std::nullopt)
++           .SerializeToByteArray(),
++       MakeAuthenticatorData(request.rp_id, /*only_this_mac=*/true,
++                             std::nullopt)
++           .SerializeToByteArray(),
++       base::ToVector(request.client_data_hash)},
++      std::move(salts),
+       base::BindOnce(&VaultAuthenticator::OnSigned, weak_factory_.GetWeakPtr(),
+                      request.rp_id, std::move(callback)));
+ }
+@@ -206,15 +216,16 @@ void VaultAuthenticator::OnSigned(
+   std::vector<device::AuthenticatorGetAssertionResponse> responses;
+   for (VaultService::SignedPasskey& passkey : *passkeys) {
+     device::AuthenticatorGetAssertionResponse& response =
+-        responses.emplace_back(MakeAuthenticatorData(rp_id, std::nullopt),
+-                               std::move(passkey.signature->signature),
+-                               FidoTransportProtocol::kInternal);
++        responses.emplace_back(
++            MakeAuthenticatorData(
++                rp_id, passkey.passkey->passkey->only_this_mac, std::nullopt),
++            std::move(passkey.signature), FidoTransportProtocol::kInternal);
+     response.credential = device::PublicKeyCredentialDescriptor(
+         device::CredentialType::kPublicKey,
+         passkey.passkey->passkey->credential_id);
+     response.user_entity = ToUser(*passkey.passkey);
+-    if (passkey.signature->prf) {
+-      response.hmac_secret = FromPrf(*passkey.signature->prf);
++    if (passkey.prf) {
++      response.hmac_secret = FromPrf(*passkey.prf);
+     }
+   }
+   std::move(callback).Run(device::GetAssertionStatus::kSuccess,
+@@ -274,7 +285,7 @@ device::AuthenticatorType VaultAuthenticator::GetType() const {
+ }
+ 
+ std::string VaultAuthenticator::GetId() const {
+-  return "stainless-vault";
++  return only_this_mac_ ? kVaultThisMacId : "stainless-vault";
+ }
+ 
+ const device::AuthenticatorSupportedOptions& VaultAuthenticator::Options()
+@@ -303,9 +314,11 @@ base::WeakPtr<device::FidoAuthenticator> VaultAuthenticator::GetWeakPtr() {
+ }
+ 
+ VaultAuthenticatorDiscovery::VaultAuthenticatorDiscovery(
+-    base::WeakPtr<VaultService> vault)
++    base::WeakPtr<VaultService> vault,
++    device::FidoRequestType request_type)
+     : FidoDiscoveryBase(FidoTransportProtocol::kInternal),
+-      vault_(std::move(vault)) {}
++      vault_(std::move(vault)),
++      request_type_(request_type) {}
+ 
+ VaultAuthenticatorDiscovery::~VaultAuthenticatorDiscovery() = default;
+ 
+@@ -331,7 +344,15 @@ void VaultAuthenticatorDiscovery::OnVaultLoaded() {
+     return;
+   }
+   authenticator_ = std::make_unique<VaultAuthenticator>(vault_);
+-  observer()->DiscoveryStarted(this, /*success=*/true, {authenticator_.get()});
++  std::vector<device::FidoAuthenticator*> authenticators = {
++      authenticator_.get()};
++  if (request_type_ == device::FidoRequestType::kMakeCredential &&
++      vault_->HasEnclave()) {
++    this_mac_authenticator_ =
++        std::make_unique<VaultAuthenticator>(vault_, /*only_this_mac=*/true);
++    authenticators.push_back(this_mac_authenticator_.get());
++  }
++  observer()->DiscoveryStarted(this, /*success=*/true, authenticators);
+ }
+ 
+ }  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_authenticator.h b/chrome/browser/stainless_vault/vault_authenticator.h
+index 32b497e32e0cc7cc11d1504ed2e0a1c91736b75a..65bab267a63818780e4e398d29ff69ad7c88d1db 100644
+--- a/chrome/browser/stainless_vault/vault_authenticator.h
++++ b/chrome/browser/stainless_vault/vault_authenticator.h
+@@ -18,11 +18,16 @@
+ 
+ namespace stainless_vault {
+ 
++// The ID of the authenticator with `only_this_mac`.
++inline constexpr char kVaultThisMacId[] = "stainless-vault-this-mac";
++
+ // Makes and uses the vault's passkeys for one request of a website. Every use
+ // asks for the user with Touch ID or the Mac's password.
+ class VaultAuthenticator final : public device::FidoAuthenticator {
+  public:
+-  explicit VaultAuthenticator(base::WeakPtr<VaultService> vault);
++  // With `only_this_mac`, new passkeys cannot be used on another one.
++  explicit VaultAuthenticator(base::WeakPtr<VaultService> vault,
++                              bool only_this_mac = false);
+   VaultAuthenticator(const VaultAuthenticator&) = delete;
+   VaultAuthenticator& operator=(const VaultAuthenticator&) = delete;
+   ~VaultAuthenticator() override;
+@@ -59,6 +64,7 @@ class VaultAuthenticator final : public device::FidoAuthenticator {
+                                PasskeyError> passkeys);
+ 
+   const base::WeakPtr<VaultService> vault_;
++  const bool only_this_mac_;
+   // The vault's question to the user is for this request.
+   bool asking_ = false;
+   base::WeakPtrFactory<VaultAuthenticator> weak_factory_{this};
+@@ -67,7 +73,10 @@ class VaultAuthenticator final : public device::FidoAuthenticator {
+ // Offers the vault, if there is one that can be opened.
+ class VaultAuthenticatorDiscovery final : public device::FidoDiscoveryBase {
+  public:
+-  explicit VaultAuthenticatorDiscovery(base::WeakPtr<VaultService> vault);
++  // For a new passkey there is a second authenticator, for one that is only on
++  // this Mac.
++  VaultAuthenticatorDiscovery(base::WeakPtr<VaultService> vault,
++                              device::FidoRequestType request_type);
+   ~VaultAuthenticatorDiscovery() override;
+ 
+   // device::FidoDiscoveryBase:
+@@ -78,7 +87,9 @@ class VaultAuthenticatorDiscovery final : public device::FidoDiscoveryBase {
+   void OnVaultLoaded();
+ 
+   const base::WeakPtr<VaultService> vault_;
++  const device::FidoRequestType request_type_;
+   std::unique_ptr<VaultAuthenticator> authenticator_;
++  std::unique_ptr<VaultAuthenticator> this_mac_authenticator_;
+   base::WeakPtrFactory<VaultAuthenticatorDiscovery> weak_factory_{this};
+ };
+ 
+diff --git a/chrome/browser/stainless_vault/vault_authenticator_unittest.cc b/chrome/browser/stainless_vault/vault_authenticator_unittest.cc
+index 035259e62c765c109d280b56b5930bb5d0f56de5..d0cfbfe348557e80604f415cb0b730a3c5757b01 100644
+--- a/chrome/browser/stainless_vault/vault_authenticator_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_authenticator_unittest.cc
+@@ -55,8 +55,9 @@ class StainlessVaultAuthenticatorTest : public StainlessVaultServiceTest {
+             {{device::CredentialType::kPublicKey, algorithm}}));
+   }
+ 
+-  Created Make(device::CtapMakeCredentialRequest request) {
+-    VaultAuthenticator authenticator(service_->AsWeakPtr());
++  Created Make(device::CtapMakeCredentialRequest request,
++               bool only_this_mac = false) {
++    VaultAuthenticator authenticator(service_->AsWeakPtr(), only_this_mac);
+     base::test::TestFuture<
+         MakeCredentialStatus,
+         std::optional<device::AuthenticatorMakeCredentialResponse>>
+@@ -153,6 +154,55 @@ TEST_F(StainlessVaultAuthenticatorTest, OpensALockedVaultWithOnePrompt) {
+   EXPECT_EQ(service_->state(), VaultState::kUnlocked);
+ }
+ 
++TEST_F(StainlessVaultAuthenticatorTest, SignsWithAPasskeyOfThisMacOnly) {
++  MakeVault(/*use_enclave=*/true);
++  ASSERT_EQ(Make(NewRequest({1})).first, MakeCredentialStatus::kSuccess);
++  auto [status, created] = Make(NewRequest({2}), /*only_this_mac=*/true);
++  ASSERT_EQ(status, MakeCredentialStatus::kSuccess);
++  const device::AuthenticatorData& data =
++      created->attestation_object.authenticator_data();
++  EXPECT_TRUE(data.obtained_user_verification());
++  EXPECT_FALSE(data.backup_eligible());
++  const auto key = crypto::keypair::PublicKey::FromSubjectPublicKeyInfo(
++      *data.attested_data()->public_key()->der_bytes);
++  ASSERT_TRUE(key);
++
++  const device::CtapGetAssertionRequest request(kSite, "{}");
++  for (const bool lock : {false, true}) {
++    if (lock) {
++      service_->Lock();
++    }
++    const int prompts = platform_->prompts;
++    const auto [signed_status, responses] = Sign(request);
++    EXPECT_EQ(signed_status, GetAssertionStatus::kSuccess);
++    EXPECT_EQ(platform_->prompts, prompts + 1);
++    EXPECT_FALSE(platform_->prompt_answered);
++    ASSERT_EQ(responses.size(), 2u);
++    for (const auto& response : responses) {
++      const bool only_this_mac =
++          response.user_entity->id == std::vector<uint8_t>{2};
++      EXPECT_EQ(response.authenticator_data.backup_eligible(), !only_this_mac);
++      if (only_this_mac) {
++        std::vector<uint8_t> message =
++            response.authenticator_data.SerializeToByteArray();
++        message.insert(message.end(), request.client_data_hash.begin(),
++                       request.client_data_hash.end());
++        EXPECT_TRUE(crypto::sign::Verify(crypto::sign::ECDSA_SHA256, *key,
++                                         message, response.signature));
++      }
++    }
++  }
++
++  // On another Mac the portable one still works.
++  platform_->signing_keys.clear();
++  EXPECT_EQ(Sign(request).second.size(), 1u);
++  device::CtapGetAssertionRequest named = request;
++  named.allow_list = {Descriptor(data.attested_data()->credential_id())};
++  EXPECT_EQ(Sign(named).first, GetAssertionStatus::kUserConsentDenied);
++  // The failure leaves nothing behind.
++  EXPECT_EQ(Make(NewRequest({3})).first, MakeCredentialStatus::kSuccess);
++}
++
+ TEST_F(StainlessVaultAuthenticatorTest, KeepsToTheSitesLists) {
+   MakeVault(/*use_enclave=*/true);
+   auto [status, created] = Make(NewRequest({1}));
+@@ -254,8 +304,8 @@ class Requester : public device::FidoRequestHandlerBase,
+   static std::vector<std::unique_ptr<device::FidoDiscoveryBase>> Discoveries(
+       base::WeakPtr<VaultService> vault) {
+     std::vector<std::unique_ptr<device::FidoDiscoveryBase>> discoveries;
+-    discoveries.push_back(
+-        std::make_unique<VaultAuthenticatorDiscovery>(std::move(vault)));
++    discoveries.push_back(std::make_unique<VaultAuthenticatorDiscovery>(
++        std::move(vault), device::FidoRequestType::kGetAssertion));
+     return discoveries;
+   }
+ 
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 673a46479be1e1a30e01d0c2eb998fcffa999750..88d678dbd0279f7470167172255ba34a17897c37 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -196,7 +196,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <summary>Export</summary>
+     <p>This saves everything in the vault to one encrypted file, for a backup or
+     another program. Only its passphrase opens it: Touch ID and the recovery key do
+-    not. If you lose the passphrase, nobody can open the file.</p>
++    not. If you lose the passphrase, nobody can open the file. Passkeys that are
++    only on this Mac are left out.</p>
+     <form id="export-form">
+       <label for="export-passphrase">Passphrase for the file, at least 12
+       characters</label>
+@@ -535,6 +536,7 @@ function renderItem(item) {
+   return row(
+       item.id, item.title,
+       [item.kind === 'passkey' ? 'Passkey for ' + item.passkeySite : '',
++       item.onlyThisMac ? 'only on this Mac' : '',
+        item.username || new Date(item.modified).toLocaleDateString()]
+           .filter(Boolean).join(', '),
+       ...(item.kind === 'passkey' ? [] :
+diff --git a/chrome/browser/stainless_vault/vault_platform.h b/chrome/browser/stainless_vault/vault_platform.h
+index 15f26a6a113c757475be9f51ef82856fd4ae9071..44eea7efad07f6b075d14953434b43f4f203f033 100644
+--- a/chrome/browser/stainless_vault/vault_platform.h
++++ b/chrome/browser/stainless_vault/vault_platform.h
+@@ -6,6 +6,7 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <vector>
+ 
+ #include "base/functional/callback.h"
+ #include "components/stainless_vault/enclave/enclave_key.h"
+@@ -42,6 +43,9 @@ class VaultPlatform {
+   virtual bool HasEnclave() = 0;
+   virtual std::optional<EnclaveKeyPair> CreateEnclaveKey() = 0;
+ 
++  // A key for a passkey that is only on this Mac.
++  virtual std::optional<EnclaveKeyPair> CreateEnclaveSigningKey() = 0;
++
+   // Both show a prompt, one at a time. The callback is dropped if the prompt is
+   // closed by ClosePrompt().
+   virtual void AskForSlotSecret(const Slot& slot,
+@@ -49,6 +53,11 @@ class VaultPlatform {
+   // `reason` completes the sentence "Stainless is trying to ...".
+   virtual void AskForUser(const std::u16string& reason,
+                           EnclavePrompt::ConfirmCallback callback) = 0;
++  // Signs with the enclave after one of these two succeeded, without asking
++  // again. Fails if the prompt was closed since.
++  virtual void SignWithEnclave(const std::vector<uint8_t>& saved_key,
++                               const std::vector<uint8_t>& message,
++                               EnclavePrompt::SignCallback callback) = 0;
+   virtual void ClosePrompt() = 0;
+ 
+   // Copies it for a minute. Returns false if that did not work.
+diff --git a/chrome/browser/stainless_vault/vault_platform.mm b/chrome/browser/stainless_vault/vault_platform.mm
+index c66f0d2bace69b7c5fdcd062bd3daed81d67b3a3..a0117a4c1136110bcabf4813ab778d0e434e72a9 100644
+--- a/chrome/browser/stainless_vault/vault_platform.mm
++++ b/chrome/browser/stainless_vault/vault_platform.mm
+@@ -73,6 +73,20 @@ class MacVaultPlatform final : public VaultPlatform {
+     prompt_->Confirm(std::move(callback));
+   }
+ 
++  std::optional<EnclaveKeyPair> CreateEnclaveSigningKey() override {
++    return stainless_vault::CreateEnclaveSigningKey();
++  }
++
++  void SignWithEnclave(const std::vector<uint8_t>& saved_key,
++                       const std::vector<uint8_t>& message,
++                       EnclavePrompt::SignCallback callback) override {
++    if (!prompt_) {
++      std::move(callback).Run(base::unexpected(EnclaveError::kCancelled));
++      return;
++    }
++    prompt_->Sign(saved_key, message, std::move(callback));
++  }
++
+   void ClosePrompt() override { prompt_.reset(); }
+ 
+   bool CopyForAMinute(const std::string& secret) override {
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index b427d9f0839caeb9fd9a9c9dfc54654dc28593dc..f26782b79116e921252875d4c3659ad5333e39f7 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -7,6 +7,7 @@
+ 
+ #include "base/barrier_callback.h"
+ #include "base/check.h"
++#include "base/containers/extend.h"
+ #include "base/containers/span.h"
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+@@ -248,6 +249,7 @@ void VaultService::StartWorker() {
+ 
+ void VaultService::EndSession() {
+   session_factory_.InvalidateWeakPtrs();
++  signing_factory_.InvalidateWeakPtrs();
+   lock_timer_.Stop();
+   platform_->ClosePrompt();
+   unconfirmed_key_.reset();
+@@ -978,23 +980,29 @@ void VaultService::ClosePasskeyPrompt() {
+     // Stops opening it.
+     Lock();
+   } else if (passkey_prompt_) {
+-    busy_ = false;
+-    passkey_prompt_ = false;
+-    platform_->ClosePrompt();
++    signing_factory_.InvalidateWeakPtrs();
++    FinishSigning();
+   }
+ }
+ 
++void VaultService::FinishSigning() {
++  busy_ = false;
++  passkey_prompt_ = false;
++  platform_->ClosePrompt();
++}
++
+ void VaultService::CreatePasskey(
+     const std::string& rp_id,
+     const PasskeyUser& user,
+     const std::vector<std::vector<uint8_t>>& excluded,
++    bool only_this_mac,
+     mojom::PrfValuesPtr prf_salts,
+     CreatePasskeyCallback callback) {
+   AskForPasskey(
+       u"save a passkey for " + base::UTF8ToUTF16(rp_id),
+       base::BindOnce(&VaultService::OnCreatePasskeyAllowed,
+                      weak_factory_.GetWeakPtr(), rp_id, user, excluded,
+-                     std::move(prf_salts),
++                     only_this_mac, std::move(prf_salts),
+                      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+                          std::move(callback),
+                          base::expected<mojom::NewPasskeyPtr, PasskeyError>(
+@@ -1005,6 +1013,7 @@ void VaultService::OnCreatePasskeyAllowed(
+     const std::string& rp_id,
+     const PasskeyUser& user,
+     const std::vector<std::vector<uint8_t>>& excluded,
++    bool only_this_mac,
+     mojom::PrfValuesPtr prf_salts,
+     CreatePasskeyCallback callback,
+     VaultResult result) {
+@@ -1013,21 +1022,22 @@ void VaultService::OnCreatePasskeyAllowed(
+     return;
+   }
+   if (excluded.empty()) {
+-    OnExcludedPasskeys(rp_id, user, std::move(prf_salts), std::move(callback),
+-                       {});
++    OnExcludedPasskeys(rp_id, user, only_this_mac, std::move(prf_salts),
++                       std::move(callback), {});
+     return;
+   }
+   // Only now: a site must not learn without the user which ones there are.
+   worker_->FindPasskeys(
+       rp_id, excluded,
+       base::BindOnce(&VaultService::OnExcludedPasskeys,
+-                     session_factory_.GetWeakPtr(), rp_id, user,
++                     session_factory_.GetWeakPtr(), rp_id, user, only_this_mac,
+                      std::move(prf_salts), std::move(callback)));
+ }
+ 
+ void VaultService::OnExcludedPasskeys(
+     const std::string& rp_id,
+     const PasskeyUser& user,
++    bool only_this_mac,
+     mojom::PrfValuesPtr prf_salts,
+     CreatePasskeyCallback callback,
+     std::vector<mojom::ItemSummaryPtr> excluded) {
+@@ -1035,8 +1045,19 @@ void VaultService::OnExcludedPasskeys(
+     std::move(callback).Run(base::unexpected(PasskeyError::kExcluded));
+     return;
+   }
++  mojom::EnclaveKeyPtr enclave;
++  if (only_this_mac) {
++    std::optional<EnclaveKeyPair> key = platform_->CreateEnclaveSigningKey();
++    if (!key) {
++      std::move(callback).Run(base::unexpected(PasskeyError::kFailed));
++      return;
++    }
++    enclave = mojom::EnclaveKey::New(std::move(key->public_key),
++                                     std::move(key->saved_key));
++  }
+   worker_->CreatePasskey(
+-      rp_id, user.handle, user.name, user.display_name, std::move(prf_salts),
++      rp_id, user.handle, user.name, user.display_name, std::move(enclave),
++      std::move(prf_salts),
+       base::BindOnce(&VaultService::OnPasskeyCreated,
+                      session_factory_.GetWeakPtr(), std::move(callback)));
+ }
+@@ -1066,15 +1087,14 @@ void VaultService::OnPasskeyCreated(CreatePasskeyCallback callback,
+ void VaultService::SignWithPasskeys(
+     const std::string& rp_id,
+     const std::vector<std::vector<uint8_t>>& allowed,
+-    const std::vector<uint8_t>& authenticator_data,
+-    const std::vector<uint8_t>& client_data_hash,
++    const PasskeyMessage& message,
+     PrfSalts prf_salts,
+     SignCallback callback) {
+   AskForPasskey(
+       u"sign in to " + base::UTF8ToUTF16(rp_id) + u" with a passkey",
+       base::BindOnce(
+           &VaultService::OnSignAllowed, weak_factory_.GetWeakPtr(), rp_id,
+-          allowed, authenticator_data, client_data_hash, std::move(prf_salts),
++          allowed, message, std::move(prf_salts),
+           mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+               std::move(callback),
+               base::expected<std::vector<SignedPasskey>, PasskeyError>(
+@@ -1084,8 +1104,7 @@ void VaultService::SignWithPasskeys(
+ void VaultService::OnSignAllowed(
+     const std::string& rp_id,
+     const std::vector<std::vector<uint8_t>>& allowed,
+-    const std::vector<uint8_t>& authenticator_data,
+-    const std::vector<uint8_t>& client_data_hash,
++    const PasskeyMessage& message,
+     PrfSalts prf_salts,
+     SignCallback callback,
+     VaultResult result) {
+@@ -1093,22 +1112,24 @@ void VaultService::OnSignAllowed(
+     std::move(callback).Run(base::unexpected(PasskeyError::kRefused));
+     return;
+   }
++  // Nobody else may ask or close the prompt until the enclave has signed too.
++  busy_ = true;
++  passkey_prompt_ = true;
+   worker_->FindPasskeys(
+       rp_id, allowed,
+       base::BindOnce(&VaultService::OnPasskeysToSign,
+-                     session_factory_.GetWeakPtr(), !allowed.empty(),
+-                     authenticator_data, client_data_hash, std::move(prf_salts),
+-                     std::move(callback)));
++                     signing_factory_.GetWeakPtr(), !allowed.empty(), message,
++                     std::move(prf_salts), std::move(callback)));
+ }
+ 
+ void VaultService::OnPasskeysToSign(
+     bool only_one,
+-    const std::vector<uint8_t>& authenticator_data,
+-    const std::vector<uint8_t>& client_data_hash,
++    const PasskeyMessage& message,
+     PrfSalts prf_salts,
+     SignCallback callback,
+     std::vector<mojom::ItemSummaryPtr> passkeys) {
+   if (passkeys.empty()) {
++    FinishSigning();
+     std::move(callback).Run(base::unexpected(PasskeyError::kNotFound));
+     return;
+   }
+@@ -1117,35 +1138,73 @@ void VaultService::OnPasskeysToSign(
+   }
+   const auto collect = base::BarrierCallback<SignedPasskey>(
+       passkeys.size(),
+-      base::BindOnce(
+-          [](SignCallback callback, std::vector<SignedPasskey> passkeys) {
+-            if (!std::ranges::all_of(passkeys,
+-                                     [](const SignedPasskey& passkey) {
+-                                       return !!passkey.signature;
+-                                     })) {
+-              std::move(callback).Run(base::unexpected(PasskeyError::kFailed));
+-              return;
+-            }
+-            std::move(callback).Run(std::move(passkeys));
+-          },
+-          std::move(callback)));
++      base::BindOnce(&VaultService::OnAllPasskeysSigned,
++                     signing_factory_.GetWeakPtr(), std::move(callback)));
+   for (mojom::ItemSummaryPtr& passkey : passkeys) {
+     auto salts = prf_salts.find(passkey->passkey->credential_id);
+     if (salts == prf_salts.end()) {
+       salts = prf_salts.find({});
+     }
+     const ItemId id = passkey->id;
++    const std::vector<uint8_t>& data = passkey->passkey->only_this_mac
++                                           ? message.authenticator_data_this_mac
++                                           : message.authenticator_data;
+     worker_->SignWithPasskey(
+-        id, authenticator_data, client_data_hash,
++        id, data, message.client_data_hash,
+         salts == prf_salts.end() ? nullptr : salts->second.Clone(),
+-        base::BindOnce(
+-            [](base::RepeatingCallback<void(SignedPasskey)> collect,
+-               mojom::ItemSummaryPtr passkey,
+-               mojom::PasskeySignaturePtr signature) {
+-              collect.Run({std::move(passkey), std::move(signature)});
+-            },
+-            collect, std::move(passkey)));
++        base::BindOnce(&VaultService::OnPasskeySigned,
++                       signing_factory_.GetWeakPtr(), std::move(passkey),
++                       message, collect));
++  }
++}
++
++void VaultService::OnPasskeySigned(
++    mojom::ItemSummaryPtr passkey,
++    const PasskeyMessage& message,
++    base::OnceCallback<void(SignedPasskey)> callback,
++    mojom::PasskeySignaturePtr signature) {
++  if (!signature) {
++    std::move(callback).Run({std::move(passkey), {}, nullptr});
++    return;
++  }
++  if (signature->signature->is_signature()) {
++    std::move(callback).Run({std::move(passkey),
++                             std::move(signature->signature->get_signature()),
++                             std::move(signature->prf)});
++    return;
++  }
++  std::vector<uint8_t> data = message.authenticator_data_this_mac;
++  base::Extend(data, message.client_data_hash);
++  platform_->SignWithEnclave(
++      signature->signature->get_enclave_key(), data,
++      base::BindOnce(
++          [](mojom::ItemSummaryPtr passkey, mojom::PrfValuesPtr prf,
++             base::OnceCallback<void(SignedPasskey)> callback,
++             base::expected<std::vector<uint8_t>, EnclaveError> signature) {
++            if (!signature.has_value()) {
++              LOG(ERROR) << "The Secure Enclave did not sign for a passkey: "
++                         << static_cast<int>(signature.error());
++            }
++            std::move(callback).Run(
++                {std::move(passkey),
++                 std::move(signature).value_or(std::vector<uint8_t>()),
++                 std::move(prf)});
++          },
++          std::move(passkey), std::move(signature->prf), std::move(callback)));
++}
++
++void VaultService::OnAllPasskeysSigned(SignCallback callback,
++                                       std::vector<SignedPasskey> passkeys) {
++  FinishSigning();
++  // One that belongs to another Mac must not get in the way of the others.
++  std::erase_if(passkeys, [](const SignedPasskey& passkey) {
++    return passkey.signature.empty();
++  });
++  if (passkeys.empty()) {
++    std::move(callback).Run(base::unexpected(PasskeyError::kFailed));
++    return;
+   }
++  std::move(callback).Run(std::move(passkeys));
+ }
+ 
+ void VaultService::CopyCode(const ItemId& id, CodeCallback callback) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 9468ed7a7bb639fc856306b95f42973a0f2adb66..6ff5f2c210d80c8b34f0a0570ff629e0ead9b829 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -230,11 +230,20 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void CreatePasskey(const std::string& rp_id,
+                      const PasskeyUser& user,
+                      const std::vector<std::vector<uint8_t>>& excluded,
++                     bool only_this_mac,
+                      mojom::PrfValuesPtr prf_salts,
+                      CreatePasskeyCallback callback);
+   struct SignedPasskey {
+     mojom::ItemSummaryPtr passkey;
+-    mojom::PasskeySignaturePtr signature;
++    std::vector<uint8_t> signature;
++    mojom::PrfValuesPtr prf;
++  };
++  // What an authenticator signs.
++  struct PasskeyMessage {
++    std::vector<uint8_t> authenticator_data;
++    // The same for a passkey that is only on this Mac.
++    std::vector<uint8_t> authenticator_data_this_mac;
++    std::vector<uint8_t> client_data_hash;
+   };
+   // By credential ID. The one with an empty ID is for all others.
+   using PrfSalts = std::map<std::vector<uint8_t>, mojom::PrfValuesPtr>;
+@@ -244,8 +253,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   // user.
+   void SignWithPasskeys(const std::string& rp_id,
+                         const std::vector<std::vector<uint8_t>>& allowed,
+-                        const std::vector<uint8_t>& authenticator_data,
+-                        const std::vector<uint8_t>& client_data_hash,
++                        const PasskeyMessage& message,
+                         PrfSalts prf_salts,
+                         SignCallback callback);
+   // Closes the question of these two, for a site that no longer waits.
+@@ -375,11 +383,13 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void OnCreatePasskeyAllowed(const std::string& rp_id,
+                               const PasskeyUser& user,
+                               const std::vector<std::vector<uint8_t>>& excluded,
++                              bool only_this_mac,
+                               mojom::PrfValuesPtr prf_salts,
+                               CreatePasskeyCallback callback,
+                               VaultResult result);
+   void OnExcludedPasskeys(const std::string& rp_id,
+                           const PasskeyUser& user,
++                          bool only_this_mac,
+                           mojom::PrfValuesPtr prf_salts,
+                           CreatePasskeyCallback callback,
+                           std::vector<mojom::ItemSummaryPtr> excluded);
+@@ -387,18 +397,25 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                         mojom::NewPasskeyPtr passkey);
+   void OnSignAllowed(const std::string& rp_id,
+                      const std::vector<std::vector<uint8_t>>& allowed,
+-                     const std::vector<uint8_t>& authenticator_data,
+-                     const std::vector<uint8_t>& client_data_hash,
++                     const PasskeyMessage& message,
+                      PrfSalts prf_salts,
+                      SignCallback callback,
+                      VaultResult result);
+   void OnPasskeysToSign(bool only_one,
+-                        const std::vector<uint8_t>& authenticator_data,
+-                        const std::vector<uint8_t>& client_data_hash,
++                        const PasskeyMessage& message,
+                         PrfSalts prf_salts,
+                         SignCallback callback,
+                         std::vector<mojom::ItemSummaryPtr> passkeys);
+ 
++  void OnPasskeySigned(mojom::ItemSummaryPtr passkey,
++                       const PasskeyMessage& message,
++                       base::OnceCallback<void(SignedPasskey)> callback,
++                       mojom::PasskeySignaturePtr signature);
++  void OnAllPasskeysSigned(SignCallback callback,
++                           std::vector<SignedPasskey> passkeys);
++  // Ends the use of the prompt that the user answered.
++  void FinishSigning();
++
+   void OnCopyCodeAllowed(const ItemId& id,
+                          CodeCallback callback,
+                          base::expected<void, EnclaveError> allowed);
+@@ -447,7 +464,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   std::map<url::Origin, mojom::SiteHintsPtr> site_hints_;
+   Header header_;
+   bool busy_ = false;
+-  // A question for a passkey is open.
++  // A question for a passkey is open, or its answer is used to sign.
+   bool passkey_prompt_ = false;
+   std::vector<base::OnceClosure> when_loaded_;
+   std::unique_ptr<UnconfirmedKey> unconfirmed_key_;
+@@ -459,6 +476,8 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+ 
+   // Everything that must not go on after the vault was locked.
+   base::WeakPtrFactory<VaultService> session_factory_{this};
++  // The passkeys that are being signed with.
++  base::WeakPtrFactory<VaultService> signing_factory_{this};
+   base::WeakPtrFactory<VaultService> weak_factory_{this};
+ };
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.cc b/chrome/browser/stainless_vault/vault_service_test_base.cc
+index da4c1c31f5246d3e0dcb39b9efa13eb60ea4eaf9..342512cad41552166265b52c869887f46425a914 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.cc
++++ b/chrome/browser/stainless_vault/vault_service_test_base.cc
+@@ -2,6 +2,8 @@
+ 
+ #include "chrome/browser/stainless_vault/vault_service_test_base.h"
+ 
++#include "crypto/sign.h"
++
+ namespace stainless_vault {
+ 
+ FakePlatform::FakePlatform() = default;
+@@ -42,6 +44,7 @@ void FakePlatform::AskForSlotSecret(const Slot& slot,
+     std::move(callback).Run(base::unexpected(answer.error()));
+     return;
+   }
++  prompt_answered = true;
+   std::move(callback).Run(
+       SecretKey(EnclavePeerKey(slot).subspan<1, SecretKey::kSize>()));
+ }
+@@ -57,10 +60,33 @@ void FakePlatform::AskForUser(const std::u16string&,
+     pending = std::move(callback);
+     return;
+   }
++  prompt_answered = answer.has_value();
+   std::move(callback).Run(answer);
+ }
+ 
++std::optional<EnclaveKeyPair> FakePlatform::CreateEnclaveSigningKey() {
++  signing_keys.push_back(crypto::keypair::PrivateKey::GenerateEcP256());
++  EnclaveKeyPair key;
++  key.public_key = signing_keys.back().ToUncompressedX962Point();
++  key.saved_key = {static_cast<uint8_t>(signing_keys.size())};
++  return key;
++}
++
++void FakePlatform::SignWithEnclave(const std::vector<uint8_t>& saved_key,
++                                   const std::vector<uint8_t>& message,
++                                   EnclavePrompt::SignCallback callback) {
++  if (!prompt_answered) {
++    std::move(callback).Run(base::unexpected(EnclaveError::kCancelled));
++  } else if (saved_key.at(0) > signing_keys.size()) {
++    std::move(callback).Run(base::unexpected(EnclaveError::kOtherMac));
++  } else {
++    std::move(callback).Run(crypto::sign::Sign(
++        crypto::sign::ECDSA_SHA256, signing_keys[saved_key[0] - 1], message));
++  }
++}
++
+ void FakePlatform::ClosePrompt() {
++  prompt_answered = false;
+   pending.Reset();
+ }
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.h b/chrome/browser/stainless_vault/vault_service_test_base.h
+index ab89abfefe38570f5d71a55612e1544b017d1822..46443b6def9fc266193454c51cf19744d34dd12e 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.h
++++ b/chrome/browser/stainless_vault/vault_service_test_base.h
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/stainless_vault/vault_service.h"
+ #include "components/prefs/testing_pref_service.h"
+ #include "components/stainless_vault/worker/vault_worker.h"
++#include "crypto/keypair.h"
+ #include "mojo/core/test/scoped_mojo_support.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -40,6 +41,10 @@ class FakePlatform : public VaultPlatform {
+   void WatchForLock(base::RepeatingClosure lock) override;
+   bool HasEnclave() override;
+   std::optional<EnclaveKeyPair> CreateEnclaveKey() override;
++  std::optional<EnclaveKeyPair> CreateEnclaveSigningKey() override;
++  void SignWithEnclave(const std::vector<uint8_t>& saved_key,
++                       const std::vector<uint8_t>& message,
++                       EnclavePrompt::SignCallback callback) override;
+   void AskForSlotSecret(const Slot& slot,
+                         EnclavePrompt::Callback callback) override;
+   void Record(VaultEvent event) override;
+@@ -52,6 +57,10 @@ class FakePlatform : public VaultPlatform {
+   base::RepeatingClosure screen_locked;
+   base::expected<void, EnclaveError> answer = base::ok();
+   bool leave_open = false;
++  // A prompt that was answered, and not closed since.
++  bool prompt_answered = false;
++  // The enclave's signing keys. Saved keys are their numbers.
++  std::vector<crypto::keypair::PrivateKey> signing_keys;
+   EnclavePrompt::ConfirmCallback pending;
+   std::string copied;
+   int prompts = 0;
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index f56898cbf5663c4538394cccfc09cd405cc30da0..37b5da0b726a6fff2e7184583e203dc895261364 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -253,6 +253,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               .Set("username", item->username)
+               .Set("passkeySite",
+                    item->passkey ? item->passkey->rp_id : std::string())
++              .Set("onlyThisMac", item->passkey && item->passkey->only_this_mac)
+               .Set("sites", std::move(sites))
+               .Set("title", item->title)
+               .Set("secret", std::ranges::any_of(
+diff --git a/chrome/browser/webauthn/authenticator_request_dialog_controller.cc b/chrome/browser/webauthn/authenticator_request_dialog_controller.cc
+index 023eb9954ae27e49e4b56c835dbf74ddb7e57060..4ce0e852414d2d326075b26ce0caec4fa4ac02d0 100644
+--- a/chrome/browser/webauthn/authenticator_request_dialog_controller.cc
++++ b/chrome/browser/webauthn/authenticator_request_dialog_controller.cc
+@@ -102,6 +102,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "base/mac/mac_util.h"
++#include "chrome/browser/stainless_vault/vault_authenticator.h"
+ #include "device/fido/mac/util.h"
+ #endif
+ 
+@@ -894,7 +895,7 @@ void AuthenticatorRequestDialogController::
+               kHasRecognizedCredential) {
+         ephemeral_state_.did_invoke_platform_despite_no_priority_mechanism_ =
+             true;
+-        StartVault();
++        StartVault(/*only_this_mac=*/false);
+         return;
+       }
+       if (transport_availability_.has_icloud_keychain_credential ==
+@@ -1027,7 +1028,8 @@ bool AuthenticatorRequestDialogController::StartGuidedFlowForHint(
+ 
+ void AuthenticatorRequestDialogController::
+     HideDialogAndDispatchToPlatformAuthenticator(
+-        std::optional<AuthenticatorType> type) {
++        std::optional<AuthenticatorType> type,
++        std::optional<std::string_view> id) {
+   SetCurrentStep(Step::kPlatformAuthenticator);
+ 
+   std::vector<AuthenticatorReference>& authenticators =
+@@ -1056,12 +1058,13 @@ void AuthenticatorRequestDialogController::
+ #endif
+ 
+   auto platform_authenticator_it = std::ranges::find_if(
+-      authenticators, [type](const AuthenticatorReference& ref) -> bool {
++      authenticators, [type, id](const AuthenticatorReference& ref) -> bool {
+         if (type && *type == AuthenticatorType::kEnclave) {
+           return ref.type == *type;
+         }
+         return ref.transport == device::FidoTransportProtocol::kInternal &&
+-               (!type || ref.type == *type);
++               (!type || ref.type == *type) &&
++               (!id || ref.authenticator_id == *id);
+       });
+ 
+   if (platform_authenticator_it == authenticators.end()) {
+@@ -1238,10 +1241,10 @@ void AuthenticatorRequestDialogController::StartPlatformAuthenticatorFlow() {
+       // Step::kChromeProfileCreatePasskey incorporates an incognito warning if
+       // applicable, so the OTR interstitial step only needs to show in the
+       // "old" UI.
+-      after_off_the_record_interstitial_ =
+-          base::BindOnce(&AuthenticatorRequestDialogController::
+-                             HideDialogAndDispatchToPlatformAuthenticator,
+-                         weak_factory_.GetWeakPtr(), std::nullopt);
++      after_off_the_record_interstitial_ = base::BindOnce(
++          &AuthenticatorRequestDialogController::
++              HideDialogAndDispatchToPlatformAuthenticator,
++          weak_factory_.GetWeakPtr(), std::nullopt, std::nullopt);
+       SetCurrentStep(Step::kOffTheRecordInterstitial);
+       return;
+     }
+@@ -1846,8 +1849,12 @@ void AuthenticatorRequestDialogController::StartICloudKeychain() {
+       AuthenticatorType::kICloudKeychain);
+ }
+ 
+-void AuthenticatorRequestDialogController::StartVault() {
+-  HideDialogAndDispatchToPlatformAuthenticator(AuthenticatorType::kVault);
++void AuthenticatorRequestDialogController::StartVault(bool only_this_mac) {
++  HideDialogAndDispatchToPlatformAuthenticator(
++      AuthenticatorType::kVault,
++      only_this_mac
++          ? std::optional<std::string_view>(stainless_vault::kVaultThisMacId)
++          : std::nullopt);
+ }
+ 
+ void AuthenticatorRequestDialogController::StartEnclave() {
+@@ -2055,12 +2062,20 @@ void AuthenticatorRequestDialogController::PopulateMechanisms() {
+           : transport_availability_.vault_credential.has_value() &&
+                 *transport_availability_.make_credential_attachment !=
+                     device::AuthenticatorAttachment::kCrossPlatform) {
+-    const Mechanism::Type mechanism_type = Mechanism::Vault();
+-    model_->mechanisms.emplace_back(
+-        mechanism_type, u"Stainless vault",
+-        GetMechanismIcon(mechanism_type, ui_presentation()),
+-        base::BindRepeating(&AuthenticatorRequestDialogController::StartVault,
+-                            base::Unretained(this)));
++    const auto add = [&](bool only_this_mac, std::u16string name) {
++      const Mechanism::Type mechanism_type = Mechanism::Vault(only_this_mac);
++      model_->mechanisms.emplace_back(
++          mechanism_type, std::move(name),
++          GetMechanismIcon(mechanism_type, ui_presentation()),
++          base::BindRepeating(&AuthenticatorRequestDialogController::StartVault,
++                              base::Unretained(this), only_this_mac));
++    };
++    add(false, u"Stainless vault");
++    if (std::ranges::contains(ephemeral_state_.saved_authenticators_,
++                              stainless_vault::kVaultThisMacId,
++                              &AuthenticatorReference::authenticator_id)) {
++      add(true, u"Stainless vault, only on this Mac");
++    }
+   }
+ 
+   if (!is_get_assertion &&
+@@ -2315,7 +2330,8 @@ AuthenticatorRequestDialogController::IndexOfMakeCredentialPriorityMechanism() {
+   // With a vault, the user decides where a passkey goes.
+   if (hints_.transport.value_or(AuthenticatorTransport::kInternal) ==
+           AuthenticatorTransport::kInternal &&
+-      FindIndexOfFirstMechanismOfType(model_->mechanisms, Mechanism::Vault())) {
++      FindIndexOfFirstMechanismOfType(model_->mechanisms,
++                                      Mechanism::Vault(false))) {
+     return std::nullopt;
+   }
+ 
+diff --git a/chrome/browser/webauthn/authenticator_request_dialog_controller.h b/chrome/browser/webauthn/authenticator_request_dialog_controller.h
+index b50619fb64fa5a1037926a8db82208c7b28f0fa4..d6c8cbd93f5183be7f165096cf4774679e42c861 100644
+--- a/chrome/browser/webauthn/authenticator_request_dialog_controller.h
++++ b/chrome/browser/webauthn/authenticator_request_dialog_controller.h
+@@ -126,8 +126,10 @@ class AuthenticatorRequestDialogController
+   // Proceeds straight to the platform authenticator prompt. If `type` is
+   // `nullopt` then it actives the default platform authenticator. Otherwise it
+   // actives the platform authenticator of the given type.
++  // `id` is for a type with more than one authenticator.
+   void HideDialogAndDispatchToPlatformAuthenticator(
+-      std::optional<device::AuthenticatorType> type = std::nullopt);
++      std::optional<device::AuthenticatorType> type = std::nullopt,
++      std::optional<std::string_view> id = std::nullopt);
+ 
+   // Called when some caBLE event (e.g. receiving a BLE message, connecting to
+   // the tunnel server, etc) happens.
+@@ -396,7 +398,7 @@ class AuthenticatorRequestDialogController
+ 
+   void StartICloudKeychain();
+   // Asks for the vault's passkeys, or to keep a new one there.
+-  void StartVault();
++  void StartVault(bool only_this_mac);
+ 
+   void StartEnclave();
+ 
+diff --git a/chrome/browser/webauthn/authenticator_request_dialog_model.h b/chrome/browser/webauthn/authenticator_request_dialog_model.h
+index a545ee0e781cfd947e247f236447e7f01b82ca84..b8329641604ff6ae78f9629586632ad7bbeac5df 100644
+--- a/chrome/browser/webauthn/authenticator_request_dialog_model.h
++++ b/chrome/browser/webauthn/authenticator_request_dialog_model.h
+@@ -351,7 +351,8 @@ struct AuthenticatorRequestDialogModel
+         base::StrongAlias<class iCloudKeychainTag, std::monostate>;
+     using Hybrid = base::StrongAlias<class HybridTag, std::monostate>;
+     using Enclave = base::StrongAlias<class EnclaveTag, std::monostate>;
+-    using Vault = base::StrongAlias<class VaultTag, std::monostate>;
++    // Whether a new passkey is only on this Mac.
++    using Vault = base::StrongAlias<class VaultTag, bool>;
+     using SignInAgain = base::StrongAlias<class SignInAgainTag, std::monostate>;
+     using Type = std::variant<Credential,
+                               Password,
+diff --git a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+index e529b9004cfbdeb47e48cd506177742bc54ad11b..5c2915ace9f61c406811f0709d15b6ddccfd778c 100644
+--- a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
++++ b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+@@ -768,7 +768,7 @@ void ChromeAuthenticatorRequestDelegate::ConfigureDiscoveries(
+             stainless_vault::VaultServiceFactory::GetForProfile(profile())) {
+       platform_discoveries_.push_back(
+           std::make_unique<stainless_vault::VaultAuthenticatorDiscovery>(
+-              vault->AsWeakPtr()));
++              vault->AsWeakPtr(), request_type));
+     }
+   }
+ #endif
+diff --git a/chrome/browser/webauthn/stainless_vault_dialog_unittest.cc b/chrome/browser/webauthn/stainless_vault_dialog_unittest.cc
+index 08c1b5b3816307cd32b1f240d9bf1722e014010e..0f5b1cb54010b6338e89ff3547d82d53656e7c79 100644
+--- a/chrome/browser/webauthn/stainless_vault_dialog_unittest.cc
++++ b/chrome/browser/webauthn/stainless_vault_dialog_unittest.cc
+@@ -32,6 +32,7 @@ using TransportAvailabilityInfo =
+     device::FidoRequestHandlerBase::TransportAvailabilityInfo;
+ 
+ constexpr char kVault[] = "stainless-vault";
++constexpr char kVaultThisMac[] = "stainless-vault-this-mac";
+ 
+ class StainlessVaultDialogTest : public ChromeRenderViewHostTestHarness {
+  protected:
+@@ -53,6 +54,11 @@ class StainlessVaultDialogTest : public ChromeRenderViewHostTestHarness {
+         [&](const std::string& id) { dispatched_.push_back(id); }));
+     controller_->saved_authenticators().emplace_back(
+         kVault, FidoTransportProtocol::kInternal, AuthenticatorType::kVault);
++    if (info.request_type == device::FidoRequestType::kMakeCredential) {
++      controller_->saved_authenticators().emplace_back(
++          kVaultThisMac, FidoTransportProtocol::kInternal,
++          AuthenticatorType::kVault);
++    }
+     controller_->StartFlow(std::move(info), {});
+     task_environment()->RunUntilIdle();
+   }
+@@ -108,12 +114,19 @@ TEST_F(StainlessVaultDialogTest, AsksWhereANewPasskeyGoes) {
+   StartFlow(CreateInfo(device::AuthenticatorAttachment::kAny));
+   EXPECT_EQ(model_->step(), Step::kMechanismSelection);
+   EXPECT_TRUE(dispatched_.empty());
+-  ASSERT_EQ(VaultMechanisms().size(), 1u);
++  ASSERT_EQ(VaultMechanisms().size(), 2u);
+   EXPECT_EQ(VaultMechanisms()[0]->name, u"Stainless vault");
++  EXPECT_EQ(VaultMechanisms()[1]->name, u"Stainless vault, only on this Mac");
+   VaultMechanisms()[0]->callback.Run();
+   task_environment()->RunUntilIdle();
+   EXPECT_EQ(dispatched_, std::vector<std::string>{kVault});
+ 
++  dispatched_.clear();
++  StartFlow(CreateInfo(device::AuthenticatorAttachment::kAny));
++  VaultMechanisms()[1]->callback.Run();
++  task_environment()->RunUntilIdle();
++  EXPECT_EQ(dispatched_, std::vector<std::string>{kVaultThisMac});
++
+   // Only a security key will do for this site.
+   StartFlow(CreateInfo(device::AuthenticatorAttachment::kCrossPlatform));
+   EXPECT_TRUE(VaultMechanisms().empty());
+diff --git a/components/stainless_vault/enclave/BUILD.gn b/components/stainless_vault/enclave/BUILD.gn
+index 4a837ac5a4905e86f4cd882ad20a9554b258efb9..ff758e4f98bc4370e28595d7c1a23a942d43bb56 100644
+--- a/components/stainless_vault/enclave/BUILD.gn
++++ b/components/stainless_vault/enclave/BUILD.gn
+@@ -61,6 +61,7 @@ source_set("unit_tests") {
+     ":enclave",
+     "//base/test:test_support",
+     "//components/stainless_vault",
++    "//crypto",
+     "//testing/gtest",
+   ]
+ }
+diff --git a/components/stainless_vault/enclave/enclave_key.h b/components/stainless_vault/enclave/enclave_key.h
+index efad8990c67a87a5529cd1264d3368c19d56bfa6..72390f71e51bbcca5febcb90b2932a68e0c89dbc 100644
+--- a/components/stainless_vault/enclave/enclave_key.h
++++ b/components/stainless_vault/enclave/enclave_key.h
+@@ -10,7 +10,9 @@
+ 
+ #include "base/containers/span.h"
+ #include "base/functional/callback.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/types/expected.h"
+ #include "components/stainless_vault/secret.h"
+ 
+@@ -43,6 +45,10 @@ bool IsEnclaveAvailable();
+ std::optional<EnclaveKeyPair> CreateEnclaveKey(
+     EnclaveUse use = EnclaveUse::kAskForUser);
+ 
++// The same for a key that signs instead of opening a vault.
++std::optional<EnclaveKeyPair> CreateEnclaveSigningKey(
++    EnclaveUse use = EnclaveUse::kAskForUser);
++
+ enum class EnclaveError {
+   // The user or the system closed the prompt.
+   kCancelled,
+@@ -53,8 +59,8 @@ enum class EnclaveError {
+   kFailed,
+ };
+ 
+-// Asks for the user once. Destroying this closes the prompt; the callback does
+-// not run then.
++// Asks for the user once, whatever is done with it. Destroying this closes the
++// prompt; the callback does not run then.
+ class EnclavePrompt {
+  public:
+   using Callback =
+@@ -76,6 +82,14 @@ class EnclavePrompt {
+       base::OnceCallback<void(base::expected<void, EnclaveError>)>;
+   void Confirm(ConfirmCallback callback);
+ 
++  // Lets the enclave sign with a key of CreateEnclaveSigningKey(). The result
++  // is in DER. Does not ask again after one of the others succeeded.
++  using SignCallback = base::OnceCallback<void(
++      base::expected<std::vector<uint8_t>, EnclaveError>)>;
++  void Sign(base::span<const uint8_t> saved_key,
++            base::span<const uint8_t> message,
++            SignCallback callback);
++
+   // Makes macOS refuse instead of showing a prompt.
+   void ForbidInteraction();
+ 
+@@ -86,7 +100,12 @@ class EnclavePrompt {
+                 base::expected<SecretKey, EnclaveError> result);
+   void OnConfirmed(ConfirmCallback callback, long error);
+ 
++  void OnSigned(SignCallback callback,
++                base::expected<std::vector<uint8_t>, EnclaveError> result);
++
+   std::unique_ptr<Context> context_;
++  // One after the other, so that at most one of them asks.
++  const scoped_refptr<base::SequencedTaskRunner> task_runner_;
+   base::WeakPtrFactory<EnclavePrompt> weak_factory_{this};
+ };
+ 
+diff --git a/components/stainless_vault/enclave/enclave_key.mm b/components/stainless_vault/enclave/enclave_key.mm
+index 3c1f5e9772af5af0f886d6417624cd6d33777e73..d1dffc7c46a786462b9324be8a1b7665a2d999a2 100644
+--- a/components/stainless_vault/enclave/enclave_key.mm
++++ b/components/stainless_vault/enclave/enclave_key.mm
+@@ -22,6 +22,8 @@ namespace {
+ constexpr size_t kPointSize = 65;
+ // About 430 bytes today.
+ constexpr size_t kMaxSavedKey = 4096;
++// Of P-256 in DER.
++constexpr size_t kMaxSignature = 72;
+ 
+ EnclaveError ToError(int32_t result) {
+   switch (result) {
+@@ -52,18 +54,23 @@ base::expected<SecretKey, EnclaveError> AgreeBlocking(
+   return secret;
+ }
+ 
+-}  // namespace
+-
+-EnclaveKeyPair::EnclaveKeyPair() = default;
+-EnclaveKeyPair::EnclaveKeyPair(EnclaveKeyPair&&) = default;
+-EnclaveKeyPair& EnclaveKeyPair::operator=(EnclaveKeyPair&&) = default;
+-EnclaveKeyPair::~EnclaveKeyPair() = default;
+-
+-bool IsEnclaveAvailable() {
+-  return StainlessEnclaveIsAvailable();
++base::expected<std::vector<uint8_t>, EnclaveError> SignBlocking(
++    LAContext* context,
++    const std::vector<uint8_t>& saved_key,
++    const std::vector<uint8_t>& message) {
++  std::vector<uint8_t> signature(kMaxSignature);
++  size_t size = 0;
++  const int32_t result = StainlessEnclaveSign(
++      saved_key.data(), saved_key.size(), message.data(), message.size(),
++      (__bridge const void*)context, signature.data(), signature.size(), &size);
++  if (result != kStainlessEnclaveOk) {
++    return base::unexpected(ToError(result));
++  }
++  signature.resize(size);
++  return signature;
+ }
+ 
+-std::optional<EnclaveKeyPair> CreateEnclaveKey(EnclaveUse use) {
++std::optional<EnclaveKeyPair> CreateKey(bool for_signing, EnclaveUse use) {
+   if (!IsEnclaveAvailable()) {
+     return std::nullopt;
+   }
+@@ -71,7 +78,7 @@ std::optional<EnclaveKeyPair> CreateEnclaveKey(EnclaveUse use) {
+   key.public_key.resize(kPointSize);
+   key.saved_key.resize(kMaxSavedKey);
+   size_t size = 0;
+-  if (StainlessEnclaveCreateKey(use == EnclaveUse::kAskForUser,
++  if (StainlessEnclaveCreateKey(for_signing, use == EnclaveUse::kAskForUser,
+                                 key.public_key.data(), key.public_key.size(),
+                                 key.saved_key.data(), key.saved_key.size(),
+                                 &size) != kStainlessEnclaveOk) {
+@@ -81,12 +88,34 @@ std::optional<EnclaveKeyPair> CreateEnclaveKey(EnclaveUse use) {
+   return key;
+ }
+ 
++}  // namespace
++
++EnclaveKeyPair::EnclaveKeyPair() = default;
++EnclaveKeyPair::EnclaveKeyPair(EnclaveKeyPair&&) = default;
++EnclaveKeyPair& EnclaveKeyPair::operator=(EnclaveKeyPair&&) = default;
++EnclaveKeyPair::~EnclaveKeyPair() = default;
++
++bool IsEnclaveAvailable() {
++  return StainlessEnclaveIsAvailable();
++}
++
++std::optional<EnclaveKeyPair> CreateEnclaveKey(EnclaveUse use) {
++  return CreateKey(/*for_signing=*/false, use);
++}
++
++std::optional<EnclaveKeyPair> CreateEnclaveSigningKey(EnclaveUse use) {
++  return CreateKey(/*for_signing=*/true, use);
++}
++
+ struct EnclavePrompt::Context {
+   LAContext* __strong context;
+ };
+ 
+ EnclavePrompt::EnclavePrompt(const std::u16string& reason)
+-    : context_(std::make_unique<Context>()) {
++    : context_(std::make_unique<Context>()),
++      task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
++           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})) {
+   // macOS refuses to ask without a reason.
+   CHECK(!reason.empty());
+   context_->context = [[LAContext alloc] init];
+@@ -100,10 +129,8 @@ EnclavePrompt::~EnclavePrompt() {
+ void EnclavePrompt::Agree(base::span<const uint8_t> saved_key,
+                           base::span<const uint8_t> peer_key,
+                           Callback callback) {
+-  base::ThreadPool::PostTaskAndReplyWithResult(
++  task_runner_->PostTaskAndReplyWithResult(
+       FROM_HERE,
+-      {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
+-       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+       base::BindOnce(&AgreeBlocking, context_->context,
+                      std::vector<uint8_t>(saved_key.begin(), saved_key.end()),
+                      std::vector<uint8_t>(peer_key.begin(), peer_key.end())),
+@@ -138,6 +165,24 @@ void EnclavePrompt::OnConfirmed(ConfirmCallback callback, long error) {
+   }
+ }
+ 
++void EnclavePrompt::Sign(base::span<const uint8_t> saved_key,
++                         base::span<const uint8_t> message,
++                         SignCallback callback) {
++  task_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&SignBlocking, context_->context,
++                     std::vector<uint8_t>(saved_key.begin(), saved_key.end()),
++                     std::vector<uint8_t>(message.begin(), message.end())),
++      base::BindOnce(&EnclavePrompt::OnSigned, weak_factory_.GetWeakPtr(),
++                     std::move(callback)));
++}
++
++void EnclavePrompt::OnSigned(
++    SignCallback callback,
++    base::expected<std::vector<uint8_t>, EnclaveError> result) {
++  std::move(callback).Run(std::move(result));
++}
++
+ void EnclavePrompt::ForbidInteraction() {
+   context_->context.interactionNotAllowed = YES;
+ }
+diff --git a/components/stainless_vault/enclave/enclave_key_unittest.cc b/components/stainless_vault/enclave/enclave_key_unittest.cc
+index 90223b2baa1a77fc583fc3c805481e48a6a81ec6..527fa7f96319aa7727dff5a8546cbc8ccc55c8b7 100644
+--- a/components/stainless_vault/enclave/enclave_key_unittest.cc
++++ b/components/stainless_vault/enclave/enclave_key_unittest.cc
+@@ -2,10 +2,15 @@
+ 
+ #include "components/stainless_vault/enclave/enclave_key.h"
+ 
++#include <utility>
++#include <vector>
++
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+ #include "components/stainless_vault/slot.h"
+ #include "components/stainless_vault/vault.h"
++#include "crypto/keypair.h"
++#include "crypto/sign.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+ namespace stainless_vault {
+@@ -41,6 +46,17 @@ class StainlessVaultEnclaveTest : public testing::Test {
+     return future.Take();
+   }
+ 
++  base::expected<std::vector<uint8_t>, EnclaveError> Sign(
++      base::span<const uint8_t> saved_key) {
++    EnclavePrompt prompt(u"test the vault");
++    prompt.ForbidInteraction();
++    base::test::TestFuture<base::expected<std::vector<uint8_t>, EnclaveError>>
++        future;
++    prompt.Sign(saved_key, base::byte_span_from_cstring("synthetic message"),
++                future.GetCallback());
++    return future.Take();
++  }
++
+   base::test::TaskEnvironment environment_;
+ };
+ 
+@@ -72,6 +88,27 @@ TEST_F(StainlessVaultEnclaveTest, DoesNothingWithoutTheUser) {
+   EXPECT_EQ(secret.error(), EnclaveError::kNeedsUser);
+ }
+ 
++TEST_F(StainlessVaultEnclaveTest, SignsWithItsOwnKeysOnly) {
++  const auto key =
++      CreateEnclaveSigningKey(EnclaveUse::kWithoutAskingForTesting);
++  ASSERT_TRUE(key);
++  const auto signature = Sign(key->saved_key);
++  ASSERT_TRUE(signature.has_value());
++  const auto public_key =
++      crypto::keypair::PublicKey::FromEcP256Point(key->public_key);
++  ASSERT_TRUE(public_key);
++  EXPECT_TRUE(crypto::sign::Verify(
++      crypto::sign::ECDSA_SHA256, *public_key,
++      base::byte_span_from_cstring("synthetic message"), *signature));
++
++  EXPECT_EQ(Sign(std::vector<uint8_t>(200, 1)).error(),
++            EnclaveError::kOtherMac);
++  // One for a passkey needs the user.
++  const auto asking = CreateEnclaveSigningKey();
++  ASSERT_TRUE(asking);
++  EXPECT_EQ(Sign(asking->saved_key).error(), EnclaveError::kNeedsUser);
++}
++
+ TEST_F(StainlessVaultEnclaveTest, NobodyConfirmsWithoutAPrompt) {
+   EnclavePrompt prompt(u"test the vault");
+   prompt.ForbidInteraction();
+diff --git a/components/stainless_vault/enclave/prompt_check.cc b/components/stainless_vault/enclave/prompt_check.cc
+index 3f0b253855ec62548dc490b908b6f1819293453d..55e5768be468ce3adfe074db9778ced1b428305c 100644
+--- a/components/stainless_vault/enclave/prompt_check.cc
++++ b/components/stainless_vault/enclave/prompt_check.cc
+@@ -4,6 +4,7 @@
+ // new and forgotten at the end.
+ 
+ #include <iostream>
++#include <vector>
+ 
+ #include "base/at_exit.h"
+ #include "base/run_loop.h"
+@@ -77,5 +78,29 @@ int main() {
+           },
+           std::cref(*vault), std::ref(unlocked), loop.QuitClosure()));
+   loop.Run();
+-  return unlocked ? 0 : 1;
++  if (!unlocked) {
++    return 1;
++  }
++
++  // What a passkey does that is only on this Mac.
++  std::cout << "Signing twice now. macOS should not ask again.\n";
++  const auto signing_key = stainless_vault::CreateEnclaveSigningKey();
++  int signatures = 0;
++  for (int i = 0; signing_key && i < 2; ++i) {
++    base::RunLoop signing;
++    prompt.Sign(
++        signing_key->saved_key, id,
++        base::BindOnce(
++            [](int& signatures, base::OnceClosure quit,
++               base::expected<std::vector<uint8_t>, EnclaveError> signature) {
++              signatures += signature.has_value();
++              std::cout << (signature.has_value() ? "Signed"
++                                                  : Describe(signature.error()))
++                        << ".\n";
++              std::move(quit).Run();
++            },
++            std::ref(signatures), signing.QuitClosure()));
++    signing.Run();
++  }
++  return signatures == 2 ? 0 : 1;
+ }
+diff --git a/components/stainless_vault/enclave/secure_enclave.h b/components/stainless_vault/enclave/secure_enclave.h
+index 752c0624a453975c96d5ea1aae9214b6cd3ed04b..97b2fa68ead04a99ea143d5e67aaf12aff22eb29 100644
+--- a/components/stainless_vault/enclave/secure_enclave.h
++++ b/components/stainless_vault/enclave/secure_enclave.h
+@@ -19,7 +19,8 @@ enum StainlessEnclaveResult : int32_t {
+ 
+ bool StainlessEnclaveIsAvailable();
+ 
+-int32_t StainlessEnclaveCreateKey(bool ask_for_user,
++int32_t StainlessEnclaveCreateKey(bool for_signing,
++                                  bool ask_for_user,
+                                   void* public_key,
+                                   size_t public_key_size,
+                                   void* saved_key,
+@@ -35,6 +36,17 @@ int32_t StainlessEnclaveAgree(const void* saved_key,
+                               void* secret,
+                               size_t secret_size);
+ 
++// Signs with ECDSA and SHA-256. Asks for the user if `context`, an LAContext,
++// did not yet.
++int32_t StainlessEnclaveSign(const void* saved_key,
++                             size_t saved_key_size,
++                             const void* message,
++                             size_t message_size,
++                             const void* context,
++                             void* signature,
++                             size_t signature_capacity,
++                             size_t* signature_size);
++
+ }  // extern "C"
+ 
+ #endif  // COMPONENTS_STAINLESS_VAULT_ENCLAVE_SECURE_ENCLAVE_H_
+diff --git a/components/stainless_vault/enclave/secure_enclave.swift b/components/stainless_vault/enclave/secure_enclave.swift
+index 5a5e6c07720143f36e552c17139c17f3abf7a3f3..dab91fff58ff9d910b9dff30d1cd2bdb78853ded 100644
+--- a/components/stainless_vault/enclave/secure_enclave.swift
++++ b/components/stainless_vault/enclave/secure_enclave.swift
+@@ -10,6 +10,7 @@ import LocalAuthentication
+ import Security
+ 
+ private typealias EnclaveKey = SecureEnclave.P256.KeyAgreement.PrivateKey
++private typealias EnclaveSigningKey = SecureEnclave.P256.Signing.PrivateKey
+ 
+ // The numbers of StainlessEnclaveResult.
+ private let ok: Int32 = 0
+@@ -45,7 +46,7 @@ public func isAvailable() -> Bool {
+ 
+ @_cdecl("StainlessEnclaveCreateKey")
+ public func createKey(
+-  askForUser: Bool, publicKey: UnsafeMutableRawPointer, publicKeySize: Int,
++  forSigning: Bool, askForUser: Bool, publicKey: UnsafeMutableRawPointer, publicKeySize: Int,
+   savedKey: UnsafeMutableRawPointer, savedKeyCapacity: Int,
+   savedKeySize: UnsafeMutablePointer<Int>
+ ) -> Int32 {
+@@ -58,9 +59,15 @@ public func createKey(
+       nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, nil)
+   else { return failed }
+   do {
+-    let key = try EnclaveKey(accessControl: access)
+-    let point = key.publicKey.x963Representation
+-    let saved = key.dataRepresentation
++    let point: Data
++    let saved: Data
++    if forSigning {
++      let key = try EnclaveSigningKey(accessControl: access)
++      (point, saved) = (key.publicKey.x963Representation, key.dataRepresentation)
++    } else {
++      let key = try EnclaveKey(accessControl: access)
++      (point, saved) = (key.publicKey.x963Representation, key.dataRepresentation)
++    }
+     guard point.count == publicKeySize, saved.count <= savedKeyCapacity else { return failed }
+     point.copyBytes(to: UnsafeMutableRawBufferPointer(start: publicKey, count: point.count))
+     saved.copyBytes(to: UnsafeMutableRawBufferPointer(start: savedKey, count: saved.count))
+@@ -96,3 +103,28 @@ public func agree(
+     return result(error)
+   }
+ }
++
++@_cdecl("StainlessEnclaveSign")
++public func sign(
++  savedKey: UnsafeRawPointer, savedKeySize: Int, message: UnsafeRawPointer, messageSize: Int,
++  context: UnsafeRawPointer, signature: UnsafeMutableRawPointer, signatureCapacity: Int,
++  signatureSize: UnsafeMutablePointer<Int>
++) -> Int32 {
++  let context = Unmanaged<LAContext>.fromOpaque(context).takeUnretainedValue()
++  guard
++    let key = try? EnclaveSigningKey(
++      dataRepresentation: Data(bytes: savedKey, count: savedKeySize),
++      authenticationContext: context)
++  else { return otherMac }
++  do {
++    // Asks for the user only if `context` did not yet.
++    let signed = try key.signature(for: Data(bytes: message, count: messageSize))
++      .derRepresentation
++    guard signed.count <= signatureCapacity else { return failed }
++    signed.copyBytes(to: UnsafeMutableRawBufferPointer(start: signature, count: signed.count))
++    signatureSize.pointee = signed.count
++    return ok
++  } catch {
++    return result(error)
++  }
++}
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index e65a9a737c335eb5477f6649f2d08b8379ca81ee..2c6278ace33bef515f83474fbb98d61e26b5c71b 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -55,6 +55,9 @@ enum Field {
+   // PKCS#8. These two never leave the worker, except in an encrypted export.
+   kPasskeyKey = 10,
+   kPrfSecret = 11,
++  // Instead of kPasskeyKey: a key that only this Mac's Secure Enclave can use.
++  // The browser gets it to sign. It is never exported.
++  kPasskeyEnclaveKey = 12,
+ };
+ 
+ struct ItemContent {
+@@ -73,6 +76,7 @@ struct PasskeyInfo {
+   array<uint8> credential_id;
+   array<uint8> user_handle;
+   string display_name;
++  bool only_this_mac;
+ };
+ 
+ // What the lists show. No secrets.
+@@ -223,8 +227,15 @@ struct NewPasskey {
+   Change change;
+ };
+ 
+-struct PasskeySignature {
++union SignatureOrKey {
+   array<uint8> signature;
++  // Of a passkey that is only on this Mac. The browser has to let the Secure
++  // Enclave sign the authenticator data and the hash with it.
++  array<uint8> enclave_key;
++};
++
++struct PasskeySignature {
++  SignatureOrKey signature;
+   // Nothing if the passkey has no secret for it.
+   PrfValues? prf;
+ };
+@@ -298,10 +309,12 @@ interface VaultWorker {
+ 
+   // Makes and keeps a passkey. Returns nothing if the values cannot be used. An
+   // older one for the same user stays, because the site may not take the new one.
++  // With `enclave` the passkey is only on this Mac and uses that key.
+   CreatePasskey(string rp_id,
+                 array<uint8> user_handle,
+                 string username,
+                 string display_name,
++                EnclaveKey? enclave,
+                 PrfValues? prf_salts) => (NewPasskey? passkey);
+   // The passkeys for exactly this site, the newest first. With `allowed`, only
+   // those with one of these credential IDs. Without, only the newest one of each
+diff --git a/components/stainless_vault/worker/cxf.cc b/components/stainless_vault/worker/cxf.cc
+index 399b313c6f3e08a641e8c5982d652fc46605788e..78f9467e8603f1c34214065a96c7add5243878f5 100644
+--- a/components/stainless_vault/worker/cxf.cc
++++ b/components/stainless_vault/worker/cxf.cc
+@@ -257,7 +257,8 @@ DictValue WriteItem(const ExportItem& source) {
+     }
+     credentials.Append(std::move(key));
+   }
+-  if (const auto passkey = Passkey::FromFields(content.fields)) {
++  if (const auto passkey = Passkey::FromFields(content.fields);
++      passkey && passkey->key) {
+     auto credential =
+         DictValue()
+             .Set("type", "passkey")
+@@ -266,7 +267,7 @@ DictValue WriteItem(const ExportItem& source) {
+             .Set("username", passkey->username)
+             .Set("userDisplayName", passkey->display_name)
+             .Set("userHandle", EncodeId(passkey->user_handle))
+-            .Set("key", EncodeId(passkey->key.ToPrivateKeyInfo()));
++            .Set("key", EncodeId(passkey->key->ToPrivateKeyInfo()));
+     if (passkey->prf_secret) {
+       const auto [with_uv, without_uv] =
+           base::span(*passkey->prf_secret).split_at<32u>();
+diff --git a/components/stainless_vault/worker/item.cc b/components/stainless_vault/worker/item.cc
+index c867e8022830c0abc71f3fd709b33a424541974c..d7f11f7cecf001b07f82e0e05626bd87345cfaff 100644
+--- a/components/stainless_vault/worker/item.cc
++++ b/components/stainless_vault/worker/item.cc
+@@ -50,6 +50,7 @@ bool IsFieldAllowed(mojom::ItemKind kind, mojom::Field field) {
+     case mojom::Field::kCredentialId:
+     case mojom::Field::kPasskeyKey:
+     case mojom::Field::kPrfSecret:
++    case mojom::Field::kPasskeyEnclaveKey:
+       return kind == mojom::ItemKind::kPasskey;
+   }
+ }
+diff --git a/components/stainless_vault/worker/passkey.cc b/components/stainless_vault/worker/passkey.cc
+index 9fa9f886a453f284fcccc17f0da640ac458ae6b0..8ee798390c58a73b30482764bea7b0723b971b17 100644
+--- a/components/stainless_vault/worker/passkey.cc
++++ b/components/stainless_vault/worker/passkey.cc
+@@ -27,6 +27,7 @@ constexpr size_t kMaxUserHandle = 64;
+ constexpr size_t kMaxCredentialId = 1023;
+ constexpr size_t kMaxDisplayName = 1024;
+ constexpr size_t kNewCredentialId = 16;
++constexpr size_t kMaxEnclaveKey = 4096;
+ // The hash of the site, the flags and the counter.
+ constexpr size_t kMinAuthenticatorData = 37;
+ 
+@@ -71,13 +72,18 @@ std::optional<crypto::sign::SignatureKind> SignatureKindOf(
+ 
+ }  // namespace
+ 
+-Passkey::Passkey(PrivateKey key) : key(std::move(key)) {}
++Passkey::Passkey() = default;
+ 
+-Passkey::Passkey(std::string rp_id, std::vector<uint8_t> user_handle)
++Passkey::Passkey(std::string rp_id,
++                 std::vector<uint8_t> user_handle,
++                 std::vector<uint8_t> enclave_key)
+     : rp_id(std::move(rp_id)),
+       user_handle(std::move(user_handle)),
+       credential_id(kNewCredentialId),
+-      key(PrivateKey::GenerateEcP256()) {
++      enclave_key(std::move(enclave_key)) {
++  if (this->enclave_key.empty()) {
++    key = PrivateKey::GenerateEcP256();
++  }
+   crypto::RandBytes(credential_id);
+   crypto::RandBytes(prf_secret.emplace());
+ }
+@@ -92,17 +98,30 @@ Passkey::~Passkey() {
+ }
+ 
+ std::optional<Passkey> Passkey::FromFields(const Fields& fields) {
+-  const auto key_info = Decode(fields, mojom::Field::kPasskeyKey);
+-  auto key =
+-      key_info ? PrivateKey::FromPrivateKeyInfo(*key_info) : std::nullopt;
++  Passkey passkey;
++  if (fields.contains(mojom::Field::kPasskeyEnclaveKey)) {
++    auto enclave_key = Decode(fields, mojom::Field::kPasskeyEnclaveKey);
++    if (!enclave_key || enclave_key->empty() ||
++        enclave_key->size() > kMaxEnclaveKey ||
++        fields.contains(mojom::Field::kPasskeyKey)) {
++      return std::nullopt;
++    }
++    passkey.enclave_key = *std::move(enclave_key);
++  } else {
++    const auto key_info = Decode(fields, mojom::Field::kPasskeyKey);
++    passkey.key =
++        key_info ? PrivateKey::FromPrivateKeyInfo(*key_info) : std::nullopt;
++    if (!passkey.key || !SignatureKindOf(*passkey.key)) {
++      return std::nullopt;
++    }
++  }
+   auto user_handle = Decode(fields, mojom::Field::kUserHandle);
+   auto credential_id = Decode(fields, mojom::Field::kCredentialId);
+-  if (!key || !SignatureKindOf(*key) || !user_handle || user_handle->empty() ||
++  if (!user_handle || user_handle->empty() ||
+       user_handle->size() > kMaxUserHandle || !credential_id ||
+       credential_id->empty() || credential_id->size() > kMaxCredentialId) {
+     return std::nullopt;
+   }
+-  Passkey passkey(*std::move(key));
+   passkey.rp_id = Text(fields, mojom::Field::kRpId);
+   passkey.username = Text(fields, mojom::Field::kUsername);
+   passkey.display_name = Text(fields, mojom::Field::kDisplayName);
+@@ -127,8 +146,12 @@ Fields Passkey::ToFields() const {
+       {mojom::Field::kRpId, rp_id},
+       {mojom::Field::kUserHandle, Encode(user_handle)},
+       {mojom::Field::kCredentialId, Encode(credential_id)},
+-      {mojom::Field::kPasskeyKey, Encode(key.ToPrivateKeyInfo())},
+   };
++  if (key) {
++    fields[mojom::Field::kPasskeyKey] = Encode(key->ToPrivateKeyInfo());
++  } else {
++    fields[mojom::Field::kPasskeyEnclaveKey] = Encode(enclave_key);
++  }
+   if (!username.empty()) {
+     fields[mojom::Field::kUsername] = username;
+   }
+@@ -141,18 +164,22 @@ Fields Passkey::ToFields() const {
+   return fields;
+ }
+ 
+-std::optional<std::vector<uint8_t>> Passkey::Sign(
++mojom::SignatureOrKeyPtr Passkey::Sign(
+     base::span<const uint8_t> authenticator_data,
+     base::span<const uint8_t> client_data_hash) const {
+   const auto site = crypto::hash::Sha256(rp_id);
+   if (client_data_hash.size() != crypto::hash::kSha256Size ||
+       authenticator_data.size() < kMinAuthenticatorData ||
+       authenticator_data.first(site.size()) != base::span(site)) {
+-    return std::nullopt;
++    return nullptr;
++  }
++  if (!key) {
++    return mojom::SignatureOrKey::NewEnclaveKey(enclave_key);
+   }
+   std::vector<uint8_t> data = base::ToVector(authenticator_data);
+   base::Extend(data, client_data_hash);
+-  return crypto::sign::Sign(*SignatureKindOf(key), key, data);
++  return mojom::SignatureOrKey::NewSignature(
++      crypto::sign::Sign(*SignatureKindOf(*key), *key, data));
+ }
+ 
+ mojom::PrfValuesPtr Passkey::EvaluatePrf(const mojom::PrfValues& salts) const {
+diff --git a/components/stainless_vault/worker/passkey.h b/components/stainless_vault/worker/passkey.h
+index 1871c2d0ca2086fc74ead5e4afcad98a890803f9..be1924d24104391e951171cd2fb5de1de34af9ca 100644
+--- a/components/stainless_vault/worker/passkey.h
++++ b/components/stainless_vault/worker/passkey.h
+@@ -20,8 +20,11 @@ using Fields = base::flat_map<mojom::Field, std::string>;
+ 
+ // The fields of an item of the kind kPasskey.
+ struct Passkey {
+-  // A new key for this site and user.
+-  Passkey(std::string rp_id, std::vector<uint8_t> user_handle);
++  // A new key for this site and user, or `enclave_key` if it is only on this
++  // Mac.
++  Passkey(std::string rp_id,
++          std::vector<uint8_t> user_handle,
++          std::vector<uint8_t> enclave_key = {});
+   Passkey(Passkey&&);
+   Passkey& operator=(Passkey&&);
+   ~Passkey();
+@@ -30,9 +33,9 @@ struct Passkey {
+   static std::optional<Passkey> FromFields(const Fields& fields);
+   Fields ToFields() const;
+ 
+-  // Signs what an authenticator signs. Returns nothing if the data is for
+-  // another site or has the wrong size.
+-  std::optional<std::vector<uint8_t>> Sign(
++  // Signs what an authenticator signs, or returns the enclave key that can.
++  // Returns nothing if the data is for another site or has the wrong size.
++  mojom::SignatureOrKeyPtr Sign(
+       base::span<const uint8_t> authenticator_data,
+       base::span<const uint8_t> client_data_hash) const;
+ 
+@@ -45,12 +48,14 @@ struct Passkey {
+   std::string display_name;
+   std::vector<uint8_t> user_handle;
+   std::vector<uint8_t> credential_id;
+-  crypto::keypair::PrivateKey key;
++  // Exactly one of these two.
++  std::optional<crypto::keypair::PrivateKey> key;
++  std::vector<uint8_t> enclave_key;
+   // CTAP's CredRandom with and without a verified user.
+   std::optional<std::array<uint8_t, 64>> prf_secret;
+ 
+  private:
+-  explicit Passkey(crypto::keypair::PrivateKey key);
++  Passkey();
+ };
+ 
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/passkey_unittest.cc b/components/stainless_vault/worker/passkey_unittest.cc
+index 398caf799c73856b68b01f39bf8915b8abd91752..f503851251e714e74b395aeeec8a4a746da7ddbb 100644
+--- a/components/stainless_vault/worker/passkey_unittest.cc
++++ b/components/stainless_vault/worker/passkey_unittest.cc
+@@ -47,7 +47,7 @@ TEST(StainlessVaultPasskeyTest, SignsForItsSiteOnly) {
+     std::vector<uint8_t> signed_data = data;
+     base::Extend(signed_data, hash);
+     EXPECT_TRUE(crypto::sign::Verify(kind, PublicKey::FromPrivateKey(key),
+-                                     signed_data, *signature));
++                                     signed_data, signature->get_signature()));
+ 
+     EXPECT_FALSE(passkey.Sign(AuthenticatorData("login.example.test"), hash));
+     EXPECT_FALSE(passkey.Sign(base::span(data).first(36u), hash));
+@@ -101,6 +101,32 @@ TEST(StainlessVaultPasskeyTest, RefusesWhatCannotBeUsed) {
+   }
+ }
+ 
++TEST(StainlessVaultPasskeyTest, LeavesSigningToTheEnclave) {
++  const Passkey passkey("example.test", {1}, {7, 8});
++  const Fields fields = passkey.ToFields();
++  EXPECT_FALSE(fields.contains(Field::kPasskeyKey));
++  const auto read = Passkey::FromFields(fields);
++  ASSERT_TRUE(read);
++  EXPECT_EQ(read->ToFields(), fields);
++  const auto hash = crypto::hash::Sha256("synthetic client data");
++  const auto key = read->Sign(AuthenticatorData("example.test"), hash);
++  ASSERT_TRUE(key);
++  EXPECT_EQ(key->get_enclave_key(), (std::vector<uint8_t>{7, 8}));
++  EXPECT_FALSE(read->Sign(AuthenticatorData("other.test"), hash));
++
++  // Not both, and not an empty or a large one.
++  Fields bad = fields;
++  bad[Field::kPasskeyKey] =
++      Passkey("example.test", {1}).ToFields()[Field::kPasskeyKey];
++  EXPECT_FALSE(Passkey::FromFields(bad));
++  for (const std::string& value :
++       {std::string(), Encode(std::vector<uint8_t>(4097))}) {
++    bad = fields;
++    bad[Field::kPasskeyEnclaveKey] = value;
++    EXPECT_FALSE(Passkey::FromFields(bad));
++  }
++}
++
+ TEST(StainlessVaultPasskeyTest, EvaluatesPrf) {
+   Passkey passkey("example.test", {1});
+   mojom::PrfValues salts;
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index bc5a99f770e112c5e4f24f5b34b458b4c859560e..bbde613739ca008db260ff0b8bb3a5575f4a396f 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -20,6 +20,7 @@
+ #include "components/stainless_vault/worker/cxf.h"
+ #include "components/stainless_vault/worker/import_file.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
++#include "crypto/keypair.h"
+ #include "crypto/random.h"
+ #include "crypto/secure_util.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+@@ -62,7 +63,8 @@ mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+     Passkey passkey = Passkey::FromFields(item.content->fields).value();
+     summary->passkey = mojom::PasskeyInfo::New(
+         std::move(passkey.rp_id), std::move(passkey.credential_id),
+-        std::move(passkey.user_handle), std::move(passkey.display_name));
++        std::move(passkey.user_handle), std::move(passkey.display_name),
++        /*only_this_mac=*/!passkey.key);
+   }
+   return summary;
+ }
+@@ -466,6 +468,10 @@ void VaultWorker::Export(const std::string& passphrase,
+                          ExportCallback callback) {
+   std::vector<ExportItem> items;
+   for (const auto& [id, entry] : entries_) {
++    if (entry.summary->passkey && entry.summary->passkey->only_this_mac) {
++      // Nothing else could use it.
++      continue;
++    }
+     std::optional<Item> item = OpenItem(entry.sealed);
+     if (!item) {
+       std::move(callback).Run(std::nullopt);
+@@ -768,13 +774,32 @@ void VaultWorker::CreatePasskey(const std::string& rp_id,
+                                 const std::vector<uint8_t>& user_handle,
+                                 const std::string& username,
+                                 const std::string& display_name,
++                                mojom::EnclaveKeyPtr enclave,
+                                 mojom::PrfValuesPtr prf_salts,
+                                 CreatePasskeyCallback callback) {
+-  Passkey passkey(rp_id, user_handle);
++  std::optional<crypto::keypair::PublicKey> enclave_public_key;
++  if (enclave) {
++    enclave_public_key =
++        crypto::keypair::PublicKey::FromEcP256Point(enclave->public_key);
++    if (!enclave_public_key || enclave->enclave_key.empty()) {
++      std::move(callback).Run(nullptr);
++      return;
++    }
++  }
++  Passkey passkey(
++      rp_id, user_handle,
++      enclave ? std::move(enclave->enclave_key) : std::vector<uint8_t>());
+   passkey.username = username;
+   passkey.display_name = display_name;
+-  std::move(callback).Run(
+-      loaded_ ? DoCreatePasskey(std::move(passkey), prf_salts.get()) : nullptr);
++  const std::vector<uint8_t> public_key =
++      enclave_public_key ? enclave_public_key->ToSubjectPublicKeyInfo()
++                         : passkey.key->ToSubjectPublicKeyInfo();
++  mojom::NewPasskeyPtr result =
++      loaded_ ? DoCreatePasskey(std::move(passkey), prf_salts.get()) : nullptr;
++  if (result) {
++    result->public_key = public_key;
++  }
++  std::move(callback).Run(std::move(result));
+ }
+ 
+ mojom::NewPasskeyPtr VaultWorker::DoCreatePasskey(
+@@ -797,7 +822,6 @@ mojom::NewPasskeyPtr VaultWorker::DoCreatePasskey(
+   result->change->put.push_back(Store(id, 1, std::move(item)));
+   CHECK(result->change->put.front());
+   result->change->index = vault_->SealIndex(index_);
+-  result->public_key = passkey.key.ToSubjectPublicKeyInfo();
+   if (prf_salts) {
+     result->prf = passkey.EvaluatePrf(*prf_salts);
+   }
+@@ -843,7 +867,7 @@ void VaultWorker::SignWithPasskey(
+   if (passkey) {
+     if (auto signature = passkey->Sign(authenticator_data, client_data_hash)) {
+       result = mojom::PasskeySignature::New(
+-          *std::move(signature),
++          std::move(signature),
+           prf_salts ? passkey->EvaluatePrf(*prf_salts) : nullptr);
+     }
+   }
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index fa2995b719338c7048569afd730805bb130e56dc..61b6e7bad9ada33616b232205964a0d28c2ba816 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -71,6 +71,7 @@ class VaultWorker : public mojom::VaultWorker {
+                      const std::vector<uint8_t>& user_handle,
+                      const std::string& username,
+                      const std::string& display_name,
++                     mojom::EnclaveKeyPtr enclave,
+                      mojom::PrfValuesPtr prf_salts,
+                      CreatePasskeyCallback callback) override;
+   void FindPasskeys(const std::string& rp_id,
+diff --git a/components/stainless_vault/worker/vault_worker_unittest.cc b/components/stainless_vault/worker/vault_worker_unittest.cc
+index 90146cd4935cb94344563726716270467c7b7285..c3b41934521e7c50325dad3603068ae4b5b8fe79 100644
+--- a/components/stainless_vault/worker/vault_worker_unittest.cc
++++ b/components/stainless_vault/worker/vault_worker_unittest.cc
+@@ -549,7 +549,7 @@ TEST_F(StainlessVaultWorkerTest, SignsInWithPasskeys) {
+   const auto create = [&](std::string rp_id, std::vector<uint8_t> user) {
+     base::test::TestFuture<mojom::NewPasskeyPtr> future;
+     client_.remote->CreatePasskey(rp_id, user, "synthetic-user",
+-                                  "Synthetic User", Salts(),
++                                  "Synthetic User", nullptr, Salts(),
+                                   future.GetCallback());
+     mojom::NewPasskeyPtr passkey = future.Take();
+     if (passkey) {
+@@ -610,7 +610,7 @@ TEST_F(StainlessVaultWorkerTest, SignsInWithPasskeys) {
+       crypto::keypair::PublicKey::FromSubjectPublicKeyInfo(old->public_key);
+   ASSERT_TRUE(key);
+   EXPECT_TRUE(crypto::sign::Verify(crypto::sign::ECDSA_SHA256, *key, data,
+-                                   signature->signature));
++                                   signature->signature->get_signature()));
+   ASSERT_TRUE(old->prf && signature->prf);
+   EXPECT_EQ(old->prf->first, signature->prf->first);
+   EXPECT_NE(old->prf->first, latest->prf->first);
+@@ -636,8 +636,26 @@ TEST_F(StainlessVaultWorkerTest, SignsInWithPasskeys) {
+ TEST_F(StainlessVaultWorkerTest, MovesPasskeysInAFile) {
+   base::test::TestFuture<mojom::NewPasskeyPtr> created;
+   client_.remote->CreatePasskey("example.test", {1}, "synthetic-user", "",
+-                                nullptr, created.GetCallback());
++                                nullptr, nullptr, created.GetCallback());
+   ASSERT_TRUE(created.Get());
++  // One that is only on this Mac stays here.
++  const auto enclave_key = crypto::keypair::PrivateKey::GenerateEcP256();
++  base::test::TestFuture<mojom::NewPasskeyPtr> only_here;
++  client_.remote->CreatePasskey(
++      "example.test", {2}, "synthetic-user", "",
++      mojom::EnclaveKey::New(enclave_key.ToUncompressedX962Point(),
++                             std::vector<uint8_t>{7}),
++      nullptr, only_here.GetCallback());
++  ASSERT_TRUE(only_here.Get());
++  EXPECT_EQ(only_here.Get()->public_key, enclave_key.ToSubjectPublicKeyInfo());
++  // Not a point of the curve.
++  base::test::TestFuture<mojom::NewPasskeyPtr> refused;
++  client_.remote->CreatePasskey(
++      "example.test", {3}, "synthetic-user", "",
++      mojom::EnclaveKey::New(std::vector<uint8_t>(65, 4),
++                             std::vector<uint8_t>{7}),
++      nullptr, refused.GetCallback());
++  EXPECT_FALSE(refused.Get());
+   base::test::TestFuture<const std::optional<std::vector<uint8_t>>&> exported;
+   client_.remote->Export(kPassphrase, exported.GetCallback());
+   ASSERT_TRUE(exported.Get());
