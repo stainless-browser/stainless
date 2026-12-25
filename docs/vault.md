@@ -1,0 +1,54 @@
+# Vault
+
+*In the source, after preview.17. The first version keeps notes. Passwords come next.*
+
+The vault is an encrypted store of its own in your profile. You open it with Touch ID, this Mac's password, or
+a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
+
+Open it with **Vault** in the app menu or the [command palette](build-macos.md#browser-command-palette), or go to
+`chrome://vault`. **Lock Vault** is in the same places. Neither has a shortcut until you
+[set one](keymaps.md).
+
+## Create it
+
+1. Choose how to unlock it: Touch ID or this Mac's password, a passphrase of at least 12 characters, or both. A
+   Mac without a usable Secure Enclave needs the passphrase.
+2. Write down the **recovery key** and type three parts of it back. Nothing is saved before that.
+
+Keep the recovery key somewhere that is not this Mac. It is the only way in if the Mac is gone and you set no
+passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its contents are lost.**
+
+## Use it
+
+- The list shows the titles of your notes. Opening a note asks for Touch ID or your password every time.
+- The vault locks after 15 minutes without use, and when the Mac sleeps, the screen locks, another user takes
+  over, the profile closes or the vault's own process stops.
+- **Delete this vault** also asks, and works while the vault is locked. It cannot be undone.
+
+If the vault file is damaged or a newer Stainless wrote it, the page says so and leaves the file as it is.
+
+## What it protects
+
+Everything in the vault, including the titles, is encrypted in the file `Stainless Vault` in the profile's folder.
+While it is locked, someone with that file sees only that a vault exists, how many items it has, their rough
+sizes and when it changed. Unlocked, the keys are in a separate, sandboxed process without access to files or
+the network.
+
+It does **not** protect from a program that runs under your macOS account: it could imitate Stainless or read its
+memory while the vault is open. Previews are not signed with an Apple Developer ID, so macOS cannot tell a changed
+copy apart. The [threat model](vault-design.md#threat-model) lists every case.
+
+## Where it is not available
+
+Incognito, managed Incognito and Guest have no vault. Your saved passwords are still in Chromium's password manager,
+and the vault does not read them.
+
+## Backups and other Macs
+
+A profile backup contains the vault as it is, encrypted. On another Mac, Touch ID does not open it, because its key
+stays in the Secure Enclave of the Mac that made it. Use the passphrase or the recovery key there.
+
+## Not there yet
+
+Changing the passphrase or the recovery key, choosing the time until it locks, and the entries in the
+[audit log](audit-log.md) come next, then passwords. The [order of work](vault-design.md#order-of-work) has the rest.

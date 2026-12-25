@@ -229,14 +229,14 @@ launcher, not a settings mock or a replacement shell. Mode selection is immutabl
 production switches and checks every row against the browser: off-the-record windows and
 forced Incognito, recorded history, the extension denylist, password saving, profile creation,
 download restrictions, Save as PDF, File System Access writes, background mode, encryption rules
-and the absence of a managed proxy. A Rust test keeps every unavailable mode, and AI, agents and the vault in
-all modes, denied.
+and the absence of a managed proxy. A Rust test keeps every unavailable mode, AI and agents in all modes, and the vault
+outside Standard, denied.
 
 Managed Incognito and Guest also use [stricter encryption rules](connection-details.md#stricter-rules-in-private-modes):
 a question before every unencrypted site, and no way past a certificate error. In Standard your
 settings decide.
 
-AI, agents and the custom vault are unavailable in every mode. Standard inherits Chromium's
+AI and agents are unavailable in every mode. Only Standard has the [vault](vault.md). Standard inherits Chromium's
 ordinary behavior; this does not implement #7's future tracker-blocking/partitioning guarantees.
 Chromium's own Guest stays unavailable in the browser's native picker and through `--guest`;
 the managed [memory-only Guest](#memory-only-guest) replaces it.
@@ -541,7 +541,7 @@ is still outstanding. This explicit Chromium 158 experiment does not resolve the
 | Each browser process | Owns one managed root and its renderer/utility state. Existing Chromium sandbox/site isolation/TLS stay enabled. Same-user browser processes are not denied each other's files by a new sandbox. |
 | Chromium Safe Storage | Each new persistent root uses its own `Stainless Safe Storage` / `Stainless <key ID>` item; managed Incognito and Guest use the shared `Stainless` account. Older roots [move to their own item](#moving-to-a-new-key) and keep the shared one to read old values ([per-root keys](#per-root-safe-storage-keys)). This protects selected Chromium secrets, not every store. |
 | Updater | Trusted file-level access to the preview and registered roots while browsers are closed; not metadata-only authority. Its GitHub credential remains in `dev.stainless.browser.preview-updates` / `github-read-token`, separate from browsing secrets. The profile crate/tool has no credential-reading, network or Keychain dependency. |
-| Future vault worker | Not implemented. It must own per-profile key generation/unlock/rotation, minimize/zeroize key bytes and exclude them from dumps. Only session-bound, profile-scoped, purpose-limited, revocable handles may cross its authenticated IPC boundary; never raw keys. |
+| Vault worker | Exists for the [vault](vault.md), one process per open vault. It must own per-profile key generation/unlock/rotation, minimize/zeroize key bytes and exclude them from dumps. Only session-bound, profile-scoped, purpose-limited, revocable handles may cross its authenticated IPC boundary; never raw keys. |
 | Future shell/coordinator | Must run with metadata-only authority and no decrypted-store/vault API or shared extension/storage process state. Separate sandboxed workers and versioned Mojo are required before claiming that enforcement. The local tool is not that service. |
 
 No whole-profile-encryption algorithm, encrypted database format or recoverable key-export

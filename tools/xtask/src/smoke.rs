@@ -1456,6 +1456,168 @@ fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+const VAULT_TITLE: &str = "Synthetic vault note";
+const VAULT_TEXT: &str = "MARKED-SECRET-VAULT-TEXT";
+const VAULT_PASSPHRASE: &str = "synthetic smoke passphrase";
+
+/// Creates a vault and uses it on its own page. macOS cannot ask for the user here, so everything that
+/// needs a prompt must be refused.
+fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
+    let run = |what: &str, script: &str| -> Result<Value> {
+        let page = driver.post(
+            session,
+            "/execute/async",
+            json!({
+                "script": format!(r#"
+                    const [title, text, passphrase, done] = arguments;
+                    const $ = id => document.getElementById(id);
+                    const deadline = Date.now() + 20000;
+                    const state = () => document.body.dataset.state;
+                    const status = () => $('status').textContent;
+                    const until = ready => new Promise((resolve, reject) => (function check() {{
+                        if (ready()) resolve();
+                        else if (Date.now() > deadline) reject(new Error('Waited for ' + ready + ' in state ' + state() + ': ' + status()));
+                        else setTimeout(check, 50);
+                    }})());
+                    const submit = form => $(form).requestSubmit();
+                    (async () => {{ {script} }})().then(done, error => done({{error: String(error)}}));
+                "#),
+                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE]
+            }),
+        )?;
+        ensure!(page["error"].is_null(), "Vault, {what}: {page}");
+        Ok(page)
+    };
+    // The vault's own process of this browser.
+    let workers = || -> Result<usize> {
+        let profile = profile.to_str().context("The profile path is not UTF-8")?;
+        Ok(
+            output(Command::new("ps").args(["-axww", "-o", "command="]))?
+                .lines()
+                .filter(|line| {
+                    line.contains("stainless_vault.mojom.VaultWorker") && line.contains(profile)
+                })
+                .count(),
+        )
+    };
+    let file = profile.join("Default/Stainless Vault");
+
+    driver.post(session, "/url", json!({"url": "chrome://vault/"}))?;
+    run(
+        "creating",
+        r#"
+        await until(() => state() === 'none');
+        $('passphrase').value = passphrase;
+        $('passphrase-again').value = passphrase;
+        submit('create');
+        await until(() => $('groups').querySelector('input'));
+        return {};
+    "#,
+    )?;
+    ensure!(
+        !file.exists(),
+        "The vault was saved before its recovery key was confirmed"
+    );
+    ensure!(workers()? == 1, "The vault has no process of its own");
+    let created = run(
+        "confirming the recovery key",
+        r#"
+        const key = $('recovery-key').textContent.split(/[ -]+/);
+        const fields = [...$('groups').querySelectorAll('label')];
+        submit('confirm');
+        await until(() => status().includes('do not match'));
+        for (const field of fields) {
+            field.querySelector('input').value = key[parseInt(field.textContent.slice(5)) - 1].toLowerCase();
+        }
+        submit('confirm');
+        await until(() => state() === 'unlocked');
+        $('new-note').click();
+        $('title').value = title;
+        $('text').value = text;
+        submit('editor');
+        await until(() => $('items').children.length === 1);
+        $('items').querySelector('button').click();
+        await until(() => status().includes('could not confirm'));
+        const refused = $('editor').hidden && !document.body.innerText.includes(text);
+        $('lock').click();
+        await until(() => state() === 'locked');
+        return {groups: key.length, refused, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent,
+            remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name))};
+    "#,
+    )?;
+    ensure!(
+        created == json!({"groups": 14, "refused": true, "forgotten": true, "remote": []}),
+        "The vault page is wrong: {created}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while workers()? != 0 {
+        ensure!(
+            Instant::now() < deadline,
+            "The vault's process is still there after locking"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let unlocked = run(
+        "unlocking",
+        r#"
+        if (!$('unlock-enclave').hidden) {
+            $('unlock-enclave').click();
+            await until(() => status().includes('could not confirm'));
+        }
+        const unlock = secret => {
+            $('unlock-passphrase-text').value = secret;
+            submit('unlock-passphrase');
+        };
+        unlock('not the passphrase');
+        await until(() => status().includes('did not open'));
+        unlock(passphrase);
+        await until(() => state() === 'unlocked');
+        const titles = [...$('items').querySelectorAll('span')].map(row => row.textContent);
+        $('delete-text').value = 'delete';
+        submit('delete-form');
+        await until(() => status().includes('could not confirm'));
+        $('lock').click();
+        await until(() => state() === 'locked');
+        return {titles};
+    "#,
+    )?;
+    ensure!(
+        unlocked["titles"] == json!([VAULT_TITLE]),
+        "The vault lost its note: {unlocked}"
+    );
+    Ok(())
+}
+
+/// Nothing of the vault may be readable in the profile after the browser quit.
+fn check_vault_storage(profile: &Path) -> Result<()> {
+    ensure!(
+        profile.join("Default/Stainless Vault").is_file(),
+        "The vault file is missing"
+    );
+    let mut folders = vec![profile.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            } else if entry.file_type()?.is_file() {
+                // Both encodings are valid UTF-8, because the marks are ASCII.
+                let bytes = fs::read(entry.path())?;
+                let content = String::from_utf8_lossy(&bytes);
+                for marked in [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE] {
+                    let utf16: String = marked.chars().flat_map(|letter| [letter, '\0']).collect();
+                    ensure!(
+                        !content.contains(marked) && !content.contains(&utf16),
+                        "{} contains a part of the vault",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_settings_ui(driver: &Driver, session: &str) -> Result<()> {
     driver.post(
         session,
@@ -2789,6 +2951,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_settings_ui(&driver, &session)?;
     check_dashboard(&driver, &session)?;
     check_permission_list(&driver, &session)?;
+    check_vault(&driver, &session, &profile)?;
     driver.post(&session, "/url", json!({"url": "chrome://settings/help"}))?;
     let about = driver.post(&session, "/execute/async", json!({
         "script": r#"
@@ -2943,6 +3106,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     );
     session.close()?;
     check_network_log(&profile)?;
+    check_vault_storage(&profile)?;
     let saved: Value = serde_json::from_slice(
         &fs::read(profile.join("Default/Bookmarks"))
             .context("The normal profile has no Bookmarks file after the browser quit")?,
@@ -3138,6 +3302,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
             "installed_n_to_n_plus_one":false,
             "manual_native_browser_gates":"not_recorded"
     });
+    record["vault_created_locked_unlocked_and_encrypted_on_disk"] = json!(true);
     // Added here because one `json!` with every entry exceeds the macro recursion limit.
     record["ad_and_tracker_blocker"] = blocker;
     record["public_root_not_reported_as_added"] = json!(true);

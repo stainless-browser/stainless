@@ -142,7 +142,8 @@ only; this whole-system map has its own version.
 | Backup and snapshot inventories | `snapshot.json`, `profiles.json` | Rust runtime and updater | Corruption and incomplete copies | Same-user tampering: data and hashes can change together |
 
 Per-root keys separate OSCrypt values only. Rotation rewrites stored values but keeps older keys
-for reading; nothing retires them yet. No vault key or encrypted-database key exists. See
+for reading; nothing retires them yet. The [vault](vault-design.md#keys) has
+its own keys. No encrypted-database key exists. See
 [key/data owners](profile-isolation.md#keydata-owners-and-deferred-protection).
 
 ### Data stores
@@ -226,7 +227,7 @@ These actors have no runtime surface in current source. Nothing below is a mitig
 | Sync servers | Not implemented; gated by #12 after the vault (#11) and the encrypted audit store (#10; an encrypted [audit log](audit-log.md) of update, profile and privacy setting changes exists, without per-profile logs). No sync traffic exists. |
 | Cloud AI providers and AI context sharing | Not implemented; gated by #23 and #24. Only the consented local models above exist. |
 | Extension capability runtime and package verification | Not implemented; gated by #16, with MV3 review in #15. |
-| Credential vault and scoped secret handles | Not implemented; gated by #11 on #4. The [design](vault-design.md) is reviewed and its file format is in the source, unused by the app. |
+| Credential vault and scoped secret handles | Started in #11: a [vault](vault.md) for notes with its own sandboxed worker process, following the reviewed [design](vault-design.md). No passwords, filling or agent access yet. |
 | Tor Proxy and Hardened Onion | Not implemented; gated by #14. |
 
 ## Out of scope
@@ -248,8 +249,8 @@ This page covers #4's first two acceptance criteria. Still open:
   ownership boundary.
 - Encryption at rest for profile-sensitive stores (SQLCipher or application encryption with
   platform cryptography), retiring old Safe Storage keys after a rotation, encrypted backups and migration from the plaintext preview root.
-- An isolated vault worker that zeroizes keys, excludes them from crash dumps and issues scoped
-  handles (#11).
+- The vault's passwords, filling and agent handles (#11). Its worker is isolated, overwrites its keys and turns off
+  its crash dumps.
 - A sandboxed metadata-only coordinator that cannot request plaintext browsing or vault data.
   The registry and chooser requests are metadata-only by shape, but the Rust runtime and updater
   still have full file access.

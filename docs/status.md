@@ -143,8 +143,10 @@ The default branch is versioned **0.1.0-preview.17, build 17**
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 
-New since preview.17: nothing that shows in the app. The first parts of the [vault](vault-design.md#order-of-work)
-are in the source.
+New since preview.17:
+
+- A [vault](vault.md) that keeps notes encrypted and opens with Touch ID, a passphrase or a recovery key. The
+  [rest of it](vault-design.md#order-of-work), such as passwords, is not built yet.
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
 25 December 2026. What was not run is
@@ -175,7 +177,9 @@ Open for the current source:
   question before an unencrypted site in private modes, the list of allowed permissions with a real device
   in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
   space prompts and menus.
-- The vault's Touch ID prompt. It needs a person: [how to check it](vault-design.md#checking-the-prompt).
+- The vault's Touch ID prompt, and with it opening a note and deleting a vault in a real window. It needs a
+  person: [how to check it](vault-design.md#checking-the-prompt). The vault's menu items and locking when
+  the Mac sleeps, the screen locks or the user switches need one too; tests send those events themselves.
 
 ## Open release gates
 
