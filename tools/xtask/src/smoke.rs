@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const THREAT_TEST_HOST: &str = "threat-test.example.com";
 /// EasyList turns its general hiding rules off for 127.0.0.1 and localhost.
 const BLOCKER_TEST_HOST: &str = "blocker-test.example.com";
+/// First byte of a TLS connection.
+const TLS_HANDSHAKE: u8 = 0x16;
 
 /// A harmless script that the smoke downloads but never runs.
 const HELD_DOWNLOAD: &str = "#!/bin/sh\nexit 0\n";
@@ -117,14 +119,20 @@ impl Fixture {
                 workers.push(std::thread::spawn(move || -> Result<()> {
                 stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                 let mut reader = BufReader::new(stream);
-                let mut request = String::new();
-                match reader.read_line(&mut request) {
-                    Ok(0) => return Ok(()),
+                match reader.fill_buf() {
+                    Ok([]) => return Ok(()),
+                    // The browser tries HTTPS first. Answer in plain text, as an HTTP-only site does.
+                    Ok([TLS_HANDSHAKE, ..]) => {
+                        reader.get_mut().write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                        return Ok(());
+                    }
                     Ok(_) => {}
                     Err(error) if matches!(error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(()),
                     Err(error) => return Err(error.into()),
                 }
+                let mut request = String::new();
+                reader.read_line(&mut request)?;
                 let mut header_bytes = request.len();
                 loop {
                     let mut line = String::new();
@@ -1372,6 +1380,79 @@ fn check_component_delivery(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+/// Turns the new tab dashboard on in Settings, opens a new tab, and turns it off there.
+fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
+    let change_setting = r#"
+        const [on, done] = arguments;
+        const key = 'stainless.new_tab_dashboard';
+        chrome.settingsPrivate.getPref(key).then(async before => {
+            const saved = on === null || await chrome.settingsPrivate.setPref(key, on);
+            done({before: before.value, saved});
+        }, error => done({error: String(error)}));
+    "#;
+    let setting = |on: Value| -> Result<Value> {
+        driver.post(
+            session,
+            "/url",
+            json!({"url": "chrome://settings/appearance"}),
+        )?;
+        driver.post(
+            session,
+            "/execute/async",
+            json!({"script": change_setting, "args": [on]}),
+        )
+    };
+    let enabled = setting(json!(true))?;
+    ensure!(
+        enabled == json!({"before": false, "saved": true}),
+        "The dashboard is not off by default or cannot be turned on: {enabled}"
+    );
+    driver.post(session, "/url", json!({"url": "chrome://newtab/"}))?;
+    let page = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+            const done = arguments[arguments.length - 1];
+            const deadline = Date.now() + 15000;
+            const shown = () => document.querySelector('#dashboard')?.getBoundingClientRect().height > 0;
+            const rows = section => Array.from(document.querySelectorAll(`#${section} li`)).map(row => row.textContent);
+            function check(ready, finish) {
+                if (ready()) finish();
+                else if (Date.now() > deadline) done({error: 'The dashboard did not change', address: location.href, shown: shown()});
+                else setTimeout(() => check(ready, finish), 100);
+            }
+            check(shown, () => {
+                const result = {
+                    address: location.href,
+                    privacy: rows('privacy'),
+                    tabs: rows('tabs'),
+                    remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name)),
+                };
+                document.querySelector('#turn-off').click();
+                check(() => !shown(), () => done(result));
+            });
+        "#,
+            "args": []
+        }),
+    )?;
+    ensure!(
+        page["address"]
+            .as_str()
+            .is_some_and(|address| !address.starts_with("http"))
+            && page["privacy"][0] == "Ad and tracker blocking: on"
+            && page["tabs"][0] == "Open tabs: 1"
+            && page["remote"] == json!([]),
+        "The new tab dashboard is incomplete or not local: {page}"
+    );
+    let disabled = setting(Value::Null)?;
+    ensure!(
+        disabled["before"] == false,
+        "The dashboard's own button did not turn it off: {disabled}"
+    );
+    Ok(())
+}
+
 fn check_settings_ui(driver: &Driver, session: &str) -> Result<()> {
     driver.post(
         session,
@@ -1431,6 +1512,157 @@ fn check_settings_ui(driver: &Driver, session: &str) -> Result<()> {
             && extensions["localControls"] == true
             && extensions["backendDenied"] == true,
         "Extension settings removal weakened local controls or backend denial: {extensions}"
+    );
+    Ok(())
+}
+
+/// Rules that managed Incognito and Guest share, and what they do on real pages.
+fn check_private_mode(
+    driver: &Driver,
+    session: &str,
+    policies: &Value,
+    fixture: &Fixture,
+    tls_port: u16,
+) -> Result<()> {
+    for (name, value) in [
+        ("IncognitoModeAvailability", json!(2)),
+        ("BrowserAddPersonEnabled", json!(false)),
+        ("PasswordManagerEnabled", json!(false)),
+        ("BackgroundModeEnabled", json!(false)),
+        ("ExtensionInstallBlocklist", json!(["*"])),
+        ("HttpsOnlyMode", json!("force_enabled")),
+        ("SSLErrorOverrideAllowed", json!(false)),
+        ("DefaultInsecureContentSetting", json!(2)),
+    ] {
+        validate_builtin_policy(name, &policies[name], &value)?;
+    }
+    let plain = format!(
+        "http://{BLOCKER_TEST_HOST}:{}/normal",
+        fixture.address.port()
+    );
+    // Chromium asks in a native dialog over an empty error page, which scripts cannot see.
+    let page = open_warning(driver, session, &plain)?;
+    ensure!(
+        page["address"] == "chrome-error://chromewebdata/" && page["text"] == "",
+        "A private mode opened an unencrypted site without asking: {page}"
+    );
+    check_certificate_warning(driver, session, tls_port, false)
+}
+
+/// Opens an address that may fail to load, and describes the warning page shown for it.
+fn open_warning(driver: &Driver, session: &str, url: &str) -> Result<Value> {
+    // ChromeDriver reports a certificate error for the navigation; the page is still shown.
+    let response: Value = driver
+        .client
+        .post(format!("{}/session/{session}/url", driver.endpoint))
+        .json(&json!({"url": url}))
+        .send()?
+        .json()?;
+    let mut page = driver.post(
+        session,
+        "/execute/sync",
+        json!({
+            "script": r#"
+                const link = document.querySelector('#proceed-link');
+                const button = document.querySelector('#proceed-button');
+                return {
+                    warning: !!document.querySelector('#main-message'),
+                    canProceed: [link, button].some(e =>
+                        e && e.textContent.trim() !== '' && !e.classList.contains('hidden')),
+                    errorCode: document.querySelector('#error-code')?.textContent.trim() ?? '',
+                    address: location.href,
+                    text: document.body?.innerText.slice(0, 200) ?? '',
+                };
+            "#,
+            "args": []
+        }),
+    )?;
+    page["navigation"] = response["value"]["error"].clone();
+    Ok(page)
+}
+
+/// A self-signed certificate is always refused; only Standard offers to continue.
+fn check_certificate_warning(
+    driver: &Driver,
+    session: &str,
+    tls_port: u16,
+    can_proceed: bool,
+) -> Result<()> {
+    let page = open_warning(driver, session, &format!("https://localhost:{tls_port}/"))?;
+    ensure!(
+        page["warning"] == true
+            && page["errorCode"]
+                .as_str()
+                .is_some_and(|code| code.eq_ignore_ascii_case("net::ERR_CERT_AUTHORITY_INVALID"))
+            && page["canProceed"] == can_proceed,
+        "Wrong warning for a self-signed certificate, expected canProceed {can_proceed}: {page}"
+    );
+    Ok(())
+}
+
+/// Allows a site to use the camera, finds it in the list, and removes it there.
+fn check_permission_list(driver: &Driver, session: &str) -> Result<()> {
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "chrome://settings/content/permissionList"}),
+    )?;
+    let result = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+            const done = arguments[arguments.length - 1];
+            const deadline = Date.now() + 15000;
+            const find = (root, name) => {
+                for (const element of root.querySelectorAll('*')) {
+                    if (element.localName === name) return element;
+                    const inner = element.shadowRoot && find(element.shadowRoot, name);
+                    if (inner) return inner;
+                }
+                return null;
+            };
+            const rows = () => [...find(document, 'settings-permission-list-page')
+                ?.shadowRoot?.querySelectorAll('.grant') ?? []];
+            const isEmpty = () => find(document, 'settings-permission-list-page')
+                ?.shadowRoot?.querySelector('#empty')?.hidden === false;
+            async function until(condition, step) {
+                while (!condition()) {
+                    if (Date.now() > deadline) throw new Error(`Timed out: ${step}`);
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                }
+            }
+            (async () => {
+                await until(isEmpty, 'empty list');
+                chrome.send('setCategoryPermissionForPattern',
+                    ['https://camera.example.com:443', '*', 'media-stream-camera', 'allow', false]);
+                history.pushState({}, '', '/content');
+                window.dispatchEvent(new PopStateEvent('popstate'));
+                history.pushState({}, '', '/content/permissionList');
+                window.dispatchEvent(new PopStateEvent('popstate'));
+                await until(() => rows().length === 1, 'allowed camera');
+                const row = rows()[0];
+                const text = name => row.querySelector(name).textContent.trim();
+                const listed = {
+                    site: text('.site'), permission: text('.permission'), details: text('.details'),
+                };
+                row.querySelector('cr-button').click();
+                await until(isEmpty, 'removed camera');
+                done(listed);
+            })().catch(error => done({error: String(error)}));
+        "#,
+            "args": []
+        }),
+    )?;
+    ensure!(
+        result["site"] == "camera.example.com"
+            && result["permission"]
+                .as_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case("camera"))
+            && result["details"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Allowed ")),
+        "The list of allowed permissions is wrong: {result}"
     );
     Ok(())
 }
@@ -1601,18 +1833,11 @@ fn check_managed_incognito(
     profile: &Path,
     downloads: &Path,
     fixture: &Fixture,
+    tls_port: u16,
 ) -> Result<()> {
     let session = driver.start_session(app, profile, downloads, BrowserMode::ManagedIncognito)?;
     let policies = check_builtin_policies(driver, &session)?;
-    for (name, value) in [
-        ("IncognitoModeAvailability", json!(2)),
-        ("BrowserAddPersonEnabled", json!(false)),
-        ("PasswordManagerEnabled", json!(false)),
-        ("BackgroundModeEnabled", json!(false)),
-        ("ExtensionInstallBlocklist", json!(["*"])),
-    ] {
-        validate_builtin_policy(name, &policies[name], &value)?;
-    }
+    check_private_mode(driver, &session, &policies, fixture, tls_port)?;
     driver.post(&session, "/url", json!({"url": fixture.url("/normal")}))?;
     let cookies = driver.post(
         &session,
@@ -1634,17 +1859,14 @@ fn check_managed_guest(
     app: &Path,
     profile: &Path,
     fixture: &Fixture,
+    tls_port: u16,
 ) -> Result<()> {
     let downloads = profile.with_extension("downloads");
     fs::create_dir_all(&downloads)?;
     let session = driver.start_session(app, profile, &downloads, BrowserMode::ManagedGuest)?;
     let policies = check_builtin_policies(driver, &session)?;
+    check_private_mode(driver, &session, &policies, fixture, tls_port)?;
     for (name, value) in [
-        ("IncognitoModeAvailability", json!(2)),
-        ("BrowserAddPersonEnabled", json!(false)),
-        ("PasswordManagerEnabled", json!(false)),
-        ("BackgroundModeEnabled", json!(false)),
-        ("ExtensionInstallBlocklist", json!(["*"])),
         ("DownloadRestrictions", json!(3)),
         ("PrinterTypeDenyList", json!(["pdf"])),
         ("DefaultFileSystemWriteGuardSetting", json!(2)),
@@ -2341,6 +2563,8 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_builtin_policies(&driver, &session)?;
     check_component_delivery(&driver, &session)?;
     check_settings_ui(&driver, &session)?;
+    check_dashboard(&driver, &session)?;
+    check_permission_list(&driver, &session)?;
     driver.post(&session, "/url", json!({"url": "chrome://settings/help"}))?;
     let about = driver.post(&session, "/execute/async", json!({
         "script": r#"
@@ -2586,12 +2810,14 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &temporary.path().join("managed-incognito"),
         &downloads,
         &fixture,
+        tls_port,
     )?;
     check_managed_guest(
         &driver,
         app,
         &temporary.path().join("managed-guest"),
         &fixture,
+        tls_port,
     )?;
     check_managed_safe_mode(
         &driver,
@@ -2616,29 +2842,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         synthetic_bookmarks(&driver, &session, None)? == [bookmarked.as_str()],
         "The synthetic bookmark did not survive the browser restarts"
     );
-    let response: Value = driver
-        .client
-        .post(format!("{}/session/{}/url", driver.endpoint, session.id))
-        .json(&json!({"url":format!("https://localhost:{tls_port}/")}))
-        .send()?
-        .json()?;
-    if response["value"]["error"] != "insecure certificate" {
-        let interstitial = driver.post(
-            &session,
-            "/execute/sync",
-            json!({
-                "script": "return {title: document.title, errorCode: document.querySelector('#error-code')?.textContent, fixtureLoaded: document.body.textContent.includes('synthetic Stainless HTTPS fixture')};",
-                "args": []
-            }),
-        )?;
-        ensure!(
-            interstitial["errorCode"].as_str().is_some_and(|code| code
-                .trim()
-                .eq_ignore_ascii_case("net::ERR_CERT_AUTHORITY_INVALID"))
-                && interstitial["fixtureLoaded"] == false,
-            "Self-signed TLS did not produce a certificate interstitial: {interstitial}; navigation: {response}"
-        );
-    }
+    check_certificate_warning(&driver, &session, tls_port, true)?;
     driver.post(&session, "/url", json!({"url": "https://example.com/"}))?;
     let trusted_https = driver.post(
         &session,

@@ -1,0 +1,1103 @@
+diff --git a/chrome/app/settings_strings.grdp b/chrome/app/settings_strings.grdp
+index 619e7904a3fff3976868363a045b06172410c92f..10f89a7e5057e24b6bc0da7f8da87e4c0250ab66 100644
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -927,6 +927,12 @@
+     <message name="IDS_SETTINGS_ON_STARTUP_CONTINUE_AND_OPEN_SPECIFIC" desc="Radio button option to continue where you left off and open a specific set of pages.">
+       Continue where you left off and open a specific set of pages
+     </message>
++    <message name="IDS_SETTINGS_STAINLESS_DASHBOARD_LABEL" desc="Toggle that shows a dashboard on new tabs." translateable="false">
++      Show a dashboard on new tabs
++    </message>
++    <message name="IDS_SETTINGS_STAINLESS_DASHBOARD_SUB_LABEL" desc="Explains the new tab dashboard." translateable="false">
++      New tabs show recently closed tabs, bookmarks, downloads and privacy settings instead of the search engine's page. It is made on this Mac and loads nothing from the internet.
++    </message>
+     <message name="IDS_SETTINGS_STAINLESS_LAZY_RESTORE_LABEL" desc="Toggle that loads restored background tabs only when they are selected." translateable="false">
+       Load restored tabs only when you select them
+     </message>
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index 91bd3bb73c187d8b0b6429b505a1212fe63f9a6f..3c701f5df4fd93a4bea1b4961ff8e3eff1e72ad2 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -359,6 +359,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+       settings_api::PrefType::kList;
+   (*s_allowlist)[::prefs::kStainlessLazyTabRestoration] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kStainlessNewTabDashboard] =
++      settings_api::PrefType::kBoolean;
+ 
+   // Downloads settings.
+   (*s_allowlist)[::prefs::kDownloadDefaultDirectory] =
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 1ba19f95caf5a61eaea96666c1b33c7d16f83b81..4155cb41f8aadde42f49732451b030dda7493765 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -2170,6 +2170,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   stainless::RegisterSiteCompatibilityProfilePrefs(registry);
+ #endif
+   registry->RegisterBooleanPref(prefs::kStainlessLazyTabRestoration, false);
++  registry->RegisterBooleanPref(prefs::kStainlessNewTabDashboard, false);
+   stainless::RegisterResourceLimitProfilePrefs(registry);
+   // User prefs. Please keep this list alphabetized.
+   AccessibilityLabelsService::RegisterProfilePrefs(registry);
+diff --git a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
+index 1044c32c43b49e04f30668cd3de0f022a5d013f5..4532d69fffe3fe416e40a33c243aa65416ef1122 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
++++ b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
+@@ -46,11 +46,103 @@
+       html[has-custom-background] cr-most-visited {
+         --most-visited-text-shadow: 0 0 16px rgba(0, 0, 0, .3);
+       }
++
++      body.with-dashboard {
++        box-sizing: border-box;
++        flex-direction: column;
++        gap: 32px;
++        height: auto;
++        justify-content: flex-start;
++        min-height: 100vh;
++        padding: 48px 24px;
++      }
++
++      #dashboard {
++        color: var(--ntp-theme-text-color);
++        display: grid;
++        gap: 24px;
++        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
++        max-width: 960px;
++        width: 100%;
++      }
++
++      #dashboard[hidden],
++      #dashboard section[hidden] {
++        display: none;
++      }
++
++      #dashboard h2 {
++        font-size: 14px;
++        font-weight: 500;
++        margin: 0 0 8px;
++      }
++
++      #dashboard ul {
++        list-style: none;
++        margin: 0;
++        padding: 0;
++      }
++
++      #dashboard li {
++        line-height: 24px;
++        overflow: hidden;
++        text-overflow: ellipsis;
++        white-space: nowrap;
++      }
++
++      #dashboard a {
++        color: inherit;
++      }
++
++      #dashboard footer {
++        display: flex;
++        gap: 12px;
++        grid-column: 1 / -1;
++      }
++
++      #dashboard button {
++        background: none;
++        border: 1px solid currentColor;
++        border-radius: 16px;
++        color: inherit;
++        font: inherit;
++        padding: 6px 14px;
++      }
+     </style>
+   </head>
+   <body>
+     <script type="module" src="strings.m.js"></script>
+     <cr-most-visited></cr-most-visited>
++    <main id="dashboard" aria-label="Dashboard" hidden>
++      <section id="closed-tabs" aria-labelledby="closed-tabs-title">
++        <h2 id="closed-tabs-title">Recently closed</h2>
++        <ul></ul>
++      </section>
++      <section id="bookmarks" aria-labelledby="bookmarks-title">
++        <h2 id="bookmarks-title">Bookmarks</h2>
++        <ul></ul>
++      </section>
++      <section id="downloads" aria-labelledby="downloads-title">
++        <h2 id="downloads-title">
++          <a href="chrome://downloads/">Downloads</a>
++        </h2>
++        <ul></ul>
++      </section>
++      <section id="privacy" aria-labelledby="privacy-title">
++        <h2 id="privacy-title">
++          <a href="chrome://settings/privacy">Privacy</a>
++        </h2>
++        <ul></ul>
++      </section>
++      <section id="tabs" aria-labelledby="tabs-title">
++        <h2 id="tabs-title">This window</h2>
++        <ul></ul>
++      </section>
++      <footer>
++        <button id="open-resources" type="button">Resource overview</button>
++        <button id="turn-off" type="button">Turn off dashboard</button>
++      </footer>
++    </main>
+     <script type="module" src="new_tab_page_third_party.js"></script>
+     <link rel="stylesheet" href="chrome://resources/css/text_defaults_md.css">
+   </body>
+diff --git a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
+index 8cfc7a0c15783a51ce4fcc9fc34895a2b6baebff..896055480e0ba58faae15591fc2aa7303b97be19 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
++++ b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
+@@ -7,7 +7,8 @@ import 'chrome://resources/cr_components/most_visited/most_visited.js';
+ import {assert} from 'chrome://resources/js/assert.js';
+ import {skColorToRgba} from 'chrome://resources/js/color_utils.js';
+ 
+-import {browserProxyFactory} from './new_tab_page_third_party.mojom-webui.js';
++import type {Dashboard, DashboardLink} from './new_tab_page_third_party.mojom-webui.js';
++import {browserProxyFactory, DashboardDownloadState, DashboardSecureDns} from './new_tab_page_third_party.mojom-webui.js';
+ 
+ 
+ const {callbackRouter, handler} = browserProxyFactory.getInstance();
+@@ -30,3 +31,85 @@ callbackRouter.setTheme.addListener(theme => {
+   mostVisitedElement.theme = theme.mostVisited;
+ });
+ handler.updateTheme();
++
++const DOWNLOAD_STATES: Record<DashboardDownloadState, string> = {
++  [DashboardDownloadState.kInProgress]: 'downloading',
++  [DashboardDownloadState.kPaused]: 'paused',
++  [DashboardDownloadState.kDone]: 'done',
++  [DashboardDownloadState.kDeleted]: 'deleted',
++  [DashboardDownloadState.kCancelled]: 'cancelled',
++  [DashboardDownloadState.kFailed]: 'failed',
++  [DashboardDownloadState.kNeedsReview]: 'needs your review',
++};
++
++const SECURE_DNS: Record<DashboardSecureDns, string> = {
++  [DashboardSecureDns.kOff]: 'off',
++  [DashboardSecureDns.kAutomatic]: 'when available',
++  [DashboardSecureDns.kSecure]: 'on',
++};
++
++function element<T extends HTMLElement>(selector: string): T {
++  const found = document.querySelector<T>(selector);
++  assert(found);
++  return found;
++}
++
++// Fills a section, or hides it if it has nothing to show.
++function fill(section: string, items: Array<string|HTMLElement>) {
++  element(`#${section}`).hidden = items.length === 0;
++  element(`#${section} ul`).replaceChildren(...items.map(item => {
++    const row = document.createElement('li');
++    row.append(item);
++    row.title = row.textContent;
++    return row;
++  }));
++}
++
++function link({title, url}: DashboardLink): HTMLElement {
++  const anchor = document.createElement('a');
++  anchor.textContent = title;
++  anchor.href = url;
++  return anchor;
++}
++
++function show(dashboard: Dashboard|null) {
++  element('#dashboard').hidden = !dashboard;
++  document.body.classList.toggle('with-dashboard', !!dashboard);
++  if (!dashboard) {
++    return;
++  }
++  const {privacy} = dashboard;
++  const onOff = (on: boolean) => on ? 'on' : 'off';
++  fill('closed-tabs', dashboard.closedTabs.map(link));
++  fill('bookmarks', dashboard.bookmarks.map(link));
++  fill(
++      'downloads',
++      dashboard.downloads.map(
++          ({fileName, state}) => `${fileName}: ${DOWNLOAD_STATES[state]}`));
++  fill('privacy', [
++    `Ad and tracker blocking: ${onOff(privacy.blocksAds)}`,
++    `Dangerous site warnings: ${onOff(privacy.warnsAboutDangerousSites)}`,
++    `Unencrypted site warnings: ${onOff(privacy.warnsAboutUnencryptedSites)}`,
++    `Secure DNS: ${SECURE_DNS[privacy.secureDns]}`,
++  ]);
++  fill('tabs', [
++    `Open tabs: ${dashboard.openTabs}`,
++    `Sleeping tabs: ${dashboard.sleepingTabs}`,
++  ]);
++}
++
++async function updateDashboard() {
++  show((await handler.getDashboard()).dashboard);
++}
++
++callbackRouter.dashboardChanged.addListener(updateDashboard);
++document.addEventListener('visibilitychange', () => {
++  if (document.visibilityState === 'visible') {
++    updateDashboard();
++  }
++});
++element('#open-resources')
++    .addEventListener('click', () => handler.openResourceOverview());
++element('#turn-off')
++    .addEventListener('click', () => handler.turnOffDashboard());
++updateDashboard();
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+index 8755288ddf66e32d7a1a79db3ea58db376627a14..fc2ff0850e41c7a78f32bd726c0560c4610fd216 100644
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -82,7 +82,12 @@ export function getHtml(this: SettingsAppearancePageElement) {
+         ?hidden="${!this.showHr_(
+             this.pageVisibility_.setTheme, this.pageVisibility_.homeButton)}">
+     </div>
+-    <settings-toggle-button elide-label
++    <settings-toggle-button id="stainlessNewTabDashboard"
++        pref-key="stainless.new_tab_dashboard"
++        label="$i18n{stainlessDashboard}"
++        sub-label="$i18n{stainlessDashboardSubLabel}">
++    </settings-toggle-button>
++    <settings-toggle-button elide-label class="hr"
+         ?hidden="${!this.pageVisibility_.homeButton}"
+         pref-key="browser.show_home_button" label="$i18n{showHomeButton}"
+         sub-label="${this.getShowHomeSubLabel_()}">
+diff --git a/chrome/browser/search/search.cc b/chrome/browser/search/search.cc
+index 96dee8b409b516d772bc81af0834ba0211e8b8cd..38e00abc5e25aec3cb735b1e3013159ede25d119 100644
+--- a/chrome/browser/search/search.cc
++++ b/chrome/browser/search/search.cc
+@@ -17,9 +17,11 @@
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/search_engines/ui_thread_search_terms_data.h"
+ #include "chrome/browser/supervised_user/supervised_user_url_filtering_service_factory.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "chrome/common/url_constants.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "components/google/core/common/google_util.h"
++#include "components/prefs/pref_service.h"
+ #include "components/search/ntp_features.h"
+ #include "components/search/search.h"
+ #include "components/search_engines/search_engine_type.h"
+@@ -174,6 +176,13 @@ struct NewTabURLDetails {
+       return NewTabURLDetails(GURL(), NEW_TAB_URL_INCOGNITO);
+     }
+ 
++    // The dashboard is on the browser's own page, whichever search engine is
++    // used.
++    if (profile->GetPrefs()->GetBoolean(prefs::kStainlessNewTabDashboard)) {
++      return NewTabURLDetails(GURL(chrome::kChromeUINewTabPageThirdPartyURL),
++                              NEW_TAB_URL_VALID);
++    }
++
+     const bool default_is_google = DefaultSearchProviderIsGoogle(profile);
+ 
+ #if BUILDFLAG(IS_ANDROID)
+diff --git a/chrome/browser/stainless_dashboard/BUILD.gn b/chrome/browser/stainless_dashboard/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ad916cf136a3c96d41c5f67e8640fb642337148
+--- /dev/null
++++ b/chrome/browser/stainless_dashboard/BUILD.gn
+@@ -0,0 +1,48 @@
++# Copyright 2026 Synctune Open
++
++source_set("stainless_dashboard") {
++  sources = [
++    "dashboard.cc",
++    "dashboard.h",
++  ]
++  public_deps = [
++    "//chrome/browser/ui/webui/new_tab_page_third_party:mojo_bindings",
++    "//components/sessions",
++  ]
++  deps = [
++    "//base",
++    "//chrome/browser/stainless_threats:prefs",
++    "//chrome/common:constants",
++    "//components/bookmarks/browser",
++    "//components/content_settings/core/browser",
++    "//components/content_settings/core/common",
++    "//components/download/public/common:public",
++    "//components/prefs",
++    "//url",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "dashboard_unittest.cc" ]
++  deps = [
++    ":stainless_dashboard",
++    "//base",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/search",
++    "//chrome/browser/stainless_threats:prefs",
++    "//chrome/common:constants",
++    "//chrome/test:test_support",
++    "//components/bookmarks/browser",
++    "//components/bookmarks/test",
++    "//components/content_settings/core/browser",
++    "//components/download/public/common:test_support",
++    "//components/prefs",
++    "//components/prefs:test_support",
++    "//components/sessions:test_support",
++    "//content/test:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+diff --git a/chrome/browser/stainless_dashboard/dashboard.cc b/chrome/browser/stainless_dashboard/dashboard.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a84189b0d74a75459d8f061ae9ad34b0ce43e34
+--- /dev/null
++++ b/chrome/browser/stainless_dashboard/dashboard.cc
+@@ -0,0 +1,157 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_dashboard/dashboard.h"
++
++#include <algorithm>
++#include <set>
++#include <string>
++#include <utility>
++
++#include "base/files/file_path.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/stainless_threats/threat_protection_prefs.h"
++#include "chrome/common/pref_names.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "components/bookmarks/browser/bookmark_node.h"
++#include "components/content_settings/core/browser/host_content_settings_map.h"
++#include "components/download/public/common/download_item.h"
++#include "components/prefs/pref_service.h"
++#include "components/sessions/core/tab_restore_types.h"
++#include "url/gurl.h"
++
++namespace stainless_dashboard {
++namespace {
++
++namespace mojom = new_tab_page_third_party::mojom;
++
++// Leaves out addresses that do something else than open a page, such as
++// `javascript:` bookmarks.
++LinkPtr Link(const std::u16string& title, const GURL& url) {
++  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
++    return nullptr;
++  }
++  return mojom::DashboardLink::New(
++      title.empty() ? url.GetHost() : base::UTF16ToUTF8(title), url);
++}
++
++mojom::DashboardDownloadState State(const download::DownloadItem& item) {
++  if (item.IsDangerous() || item.IsInsecure()) {
++    return mojom::DashboardDownloadState::kNeedsReview;
++  }
++  switch (item.GetState()) {
++    case download::DownloadItem::IN_PROGRESS:
++      return item.IsPaused() ? mojom::DashboardDownloadState::kPaused
++                             : mojom::DashboardDownloadState::kInProgress;
++    case download::DownloadItem::COMPLETE:
++      return item.GetFileExternallyRemoved()
++                 ? mojom::DashboardDownloadState::kDeleted
++                 : mojom::DashboardDownloadState::kDone;
++    case download::DownloadItem::CANCELLED:
++      return mojom::DashboardDownloadState::kCancelled;
++    case download::DownloadItem::INTERRUPTED:
++    case download::DownloadItem::MAX_DOWNLOAD_STATE:
++      return mojom::DashboardDownloadState::kFailed;
++  }
++}
++
++mojom::DashboardSecureDns SecureDns(const std::string& mode) {
++  if (mode == "secure") {
++    return mojom::DashboardSecureDns::kSecure;
++  }
++  // Chromium treats every other value as off.
++  return mode == "automatic" ? mojom::DashboardSecureDns::kAutomatic
++                             : mojom::DashboardSecureDns::kOff;
++}
++
++}  // namespace
++
++std::vector<LinkPtr> ClosedTabs(
++    const sessions::TabRestoreService::Entries& entries) {
++  std::vector<LinkPtr> links;
++  std::set<GURL> seen;
++  auto add = [&](const sessions::tab_restore::Tab& tab) {
++    if (tab.navigations.empty() || links.size() == kMaxLinks) {
++      return;
++    }
++    const auto& page = tab.navigations[tab.normalized_navigation_index()];
++    if (auto link = Link(page.title(), page.virtual_url());
++        link && seen.insert(link->url).second) {
++      links.push_back(std::move(link));
++    }
++  };
++  for (const auto& entry : entries) {
++    switch (entry->type) {
++      case sessions::tab_restore::Type::TAB:
++        add(static_cast<const sessions::tab_restore::Tab&>(*entry));
++        break;
++      case sessions::tab_restore::Type::WINDOW:
++        for (const auto& tab :
++             static_cast<const sessions::tab_restore::Window&>(*entry).tabs) {
++          add(*tab);
++        }
++        break;
++      case sessions::tab_restore::Type::GROUP:
++        for (const auto& tab :
++             static_cast<const sessions::tab_restore::Group&>(*entry).tabs) {
++          add(*tab);
++        }
++        break;
++      case sessions::tab_restore::Type::SPLIT:
++        for (const auto& tab :
++             static_cast<const sessions::tab_restore::Split&>(*entry).tabs) {
++          add(*tab);
++        }
++        break;
++    }
++  }
++  return links;
++}
++
++std::vector<LinkPtr> Bookmarks(const bookmarks::BookmarkModel& model) {
++  std::vector<LinkPtr> links;
++  if (!model.loaded()) {
++    return links;
++  }
++  for (const auto& node : model.bookmark_bar_node()->children()) {
++    if (links.size() == kMaxLinks) {
++      break;
++    }
++    if (!node->is_url()) {
++      continue;
++    }
++    if (auto link = Link(node->GetTitle(), node->url())) {
++      links.push_back(std::move(link));
++    }
++  }
++  return links;
++}
++
++std::vector<DownloadPtr> Downloads(
++    std::vector<const download::DownloadItem*> items) {
++  std::erase_if(items, [](const auto* item) { return item->IsTransient(); });
++  std::ranges::sort(items, std::ranges::greater(),
++                    &download::DownloadItem::GetStartTime);
++  std::vector<DownloadPtr> downloads;
++  for (const auto* item : items) {
++    if (downloads.size() == kMaxDownloads) {
++      break;
++    }
++    downloads.push_back(mojom::DashboardDownload::New(
++        item->GetFileNameToReportUser().AsUTF8Unsafe(), State(*item)));
++  }
++  return downloads;
++}
++
++PrivacyPtr Privacy(const PrefService& prefs,
++                   const PrefService& local_state,
++                   const HostContentSettingsMap& content_settings) {
++  return mojom::DashboardPrivacy::New(
++      content_settings.GetDefaultContentSetting(ContentSettingsType::ADS) !=
++          CONTENT_SETTING_ALLOW,
++      local_state.GetBoolean(stainless_threats::kThreatProtectionEnabled),
++      prefs.GetBoolean(prefs::kHttpsOnlyModeEnabled) ||
++          prefs.GetBoolean(prefs::kHttpsFirstBalancedMode),
++      SecureDns(local_state.GetString(prefs::kDnsOverHttpsMode)));
++}
++
++}  // namespace stainless_dashboard
+diff --git a/chrome/browser/stainless_dashboard/dashboard.h b/chrome/browser/stainless_dashboard/dashboard.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b187aec7d6e8c3f70c533d3ff3d568c4cf92daf9
+--- /dev/null
++++ b/chrome/browser/stainless_dashboard/dashboard.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_DASHBOARD_DASHBOARD_H_
++#define CHROME_BROWSER_STAINLESS_DASHBOARD_DASHBOARD_H_
++
++#include <vector>
++
++#include "chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom.h"
++#include "components/sessions/core/tab_restore_service.h"
++
++class HostContentSettingsMap;
++class PrefService;
++
++namespace bookmarks {
++class BookmarkModel;
++}
++
++namespace download {
++class DownloadItem;
++}
++
++// The parts of the new tab dashboard. Everything comes from data that the
++// browser already has; nothing here makes a request.
++namespace stainless_dashboard {
++
++using LinkPtr = new_tab_page_third_party::mojom::DashboardLinkPtr;
++using DownloadPtr = new_tab_page_third_party::mojom::DashboardDownloadPtr;
++using PrivacyPtr = new_tab_page_third_party::mojom::DashboardPrivacyPtr;
++
++inline constexpr size_t kMaxLinks = 8;
++inline constexpr size_t kMaxDownloads = 5;
++
++// The pages of recently closed tabs and windows, newest first, each once.
++std::vector<LinkPtr> ClosedTabs(
++    const sessions::TabRestoreService::Entries& entries);
++
++// The first bookmarks of the bookmarks bar, without its folders.
++std::vector<LinkPtr> Bookmarks(const bookmarks::BookmarkModel& model);
++
++// The latest downloads, newest first.
++std::vector<DownloadPtr> Downloads(
++    std::vector<const download::DownloadItem*> items);
++
++PrivacyPtr Privacy(const PrefService& prefs,
++                   const PrefService& local_state,
++                   const HostContentSettingsMap& content_settings);
++
++}  // namespace stainless_dashboard
++
++#endif  // CHROME_BROWSER_STAINLESS_DASHBOARD_DASHBOARD_H_
+diff --git a/chrome/browser/stainless_dashboard/dashboard_unittest.cc b/chrome/browser/stainless_dashboard/dashboard_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc02fdb2772f5b794f7756d34fc43897bb5dcce3
+--- /dev/null
++++ b/chrome/browser/stainless_dashboard/dashboard_unittest.cc
+@@ -0,0 +1,165 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_dashboard/dashboard.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/files/file_path.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
++#include "chrome/browser/search/search.h"
++#include "chrome/browser/stainless_threats/threat_protection_prefs.h"
++#include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "chrome/common/webui_url_constants.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "components/bookmarks/test/test_bookmark_client.h"
++#include "components/content_settings/core/browser/host_content_settings_map.h"
++#include "components/download/public/common/mock_download_item.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/testing_pref_service.h"
++#include "components/sessions/content/content_test_helper.h"
++#include "components/sessions/core/tab_restore_types.h"
++#include "content/public/test/browser_task_environment.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_dashboard {
++namespace {
++
++using download::DownloadItem;
++using new_tab_page_third_party::mojom::DashboardDownloadState;
++using new_tab_page_third_party::mojom::DashboardSecureDns;
++using ::testing::NiceMock;
++using ::testing::Return;
++
++std::unique_ptr<sessions::tab_restore::Tab> Tab(const std::string& url,
++                                                const std::string& title) {
++  auto tab = std::make_unique<sessions::tab_restore::Tab>();
++  tab->navigations.push_back(
++      sessions::ContentTestHelper::CreateNavigation(url,
++                                                                      title));
++  tab->current_navigation_index = 0;
++  return tab;
++}
++
++TEST(StainlessDashboardTest, ClosedTabsListsEachPageOnce) {
++  sessions::TabRestoreService::Entries entries;
++  entries.push_back(Tab("https://a.example/", "A"));
++  auto window = std::make_unique<sessions::tab_restore::Window>();
++  window->tabs.push_back(Tab("https://a.example/", "A again"));
++  window->tabs.push_back(Tab("https://b.example/", ""));
++  window->tabs.push_back(Tab("chrome://settings/", "Settings"));
++  entries.push_back(std::move(window));
++  entries.push_back(std::make_unique<sessions::tab_restore::Tab>());
++
++  const auto links = ClosedTabs(entries);
++  ASSERT_EQ(links.size(), 2u);
++  EXPECT_EQ(links[0]->title, "A");
++  EXPECT_EQ(links[0]->url, GURL("https://a.example/"));
++  EXPECT_EQ(links[1]->title, "b.example");
++}
++
++TEST(StainlessDashboardTest, ClosedTabsAreLimited) {
++  sessions::TabRestoreService::Entries entries;
++  for (size_t index = 0; index < kMaxLinks + 3; ++index) {
++    entries.push_back(
++        Tab("https://site" + base::NumberToString(index) + ".example/", "S"));
++  }
++  EXPECT_EQ(ClosedTabs(entries).size(), kMaxLinks);
++}
++
++TEST(StainlessDashboardTest, BookmarksLeavesOutFoldersAndScripts) {
++  auto model = bookmarks::TestBookmarkClient::CreateModel();
++  const auto* bar = model->bookmark_bar_node();
++  model->AddURL(bar, 0, u"Run", GURL("javascript:alert(1)"));
++  const auto* folder = model->AddFolder(bar, 1, u"Folder");
++  model->AddURL(folder, 0, u"Inside", GURL("https://inside.example/"));
++  model->AddURL(bar, 2, u"Page", GURL("https://page.example/"));
++
++  const auto links = Bookmarks(*model);
++  ASSERT_EQ(links.size(), 1u);
++  EXPECT_EQ(links[0]->title, "Page");
++}
++
++TEST(StainlessDashboardTest, DownloadsAreNewestFirst) {
++  NiceMock<download::MockDownloadItem> older;
++  NiceMock<download::MockDownloadItem> newer;
++  NiceMock<download::MockDownloadItem> dangerous;
++  NiceMock<download::MockDownloadItem> transient;
++  const base::Time start = base::Time::UnixEpoch();
++  auto setup = [&](auto& item, const char* name, int minute,
++                   DownloadItem::DownloadState state) {
++    ON_CALL(item, GetFileNameToReportUser())
++        .WillByDefault(Return(base::FilePath(name)));
++    ON_CALL(item, GetStartTime())
++        .WillByDefault(Return(start + base::Minutes(minute)));
++    ON_CALL(item, GetState()).WillByDefault(Return(state));
++  };
++  setup(older, "older.txt", 1, DownloadItem::COMPLETE);
++  setup(newer, "newer.txt", 3, DownloadItem::IN_PROGRESS);
++  setup(dangerous, "dangerous.dmg", 2, DownloadItem::IN_PROGRESS);
++  setup(transient, "transient.txt", 4, DownloadItem::COMPLETE);
++  ON_CALL(older, GetFileExternallyRemoved()).WillByDefault(Return(true));
++  ON_CALL(dangerous, IsDangerous()).WillByDefault(Return(true));
++  ON_CALL(transient, IsTransient()).WillByDefault(Return(true));
++
++  const auto downloads = Downloads({&older, &transient, &dangerous, &newer});
++  ASSERT_EQ(downloads.size(), 3u);
++  EXPECT_EQ(downloads[0]->file_name, "newer.txt");
++  EXPECT_EQ(downloads[0]->state, DashboardDownloadState::kInProgress);
++  EXPECT_EQ(downloads[1]->state, DashboardDownloadState::kNeedsReview);
++  EXPECT_EQ(downloads[2]->state, DashboardDownloadState::kDeleted);
++}
++
++class StainlessDashboardProfileTest : public testing::Test {
++ protected:
++  content::BrowserTaskEnvironment task_environment_;
++  TestingProfile profile_;
++};
++
++TEST_F(StainlessDashboardProfileTest, PrivacyFollowsTheSettings) {
++  TestingPrefServiceSimple local_state;
++  local_state.registry()->RegisterBooleanPref(
++      stainless_threats::kThreatProtectionEnabled, true);
++  local_state.registry()->RegisterStringPref(prefs::kDnsOverHttpsMode,
++                                             "automatic");
++  auto* settings = HostContentSettingsMapFactory::GetForProfile(&profile_);
++  profile_.GetPrefs()->SetBoolean(prefs::kHttpsOnlyModeEnabled, true);
++
++  auto privacy = Privacy(*profile_.GetPrefs(), local_state, *settings);
++  EXPECT_TRUE(privacy->blocks_ads);
++  EXPECT_TRUE(privacy->warns_about_dangerous_sites);
++  EXPECT_TRUE(privacy->warns_about_unencrypted_sites);
++  EXPECT_EQ(privacy->secure_dns, DashboardSecureDns::kAutomatic);
++
++  settings->SetDefaultContentSetting(ContentSettingsType::ADS,
++                                     CONTENT_SETTING_ALLOW);
++  local_state.SetBoolean(stainless_threats::kThreatProtectionEnabled, false);
++  local_state.SetString(prefs::kDnsOverHttpsMode, "off");
++  profile_.GetPrefs()->SetBoolean(prefs::kHttpsOnlyModeEnabled, false);
++  profile_.GetPrefs()->SetBoolean(prefs::kHttpsFirstBalancedMode, false);
++  privacy = Privacy(*profile_.GetPrefs(), local_state, *settings);
++  EXPECT_FALSE(privacy->blocks_ads);
++  EXPECT_FALSE(privacy->warns_about_dangerous_sites);
++  EXPECT_FALSE(privacy->warns_about_unencrypted_sites);
++  EXPECT_EQ(privacy->secure_dns, DashboardSecureDns::kOff);
++}
++
++TEST_F(StainlessDashboardProfileTest, NewTabsOpenTheBrowsersOwnPage) {
++  EXPECT_FALSE(
++      profile_.GetPrefs()->GetBoolean(prefs::kStainlessNewTabDashboard));
++  profile_.GetPrefs()->SetBoolean(prefs::kStainlessNewTabDashboard, true);
++  EXPECT_EQ(search::GetNewTabPageURL(&profile_),
++            GURL(chrome::kChromeUINewTabPageThirdPartyURL));
++  EXPECT_NE(search::GetNewTabPageURL(
++                profile_.GetPrimaryOTRProfile(/*create_if_needed=*/true)),
++            GURL(chrome::kChromeUINewTabPageThirdPartyURL));
++}
++
++}  // namespace
++}  // namespace stainless_dashboard
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+index 964590c8eea3d87e2490ccf784cade67acbbfac5..7ae16e6299856bdcd089d1f8f55c0123ba514062 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+@@ -13,6 +13,7 @@ mojom("mojo_bindings") {
+   public_deps = [
+     "//skia/public/mojom",
+     "//ui/webui/resources/cr_components/most_visited:mojom",
++    "//url/mojom:url_mojom_gurl",
+   ]
+ }
+ 
+@@ -26,6 +27,8 @@ source_set("new_tab_page_third_party") {
+     ":mojo_bindings",
+     "//chrome/browser/themes",
+     "//chrome/common",
++    "//components/prefs",
++    "//components/sessions",
+     "//content/public/browser",
+     "//ui/webui",
+   ]
+@@ -43,11 +46,20 @@ source_set("impl") {
+     "//base",
+     "//chrome/app/theme:theme_resources",
+     "//chrome/browser:browser_features",
++    "//chrome/browser:browser_process",
++    "//chrome/app:command_ids",
++    "//chrome/browser/bookmarks",
++    "//chrome/browser/content_settings:content_settings_factory",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/resources/new_tab_page_third_party:resources",
++    "//chrome/browser/sessions",
++    "//chrome/browser/stainless_dashboard",
+     "//chrome/browser/themes",
++    "//chrome/browser/ui:browser_commands",
++    "//chrome/browser/ui/browser_window",
+     "//chrome/browser/ui/color:color_headers",
+     "//chrome/browser/ui/search",
++    "//chrome/browser/ui/tabs:tab_strip",
+     "//chrome/browser/ui/webui:favicon_source",
+     "//chrome/browser/ui/webui:theme_source",
+     "//chrome/browser/ui/webui/cr_components/most_visited",
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
+index 807082e0c3f2a884961a703de72cc6f9dfb5fa77..abf3ce2ab58f7cb8e0e931d93ac0118801328fe2 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
+@@ -6,6 +6,7 @@ module new_tab_page_third_party.mojom;
+ 
+ import "skia/public/mojom/skcolor.mojom";
+ import "ui/webui/resources/cr_components/most_visited/most_visited.mojom";
++import "url/mojom/url.mojom";
+ 
+ // A generic theme.
+ struct Theme {
+@@ -27,6 +28,52 @@ struct Theme {
+   most_visited.mojom.MostVisitedTheme most_visited;
+ };
+ 
++// A page that the Stainless dashboard links to. Always http or https.
++struct DashboardLink {
++  string title;
++  url.mojom.Url url;
++};
++
++enum DashboardDownloadState {
++  kInProgress,
++  kPaused,
++  kDone,
++  kDeleted,
++  kCancelled,
++  kFailed,
++  // Chromium holds the file back until the user decides.
++  kNeedsReview,
++};
++
++struct DashboardDownload {
++  string file_name;
++  DashboardDownloadState state;
++};
++
++enum DashboardSecureDns {
++  kOff,
++  // Used when the network's DNS server supports it.
++  kAutomatic,
++  kSecure,
++};
++
++struct DashboardPrivacy {
++  bool blocks_ads;
++  bool warns_about_dangerous_sites;
++  bool warns_about_unencrypted_sites;
++  DashboardSecureDns secure_dns;
++};
++
++struct Dashboard {
++  array<DashboardLink> closed_tabs;
++  array<DashboardLink> bookmarks;
++  array<DashboardDownload> downloads;
++  DashboardPrivacy privacy;
++  // The tabs of this window.
++  uint32 open_tabs;
++  uint32 sleeping_tabs;
++};
++
+ // Used by the WebUI page to bootstrap bidirectional communication.
+ interface PageHandlerFactory {
+   // The WebUI page's |BrowserProxy| singleton calls this method when the page
+@@ -39,10 +86,21 @@ interface PageHandlerFactory {
+ interface PageHandler {
+   // Called to update the theme.
+   UpdateTheme();
++
++  // Null while the dashboard is turned off.
++  GetDashboard() => (Dashboard? dashboard);
++
++  // Turns the dashboard off. New tabs then open as they did before.
++  TurnOffDashboard();
++
++  OpenResourceOverview();
+ };
+ 
+ // WebUI-side handler for requests from the browser.
+ interface Page {
+   // Sets the current theme.
+   SetTheme(Theme theme);
++
++  // The recently closed tabs changed, or the dashboard was turned on or off.
++  DashboardChanged();
+ };
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+index c33be69016ff5a1a0f18ecaf3ca0f7167d58ebde..296024fafca1e4a1049a6871a43e09b98022bd60 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+@@ -6,15 +6,28 @@
+ 
+ #include "base/feature_list.h"
+ #include "build/build_config.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/bookmarks/bookmark_model_factory.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/tab_restore_service_factory.h"
++#include "chrome/browser/stainless_dashboard/dashboard.h"
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/webui/webui_embedding_context.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "chrome/grit/theme_resources.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/search/ntp_features.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/download_manager.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/color_utils.h"
+@@ -35,6 +48,11 @@ NewTabPageThirdPartyHandler::NewTabPageThirdPartyHandler(
+       web_contents_(web_contents),
+       page_{std::move(pending_page)},
+       receiver_{this, std::move(pending_page_handler)} {
++  pref_registrar_.Init(profile_->GetPrefs());
++  pref_registrar_.Add(
++      prefs::kStainlessNewTabDashboard,
++      base::BindRepeating(&NewTabPageThirdPartyHandler::OnDashboardChanged,
++                          base::Unretained(this)));
+   // Listen for theme installation.
+   ThemeServiceFactory::GetForProfile(profile_)->AddObserver(this);
+ #if BUILDFLAG(IS_ANDROID)
+@@ -51,6 +69,75 @@ void NewTabPageThirdPartyHandler::UpdateTheme() {
+   NotifyAboutTheme();
+ }
+ 
++bool NewTabPageThirdPartyHandler::DashboardOn() const {
++  return profile_->GetPrefs()->GetBoolean(prefs::kStainlessNewTabDashboard);
++}
++
++void NewTabPageThirdPartyHandler::GetDashboard(GetDashboardCallback callback) {
++  if (!DashboardOn()) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  auto dashboard = new_tab_page_third_party::mojom::Dashboard::New();
++  if (auto* closed = TabRestoreServiceFactory::GetForProfile(profile_)) {
++    if (!closed_tabs_observation_.IsObserving()) {
++      closed_tabs_observation_.Observe(closed);
++    }
++    if (!closed->IsLoaded()) {
++      closed->LoadTabsFromLastSession();
++    }
++    dashboard->closed_tabs = stainless_dashboard::ClosedTabs(closed->entries());
++  }
++  if (const auto* bookmarks =
++          BookmarkModelFactory::GetForBrowserContext(profile_)) {
++    dashboard->bookmarks = stainless_dashboard::Bookmarks(*bookmarks);
++  }
++  content::DownloadManager::DownloadVector items;
++  profile_->GetDownloadManager()->GetAllDownloads(&items);
++  dashboard->downloads =
++      stainless_dashboard::Downloads({items.begin(), items.end()});
++  dashboard->privacy = stainless_dashboard::Privacy(
++      *profile_->GetPrefs(), *g_browser_process->local_state(),
++      *HostContentSettingsMapFactory::GetForProfile(profile_));
++  if (auto* browser = webui::GetBrowserWindowInterface(web_contents_)) {
++    const auto* tabs = browser->GetTabStripModel();
++    dashboard->open_tabs = tabs->count();
++    for (int index = 0; index < tabs->count(); ++index) {
++      dashboard->sleeping_tabs += tabs->GetWebContentsAt(index)->WasDiscarded();
++    }
++  }
++  std::move(callback).Run(std::move(dashboard));
++}
++
++void NewTabPageThirdPartyHandler::TurnOffDashboard() {
++  profile_->GetPrefs()->SetBoolean(prefs::kStainlessNewTabDashboard, false);
++}
++
++void NewTabPageThirdPartyHandler::OpenResourceOverview() {
++  if (auto* browser = webui::GetBrowserWindowInterface(web_contents_)) {
++    chrome::ExecuteCommand(browser, IDC_SHOW_RESOURCE_OVERVIEW);
++  }
++}
++
++void NewTabPageThirdPartyHandler::TabRestoreServiceChanged(
++    sessions::TabRestoreService* service) {
++  OnDashboardChanged();
++}
++
++void NewTabPageThirdPartyHandler::TabRestoreServiceLoaded(
++    sessions::TabRestoreService* service) {
++  OnDashboardChanged();
++}
++
++void NewTabPageThirdPartyHandler::TabRestoreServiceDestroyed(
++    sessions::TabRestoreService* service) {
++  closed_tabs_observation_.Reset();
++}
++
++void NewTabPageThirdPartyHandler::OnDashboardChanged() {
++  page_->DashboardChanged();
++}
++
+ void NewTabPageThirdPartyHandler::OnThemeChanged() {
+   NotifyAboutTheme();
+ }
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
+index 8677de7d74b2617a296e9c92cdfb6f452985395b..9bbdae91fdf4a2b66083590d45f0afe17978239b 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
+@@ -6,9 +6,13 @@
+ #define CHROME_BROWSER_UI_WEBUI_NEW_TAB_PAGE_THIRD_PARTY_NEW_TAB_PAGE_THIRD_PARTY_HANDLER_H_
+ 
+ #include "base/memory/raw_ptr.h"
++#include "base/scoped_observation.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/themes/theme_service_observer.h"
+ #include "chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "components/sessions/core/tab_restore_service.h"
++#include "components/sessions/core/tab_restore_service_observer.h"
+ #include "content/public/browser/web_contents.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+@@ -18,7 +22,6 @@
+ #include "ui/native_theme/native_theme_observer.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
+-#include "base/scoped_observation.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #endif
+ 
+@@ -31,6 +34,7 @@ class WebContents;
+ class NewTabPageThirdPartyHandler
+     : public new_tab_page_third_party::mojom::PageHandler,
+       public ThemeServiceObserver,
++      public sessions::TabRestoreServiceObserver,
+ #if BUILDFLAG(IS_ANDROID)
+       public content::WebContentsObserver,
+ #endif
+@@ -51,11 +55,23 @@ class NewTabPageThirdPartyHandler
+ 
+   // new_tab_page_third_party::mojom::PageHandler:
+   void UpdateTheme() override;
++  void GetDashboard(GetDashboardCallback callback) override;
++  void TurnOffDashboard() override;
++  void OpenResourceOverview() override;
+ 
+  private:
+   // ThemeServiceObserver:
+   void OnThemeChanged() override;
+ 
++  // sessions::TabRestoreServiceObserver:
++  void TabRestoreServiceChanged(sessions::TabRestoreService* service) override;
++  void TabRestoreServiceLoaded(sessions::TabRestoreService* service) override;
++  void TabRestoreServiceDestroyed(
++      sessions::TabRestoreService* service) override;
++
++  bool DashboardOn() const;
++  void OnDashboardChanged();
++
+   // ui::NativeThemeObserver:
+   void OnNativeThemeUpdated(ui::NativeTheme* observed_theme) override;
+ 
+@@ -70,6 +86,10 @@ class NewTabPageThirdPartyHandler
+ 
+   raw_ptr<Profile> profile_;
+   raw_ptr<content::WebContents> web_contents_;
++  PrefChangeRegistrar pref_registrar_;
++  base::ScopedObservation<sessions::TabRestoreService,
++                          sessions::TabRestoreServiceObserver>
++      closed_tabs_observation_{this};
+ 
+ #if BUILDFLAG(IS_ANDROID)
+   // TODO(crbug.com/571788628): On Android a light/dark switch is an Activity
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index 247e4339b8476b1fe5edc44c4fe01d49d3a2da3f..75e54d6495db665f3945990715f14fae8304f384 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -631,6 +631,9 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+       {"darkMode", IDS_NTP_CUSTOMIZE_CHROME_COLOR_SCHEME_MODE_DARK_LABEL},
+       {"systemMode", IDS_NTP_CUSTOMIZE_CHROME_COLOR_SCHEME_MODE_SYSTEM_LABEL},
+       {"showHomeButton", IDS_SETTINGS_SHOW_HOME_BUTTON},
++      {"stainlessDashboard", IDS_SETTINGS_STAINLESS_DASHBOARD_LABEL},
++      {"stainlessDashboardSubLabel",
++       IDS_SETTINGS_STAINLESS_DASHBOARD_SUB_LABEL},
+       {"showBookmarksBar", IDS_SETTINGS_SHOW_BOOKMARKS_BAR},
+       {"bookmarksBar", IDS_SETTINGS_BOOKMARKS_BAR},
+       {"bookmarksBarAlwaysShow", IDS_SETTINGS_BOOKMARKS_BAR_ALWAYS_SHOW},
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index 11e577a9ed8e2b9e6ba85ef1aee60ade0f2174a6..2e9b87ae18edca0e46d6d7131e98387d60e96a57 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -20,6 +20,11 @@ inline constexpr char kStainlessBackgroundTabMemoryLimit[] =
+ inline constexpr char kStainlessTabSleepMinutes[] =
+     "stainless.resources.tab_sleep_minutes";
+ 
++// Profile, unsynced. When true, new tabs open the browser's own page with a
++// dashboard instead of the search engine's page.
++inline constexpr char kStainlessNewTabDashboard[] =
++    "stainless.new_tab_dashboard";
++
+ }  // namespace prefs
+ 
+ #endif  // CHROME_COMMON_STAINLESS_PREF_NAMES_H_
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 64125012fcff140d61e61c7bb531339a9e8eb02c..fc7a1fe9bad8f8e0be049ac84c50297ec5fd78f8 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1450,6 +1450,7 @@ if (!is_android) {
+       deps = [
+         ":test_support_unit",
+         "//chrome:packed_resources",
++        "//chrome/browser/stainless_dashboard:unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
+       ]
+     }

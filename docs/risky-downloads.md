@@ -1,6 +1,6 @@
 # Risky downloads
 
-*Current source.* Installed previews do not have this yet.
+*From preview.17.*
 
 Stainless asks before it keeps a downloaded program, installer or script. Until you answer, the file
 stays in your downloads folder under a temporary name ending in `.crdownload`, so it cannot be opened by

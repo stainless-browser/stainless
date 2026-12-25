@@ -228,9 +228,13 @@ launcher, not a settings mock or a replacement shell. Mode selection is immutabl
 `StainlessModePolicyMatrixBrowserTest` launches the browser with each available mode's
 production switches and checks every row against the browser: off-the-record windows and
 forced Incognito, recorded history, the extension denylist, password saving, profile creation,
-download restrictions, Save as PDF, File System Access writes, background mode and the absence
-of a managed proxy. A Rust test keeps every unavailable mode, and AI, agents and the vault in
+download restrictions, Save as PDF, File System Access writes, background mode, encryption rules
+and the absence of a managed proxy. A Rust test keeps every unavailable mode, and AI, agents and the vault in
 all modes, denied.
+
+Managed Incognito and Guest also use [stricter encryption rules](connection-details.md#stricter-rules-in-private-modes):
+a question before every unencrypted site, and no way past a certificate error. In Standard your
+settings decide.
 
 AI, agents and the custom vault are unavailable in every mode. Standard inherits Chromium's
 ordinary behavior; this does not implement #7's future tracker-blocking/partitioning guarantees.
