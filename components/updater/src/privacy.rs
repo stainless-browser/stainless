@@ -17,6 +17,8 @@ pub enum Change {
     },
     /// The user's own rules, by their number.
     OwnRules(u32),
+    /// The user's firewall rules, by their number.
+    FirewallRules(u32),
     /// A regional list, by its language.
     RegionalList {
         language: String,
@@ -57,6 +59,12 @@ impl Change {
             ["own-rules", count] => {
                 Self::OwnRules(count.parse().ok().context("Invalid number of rules")?)
             }
+            ["firewall-rules", count] => Self::FirewallRules(
+                count
+                    .parse()
+                    .ok()
+                    .context("Invalid number of firewall rules")?,
+            ),
             ["regional-list", language, value] => {
                 ensure!(
                     language.len() == 2 && language.bytes().all(|byte| byte.is_ascii_lowercase()),
@@ -86,6 +94,7 @@ impl Change {
             Self::Blocker(_) => "blocker",
             Self::BlockerException { .. } => "blocker-exception",
             Self::OwnRules(_) => "own-rules",
+            Self::FirewallRules(_) => "firewall-rules",
             Self::RegionalList { .. } => "regional-list",
             Self::ThreatProtection(_) => "threat-protection",
             Self::HttpsFirst(_) => "https-first",
@@ -102,7 +111,7 @@ impl Change {
             | Self::ThreatProtection(on)
             | Self::KeychainCertificates(on) => if *on { "on" } else { "off" }.into(),
             Self::BlockerException { added } => if *added { "added" } else { "removed" }.into(),
-            Self::OwnRules(_) | Self::OwnCertificates => "changed".into(),
+            Self::OwnRules(_) | Self::FirewallRules(_) | Self::OwnCertificates => "changed".into(),
             Self::HttpsFirst(HttpsFirst::Off) | Self::SecureDns(SecureDns::Off) => "off".into(),
             Self::HttpsFirst(HttpsFirst::Balanced) => "balanced".into(),
             Self::HttpsFirst(HttpsFirst::Strict) => "strict".into(),
@@ -120,6 +129,10 @@ impl Change {
             }
             Self::BlockerException { added: false } => {
                 "Blocking was turned on again for a site. The site is not recorded.".into()
+            }
+            Self::FirewallRules(1) => "Your firewall rules changed: 1 rule applies.".into(),
+            Self::FirewallRules(count) => {
+                format!("Your firewall rules changed: {count} rules apply.")
             }
             Self::OwnRules(1) => "Your own blocker rules changed: 1 rule applies.".into(),
             Self::OwnRules(count) => {
@@ -184,6 +197,7 @@ mod tests {
             ("blocker-exception added", "blocker-exception", "added"),
             ("blocker-exception removed", "blocker-exception", "removed"),
             ("own-rules 12", "own-rules", "changed"),
+            ("firewall-rules 3", "firewall-rules", "changed"),
             ("regional-list it on", "regional-list", "on"),
             ("threat-protection off", "threat-protection", "off"),
             ("https-first off", "https-first", "off"),
@@ -230,6 +244,7 @@ mod tests {
             "blocker-exception added site.example",
             "own-rules ||site.example^",
             "own-rules -1",
+            "firewall-rules block site.example",
             "regional-list site.example on",
             "regional-list IT on",
             "secure-dns https://dns.example/query",

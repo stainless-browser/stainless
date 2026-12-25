@@ -1,0 +1,1751 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 6ee031f93cd0534abdf0363fa4fc8f9da84e7160..fc6597049a4c22bc1dd89e8c410352b3d5e17572 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3534,6 +3534,51 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_EXTENSION_UPDATES_UNAVAILABLE" desc="Disabled extension update control in Stainless." translateable="false">
+         Extension updates unavailable
+       </message>
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_LABEL" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Firewall
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_DESCRIPTION" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Decides what this profile may connect to. One rule per line, and the first rule that matches decides. Everything else is allowed.
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_EXAMPLES" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Examples: block ads.example.com, block 192.168.0.0/16, allow bank.example.com:443, block * from news.example.com
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_SAVE" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Save rules
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_SAVED" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Saved. New connections follow these rules.
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_INVALID" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Not saved. Line <ph name="LINE">$1<ex>3</ex></ph> is not a valid rule.
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_TEST_URL" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Try an address
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_TEST_SITE" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        From this site (optional)
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_TEST" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Try
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_TEST_ALLOWED" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Allowed. No rule matches.
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_TEST_ALLOWED_BY" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Allowed by line <ph name="LINE">$1<ex>3</ex></ph>.
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_TEST_BLOCKED_BY" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Blocked by line <ph name="LINE">$1<ex>3</ex></ph>.
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_TEST_DEPENDS" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        A rule for IP addresses can still block it when the address is known.
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_TEST_INVALID_URL" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        This is not a valid web address.
++      </message>
++      <message name="IDS_STAINLESS_FIREWALL_TEST_INVALID_RULES" desc="Firewall rules of the profile on the System settings page." translateable="false">
++        Line <ph name="LINE">$1<ex>3</ex></ph> is not a valid rule.
+       <message name="IDS_STAINLESS_UPDATES_VIA_MENU" desc="Explains the native Stainless updater rather than Google updater." translateable="false">
+         Stainless preview updates are handled by the Stainless Updates menu.
+       </message>
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index 99f0d3bb7eb1d0461740b7a6cd0f7c2dffba5a47..1368fc17538f5b91e73c4df538bf1848ba5fbe4e 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -53,6 +53,7 @@
+ #include "chrome/common/chrome_features.h"
+ #include "chrome/common/chrome_paths_internal.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "components/certificate_transparency/pref_names.h"
+ #include "components/content_settings/core/browser/cookie_settings.h"
+@@ -534,6 +535,11 @@ ProfileNetworkContextService::ProfileNetworkContextService(Profile* profile)
+       prefs::kEnableReferrers, profile_prefs,
+       base::BindRepeating(&ProfileNetworkContextService::UpdateReferrersEnabled,
+                           base::Unretained(this)));
++  stainless_firewall_rules_.Init(
++      prefs::kStainlessFirewallRules, profile_prefs,
++      base::BindRepeating(
++          &ProfileNetworkContextService::UpdateStainlessFirewallRules,
++          base::Unretained(this)));
+   cookie_settings_ = CookieSettingsFactory::GetForProfile(profile);
+   cookie_settings_observation_.Observe(cookie_settings_.get());
+ 
+@@ -649,6 +655,7 @@ void ProfileNetworkContextService::RegisterProfilePrefs(
+   registry->RegisterBooleanPref(embedder_support::kAlternateErrorPagesEnabled,
+                                 true);
+   registry->RegisterBooleanPref(prefs::kQuicAllowed, true);
++  registry->RegisterStringPref(prefs::kStainlessFirewallRules, std::string());
+   registry->RegisterBooleanPref(prefs::kGloballyScopeHTTPAuthCacheEnabled,
+                                 false);
+   registry->RegisterListPref(prefs::kHSTSPolicyBypassList);
+@@ -726,6 +733,14 @@ void ProfileNetworkContextService::UpdateReferrersEnabled() {
+       });
+ }
+ 
++void ProfileNetworkContextService::UpdateStainlessFirewallRules() {
++  profile_->ForEachLoadedStoragePartition(
++      [&](content::StoragePartition* storage_partition) {
++        storage_partition->GetNetworkContext()->SetStainlessFirewallRules(
++            stainless_firewall_rules_.GetValue());
++      });
++}
++
+ network::mojom::CTPolicyPtr ProfileNetworkContextService::GetCTPolicy() {
+   auto* prefs = profile_->GetPrefs();
+   const base::ListValue& ct_excluded =
+@@ -1352,6 +1367,8 @@ void ProfileNetworkContextService::ConfigureNetworkContextParamsInternal(
+ 
+   network_context_params->accept_language = ComputeAcceptLanguage();
+   network_context_params->enable_referrers = enable_referrers_.GetValue();
++  network_context_params->stainless_firewall_rules =
++      stainless_firewall_rules_.GetValue();
+ 
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+   if (command_line->HasSwitch(embedder_support::kShortReportingDelay)) {
+@@ -1681,6 +1698,7 @@ void ProfileNetworkContextService::Shutdown() {
+ 
+   pref_change_registrar_.RemoveAll();
+   enable_referrers_.Destroy();
++  stainless_firewall_rules_.Destroy();
+   pref_accept_language_.Destroy();
+   quic_allowed_.Destroy();
+ 
+diff --git a/chrome/browser/net/profile_network_context_service.h b/chrome/browser/net/profile_network_context_service.h
+index 9991f0770de0a192e66858cf5918bacca9b22652..fe7ce4a72d4327fd1e60e549b6e6ac9e7327a4e9 100644
+--- a/chrome/browser/net/profile_network_context_service.h
++++ b/chrome/browser/net/profile_network_context_service.h
+@@ -175,6 +175,8 @@ class ProfileNetworkContextService
+ 
+   void UpdateReferrersEnabled();
+ 
++  void UpdateStainlessFirewallRules();
++
+   // Gets the current CTPolicy from preferences.
+   network::mojom::CTPolicyPtr GetCTPolicy();
+ 
+@@ -258,6 +260,7 @@ class ProfileNetworkContextService
+   BooleanPrefMember quic_allowed_;
+   StringPrefMember pref_accept_language_;
+   BooleanPrefMember enable_referrers_;
++  StringPrefMember stainless_firewall_rules_;
+   PrefChangeRegistrar pref_change_registrar_;
+   StringPrefMember profile_key_exchange_compliance_;
+   StringPrefMember profile_tls13_cipher_compliance_;
+diff --git a/chrome/browser/resources/settings/BUILD.gn b/chrome/browser/resources/settings/BUILD.gn
+index 6f12c8a65fd20074a034e033409c0cd4b95f8a1c..7292611ca5c928914b24b6e12ac7e3d19f8afd71 100644
+--- a/chrome/browser/resources/settings/BUILD.gn
++++ b/chrome/browser/resources/settings/BUILD.gn
+@@ -88,6 +88,7 @@ build_webui("build") {
+     "site_settings/midi_devices_page.ts",
+     "site_settings/notifications_page.ts",
+     "site_settings/payment_handler_page.ts",
++    "system_page/stainless_firewall_settings.ts",
+     "site_settings/pdf_documents_page.ts",
+     "site_settings/popups_page.ts",
+     "site_settings/protected_content_page.ts",
+@@ -815,6 +816,7 @@ build_webui("build") {
+     "site_settings/storage_access_site_list_entry.css",
+     "site_settings/storage_access_static_site_list_entry.css",
+     "site_settings/zoom_levels.css",
++    "system_page/stainless_firewall_settings.css",
+     "system_page/system_page.css",
+   ]
+ 
+diff --git a/chrome/browser/resources/settings/system_page/stainless_firewall_settings.css b/chrome/browser/resources/settings/system_page/stainless_firewall_settings.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..7979e1b06a4135d04507f6581ec12240d2ba5edf
+--- /dev/null
++++ b/chrome/browser/resources/settings/system_page/stainless_firewall_settings.css
+@@ -0,0 +1,35 @@
++/* Copyright 2026 Synctune Open */
++
++/* #css_wrapper_metadata_start
++ * #type=style-lit
++ * #import=../settings_shared_lit.css.js
++ * #import=chrome://resources/cr_elements/cr_shared_style_lit.css.js
++ * #include=cr-shared-style-lit settings-shared-lit
++ * #css_wrapper_metadata_end */
++
++:host {
++  border-top: var(--cr-separator-line);
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 16px var(--cr-section-padding);
++}
++
++h2 {
++  margin: 0;
++}
++
++#save {
++  align-self: flex-start;
++}
++
++#test {
++  align-items: flex-end;
++  display: flex;
++  gap: 16px;
++}
++
++#testUrl,
++#testSite {
++  flex: 1;
++}
+diff --git a/chrome/browser/resources/settings/system_page/stainless_firewall_settings.html b/chrome/browser/resources/settings/system_page/stainless_firewall_settings.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..685cd21018d670ed595eb66d104a964c83565414
+--- /dev/null
++++ b/chrome/browser/resources/settings/system_page/stainless_firewall_settings.html
+@@ -0,0 +1,24 @@
++<h2 class="cr-title-text">$i18n{stainlessFirewallLabel}</h2>
++<div class="secondary">$i18n{stainlessFirewallDescription}</div>
++<div class="secondary">$i18n{stainlessFirewallExamples}</div>
++<cr-textarea id="rules" label="$i18n{stainlessFirewallLabel}" rows="6"
++    maxlength="100000" .value="${this.rules_}"
++    @value-changed="${this.onRulesValueChanged_}">
++</cr-textarea>
++<cr-button id="save" ?disabled="${!this.canSave_()}"
++    @click="${this.onSaveClick_}">
++  $i18n{stainlessFirewallSave}
++</cr-button>
++<div id="status" class="secondary" role="status">${this.status_}</div>
++<div id="test">
++  <cr-input id="testUrl" label="$i18n{stainlessFirewallTestUrl}"
++      spellcheck="false">
++  </cr-input>
++  <cr-input id="testSite" label="$i18n{stainlessFirewallTestSite}"
++      spellcheck="false">
++  </cr-input>
++  <cr-button id="testButton" @click="${this.onTestClick_}">
++    $i18n{stainlessFirewallTest}
++  </cr-button>
++</div>
++<div id="testResult" class="secondary" role="status">${this.testResult_}</div>
+diff --git a/chrome/browser/resources/settings/system_page/stainless_firewall_settings.ts b/chrome/browser/resources/settings/system_page/stainless_firewall_settings.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec3a916efd0c83cbd81ebf4935ca302fc8e69907
+--- /dev/null
++++ b/chrome/browser/resources/settings/system_page/stainless_firewall_settings.ts
+@@ -0,0 +1,122 @@
++// Copyright 2026 Synctune Open
++
++import 'chrome://resources/cr_elements/cr_button/cr_button.js';
++import 'chrome://resources/cr_elements/cr_input/cr_input.js';
++import 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
++
++import type {CrInputElement} from 'chrome://resources/cr_elements/cr_input/cr_input.js';
++import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
++import {sendWithPromise} from 'chrome://resources/js/cr.js';
++import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import {getCss} from './stainless_firewall_settings.css.js';
++import {getHtml} from './stainless_firewall_settings.html.js';
++
++// Keep in sync with stainless_firewall_handler.cc.
++interface TestResult {
++  invalidLine: number;
++  validUrl: boolean;
++  allowed?: boolean;
++  line?: number;
++  dependsOnAddress?: boolean;
++}
++
++const StainlessFirewallSettingsElementBase = I18nMixinLit(CrLitElement);
++
++export class StainlessFirewallSettingsElement extends
++    StainlessFirewallSettingsElementBase {
++  static get is() {
++    return 'stainless-firewall-settings';
++  }
++
++  static override get styles() {
++    return getCss();
++  }
++
++  override render() {
++    return getHtml.bind(this)();
++  }
++
++  static override get properties() {
++    return {
++      rules_: {type: String},
++      savedRules_: {type: String},
++      status_: {type: String},
++      testResult_: {type: String},
++    };
++  }
++
++  protected accessor rules_: string = '';
++  private accessor savedRules_: string|null = null;
++  protected accessor status_: string = '';
++  protected accessor testResult_: string = '';
++
++  override connectedCallback() {
++    super.connectedCallback();
++    this.load_();
++  }
++
++  private async load_() {
++    this.savedRules_ = await sendWithPromise<string>('stainlessGetFirewall');
++    this.rules_ = this.savedRules_;
++  }
++
++  protected canSave_(): boolean {
++    return this.savedRules_ !== null && this.rules_ !== this.savedRules_;
++  }
++
++  protected onRulesValueChanged_(e: CustomEvent<{value: string}>) {
++    if (e.detail.value !== this.rules_) {
++      this.rules_ = e.detail.value;
++      this.status_ = '';
++      this.testResult_ = '';
++    }
++  }
++
++  protected async onSaveClick_() {
++    const rules = this.rules_;
++    const invalidLine =
++        await sendWithPromise<number>('stainlessSetFirewall', rules);
++    if (invalidLine) {
++      this.status_ = this.i18n('stainlessFirewallInvalid', invalidLine);
++      return;
++    }
++    this.savedRules_ = rules;
++    this.status_ = this.i18n('stainlessFirewallSaved');
++  }
++
++  protected async onTestClick_() {
++    const value = (id: string) =>
++        this.shadowRoot.querySelector<CrInputElement>(id)!.value.trim();
++    this.testResult_ = this.describe_(await sendWithPromise<TestResult>(
++        'stainlessTestFirewall', this.rules_, value('#testUrl'),
++        value('#testSite')));
++  }
++
++  private describe_(result: TestResult): string {
++    if (result.invalidLine) {
++      return this.i18n('stainlessFirewallTestInvalidRules', result.invalidLine);
++    }
++    if (!result.validUrl) {
++      return this.i18n('stainlessFirewallTestInvalidUrl');
++    }
++    if (!result.allowed) {
++      return this.i18n('stainlessFirewallTestBlockedBy', result.line!);
++    }
++    const allowed = result.line ?
++        this.i18n('stainlessFirewallTestAllowedBy', result.line) :
++        this.i18n('stainlessFirewallTestAllowed');
++    return result.dependsOnAddress ?
++        `${allowed} ${this.i18n('stainlessFirewallTestDepends')}` :
++        allowed;
++  }
++}
++
++declare global {
++  interface HTMLElementTagNameMap {
++    'stainless-firewall-settings': StainlessFirewallSettingsElement;
++  }
++}
++
++customElements.define(
++    StainlessFirewallSettingsElement.is, StainlessFirewallSettingsElement);
+diff --git a/chrome/browser/resources/settings/system_page/system_page.html.ts b/chrome/browser/resources/settings/system_page/system_page.html.ts
+index 60c746efc0e694dbbc45651905e2b9bfaa61a843..3afa5699741411bcef9453c97ef92b7e2176da26 100644
+--- a/chrome/browser/resources/settings/system_page/system_page.html.ts
++++ b/chrome/browser/resources/settings/system_page/system_page.html.ts
+@@ -136,6 +136,8 @@ export function getHtml(this: SettingsSystemPageElement) {
+     </div>
+   ` : ''}
+ 
++  <stainless-firewall-settings></stainless-firewall-settings>
++
+   ${this.shouldShowRelaunchDialog ? html`
+     <relaunch-confirmation-dialog @close="${this.onRelaunchDialogClose}">
+     </relaunch-confirmation-dialog>
+diff --git a/chrome/browser/resources/settings/system_page/system_page.ts b/chrome/browser/resources/settings/system_page/system_page.ts
+index 23b247f419d8deb3ae1888694c7ae7e1a3206870..71c8dcb5972a1f1e90d134f4a4972357dc717728 100644
+--- a/chrome/browser/resources/settings/system_page/system_page.ts
++++ b/chrome/browser/resources/settings/system_page/system_page.ts
+@@ -15,6 +15,7 @@ import '/shared/settings/controls/extension_controlled_indicator.js';
+ import '../controls/settings_toggle_button.js';
+ import '../relaunch_confirmation_dialog.js';
+ import '../settings_page/settings_section.js';
++import './stainless_firewall_settings.js';
+ 
+ import {PrefService} from '/shared/settings/prefs2/pref_service.js';
+ import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
+diff --git a/chrome/browser/stainless_audit/BUILD.gn b/chrome/browser/stainless_audit/BUILD.gn
+index 48baac03f4103cc7e73db147e27aacac8f2de222..2c94a2165b5d2954c2c5c01cb1aba792607948f3 100644
+--- a/chrome/browser/stainless_audit/BUILD.gn
++++ b/chrome/browser/stainless_audit/BUILD.gn
+@@ -17,6 +17,7 @@ source_set("privacy_changes") {
+     "//chrome/browser/stainless_threats:prefs",
+     "//chrome/common:constants",
+     "//components/content_settings/core/common",
++    "//services/network/public/cpp",
+   ]
+ }
+ 
+@@ -52,6 +53,7 @@ source_set("unit_tests") {
+     "//chrome/common:constants",
+     "//components/content_settings/core/browser",
+     "//components/content_settings/core/common",
++    "//services/network/public/cpp",
+     "//components/sync_preferences:test_support",
+     "//testing/gmock",
+     "//testing/gtest",
+diff --git a/chrome/browser/stainless_audit/privacy_changes.cc b/chrome/browser/stainless_audit/privacy_changes.cc
+index 7e542ff363f95a0ee6d67b7690ba6d42a3bc7909..2e21d09d2c2484b3c043e66a564082166287b8cd 100644
+--- a/chrome/browser/stainless_audit/privacy_changes.cc
++++ b/chrome/browser/stainless_audit/privacy_changes.cc
+@@ -3,6 +3,7 @@
+ #include "chrome/browser/stainless_audit/privacy_changes.h"
+ 
+ #include <algorithm>
++#include <optional>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+@@ -13,8 +14,10 @@
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "components/content_settings/core/common/content_settings.h"
+ #include "components/prefs/pref_service.h"
++#include "services/network/public/cpp/stainless_firewall.h"
+ 
+ namespace stainless_audit {
+ 
+@@ -46,6 +49,15 @@ PrivacyChange DescribeHttpsFirst(PrefService* prefs) {
+                              : "off"};
+ }
+ 
++PrivacyChange DescribeFirewall(PrefService* prefs) {
++  // Only saved after a check, so the rules can be read.
++  const std::optional<network::StainlessFirewall> firewall =
++      network::StainlessFirewall::Parse(
++          prefs->GetString(prefs::kStainlessFirewallRules));
++  return {"firewall-rules",
++          base::NumberToString(firewall ? firewall->size() : 0)};
++}
++
+ }  // namespace
+ 
+ ChangedPrefs::ChangedPrefs(PrefService* prefs, ReportPrivacyChange report)
+@@ -113,6 +125,9 @@ ProfilePrivacyChanges::ProfilePrivacyChanges(
+                                  base::NumberToString(count.Run())};
+                            },
+                            std::move(own_rule_count)));
++  changed_prefs_.Watch(
++      {prefs::kStainlessFirewallRules},
++      base::BindRepeating(&DescribeFirewall, base::Unretained(prefs)));
+   changed_prefs_.Watch(
+       {prefs::kHttpsOnlyModeEnabled, prefs::kHttpsFirstBalancedMode},
+       base::BindRepeating(&DescribeHttpsFirst, base::Unretained(prefs)));
+diff --git a/chrome/browser/stainless_audit/privacy_changes_unittest.cc b/chrome/browser/stainless_audit/privacy_changes_unittest.cc
+index f14b4eae703a7f3d7429701400160009d46b0521..b411c752fbd2f6d9f9b89c3916f6280ed8084d3e 100644
+--- a/chrome/browser/stainless_audit/privacy_changes_unittest.cc
++++ b/chrome/browser/stainless_audit/privacy_changes_unittest.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "components/content_settings/core/browser/host_content_settings_map.h"
+ #include "components/content_settings/core/common/content_settings.h"
+ #include "components/sync_preferences/testing_pref_service_syncable.h"
+@@ -32,6 +33,7 @@ class PrivacyChangesTest : public testing::Test {
+   PrivacyChangesTest() {
+     HostContentSettingsMap::RegisterProfilePrefs(prefs_.registry());
+     stainless_blocker::RegisterProfilePrefs(prefs_.registry());
++    prefs_.registry()->RegisterStringPref(prefs::kStainlessFirewallRules, "");
+     prefs_.registry()->RegisterBooleanPref(prefs::kHttpsOnlyModeEnabled, false);
+     prefs_.registry()->RegisterBooleanPref(prefs::kHttpsFirstBalancedMode,
+                                            false);
+@@ -149,6 +151,14 @@ TEST_F(PrivacyChangesTest, SecureDnsNeverNamesTheServer) {
+   EXPECT_THAT(Changes(), ElementsAre("secure-dns off"));
+ }
+ 
++TEST_F(PrivacyChangesTest, FirewallOnlyCountsTheRules) {
++  prefs_.SetString(prefs::kStainlessFirewallRules,
++                   "# private\nblock tracker.example\nblock 10.0.0.0/8");
++  EXPECT_THAT(Changes(), ElementsAre("firewall-rules 2"));
++  prefs_.SetString(prefs::kStainlessFirewallRules, "");
++  EXPECT_THAT(Changes(), ElementsAre("firewall-rules 0"));
++}
++
+ TEST_F(PrivacyChangesTest, ReportsSwitches) {
+   prefs_.SetBoolean(stainless_threats::kThreatProtectionEnabled, false);
+   EXPECT_THAT(Changes(), ElementsAre("threat-protection off"));
+diff --git a/chrome/browser/ui/webui/settings/BUILD.gn b/chrome/browser/ui/webui/settings/BUILD.gn
+index 7f58406864e59b2564775a4ce577277793c36b65..d401d462a96632bf390de5127fa10bc3da68f3aa 100644
+--- a/chrome/browser/ui/webui/settings/BUILD.gn
++++ b/chrome/browser/ui/webui/settings/BUILD.gn
+@@ -68,6 +68,7 @@ source_set("settings") {
+   if (is_mac) {
+     sources += [
+       "stainless_blocker_rules_handler.h",
++      "stainless_firewall_handler.h",
+       "stainless_local_services_handler.h",
+       "stainless_threat_protection_handler.h",
+     ]
+@@ -406,6 +407,7 @@ source_set("impl") {
+       "mac_system_settings_handler.cc",
+       "settings_utils_mac.mm",
+       "stainless_blocker_rules_handler.cc",
++      "stainless_firewall_handler.cc",
+       "stainless_local_services_handler.cc",
+       "stainless_threat_protection_handler.cc",
+     ]
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index 247e4339b8476b1fe5edc44c4fe01d49d3a2da3f..1c79993d3bd1b0a7f7146245a27e3115601289ec 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -4386,6 +4386,25 @@ void AddSystemStrings(content::WebUIDataSource* html_source) {
+       {"isolationStateLabel", IDS_SETTINGS_SYSTEM_ISOLATION_STATE_LABEL},
+       {"isolationStateSubLabel", IDS_SETTINGS_SYSTEM_ISOLATION_STATE_SUBLABEL},
+ #endif  // BUILDFLAG(IS_WIN)
++      {"stainlessFirewallLabel", IDS_STAINLESS_FIREWALL_LABEL},
++      {"stainlessFirewallDescription", IDS_STAINLESS_FIREWALL_DESCRIPTION},
++      {"stainlessFirewallExamples", IDS_STAINLESS_FIREWALL_EXAMPLES},
++      {"stainlessFirewallSave", IDS_STAINLESS_FIREWALL_SAVE},
++      {"stainlessFirewallSaved", IDS_STAINLESS_FIREWALL_SAVED},
++      {"stainlessFirewallInvalid", IDS_STAINLESS_FIREWALL_INVALID},
++      {"stainlessFirewallTestUrl", IDS_STAINLESS_FIREWALL_TEST_URL},
++      {"stainlessFirewallTestSite", IDS_STAINLESS_FIREWALL_TEST_SITE},
++      {"stainlessFirewallTest", IDS_STAINLESS_FIREWALL_TEST},
++      {"stainlessFirewallTestAllowed", IDS_STAINLESS_FIREWALL_TEST_ALLOWED},
++      {"stainlessFirewallTestAllowedBy",
++       IDS_STAINLESS_FIREWALL_TEST_ALLOWED_BY},
++      {"stainlessFirewallTestBlockedBy",
++       IDS_STAINLESS_FIREWALL_TEST_BLOCKED_BY},
++      {"stainlessFirewallTestDepends", IDS_STAINLESS_FIREWALL_TEST_DEPENDS},
++      {"stainlessFirewallTestInvalidUrl",
++       IDS_STAINLESS_FIREWALL_TEST_INVALID_URL},
++      {"stainlessFirewallTestInvalidRules",
++       IDS_STAINLESS_FIREWALL_TEST_INVALID_RULES},
+       {"proxySettingsLabel", IDS_SETTINGS_SYSTEM_PROXY_SETTINGS_LABEL},
+ #if BUILDFLAG(IS_WIN) && BUILDFLAG(GOOGLE_CHROME_BRANDING)
+       {"featureNotificationsLabel",
+diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
+index 2263a2aaeed092f80a72fcaafd12fb5038cf2528..669c91503b5655e82314ab983d1913f6fcc52b57 100644
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -211,6 +211,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h"
++#include "chrome/browser/ui/webui/settings/stainless_firewall_handler.h"
+ #include "chrome/browser/ui/webui/settings/stainless_local_services_handler.h"
+ #include "chrome/browser/ui/webui/settings/stainless_threat_protection_handler.h"
+ #include "chrome/browser/ui/webui/settings/mac_system_settings_handler.h"
+@@ -334,6 +335,7 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
+   AddSettingsPageUIHandler(std::make_unique<MacSystemSettingsHandler>());
+   AddSettingsPageUIHandler(std::make_unique<StainlessBlockerRulesHandler>());
+   AddSettingsPageUIHandler(std::make_unique<StainlessLocalServicesHandler>());
++  AddSettingsPageUIHandler(std::make_unique<StainlessFirewallHandler>());
+   AddSettingsPageUIHandler(
+       std::make_unique<StainlessThreatProtectionHandler>());
+ #endif
+diff --git a/chrome/browser/ui/webui/settings/stainless_firewall_handler.cc b/chrome/browser/ui/webui/settings/stainless_firewall_handler.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5727b23efeb93187ecbce7244898b43f42e0f5f5
+--- /dev/null
++++ b/chrome/browser/ui/webui/settings/stainless_firewall_handler.cc
+@@ -0,0 +1,88 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/webui/settings/stainless_firewall_handler.h"
++
++#include <optional>
++#include <string>
++
++#include "base/functional/bind.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "components/url_formatter/url_fixer.h"
++#include "content/public/browser/web_ui.h"
++#include "services/network/public/cpp/stainless_firewall.h"
++#include "url/gurl.h"
++
++namespace settings {
++
++StainlessFirewallHandler::StainlessFirewallHandler() = default;
++StainlessFirewallHandler::~StainlessFirewallHandler() = default;
++
++void StainlessFirewallHandler::RegisterMessages() {
++  web_ui()->RegisterMessageCallback(
++      "stainlessGetFirewall",
++      base::BindRepeating(&StainlessFirewallHandler::HandleGet,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "stainlessSetFirewall",
++      base::BindRepeating(&StainlessFirewallHandler::HandleSet,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "stainlessTestFirewall",
++      base::BindRepeating(&StainlessFirewallHandler::HandleTest,
++                          base::Unretained(this)));
++}
++
++void StainlessFirewallHandler::HandleGet(const base::ListValue& args) {
++  CHECK_EQ(1U, args.size());
++  AllowJavascript();
++  ResolveJavascriptCallback(args[0],
++                            Profile::FromWebUI(web_ui())->GetPrefs()->GetString(
++                                prefs::kStainlessFirewallRules));
++}
++
++// Resolves with the line that is not valid, or 0 once the rules are saved.
++void StainlessFirewallHandler::HandleSet(const base::ListValue& args) {
++  CHECK_EQ(2U, args.size());
++  AllowJavascript();
++  const std::string& rules = args[1].GetString();
++  size_t invalid_line = 0;
++  if (network::StainlessFirewall::Parse(rules, &invalid_line)) {
++    Profile::FromWebUI(web_ui())->GetPrefs()->SetString(
++        prefs::kStainlessFirewallRules, rules);
++  }
++  ResolveJavascriptCallback(args[0], static_cast<int>(invalid_line));
++}
++
++// Tries rules that may not be saved yet. Connects to nothing.
++void StainlessFirewallHandler::HandleTest(const base::ListValue& args) {
++  CHECK_EQ(4U, args.size());
++  AllowJavascript();
++  size_t invalid_line = 0;
++  const std::optional<network::StainlessFirewall> firewall =
++      network::StainlessFirewall::Parse(args[1].GetString(), &invalid_line);
++  const GURL url = url_formatter::FixupURL(args[2].GetString(), std::string());
++  // Without a site, the address is opened in a tab, which is its own site.
++  const std::string& from = args[3].GetString();
++  const GURL site =
++      from.empty() ? url : url_formatter::FixupURL(from, std::string());
++  // Keep in sync with TestResult in stainless_firewall_settings.ts.
++  base::DictValue result;
++  result.Set("invalidLine", static_cast<int>(invalid_line));
++  result.Set("validUrl", url.SchemeIsHTTPOrHTTPS() && url.has_host() &&
++                             site.is_valid() && site.has_host());
++  if (firewall && url.is_valid()) {
++    const network::StainlessFirewall::Decision decision =
++        firewall->Check(url, site.host());
++    result.Set("allowed", decision.allowed);
++    result.Set("line", static_cast<int>(decision.line));
++    result.Set(
++        "dependsOnAddress",
++        decision.allowed && firewall->DependsOnAddress(url, site.host()));
++  }
++  ResolveJavascriptCallback(args[0], result);
++}
++
++}  // namespace settings
+diff --git a/chrome/browser/ui/webui/settings/stainless_firewall_handler.h b/chrome/browser/ui/webui/settings/stainless_firewall_handler.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fa6ed1c2f7c0e4f2fe715825345b46c870f9744
+--- /dev/null
++++ b/chrome/browser/ui/webui/settings/stainless_firewall_handler.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_UI_WEBUI_SETTINGS_STAINLESS_FIREWALL_HANDLER_H_
++#define CHROME_BROWSER_UI_WEBUI_SETTINGS_STAINLESS_FIREWALL_HANDLER_H_
++
++#include "chrome/browser/ui/webui/settings/settings_page_ui_handler.h"
++
++namespace settings {
++
++// Reads, saves and tries the firewall rules on the system page.
++class StainlessFirewallHandler : public SettingsPageUIHandler {
++ public:
++  StainlessFirewallHandler();
++  StainlessFirewallHandler(const StainlessFirewallHandler&) = delete;
++  StainlessFirewallHandler& operator=(const StainlessFirewallHandler&) = delete;
++  ~StainlessFirewallHandler() override;
++
++  // SettingsPageUIHandler:
++  void RegisterMessages() override;
++  void OnJavascriptAllowed() override {}
++  void OnJavascriptDisallowed() override {}
++
++ private:
++  void HandleGet(const base::ListValue& args);
++  void HandleSet(const base::ListValue& args);
++  void HandleTest(const base::ListValue& args);
++};
++
++}  // namespace settings
++
++#endif  // CHROME_BROWSER_UI_WEBUI_SETTINGS_STAINLESS_FIREWALL_HANDLER_H_
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index 11e577a9ed8e2b9e6ba85ef1aee60ade0f2174a6..c6cc2686bf61c3108872a04bd9d1bf28eac22e6d 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -20,6 +20,10 @@ inline constexpr char kStainlessBackgroundTabMemoryLimit[] =
+ inline constexpr char kStainlessTabSleepMinutes[] =
+     "stainless.resources.tab_sleep_minutes";
+ 
++// Profile, unsynced. What this profile may connect to, one rule per line. See
++// services/network/public/cpp/stainless_firewall.h.
++inline constexpr char kStainlessFirewallRules[] = "stainless.firewall_rules";
++
+ }  // namespace prefs
+ 
+ #endif  // CHROME_COMMON_STAINLESS_PREF_NAMES_H_
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index c5dec95ab3fa8b871e3932322df66836f2e4c769..b98de46df206f53aa1b6c97c26e2c1bc05bec1ce 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1467,6 +1467,7 @@ if (!is_android) {
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
+         "//chrome/browser/stainless_connection:unit_tests",
++        "//services/network/public/cpp:stainless_unit_tests",
+       ]
+     }
+   }
+diff --git a/net/base/network_delegate.cc b/net/base/network_delegate.cc
+index ac8803f6777c96692b68593a473ec3e3d00134bd..b011496471c3cb86fe76cfb67b8ed43d92a2cebf 100644
+--- a/net/base/network_delegate.cc
++++ b/net/base/network_delegate.cc
+@@ -39,6 +39,17 @@ int NetworkDelegate::NotifyBeforeURLRequest(URLRequest* request,
+   return OnBeforeURLRequest(request, std::move(callback), new_url);
+ }
+ 
++int NetworkDelegate::NotifyConnected(const URLRequest& request,
++                                     const TransportInfo& info) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  return OnConnected(request, info);
++}
++
++int NetworkDelegate::OnConnected(const URLRequest& request,
++                                 const TransportInfo& info) {
++  return OK;
++}
++
+ int NetworkDelegate::NotifyBeforeStartTransaction(
+     URLRequest* request,
+     const HttpRequestHeaders& headers,
+diff --git a/net/base/network_delegate.h b/net/base/network_delegate.h
+index ae957250b5c76e35814fd9857fda0118f66c5515..f077e42e6a8df6a0917569cf0dd08aa16595b9e0 100644
+--- a/net/base/network_delegate.h
++++ b/net/base/network_delegate.h
+@@ -51,6 +51,7 @@ class CookieInclusionStatus;
+ class HttpRequestHeaders;
+ class HttpResponseHeaders;
+ class IPEndPoint;
++struct TransportInfo;
+ class URLRequest;
+ 
+ class NET_EXPORT NetworkDelegate {
+@@ -64,6 +65,7 @@ class NET_EXPORT NetworkDelegate {
+   int NotifyBeforeURLRequest(URLRequest* request,
+                              CompletionOnceCallback callback,
+                              GURL* new_url);
++  int NotifyConnected(const URLRequest& request, const TransportInfo& info);
+   using OnBeforeStartTransactionCallback =
+       base::OnceCallback<void(int, const std::optional<HttpRequestHeaders>&)>;
+   int NotifyBeforeStartTransaction(URLRequest* request,
+@@ -188,6 +190,10 @@ class NET_EXPORT NetworkDelegate {
+                                  CompletionOnceCallback callback,
+                                  GURL* new_url) = 0;
+ 
++  // Called when the address that a request connected to is known, before
++  // anything is sent. Any result other than OK cancels the request.
++  virtual int OnConnected(const URLRequest& request, const TransportInfo& info);
++
+   // Called right before the network transaction starts. Allows the delegate to
+   // read |headers| and modify them by passing a new copy to |callback| before
+   // they get sent out.
+diff --git a/net/url_request/url_request.cc b/net/url_request/url_request.cc
+index de93bb179a12ac485db3d8ccabe0c64c3bf837db..948df78ceca62b25891b24033627390452116648 100644
+--- a/net/url_request/url_request.cc
++++ b/net/url_request/url_request.cc
+@@ -906,6 +906,12 @@ bool URLRequest::failed() const {
+ 
+ int URLRequest::NotifyConnected(const TransportInfo& info,
+                                 CompletionOnceCallback callback) {
++  if (network_delegate()) {
++    if (const int error = network_delegate()->NotifyConnected(*this, info);
++        error != OK) {
++      return error;
++    }
++  }
+   OnCallToDelegate(NetLogEventType::URL_REQUEST_DELEGATE_CONNECTED);
+   int result = delegate_->OnConnected(
+       this, info,
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index 0719b5cdcec2a954d28e1dc10cbfd40223205b0f..9b82e147f4c98eac464d932717502ddd89fa444a 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -31,6 +31,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
++#include "base/no_destructor.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -163,6 +164,7 @@
+ #include "services/network/public/cpp/parsed_headers.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/cpp/simple_host_resolver.h"
++#include "services/network/public/cpp/stainless_firewall.h"
+ #include "services/network/public/mojom/clear_data_filter.mojom.h"
+ #include "services/network/public/mojom/connection_change_observer_client.mojom-forward.h"
+ #include "services/network/public/mojom/cookie_encryption_provider.mojom.h"
+@@ -221,6 +223,7 @@
+ 
+ #if BUILDFLAG(ENABLE_REPORTING)
+ #include "net/base/http_user_agent_settings.h"
++#include "net/base/schemeful_site.h"
+ #include "net/extras/sqlite/sqlite_persistent_reporting_and_nel_store.h"
+ #include "net/network_error_logging/network_error_logging_service.h"
+ #include "net/reporting/reporting_browsing_data_remover.h"
+@@ -249,6 +252,12 @@ namespace network {
+ 
+ namespace {
+ 
++// The site that a connection is for, without its subdomain.
++std::string GetFirewallSite(const net::NetworkAnonymizationKey& key) {
++  const std::optional<net::SchemefulSite>& site = key.GetTopFrameSite();
++  return site ? std::string(site->GetURL().host()) : std::string();
++}
++
+ // Validates and normalizes `rules_str` from `kDnsHostMappingExperimentRules`.
+ // Only comma-separated `MAP <source_host> <target_host>` clauses where both
+ // hosts canonicalize to compliant, non-IP, non-localhost hostnames within the
+@@ -2512,6 +2521,17 @@ void NetworkContext::SetEnableReferrers(bool enable_referrers) {
+   network_delegate_->set_enable_referrers(enable_referrers);
+ }
+ 
++void NetworkContext::SetStainlessFirewallRules(const std::string& rules) {
++  // As above.
++  DCHECK(network_delegate_);
++  network_delegate_->SetFirewallRules(rules);
++}
++
++const StainlessFirewall& NetworkContext::GetFirewall() const {
++  static const base::NoDestructor<StainlessFirewall> no_rules;
++  return network_delegate_ ? network_delegate_->firewall() : *no_rules;
++}
++
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+ void NetworkContext::SetCTPolicy(mojom::CTPolicyPtr ct_policy) {
+   if (!require_ct_delegate_) {
+@@ -2745,6 +2765,18 @@ void NetworkContext::CreateWebTransport(
+         net::WebTransportError(net::ERR_NETWORK_ACCESS_REVOKED));
+     return;
+   }
++  // WebTransport does not report the address, so a rule that needs it blocks.
++  const auto blocked_for = [&](const std::string& site) {
++    return !GetFirewall().Check(url, site).allowed ||
++           GetFirewall().DependsOnAddress(url, site);
++  };
++  if (blocked_for(origin.host()) || blocked_for(GetFirewallSite(key))) {
++    mojo::Remote<mojom::WebTransportHandshakeClient> remote_handshake_client(
++        std::move(pending_handshake_client));
++    remote_handshake_client->OnHandshakeFailed(
++        net::WebTransportError(net::ERR_BLOCKED_BY_CLIENT));
++    return;
++  }
+   if (throttling_profile_id) {
+     auto* interceptor = ThrottlingController::GetInterceptorForProfile(
+         *throttling_profile_id, url);
+@@ -2793,12 +2825,17 @@ void NetworkContext::ResolveHost(
+        !IsHostResolutionForNetworkRestrictionsIdAndHostAllowed(
+            optional_parameters->network_restrictions_id.value(), *host,
+            network_anonymization_key));
+-  if (is_network_disallowed_for_restrictions_id) {
++  const bool blocked_by_firewall =
++      !GetFirewall()
++           .Check(url, GetFirewallSite(network_anonymization_key))
++           .allowed;
++  if (is_network_disallowed_for_restrictions_id || blocked_by_firewall) {
++    const int error = blocked_by_firewall ? net::ERR_BLOCKED_BY_CLIENT
++                                          : net::ERR_NETWORK_ACCESS_REVOKED;
+     mojo::Remote<mojom::ResolveHostClient> remote_response_client(
+         std::move(response_client));
+     remote_response_client->OnComplete(
+-        net::ERR_NETWORK_ACCESS_REVOKED,
+-        net::ResolveErrorInfo(net::ERR_NETWORK_ACCESS_REVOKED),
++        error, net::ResolveErrorInfo(error),
+         /*resolved_addresses=*/{},
+         /*alternative_endpoints=*/{});
+     return;
+@@ -3129,6 +3166,12 @@ void NetworkContext::PreconnectSockets(
+     return;
+   }
+ 
++  // Only requests are checked in full, so with firewall rules nothing connects
++  // ahead of them.
++  if (!GetFirewall().empty()) {
++    return;
++  }
++
+   // Preconnect is disallowed if network access is disabled for the
+   // network_restrictions_id.
+   if (!IsNetworkForNetworkRestrictionsIdAndUrlAllowed(
+@@ -3211,6 +3254,12 @@ void NetworkContext::CreateP2PSocketManager(
+           std::move(trusted_socket_manager), std::move(socket_manager_receiver),
+           base::BindRepeating(&NetworkContext::DestroySocketManager,
+                               base::Unretained(this)),
++          base::BindRepeating(
++              [](const NetworkContext* context, const std::string& site) {
++                return context->GetFirewall().AllowsCalls(site);
++              },
++              base::Unretained(this),
++              GetFirewallSite(network_anonymization_key)),
+           url_request_context_);
+   socket_managers_[socket_manager.get()] = std::move(socket_manager);
+ }
+@@ -3493,6 +3542,7 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+           params_->validate_referrer_policy_on_initial_request,
+           std::move(params_->proxy_error_client), this);
+   network_delegate_ = network_delegate.get();
++  network_delegate_->SetFirewallRules(params_->stainless_firewall_rules);
+   builder.set_network_delegate(std::move(network_delegate));
+ 
+   if (params_->initial_custom_proxy_config ||
+diff --git a/services/network/network_context.h b/services/network/network_context.h
+index ad423e0806311cbcb3eb3cca4512a632e9d3841d..ad504f4d4d0285e04e02cfe200f8390a73426835 100644
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -158,6 +158,7 @@ class ResourceSchedulerClient;
+ class SCTAuditingHandler;
+ class SQLiteTrustTokenPersister;
+ class SessionCleanupCookieStore;
++class StainlessFirewall;
+ class SharedDictionaryManager;
+ class SharedResourceChecker;
+ class WebSocketFactory;
+@@ -394,6 +395,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+       const GURL& url);
+   void SetAcceptLanguage(const std::string& new_accept_language) override;
+   void SetEnableReferrers(bool enable_referrers) override;
++  void SetStainlessFirewallRules(const std::string& rules) override;
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+   void SetCTPolicy(mojom::CTPolicyPtr ct_policy) override;
+   void MaybeEnqueueSCTReport(
+@@ -863,6 +865,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   void AddVariationsHeadersToReportingRequest(net::URLRequest* request);
+ #endif  // BUILDFLAG(ENABLE_REPORTING)
+ 
++  // The user's own firewall rules.
++  const StainlessFirewall& GetFirewall() const;
++
+   // Checks whether network access for the network restrictions ID
+   // `network_restrictions_id` and url `url` is allowed. See
+   // `network_restrictions_ids_`. If the check fails for either enforced or
+diff --git a/services/network/network_service_network_delegate.cc b/services/network/network_service_network_delegate.cc
+index 20865a2081f7da8ac08de92726b3f867f3549e3e..0812c650b8d8daf0c823c5238bc39180a23016c9 100644
+--- a/services/network/network_service_network_delegate.cc
++++ b/services/network/network_service_network_delegate.cc
+@@ -11,6 +11,7 @@
+ #include "base/debug/crash_logging.h"
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/functional/bind.h"
++#include "base/logging.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/types/optional_ref.h"
+ #include "base/types/optional_util.h"
+@@ -20,6 +21,7 @@
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
+ #include "net/base/net_errors.h"
++#include "net/base/transport_info.h"
+ #include "net/cookies/cookie_setting_override.h"
+ #include "net/cookies/cookie_util.h"
+ #include "net/url_request/clear_site_data.h"
+@@ -60,6 +62,14 @@ bool IsStorageAccessPotentiallyAllowed(const net::URLRequest& request) {
+   const auto* const loader = URLLoader::ForRequest(request);
+   return !loader || loader->is_storage_access_potentially_allowed();
+ }
++
++// The host of the page that makes the request. Empty for the browser itself.
++std::string GetFirewallSite(const net::URLRequest& request) {
++  const std::optional<url::Origin>& origin =
++      request.isolation_info().top_frame_origin();
++  return origin ? origin->GetTupleOrPrecursorTupleIfOpaque().host()
++                : std::string();
++}
+ }  // namespace
+ 
+ NetworkServiceNetworkDelegate::NetworkServiceNetworkDelegate(
+@@ -84,6 +94,15 @@ void NetworkServiceNetworkDelegate::
+       std::move(callback);
+ }
+ 
++void NetworkServiceNetworkDelegate::SetFirewallRules(const std::string& rules) {
++  std::optional<StainlessFirewall> firewall = StainlessFirewall::Parse(rules);
++  if (!firewall) {
++    LOG(ERROR) << "The firewall rules cannot be read. Everything is blocked.";
++  }
++  firewall_ =
++      std::move(firewall).value_or(StainlessFirewall::BlockEverything());
++}
++
+ void NetworkServiceNetworkDelegate::MaybeTruncateReferrer(
+     net::URLRequest* const request,
+     const GURL& effective_url) {
+@@ -110,6 +129,10 @@ int NetworkServiceNetworkDelegate::OnBeforeURLRequest(
+     effective_url = &request->url();
+   }
+ 
++  if (!firewall_.Check(*effective_url, GetFirewallSite(*request)).allowed) {
++    return net::ERR_BLOCKED_BY_CLIENT;
++  }
++
+   MaybeTruncateReferrer(request, *effective_url);
+ 
+   NetworkService* network_service = network_context_->network_service();
+@@ -121,6 +144,22 @@ int NetworkServiceNetworkDelegate::OnBeforeURLRequest(
+   return net::OK;
+ }
+ 
++int NetworkServiceNetworkDelegate::OnConnected(
++    const net::URLRequest& request,
++    const net::TransportInfo& info) {
++  // Behind a proxy, only the proxy knows the address of the site.
++  if (info.type == net::TransportType::kProxied ||
++      info.type == net::TransportType::kCachedFromProxy) {
++    return net::OK;
++  }
++  return firewall_
++                 .CheckAddress(request.url(), GetFirewallSite(request),
++                               info.endpoint.address())
++                 .allowed
++             ? net::OK
++             : net::ERR_BLOCKED_BY_CLIENT;
++}
++
+ int NetworkServiceNetworkDelegate::OnBeforeStartTransaction(
+     net::URLRequest* request,
+     const net::HttpRequestHeaders& headers,
+diff --git a/services/network/network_service_network_delegate.h b/services/network/network_service_network_delegate.h
+index 883138bea7443bccad6a3e2c5c8c1373b90cffab..82fe5cdfd2c82df54611bde7af591d3cd465ec5c 100644
+--- a/services/network/network_service_network_delegate.h
++++ b/services/network/network_service_network_delegate.h
+@@ -18,6 +18,7 @@
+ #include "net/url_request/url_request.h"
+ #include "services/network/cookie_settings.h"
+ #include "services/network/network_context.h"
++#include "services/network/public/cpp/stainless_firewall.h"
+ 
+ namespace net {
+ class CookieInclusionStatus;
+@@ -47,6 +48,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkServiceNetworkDelegate
+     enable_referrers_ = enable_referrers;
+   }
+ 
++  // Rules that cannot be read block everything.
++  void SetFirewallRules(const std::string& rules);
++  const StainlessFirewall& firewall() const { return firewall_; }
++
+   // Sets a callback invoked by OnShouldForceIgnoreSiteForCookies().
+   void SetShouldForceIgnoreSiteForCookiesCallbackForTesting(
+       base::RepeatingCallback<void(const net::URLRequest&)> callback);
+@@ -56,6 +61,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkServiceNetworkDelegate
+   int OnBeforeURLRequest(net::URLRequest* request,
+                          net::CompletionOnceCallback callback,
+                          GURL* new_url) override;
++  int OnConnected(const net::URLRequest& request,
++                  const net::TransportInfo& info) override;
+   int OnBeforeStartTransaction(
+       net::URLRequest* request,
+       const net::HttpRequestHeaders& headers,
+@@ -124,6 +131,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkServiceNetworkDelegate
+                              const GURL& effective_url);
+ 
+   bool enable_referrers_;
++  StainlessFirewall firewall_;
+   bool validate_referrer_policy_on_initial_request_;
+   mojo::Remote<mojom::ProxyErrorClient> proxy_error_client_;
+   raw_ptr<NetworkContext> network_context_;
+diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socket_manager.cc
+index ecebfc3798b28dcd619c6286cbacf53e557f0a5c..0acc769c6abb8629e55da87f47ba2698632f19c3 100644
+--- a/services/network/p2p/socket_manager.cc
++++ b/services/network/p2p/socket_manager.cc
+@@ -173,8 +173,10 @@ P2PSocketManager::P2PSocketManager(
+         trusted_socket_manager_receiver,
+     mojo::PendingReceiver<mojom::P2PSocketManager> socket_manager_receiver,
+     DeleteCallback delete_callback,
++    SocketsAllowedCallback sockets_allowed,
+     net::URLRequestContext* url_request_context)
+     : delete_callback_(std::move(delete_callback)),
++      sockets_allowed_(std::move(sockets_allowed)),
+       url_request_context_(url_request_context),
+       network_anonymization_key_(network_anonymization_key),
+       network_list_task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
+@@ -406,6 +408,10 @@ void P2PSocketManager::GetHostAddress(
+     std::optional<net::AddressFamily> address_family,
+     bool enable_mdns,
+     mojom::P2PSocketManager::GetHostAddressCallback callback) {
++  if (!sockets_allowed_.Run()) {
++    std::move(callback).Run(net::IPAddressList());
++    return;
++  }
+   if (dns_requests_.size() >= kMaxSimultaneousDnsRequests) {
+     LOG(WARNING) << "Too many concurrent DNS requests";
+     std::move(callback).Run(net::IPAddressList());
+@@ -430,6 +436,9 @@ void P2PSocketManager::CreateSocket(
+     const std::optional<base::UnguessableToken>& devtools_token,
+     mojo::PendingRemote<mojom::P2PSocketClient> client,
+     mojo::PendingReceiver<mojom::P2PSocket> receiver) {
++  if (!sockets_allowed_.Run()) {
++    return;
++  }
+   if (port_range.min_port > port_range.max_port ||
+       (port_range.min_port == 0 && port_range.max_port != 0)) {
+     trusted_socket_manager_client_->InvalidSocketPortRangeRequested();
+diff --git a/services/network/p2p/socket_manager.h b/services/network/p2p/socket_manager.h
+index c852699a89ceb2f44ff3c55a0e45a5f8476bc8fd..2c23be40c498323bae226a26de0b2b255003b26a 100644
+--- a/services/network/p2p/socket_manager.h
++++ b/services/network/p2p/socket_manager.h
+@@ -68,6 +68,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocketManager final
+ 
+   using DeleteCallback =
+       base::OnceCallback<void(P2PSocketManager* socket_manager)>;
++  // Whether the firewall rules allow new sockets now.
++  using SocketsAllowedCallback = base::RepeatingCallback<bool()>;
+ 
+   // |delete_callback| tells the P2PSocketManager's owner to destroy the
+   // P2PSocketManager. The P2PSocketManager must be destroyed before the
+@@ -80,6 +82,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocketManager final
+           trusted_socket_manager_receiver,
+       mojo::PendingReceiver<mojom::P2PSocketManager> socket_manager_receiver,
+       DeleteCallback delete_callback,
++      SocketsAllowedCallback sockets_allowed,
+       net::URLRequestContext* url_request_context);
+ 
+   P2PSocketManager(const P2PSocketManager&) = delete;
+@@ -154,6 +157,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocketManager final
+   void OnConnectionError();
+ 
+   DeleteCallback delete_callback_;
++  const SocketsAllowedCallback sockets_allowed_;
+   raw_ptr<net::URLRequestContext> url_request_context_;
+   const net::NetworkAnonymizationKey network_anonymization_key_;
+ 
+diff --git a/services/network/p2p/socket_manager_unittest.cc b/services/network/p2p/socket_manager_unittest.cc
+index 9de2d5eeacca6f9e943653765310e9c11123ebad..fbdeda23847ec538d39a048df02fc25c13877d81 100644
+--- a/services/network/p2p/socket_manager_unittest.cc
++++ b/services/network/p2p/socket_manager_unittest.cc
+@@ -326,6 +326,7 @@ class P2PSocketManagerTest : public testing::Test {
+         socket_manager_remote_.BindNewPipeAndPassReceiver(),
+         base::BindOnce(&P2PSocketManagerTest::OnSocketManagerDestroyed,
+                        base::Unretained(this)),
++        /*sockets_allowed=*/base::BindRepeating([] { return true; }),
+         url_request_context_.get());
+   }
+ 
+diff --git a/services/network/public/cpp/BUILD.gn b/services/network/public/cpp/BUILD.gn
+index 1cb180f6a3c0b58dfbf8f930de347ccc75113b7f..39e3e18244f4145a9d4f59f7429bb590687b5fe7 100644
+--- a/services/network/public/cpp/BUILD.gn
++++ b/services/network/public/cpp/BUILD.gn
+@@ -157,6 +157,8 @@ component("cpp") {
+     "initiator_lock_compatibility.h",
+     "ip_address_space_util.cc",
+     "ip_address_space_util.h",
++    "stainless_firewall.cc",
++    "stainless_firewall.h",
+     "link_header_parser.cc",
+     "link_header_parser.h",
+     "loading_params.cc",
+@@ -1006,3 +1008,14 @@ fuzzer_test("client_hints_fuzzer") {
+     "//base:i18n",
+   ]
+ }
++
++source_set("stainless_unit_tests") {
++  testonly = true
++  sources = [ "stainless_firewall_unittest.cc" ]
++  deps = [
++    ":cpp",
++    "//net",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+diff --git a/services/network/public/cpp/stainless_firewall.cc b/services/network/public/cpp/stainless_firewall.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..558ef4d6bb45260ba14c345031255806892fb81d
+--- /dev/null
++++ b/services/network/public/cpp/stainless_firewall.cc
+@@ -0,0 +1,268 @@
++// Copyright 2026 Synctune Open
++
++#include "services/network/public/cpp/stainless_firewall.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/check.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "url/gurl.h"
++#include "url/url_util.h"
++
++namespace network {
++
++namespace {
++
++// Lowercase, and punycode for other scripts. Empty if it is not a name.
++std::string CanonicalName(std::string_view name) {
++  if (name.starts_with("*.")) {
++    name.remove_prefix(2);
++  }
++  if (name.empty() || name.starts_with('.') ||
++      name.find_first_of("/@?#\\:*%[] ") != std::string_view::npos) {
++    return std::string();
++  }
++  const GURL url(base::StrCat({"https://", name, "/"}));
++  // "1.2" would become the address 1.0.0.2.
++  return url.is_valid() && !url.HostIsIPAddress() ? std::string(url.host())
++                                                  : std::string();
++}
++
++std::optional<uint16_t> ParsePort(std::string_view text) {
++  unsigned port;
++  if (!std::ranges::all_of(text, base::IsAsciiDigit<char>) ||
++      !base::StringToUint(text, &port) || port == 0 || port > 65535) {
++    return std::nullopt;
++  }
++  return static_cast<uint16_t>(port);
++}
++
++std::optional<net::IPAddress> LiteralAddress(const GURL& url) {
++  net::IPAddress address;
++  if (!url.HostIsIPAddress() ||
++      !address.AssignFromIPLiteral(url.HostNoBracketsPiece())) {
++    return std::nullopt;
++  }
++  return address;
++}
++
++}  // namespace
++
++StainlessFirewall::StainlessFirewall() = default;
++StainlessFirewall::StainlessFirewall(const StainlessFirewall&) = default;
++StainlessFirewall::StainlessFirewall(StainlessFirewall&&) = default;
++StainlessFirewall& StainlessFirewall::operator=(const StainlessFirewall&) =
++    default;
++StainlessFirewall& StainlessFirewall::operator=(StainlessFirewall&&) = default;
++StainlessFirewall::~StainlessFirewall() = default;
++
++// static
++std::optional<StainlessFirewall> StainlessFirewall::Parse(
++    std::string_view text,
++    size_t* invalid_line) {
++  StainlessFirewall firewall;
++  size_t number = 0;
++  for (std::string_view line : base::SplitStringPiece(
++           text, "\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    ++number;
++    if (line.empty() || line.starts_with('#')) {
++      continue;
++    }
++    std::optional<Rule> rule = ParseRule(line);
++    if (!rule) {
++      if (invalid_line) {
++        *invalid_line = number;
++      }
++      return std::nullopt;
++    }
++    rule->line = number;
++    firewall.rules_.push_back(*std::move(rule));
++  }
++  return firewall;
++}
++
++// static
++StainlessFirewall StainlessFirewall::BlockEverything() {
++  std::optional<StainlessFirewall> firewall = Parse("block *");
++  CHECK(firewall);
++  return *std::move(firewall);
++}
++
++// static
++std::optional<StainlessFirewall::Rule> StainlessFirewall::ParseRule(
++    std::string_view line) {
++  const std::vector<std::string_view> words =
++      base::SplitStringPiece(line, base::kWhitespaceASCII,
++                             base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  if (words.size() != 2 && words.size() != 4) {
++    return std::nullopt;
++  }
++  Rule rule;
++  rule.allow = words[0] == "allow";
++  if ((!rule.allow && words[0] != "block") ||
++      !ParseDestination(words[1], rule)) {
++    return std::nullopt;
++  }
++  if (words.size() == 4) {
++    rule.site = CanonicalName(words[3]);
++    if (words[2] != "from" || rule.site.empty()) {
++      return std::nullopt;
++    }
++  }
++  return rule;
++}
++
++// static
++bool StainlessFirewall::ParseDestination(std::string_view text, Rule& rule) {
++  std::string_view host = text;
++  std::string_view length;
++  std::string_view port;
++  bool has_length = false;
++  bool has_port = false;
++
++  size_t end = 0;
++  const bool bracketed = text.starts_with('[');
++  if (bracketed) {
++    end = text.find(']');
++    if (end == std::string_view::npos) {
++      return false;
++    }
++    host = text.substr(1, end - 1);
++    ++end;
++  } else {
++    end = std::min(text.find_first_of("/:"), text.size());
++    host = text.substr(0, end);
++  }
++  std::string_view rest = text.substr(end);
++  if (rest.starts_with('/')) {
++    has_length = true;
++    const size_t colon = std::min(rest.find(':'), rest.size());
++    length = rest.substr(1, colon - 1);
++    rest = rest.substr(colon);
++  }
++  if (rest.starts_with(':')) {
++    has_port = true;
++    port = rest.substr(1);
++    rest = {};
++  }
++  if (!rest.empty()) {
++    return false;
++  }
++
++  if (has_port) {
++    rule.port = ParsePort(port);
++    if (!rule.port) {
++      return false;
++    }
++  }
++  if (host == "*") {
++    return !has_length && !bracketed;
++  }
++  net::IPAddress address;
++  if (address.AssignFromIPLiteral(host)) {
++    // Short forms such as "10.1" would mean 10.0.0.1, which few would expect.
++    if (address.IsIPv6() != bracketed ||
++        (address.IsIPv4() && address.ToString() != host)) {
++      return false;
++    }
++    unsigned bits = address.size() * 8;
++    if (has_length &&
++        (!std::ranges::all_of(length, base::IsAsciiDigit<char>) ||
++         !base::StringToUint(length, &bits) || bits > address.size() * 8)) {
++      return false;
++    }
++    rule.address = address;
++    rule.prefix_length = bits;
++    return true;
++  }
++  if (bracketed || has_length) {
++    return false;
++  }
++  rule.name = CanonicalName(host);
++  return !rule.name.empty();
++}
++
++// static
++bool StainlessFirewall::Applies(const Rule& rule,
++                                const GURL& url,
++                                std::string_view site) {
++  if (rule.port && url.EffectiveIntPort() != *rule.port) {
++    return false;
++  }
++  if (!rule.site.empty() && !url::DomainIs(site, rule.site)) {
++    return false;
++  }
++  return rule.name.empty() || url.DomainIs(rule.name);
++}
++
++StainlessFirewall::Decision StainlessFirewall::Decide(
++    const GURL& url,
++    std::string_view site,
++    const std::optional<net::IPAddress>& address) const {
++  for (const Rule& rule : rules_) {
++    if (!Applies(rule, url, site)) {
++      continue;
++    }
++    if (rule.address &&
++        (!address || !net::IPAddressMatchesPrefix(*address, *rule.address,
++                                                  rule.prefix_length))) {
++      continue;
++    }
++    return {.allowed = rule.allow, .line = rule.line};
++  }
++  return {};
++}
++
++StainlessFirewall::Decision StainlessFirewall::Check(
++    const GURL& url,
++    std::string_view site) const {
++  return Decide(url, site, LiteralAddress(url));
++}
++
++StainlessFirewall::Decision StainlessFirewall::CheckAddress(
++    const GURL& url,
++    std::string_view site,
++    const net::IPAddress& address) const {
++  return Decide(url, site, address);
++}
++
++bool StainlessFirewall::DependsOnAddress(const GURL& url,
++                                         std::string_view site) const {
++  if (url.HostIsIPAddress()) {
++    return false;
++  }
++  for (const Rule& rule : rules_) {
++    if (!Applies(rule, url, site)) {
++      continue;
++    }
++    if (!rule.address) {
++      return false;
++    }
++    if (!rule.allow) {
++      return true;
++    }
++  }
++  return false;
++}
++
++bool StainlessFirewall::AllowsCalls(std::string_view site) const {
++  for (const Rule& rule : rules_) {
++    if (!rule.name.empty()) {
++      continue;
++    }
++    const bool for_site = rule.site.empty() || url::DomainIs(site, rule.site);
++    if (!rule.allow && (for_site || url::DomainIs(rule.site, site))) {
++      return false;
++    }
++    if (rule.allow && for_site && !rule.address && !rule.port) {
++      return true;
++    }
++  }
++  return true;
++}
++
++}  // namespace network
+diff --git a/services/network/public/cpp/stainless_firewall.h b/services/network/public/cpp/stainless_firewall.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..79d292b6940877ac81db43a9bdc50d5f78965742
+--- /dev/null
++++ b/services/network/public/cpp/stainless_firewall.h
+@@ -0,0 +1,99 @@
++// Copyright 2026 Synctune Open
++
++#ifndef SERVICES_NETWORK_PUBLIC_CPP_STAINLESS_FIREWALL_H_
++#define SERVICES_NETWORK_PUBLIC_CPP_STAINLESS_FIREWALL_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/component_export.h"
++#include "net/base/ip_address.h"
++
++class GURL;
++
++namespace network {
++
++// The user's own rules for what a profile may connect to, one per line:
++//
++//   allow|block DESTINATION[:PORT] [from SITE]
++//
++// DESTINATION is a name, which includes the names below it, an IP address or
++// range, or "*". The first rule that matches decides. Without one, the
++// connection is allowed.
++class COMPONENT_EXPORT(NETWORK_CPP) StainlessFirewall {
++ public:
++  struct Decision {
++    bool allowed = true;
++    // The line of the rule that decided, from 1. 0 if there was none.
++    size_t line = 0;
++
++    bool operator==(const Decision&) const = default;
++  };
++
++  // No rules.
++  StainlessFirewall();
++  StainlessFirewall(const StainlessFirewall&);
++  StainlessFirewall(StainlessFirewall&&);
++  StainlessFirewall& operator=(const StainlessFirewall&);
++  StainlessFirewall& operator=(StainlessFirewall&&);
++  ~StainlessFirewall();
++
++  // Returns nothing if a line is not valid, and sets `invalid_line` to it.
++  static std::optional<StainlessFirewall> Parse(std::string_view text,
++                                                size_t* invalid_line = nullptr);
++  static StainlessFirewall BlockEverything();
++
++  // Decides before the name in `url` is looked up. `site` is the host of the
++  // page that wants to connect. Rules for IP addresses match only if `url` has
++  // an address in place of a name.
++  Decision Check(const GURL& url, std::string_view site) const;
++
++  // Decides when the address behind the name is known.
++  Decision CheckAddress(const GURL& url,
++                        std::string_view site,
++                        const net::IPAddress& address) const;
++
++  // Whether a rule for IP addresses could still block what Check() allowed.
++  bool DependsOnAddress(const GURL& url, std::string_view site) const;
++
++  // Whether pages of `site` may open the connections of voice and video calls.
++  // These go to addresses that no rule for a name can judge, so every rule that
++  // blocks more than a name blocks them, unless "allow *" comes first. `site`
++  // may be only the registrable part of the host.
++  bool AllowsCalls(std::string_view site) const;
++
++  bool empty() const { return rules_.empty(); }
++
++  size_t size() const { return rules_.size(); }
++
++ private:
++  struct Rule {
++    bool allow = false;
++    // At most one of the two is set. Neither means every destination.
++    std::string name;
++    std::optional<net::IPAddress> address;
++    size_t prefix_length = 0;
++    std::optional<uint16_t> port;
++    std::string site;
++    size_t line = 0;
++  };
++
++  static std::optional<Rule> ParseRule(std::string_view line);
++  static bool ParseDestination(std::string_view text, Rule& rule);
++  // Whether the rule applies, apart from its IP address.
++  static bool Applies(const Rule& rule, const GURL& url, std::string_view site);
++  Decision Decide(const GURL& url,
++                  std::string_view site,
++                  const std::optional<net::IPAddress>& address) const;
++
++  std::vector<Rule> rules_;
++};
++
++}  // namespace network
++
++#endif  // SERVICES_NETWORK_PUBLIC_CPP_STAINLESS_FIREWALL_H_
+diff --git a/services/network/public/cpp/stainless_firewall_unittest.cc b/services/network/public/cpp/stainless_firewall_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..01e0ec156dffdea5b1228a9f4b1426587f7bb671
+--- /dev/null
++++ b/services/network/public/cpp/stainless_firewall_unittest.cc
+@@ -0,0 +1,149 @@
++// Copyright 2026 Synctune Open
++
++#include "services/network/public/cpp/stainless_firewall.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace network {
++namespace {
++
++StainlessFirewall Rules(std::string_view text) {
++  size_t invalid_line = 0;
++  std::optional<StainlessFirewall> firewall =
++      StainlessFirewall::Parse(text, &invalid_line);
++  EXPECT_TRUE(firewall) << "line " << invalid_line;
++  return firewall.value_or(StainlessFirewall());
++}
++
++net::IPAddress Address(std::string_view text) {
++  net::IPAddress address;
++  EXPECT_TRUE(address.AssignFromIPLiteral(text));
++  return address;
++}
++
++TEST(StainlessFirewallTest, WithoutRulesEverythingIsAllowed) {
++  const StainlessFirewall firewall;
++  EXPECT_TRUE(firewall.Check(GURL("https://site.example/"), "").allowed);
++  EXPECT_TRUE(firewall.AllowsCalls("site.example"));
++}
++
++TEST(StainlessFirewallTest, NamesIncludeTheNamesBelowThem) {
++  const StainlessFirewall firewall =
++      Rules("# trackers\n\nblock Tracker.example\nblock *.ads.example");
++  for (const char* url :
++       {"https://tracker.example/", "http://a.b.tracker.example:8080/x",
++        "wss://tracker.example/", "https://tracker.example./",
++        "https://ads.example/", "https://x.ads.example/"}) {
++    EXPECT_FALSE(firewall.Check(GURL(url), "").allowed) << url;
++  }
++  EXPECT_TRUE(firewall.Check(GURL("https://nottracker.example/"), "").allowed);
++  EXPECT_EQ(3u, firewall.Check(GURL("https://tracker.example/"), "").line);
++}
++
++TEST(StainlessFirewallTest, TheFirstMatchDecides) {
++  const StainlessFirewall firewall = Rules("allow bank.example:443\nblock *");
++  EXPECT_TRUE(firewall.Check(GURL("https://bank.example/"), "").allowed);
++  EXPECT_FALSE(firewall.Check(GURL("http://bank.example/"), "").allowed);
++  EXPECT_FALSE(firewall.Check(GURL("https://site.example/"), "").allowed);
++}
++
++TEST(StainlessFirewallTest, CallsNeedAllAddresses) {
++  EXPECT_TRUE(Rules("block ads.example").AllowsCalls("meet.example"));
++  EXPECT_FALSE(Rules("block *").AllowsCalls("meet.example"));
++  EXPECT_FALSE(Rules("block 10.0.0.0/8").AllowsCalls("meet.example"));
++  EXPECT_FALSE(Rules("block *:3478").AllowsCalls("meet.example"));
++
++  const StainlessFirewall one = Rules("allow * from meet.example\nblock *");
++  EXPECT_TRUE(one.AllowsCalls("meet.example"));
++  EXPECT_FALSE(one.AllowsCalls("news.example"));
++
++  // The site is known only without its subdomain.
++  EXPECT_FALSE(
++      Rules("block * from www.news.example").AllowsCalls("news.example"));
++  EXPECT_TRUE(
++      Rules("block * from www.news.example").AllowsCalls("meet.example"));
++}
++
++TEST(StainlessFirewallTest, RulesCanBeForOneSite) {
++  const StainlessFirewall firewall =
++      Rules("block cdn.example from news.example");
++  const GURL url("https://cdn.example/a.js");
++  EXPECT_FALSE(firewall.Check(url, "news.example").allowed);
++  EXPECT_FALSE(firewall.Check(url, "www.news.example").allowed);
++  EXPECT_TRUE(firewall.Check(url, "shop.example").allowed);
++  EXPECT_TRUE(firewall.Check(url, "").allowed);
++}
++
++TEST(StainlessFirewallTest, RangesMatchLiteralAndResolvedAddresses) {
++  const StainlessFirewall firewall = Rules(
++      "allow printer.example\nblock 192.168.0.0/16\nblock [fd00::]/8:443");
++  EXPECT_FALSE(firewall.Check(GURL("http://192.168.1.1/"), "").allowed);
++  EXPECT_TRUE(firewall.Check(GURL("http://192.169.1.1/"), "").allowed);
++  EXPECT_FALSE(firewall.Check(GURL("https://[fd00::1]/"), "").allowed);
++  EXPECT_TRUE(firewall.Check(GURL("http://[fd00::1]/"), "").allowed);
++
++  const GURL url("http://site.example/");
++  EXPECT_TRUE(firewall.Check(url, "").allowed);
++  EXPECT_TRUE(firewall.DependsOnAddress(url, ""));
++  EXPECT_FALSE(firewall.CheckAddress(url, "", Address("192.168.1.1")).allowed);
++  EXPECT_FALSE(
++      firewall.CheckAddress(url, "", Address("::ffff:192.168.1.1")).allowed);
++  EXPECT_TRUE(firewall.CheckAddress(url, "", Address("203.0.113.1")).allowed);
++
++  const GURL printer("http://printer.example/");
++  EXPECT_FALSE(firewall.DependsOnAddress(printer, ""));
++  EXPECT_TRUE(
++      firewall.CheckAddress(printer, "", Address("192.168.1.1")).allowed);
++}
++
++TEST(StainlessFirewallTest, NamesInOtherScriptsMatch) {
++  const StainlessFirewall firewall = Rules("block bücher.example");
++  EXPECT_FALSE(
++      firewall.Check(GURL("https://xn--bcher-kva.example/"), "").allowed);
++}
++
++TEST(StainlessFirewallTest, RefusesInvalidRules) {
++  for (const char* line : {"block",
++                           "deny a.example",
++                           "block a.example b.example",
++                           "block a.example from",
++                           "block a.example to b.example",
++                           "block a.example from *",
++                           "block https://a.example",
++                           "block a.example/path",
++                           "block a.example:0",
++                           "block a.example:65536",
++                           "block a.example:",
++                           "block a.example:+1",
++                           "block a.example/8",
++                           "block 10.0.0.0/33",
++                           "block 10.0.0.0/",
++                           "block 10.0.0.0/+8",
++                           "block 1.2",
++                           "block 10.1/16",
++                           "block 0x7f.0.0.1",
++                           "block fd00::1",
++                           "block [fd00::1",
++                           "block [10.0.0.1]",
++                           "block [fd00::]/129",
++                           "block */8",
++                           "block a*.example",
++                           "block .",
++                           "block user@a.example"}) {
++    size_t invalid_line = 0;
++    EXPECT_FALSE(StainlessFirewall::Parse(
++        std::string("allow ok.example\n") + line, &invalid_line))
++        << line;
++    EXPECT_EQ(2u, invalid_line) << line;
++  }
++}
++
++TEST(StainlessFirewallTest, BlockEverythingBlocksEverything) {
++  const StainlessFirewall firewall = StainlessFirewall::BlockEverything();
++  EXPECT_FALSE(firewall.Check(GURL("https://site.example/"), "").allowed);
++  EXPECT_FALSE(firewall.Check(GURL("http://127.0.0.1/"), "").allowed);
++}
++
++}  // namespace
++}  // namespace network
+diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
+index 1d11cb4a0e13421375858ad892357c05aa3f7c3c..fd513cf2f7350238e41b816c64bf76d17b4ec175 100644
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -379,6 +379,10 @@ struct NetworkContextParams {
+   // If false, the referrer of requests is never populated.
+   bool enable_referrers = true;
+ 
++  // The user's own firewall rules, see
++  // services/network/public/cpp/stainless_firewall.h.
++  string stainless_firewall_rules;
++
+   // If true, requests initiated with referrers that don't match their referrer
+   // policy will fail.
+   bool validate_referrer_policy_on_initial_request = true;
+@@ -1552,6 +1556,9 @@ interface NetworkContext {
+   // If false, the referrer of requests is never populated.
+   SetEnableReferrers(bool enable_referrers);
+ 
++  // Replaces the firewall rules. They apply to new requests.
++  SetStainlessFirewallRules(string rules);
++
+   // Updates the CT policy to be used for requests. Only applies if the
+   // NetworkContextParams set enforce_chrome_ct_policy to true.
+   // TODO(rsleevi): Remove this once Chrome-specific policies are moved out
+diff --git a/services/network/test/test_network_context.h b/services/network/test/test_network_context.h
+index 881b35936dee7a8e3f8462cb727eaa1b31657318..fab3bc598585db34278f904ed39f2045314a2355 100644
+--- a/services/network/test/test_network_context.h
++++ b/services/network/test/test_network_context.h
+@@ -186,6 +186,7 @@ class TestNetworkContext : public mojom::NetworkContext {
+       const base::UnguessableToken& throttling_client_id) override {}
+   void SetAcceptLanguage(const std::string& new_accept_language) override {}
+   void SetEnableReferrers(bool enable_referrers) override {}
++  void SetStainlessFirewallRules(const std::string& rules) override {}
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+   void SetCTPolicy(mojom::CTPolicyPtr ct_policy) override {}
+   void SetSCTAuditingMode(mojom::SCTAuditingMode mode) override {}

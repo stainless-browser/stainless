@@ -1426,6 +1426,144 @@ fn check_settings_ui(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+/// Saves firewall rules in Settings > System. Returns what trying `url` there says.
+fn set_firewall(driver: &Driver, session: &str, rules: &str, url: &str) -> Result<String> {
+    driver.post(session, "/url", json!({"url": "chrome://settings/system"}))?;
+    let result = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+                const [rules, url, done] = arguments;
+                function roots(root) {
+                    return [root, ...Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot).flatMap(e => roots(e.shadowRoot))];
+                }
+                async function until(step, get) {
+                    const deadline = Date.now() + 15000;
+                    while (Date.now() < deadline) {
+                        const value = get();
+                        if (value) return value;
+                        await new Promise(resolve => setTimeout(resolve, 100));
+                    }
+                    throw new Error('No response: ' + step);
+                }
+                async function run() {
+                    const page = await until('page', () => roots(document).map(r => r.querySelector('stainless-firewall-settings')).find(Boolean));
+                    const find = selector => page.shadowRoot.querySelector(selector);
+                    const text = selector => find(selector).textContent.trim();
+                    await until('rules', () => find('#rules'));
+                    // The page fills in the saved rules once.
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                    find('#rules').value = rules;
+                    await until('save button', () => !find('#save').disabled);
+                    find('#testUrl').value = url;
+                    find('#testButton').click();
+                    const tried = await until('try', () => text('#testResult'));
+                    find('#save').click();
+                    return {saved: await until('save', () => text('#status')), tried};
+                }
+                run().then(done, error => done({error: String(error)}));
+            "#,
+            "args": [rules, url]
+        }),
+    )?;
+    ensure!(
+        result["saved"] == "Saved. New connections follow these rules.",
+        "Saving the firewall rules: {result}"
+    );
+    Ok(result["tried"].as_str().unwrap_or_default().to_owned())
+}
+
+fn check_firewall(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()> {
+    let port = fixture.address.port();
+    let named = format!("http://{BLOCKER_TEST_HOST}:{port}/firewall");
+    let numbered = fixture.url("/firewall");
+    let open = |url: &str| driver.post(session, "/url", json!({ "url": url }));
+    // ChromeDriver does not report this error, so look at the page.
+    let ensure_blocked = |url: &str, why: &str| {
+        let opened = open(url);
+        let page = driver.post(
+            session,
+            "/execute/sync",
+            json!({"script": "return document.documentElement.outerHTML;", "args": []}),
+        )?;
+        ensure!(
+            page.as_str()
+                .is_some_and(|page| page.contains("ERR_BLOCKED_BY_CLIENT")),
+            "The firewall did not block {why}: {opened:?}, title {:?}",
+            current_title(driver, session)
+        );
+        Ok(())
+    };
+    // Whether a page can reach a server, and how many addresses it finds for calls.
+    let probe = |url: &str| {
+        driver.post(
+            session,
+            "/execute/async",
+            json!({
+                "script": r#"
+                    const [url, done] = arguments;
+                    async function run() {
+                        const fetched = await fetch(url, {mode: 'no-cors', cache: 'no-store'}).then(() => true, () => false);
+                        const call = new RTCPeerConnection();
+                        let candidates = 0;
+                        call.onicecandidate = event => { if (event.candidate?.candidate) candidates++; };
+                        call.createDataChannel('synthetic');
+                        await call.setLocalDescription();
+                        const deadline = Date.now() + 5000;
+                        while (!candidates && Date.now() < deadline) {
+                            await new Promise(resolve => setTimeout(resolve, 100));
+                        }
+                        call.close();
+                        return {fetched, calls: candidates > 0};
+                    }
+                    run().then(done, error => done({error: String(error)}));
+                "#,
+                "args": [url]
+            }),
+        )
+    };
+
+    open(&named)?;
+    let result = probe(&numbered)?;
+    ensure!(
+        result == json!({"fetched": true, "calls": true}),
+        "Without rules, the firewall check cannot tell what is blocked: {result}"
+    );
+
+    let tried = set_firewall(
+        driver,
+        session,
+        &format!("block {BLOCKER_TEST_HOST}"),
+        &named,
+    )?;
+    ensure!(tried == "Blocked by line 1.", "Trying a rule: {tried}");
+    ensure_blocked(&named, "a name")?;
+    open(&numbered).context("The firewall blocked more than its rule")?;
+
+    let tried = set_firewall(driver, session, "block 127.0.0.0/8", &named)?;
+    ensure!(
+        tried.starts_with("Allowed.") && tried.contains("IP addresses"),
+        "Trying a rule for addresses: {tried}"
+    );
+    ensure_blocked(&named, "the address behind a name")?;
+    ensure_blocked(&numbered, "an address")?;
+
+    let rules = format!("allow {BLOCKER_TEST_HOST}\nblock 127.0.0.0/8 from {BLOCKER_TEST_HOST}");
+    set_firewall(driver, session, &rules, &named)?;
+    open(&numbered).context("A rule for one site applied to another")?;
+    open(&named).context("The first matching rule did not decide")?;
+    let result = probe(&numbered)?;
+    ensure!(
+        result == json!({"fetched": false, "calls": false}),
+        "A page passed a rule for its site: {result}"
+    );
+
+    set_firewall(driver, session, "", &named)?;
+    open(&named).context("Pages do not load again without firewall rules")?;
+    Ok(())
+}
+
 fn check_managed_incognito(
     driver: &Driver,
     app: &Path,
@@ -2304,6 +2442,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     );
     let threat_protection = check_threat_protection(&driver, &session, &fixture)?;
     let blocker = check_blocker(&driver, &session, &fixture)?;
+    check_firewall(&driver, &session, &fixture)?;
     check_second_window(&driver, &session, &fixture.url("/normal"))?;
     let engine = default_search_engine(&driver, &session)?;
     ensure!(

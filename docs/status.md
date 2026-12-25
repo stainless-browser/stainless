@@ -140,6 +140,10 @@ isolated VM, and browser tests enforce the
 [architecture and threat model](architecture-threat-model.md) maps the current source.
 Publishing it follows the [release process](releasing.md).
 
+In the source but not in preview.17:
+
+- [Firewall rules](firewall.md) for each profile.
+
 ## Tests not run
 
 Tests that open windows do not run on the maintainer's desktop. They need a separate Mac or a macOS VM.
@@ -150,7 +154,9 @@ Open for the current source:
   browsers never write to the real log.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
-  import dialog and the update notice.
+  import dialog, the update notice and the firewall rules.
+- Firewall rules with a real call, a WebTransport server, a WebSocket or an extension. The smoke covers
+  pages, requests of pages and whether a call finds addresses.
 
 ## Open release gates
 
