@@ -27,7 +27,7 @@ This first version has limits:
   400 of 25,000 rules that need a script, such as those that look for a text, or that restyle a page
   instead of hiding a part of it. If the lists name a whole site as an exception for the general
   rules, only the rules written for that site apply to it.
-- There are no regional lists, scriptlets or list of blocked requests per page yet.
+- There are no scriptlets or list of blocked requests per page yet.
 
 ## When a site does not work
 
@@ -40,6 +40,27 @@ site information panel next to the address. After 30 days the site is filtered a
 trackers** lists every exception, removes them, and turns blocking off for the whole profile.
 You cannot add a site there. Choosing **Allow** for ads and trackers in one site's own settings page
 adds an exception that does not expire.
+
+## Regional lists
+
+EasyList mostly covers English and international sites. **Settings > Privacy and security > Site
+settings > Additional content settings > Ads and trackers > Regional lists** adds rules for sites
+in one language:
+
+| Switch | List | File |
+| --- | --- | --- |
+| Arabic | [Liste AR](https://github.com/easylist/listear) | `ar.txt` |
+| Chinese | [EasyList China](https://github.com/easylist/easylistchina) | `zh.txt` |
+| French | [Liste FR](https://github.com/easylist/listefr) | `fr.txt` |
+| German | [EasyList Germany](https://github.com/easylist/easylistgermany) | `de.txt` |
+| Italian | [EasyList Italy](https://github.com/easylist/easylistitaly) | `it.txt` |
+
+All are off until you turn them on. The choice belongs to one profile, its Incognito windows use it
+too, and it applies to pages that you open or reload. It is not in
+[settings files](settings-transfer.md).
+
+A list that is on works as if it were part of EasyList: an exception in one of them applies to the
+rules of all, and [your own rules](#your-own-rules) win over them. It has the same limits.
 
 ## Your own rules
 
@@ -94,8 +115,8 @@ rule that hides it as an injected or user style sheet with `display: none !impor
 
 The unmodified lists are in [`chromium/filter-lists`](../chromium/filter-lists), with their
 version, upstream revision and SHA-256 in `manifest.json`. The build checks the hashes,
-compiles the lists into one index and puts it in the app. The hiding rules are compiled into the
-browser itself. Both are covered by the
+compiles EasyList and EasyPrivacy into one index and puts it in the app. The hiding rules and the
+regional lists are compiled into the browser itself. Both are covered by the
 same [signed update](update-signing.md) as the browser and change only when the app is
 updated. The browser checks the index against a checksum compiled into it. If the file is
 missing or damaged, it logs an error and pages load without blocking.
@@ -106,12 +127,18 @@ To pin the newest lists, run this, review the diff and build:
 ./tools/stainless update-filter-lists
 ```
 
-It reads `easylist/easylist` on GitHub, and refuses truncated, renamed or older lists.
+It reads the repositories in `manifest.json` on GitHub, and refuses truncated, renamed or older
+lists. EasyList Italy is published in parts, which the command joins into one file. A regional list
+has the time of its upstream commit as its version.
+
+To add a regional list, add its entry to `manifest.json` and its language to `filter_lists.gni` in
+the Chromium patches. Check its license first: many regional lists have another one.
 
 ## License
 
 EasyList and EasyPrivacy are by [The EasyList authors](https://easylist.to/), under
 GPL-3.0-or-later or CC BY-SA 3.0-or-later. Stainless uses them, and offers the compiled rules,
-under [CC BY-SA 3.0](../chromium/filter-lists/LICENSE.txt). The text is in the app beside the
-index, and both lists are in the [SBOMs](sbom.md). The Apache-2.0 license of Stainless does not
+under [CC BY-SA 3.0](../chromium/filter-lists/LICENSE.txt). The regional lists have the same
+license; the file names their authors. The text is in the app beside the
+index, and all lists are in the [SBOMs](sbom.md). The Apache-2.0 license of Stainless does not
 cover them.

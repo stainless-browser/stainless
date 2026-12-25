@@ -1,0 +1,2211 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index e3d6859f849816eeb03e63f82b757aa9cb5b2797..6ee031f93cd0534abdf0363fa4fc8f9da84e7160 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3537,6 +3537,12 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_UPDATES_VIA_MENU" desc="Explains the native Stainless updater rather than Google updater." translateable="false">
+         Stainless preview updates are handled by the Stainless Updates menu.
+       </message>
++      <message name="IDS_STAINLESS_REGIONAL_LISTS" desc="Title of the section with ad and tracker lists for the sites of one language." translateable="false">
++        Regional lists
++      </message>
++      <message name="IDS_STAINLESS_REGIONAL_LISTS_DESCRIPTION" desc="Explains the regional ad and tracker lists." translateable="false">
++        These block more ads and trackers on sites in one language. Turn on the languages you read. A change applies to pages you open or reload.
++      </message>
+       <message name="IDS_STAINLESS_BLOCKER_RULES" desc="Title of the section with blocker rules that the user wrote." translateable="false">
+         Your rules
+       </message>
+diff --git a/chrome/browser/resources/settings/site_settings/ads_page.css b/chrome/browser/resources/settings/site_settings/ads_page.css
+index 4946d92c27ad93d7727e79d909176b163c4ae948..2564cb53e7d3d46ad6a3216c341946406110ae99 100644
+--- a/chrome/browser/resources/settings/site_settings/ads_page.css
++++ b/chrome/browser/resources/settings/site_settings/ads_page.css
+@@ -6,7 +6,7 @@
+  * #include=settings-shared-lit
+  * #css_wrapper_metadata_end */
+ 
+-#rules {
++.stainless-section {
+   border-top: var(--cr-separator-line);
+   display: flex;
+   flex-direction: column;
+@@ -14,10 +14,20 @@
+   padding: 16px var(--cr-section-padding);
+ }
+ 
+-#rules h2 {
++.stainless-section[hidden] {
++  display: none;
++}
++
++.stainless-section h2 {
+   margin: 0;
+ }
+ 
++.regional-list {
++  align-items: center;
++  display: flex;
++  justify-content: space-between;
++}
++
+ #saveRules {
+   align-self: flex-start;
+ }
+diff --git a/chrome/browser/resources/settings/site_settings/ads_page.html b/chrome/browser/resources/settings/site_settings/ads_page.html
+index 34d983bb31dd8789e1a69e209a8b405435980531..48a054bd45ab3da1692608f216fb02201ac29326 100644
+--- a/chrome/browser/resources/settings/site_settings/ads_page.html
++++ b/chrome/browser/resources/settings/site_settings/ads_page.html
+@@ -23,7 +23,23 @@ import {ContentSettingsTypes} from './constants.js';
+       block-header="$i18n{siteSettingsAdsBlockedExceptions}"
+       .searchFilter="${this.searchTerm_}">
+   </category-setting-exceptions>
+-  <div id="rules">
++  <div id="regionalLists" class="stainless-section"
++      ?hidden="${!this.regionalLists_.length}">
++    <h2 class="cr-title-text">$i18n{stainlessRegionalLists}</h2>
++    <div class="secondary">$i18n{stainlessRegionalListsDescription}</div>
++    ${this.regionalLists_.map(item => html`
++      <div class="regional-list">
++        <div>
++          <div id="regional-${item.language}">${item.label}</div>
++          <div class="secondary">${item.name}</div>
++        </div>
++        <cr-toggle data-language="${item.language}" ?checked="${item.enabled}"
++            aria-labelledby="regional-${item.language}"
++            @change="${this.onRegionalListChange_}">
++        </cr-toggle>
++      </div>`)}
++  </div>
++  <div id="rules" class="stainless-section">
+     <h2 class="cr-title-text">$i18n{stainlessBlockerRules}</h2>
+     <div class="secondary">$i18n{stainlessBlockerRulesDescription}</div>
+     <div class="secondary">$i18n{stainlessBlockerRulesExamples}</div>
+diff --git a/chrome/browser/resources/settings/site_settings/ads_page.ts b/chrome/browser/resources/settings/site_settings/ads_page.ts
+index aeead4f02055360efb21ad0d302f0af77fc9781c..37ab0691390aad78660b3e9a945753d9fcd8b48c 100644
+--- a/chrome/browser/resources/settings/site_settings/ads_page.ts
++++ b/chrome/browser/resources/settings/site_settings/ads_page.ts
+@@ -7,7 +7,9 @@ import './settings_category_default_radio_group.js';
+ import '../settings_page/settings_subpage.js';
+ import 'chrome://resources/cr_elements/cr_button/cr_button.js';
+ import 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
++import 'chrome://resources/cr_elements/cr_toggle/cr_toggle.js';
+ 
++import type {CrToggleElement} from 'chrome://resources/cr_elements/cr_toggle/cr_toggle.js';
+ import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
+ import {sendWithPromise} from 'chrome://resources/js/cr.js';
+ import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+@@ -27,6 +29,14 @@ interface BlockerRules {
+   rejected: Array<{line: number, text: string}>;
+ }
+ 
++// Keep in sync with stainless_blocker_rules_handler.cc.
++interface RegionalList {
++  language: string;
++  label: string;
++  name: string;
++  enabled: boolean;
++}
++
+ const MAX_REJECTED_SHOWN = 20;
+ 
+ const AdsPageElementBase = SettingsViewMixinLit(I18nMixinLit(CrLitElement));
+@@ -51,23 +61,34 @@ export class AdsPageElement extends AdsPageElementBase {
+   static override get properties() {
+     return {
+       searchTerm_: {type: String},
++      regionalLists_: {type: Array},
+       rules_: {type: Object},
+       rulesText_: {type: String},
+     };
+   }
+ 
+   protected accessor searchTerm_: string = '';
++  protected accessor regionalLists_: RegionalList[] = [];
+   private accessor rules_: BlockerRules|null = null;
+   protected accessor rulesText_: string = '';
+ 
+   override connectedCallback() {
+     super.connectedCallback();
++    sendWithPromise<RegionalList[]>('stainlessGetRegionalLists').then(lists => {
++      this.regionalLists_ = lists;
++    });
+     sendWithPromise<BlockerRules>('stainlessGetBlockerRules').then(rules => {
+       this.rules_ = rules;
+       this.rulesText_ = rules.text;
+     });
+   }
+ 
++  protected async onRegionalListChange_(e: Event) {
++    const toggle = e.target as CrToggleElement;
++    this.regionalLists_ = await sendWithPromise<RegionalList[]>(
++        'stainlessSetRegionalList', toggle.dataset['language'], toggle.checked);
++  }
++
+   protected onRulesValueChanged_(e: CustomEvent<{value: string}>) {
+     this.rulesText_ = e.detail.value;
+   }
+diff --git a/chrome/browser/stainless_blocker/BUILD.gn b/chrome/browser/stainless_blocker/BUILD.gn
+index 1c47df4ac427fc6d35afbb003fefca76ecb6731f..59a1a25fb901368970bad5fc964656a38a8133fe 100644
+--- a/chrome/browser/stainless_blocker/BUILD.gn
++++ b/chrome/browser/stainless_blocker/BUILD.gn
+@@ -121,6 +121,7 @@ source_set("unit_tests") {
+   testonly = true
+   sources = [
+     "blocker_unittest.cc",
++    "regional_lists_unittest.cc",
+     "rule_compiler_unittest.cc",
+   ]
+   deps = [
+@@ -131,6 +132,7 @@ source_set("unit_tests") {
+     "//components/content_settings/core/browser",
+     "//components/content_settings/core/common",
+     "//components/subresource_filter/content/browser",
++    "//components/subresource_filter/content/regional",
+     "//components/subresource_filter/core/browser",
+     "//components/subresource_filter/core/common",
+     "//components/subresource_filter/core/mojom",
+diff --git a/chrome/browser/stainless_blocker/custom_rules.cc b/chrome/browser/stainless_blocker/custom_rules.cc
+index 1701c384446f8dc776bb6b3dd0ca779b0e8273f8..cd52f5e7fe8184e1383576e6a4ef8df72e3ddc26 100644
+--- a/chrome/browser/stainless_blocker/custom_rules.cc
++++ b/chrome/browser/stainless_blocker/custom_rules.cc
+@@ -8,10 +8,12 @@
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/no_destructor.h"
++#include "base/values.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_keyed_service_factory.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
+ #include "components/subresource_filter/content/browser/custom_ruleset.h"
+ 
+ namespace stainless_blocker {
+@@ -53,15 +55,22 @@ class CustomRulesFactory final : public ProfileKeyedServiceFactory {
+ 
+ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterStringPref(kCustomRulesPref, "");
++  registry->RegisterListPref(kRegionalListsPref);
+ }
+ 
+ CustomRules::CustomRules(Profile* profile) : profile_(profile) {
+   registrar_.Init(profile->GetPrefs());
+   registrar_.Add(kCustomRulesPref, base::BindRepeating(&CustomRules::Apply,
+                                                        base::Unretained(this)));
++  registrar_.Add(kRegionalListsPref,
++                 base::BindRepeating(&CustomRules::ApplyRegionalLists,
++                                     base::Unretained(this)));
+   if (!GetText().empty()) {
+     Apply();
+   }
++  if (!GetRegionalLists().empty()) {
++    ApplyRegionalLists();
++  }
+ }
+ 
+ CustomRules::~CustomRules() = default;
+@@ -83,6 +92,29 @@ bool CustomRules::SetText(std::string_view text) {
+   return true;
+ }
+ 
++std::vector<std::string> CustomRules::GetRegionalLists() const {
++  std::vector<std::string> languages;
++  for (const base::Value& language :
++       registrar_.prefs()->GetList(kRegionalListsPref)) {
++    if (language.is_string()) {
++      languages.push_back(language.GetString());
++    }
++  }
++  return languages;
++}
++
++void CustomRules::SetRegionalList(std::string_view language, bool enabled) {
++  ScopedListPrefUpdate languages(registrar_.prefs(), kRegionalListsPref);
++  languages->EraseValue(base::Value(language));
++  if (enabled) {
++    languages->Append(language);
++  }
++}
++
++void CustomRules::ApplyRegionalLists() {
++  subresource_filter::SetRegionalLists(profile_, GetRegionalLists());
++}
++
+ void CustomRules::Shutdown() {
+   registrar_.Reset();
+   profile_ = nullptr;
+diff --git a/chrome/browser/stainless_blocker/custom_rules.h b/chrome/browser/stainless_blocker/custom_rules.h
+index 186c87c40c8680684d6f8e23e796d4e5a41deec6..963ed20a5ea5098305fa3a65f474801bff82cde5 100644
+--- a/chrome/browser/stainless_blocker/custom_rules.h
++++ b/chrome/browser/stainless_blocker/custom_rules.h
+@@ -19,13 +19,16 @@ class Profile;
+ namespace stainless_blocker {
+ 
+ inline constexpr char kCustomRulesPref[] = "stainless.blocker.custom_rules";
++// The languages of the regional lists that are on.
++inline constexpr char kRegionalListsPref[] = "stainless.blocker.regional_lists";
+ 
+ // Compiling happens before the first page of a profile can load.
+ inline constexpr size_t kMaximumCustomRulesSize = 256 * 1024;
+ 
+ void RegisterProfilePrefs(PrefRegistrySimple* registry);
+ 
+-// Applies the blocker rules that the user wrote in one profile.
++// Applies the blocker rules that the user wrote, and the regional lists that
++// the user turned on, in one profile.
+ class CustomRules : public KeyedService {
+  public:
+   explicit CustomRules(Profile* profile);
+@@ -44,11 +47,15 @@ class CustomRules : public KeyedService {
+   size_t rule_count() const { return rule_count_; }
+   const std::vector<RejectedRule>& rejected() const { return rejected_; }
+ 
++  std::vector<std::string> GetRegionalLists() const;
++  void SetRegionalList(std::string_view language, bool enabled);
++
+   // KeyedService:
+   void Shutdown() override;
+ 
+  private:
+   void Apply();
++  void ApplyRegionalLists();
+ 
+   raw_ptr<Profile> profile_;
+   PrefChangeRegistrar registrar_;
+diff --git a/chrome/browser/stainless_blocker/filter_lists.gni b/chrome/browser/stainless_blocker/filter_lists.gni
+index 2a0486a4f7b3389df418e2dc46727168119dc0cd..57fd5ec3707c348c75c0b0b8b9ac454735b40407 100644
+--- a/chrome/browser/stainless_blocker/filter_lists.gni
++++ b/chrome/browser/stainless_blocker/filter_lists.gni
+@@ -9,9 +9,19 @@ declare_args() {
+ }
+ 
+ stainless_filter_lists = []
++
++# The languages of the regional lists. Each has a file "<language>.txt".
++stainless_regional_lists = []
+ if (stainless_filter_lists_dir != "") {
+   stainless_filter_lists = [
+     "$stainless_filter_lists_dir/easylist.txt",
+     "$stainless_filter_lists_dir/easyprivacy.txt",
+   ]
++  stainless_regional_lists = [
++    "ar",
++    "de",
++    "fr",
++    "it",
++    "zh",
++  ]
+ }
+diff --git a/chrome/browser/stainless_blocker/regional_lists_unittest.cc b/chrome/browser/stainless_blocker/regional_lists_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0ddd6f5eb7464556d7f9b873b097c5727256bbb
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/regional_lists_unittest.cc
+@@ -0,0 +1,121 @@
++// Copyright 2026 Synctune Open
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/files/file.h"
++#include "base/memory/scoped_refptr.h"
++#include "chrome/browser/stainless_blocker/rule_compiler.h"
++#include "components/subresource_filter/content/regional/regional_rulesets.h"
++#include "components/subresource_filter/core/common/document_subresource_filter.h"
++#include "components/subresource_filter/core/common/load_policy.h"
++#include "components/subresource_filter/core/common/memory_mapped_ruleset.h"
++#include "components/subresource_filter/core/mojom/subresource_filter.mojom.h"
++#include "components/url_pattern_index/proto/rules.pb.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace stainless_blocker {
++namespace {
++
++using subresource_filter::DocumentSubresourceFilter;
++using subresource_filter::GetRegionalIndexes;
++using subresource_filter::GetRegionalRulesets;
++using subresource_filter::LoadPolicy;
++using subresource_filter::MemoryMappedRuleset;
++using ::testing::ElementsAre;
++using ::testing::IsEmpty;
++using ::testing::SizeIs;
++
++scoped_refptr<const MemoryMappedRuleset> Ruleset(std::string_view text) {
++  return MemoryMappedRuleset::CreateFromSharedMemory(CompileRules(text).index);
++}
++
++DocumentSubresourceFilter Filter(std::string_view main) {
++  subresource_filter::mojom::ActivationState state;
++  state.activation_level = subresource_filter::mojom::ActivationLevel::kEnabled;
++  return DocumentSubresourceFilter(
++      url::Origin::Create(GURL("https://news.example/")), state, Ruleset(main),
++      "Test");
++}
++
++// How a page treats a script from ads.example.
++LoadPolicy Policy(std::string_view main,
++                  std::vector<std::string_view> regional,
++                  std::string_view custom = "") {
++  DocumentSubresourceFilter filter = Filter(main);
++  std::vector<scoped_refptr<const MemoryMappedRuleset>> rulesets;
++  for (std::string_view text : regional) {
++    rulesets.push_back(Ruleset(text));
++  }
++  filter.SetRegionalRulesets(std::move(rulesets));
++  filter.SetCustomRuleset(Ruleset(custom));
++  return filter.GetLoadPolicy(GURL("https://ads.example/a.js"),
++                              url_pattern_index::proto::ELEMENT_TYPE_SCRIPT);
++}
++
++constexpr std::string_view kBlock = "||ads.example^";
++constexpr std::string_view kAllow = "@@||ads.example^";
++constexpr std::string_view kOther = "||other.example^";
++
++TEST(RegionalListsTest, AnyListCanBlock) {
++  EXPECT_EQ(Policy(kOther, {}), LoadPolicy::ALLOW);
++  EXPECT_EQ(Policy(kOther, {kOther}), LoadPolicy::ALLOW);
++  EXPECT_EQ(Policy(kOther, {kBlock}), LoadPolicy::DISALLOW);
++  EXPECT_EQ(Policy(kOther, {kOther, kBlock}), LoadPolicy::DISALLOW);
++  EXPECT_EQ(Policy(kBlock, {kOther}), LoadPolicy::DISALLOW);
++}
++
++TEST(RegionalListsTest, AnExceptionInAnyListAppliesToAll) {
++  const std::string both = std::string(kBlock) + "\n" + std::string(kAllow);
++  EXPECT_EQ(Policy(kBlock, {kAllow}), LoadPolicy::EXPLICITLY_ALLOW);
++  EXPECT_EQ(Policy(kAllow, {kBlock}), LoadPolicy::EXPLICITLY_ALLOW);
++  EXPECT_EQ(Policy(kOther, {kBlock, kAllow}), LoadPolicy::EXPLICITLY_ALLOW);
++  EXPECT_EQ(Policy(kOther, {kAllow, kBlock}), LoadPolicy::EXPLICITLY_ALLOW);
++  EXPECT_EQ(Policy(kBlock, {both}), LoadPolicy::EXPLICITLY_ALLOW);
++}
++
++TEST(RegionalListsTest, CustomRulesWinOverRegionalOnes) {
++  EXPECT_EQ(Policy(kOther, {kBlock}, kAllow), LoadPolicy::EXPLICITLY_ALLOW);
++  EXPECT_EQ(Policy(kOther, {kAllow}, kBlock), LoadPolicy::DISALLOW);
++}
++
++TEST(RegionalListsTest, TheRulesetIdDependsOnTheLists) {
++  DocumentSubresourceFilter filter = Filter(kOther);
++  const uint64_t without = filter.GetRulesetId();
++  filter.SetRegionalRulesets({Ruleset(kBlock)});
++  const uint64_t with_one = filter.GetRulesetId();
++  filter.SetRegionalRulesets({Ruleset(kAllow)});
++  EXPECT_NE(without, with_one);
++  EXPECT_NE(with_one, filter.GetRulesetId());
++}
++
++TEST(RegionalListsTest, EveryBundledListIsAUsableRuleset) {
++  std::vector<std::string_view> languages;
++  for (const auto& list : GetRegionalRulesets()) {
++    SCOPED_TRACE(list.language);
++    languages.push_back(list.language);
++    EXPECT_FALSE(list.name.empty());
++    EXPECT_GT(list.index.size(), 50'000u);
++    DocumentSubresourceFilter filter = Filter(kOther);
++    filter.SetRegionalRulesets(MemoryMappedRuleset::CreateFromConstantData(
++        GetRegionalIndexes({{std::string(list.language)}})));
++    EXPECT_EQ(
++        filter.GetLoadPolicy(GURL("https://plain.example/story.js"),
++                             url_pattern_index::proto::ELEMENT_TYPE_SCRIPT),
++        LoadPolicy::ALLOW);
++  }
++  EXPECT_THAT(languages, ElementsAre("ar", "de", "fr", "it", "zh"));
++}
++
++TEST(RegionalListsTest, UnknownLanguagesAreSkipped) {
++  EXPECT_THAT(GetRegionalIndexes({}), IsEmpty());
++  const std::vector<std::string> languages = {"xx", "it"};
++  EXPECT_THAT(GetRegionalIndexes(languages), SizeIs(1));
++}
++
++}  // namespace
++}  // namespace stainless_blocker
+diff --git a/chrome/browser/ui/webui/settings/BUILD.gn b/chrome/browser/ui/webui/settings/BUILD.gn
+index 815df6e3cbf4a34e95aef3a43541e09aef37453d..7f58406864e59b2564775a4ce577277793c36b65 100644
+--- a/chrome/browser/ui/webui/settings/BUILD.gn
++++ b/chrome/browser/ui/webui/settings/BUILD.gn
+@@ -412,6 +412,7 @@ source_set("impl") {
+     deps += [
+       "//chrome/browser/push_messaging",
+       "//chrome/browser/stainless_blocker:custom_rules",
++      "//components/subresource_filter/content/regional",
+       "//chrome/browser/stainless_local",
+       "//chrome/browser/stainless_threats",
+     ]
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index f37885abcc2863b174db756e24bf3d2a48d2311a..247e4339b8476b1fe5edc44c4fe01d49d3a2da3f 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -2640,6 +2640,9 @@ void AddPrivacyStrings(content::WebUIDataSource* html_source,
+       {"siteSettingsSublabel", IDS_SETTINGS_PERMISSIONS_DESCRIPTION},
+       {"securityPageTitle", IDS_SETTINGS_SECURITY},
+       {"securityPageDescription", IDS_STAINLESS_SECURITY_DESCRIPTION},
++      {"stainlessRegionalLists", IDS_STAINLESS_REGIONAL_LISTS},
++      {"stainlessRegionalListsDescription",
++       IDS_STAINLESS_REGIONAL_LISTS_DESCRIPTION},
+       {"stainlessBlockerRules", IDS_STAINLESS_BLOCKER_RULES},
+       {"stainlessBlockerRulesDescription", IDS_STAINLESS_BLOCKER_RULES_DESCRIPTION},
+       {"stainlessBlockerRulesExamples", IDS_STAINLESS_BLOCKER_RULES_EXAMPLES},
+diff --git a/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.cc b/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.cc
+index ae92a963d41354eea8c697dae1f2fed8294c7d25..c6d6403eed878c94f578d75eccd7009a9857e838 100644
+--- a/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.cc
++++ b/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.cc
+@@ -2,12 +2,18 @@
+ 
+ #include "chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h"
+ 
++#include <algorithm>
++#include <string>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/functional/bind.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
++#include "components/subresource_filter/content/regional/regional_rulesets.h"
+ #include "content/public/browser/web_ui.h"
++#include "ui/base/l10n/l10n_util.h"
+ 
+ namespace settings {
+ 
+@@ -31,6 +37,26 @@ base::DictValue Describe(const stainless_blocker::CustomRules* rules,
+       .Set("rejected", std::move(rejected));
+ }
+ 
++// Keep in sync with RegionalList in ads_page.ts.
++base::ListValue DescribeRegionalLists(
++    const stainless_blocker::CustomRules* rules) {
++  const std::vector<std::string> enabled =
++      rules ? rules->GetRegionalLists() : std::vector<std::string>();
++  base::ListValue lists;
++  for (const auto& list : subresource_filter::GetRegionalRulesets()) {
++    lists.Append(
++        base::DictValue()
++            .Set("language", list.language)
++            .Set("label",
++                 l10n_util::GetDisplayNameForLocale(
++                     list.language, g_browser_process->GetApplicationLocale(),
++                     /*is_for_ui=*/true))
++            .Set("name", list.name)
++            .Set("enabled", std::ranges::contains(enabled, list.language)));
++  }
++  return lists;
++}
++
+ }  // namespace
+ 
+ StainlessBlockerRulesHandler::StainlessBlockerRulesHandler() = default;
+@@ -45,6 +71,14 @@ void StainlessBlockerRulesHandler::RegisterMessages() {
+       "stainlessSetBlockerRules",
+       base::BindRepeating(&StainlessBlockerRulesHandler::HandleSet,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "stainlessGetRegionalLists",
++      base::BindRepeating(&StainlessBlockerRulesHandler::HandleGetRegionalLists,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "stainlessSetRegionalList",
++      base::BindRepeating(&StainlessBlockerRulesHandler::HandleSetRegionalList,
++                          base::Unretained(this)));
+ }
+ 
+ void StainlessBlockerRulesHandler::HandleGet(const base::ListValue& args) {
+@@ -69,4 +103,32 @@ void StainlessBlockerRulesHandler::HandleSet(const base::ListValue& args) {
+   ResolveJavascriptCallback(args[0], Describe(rules, saved));
+ }
+ 
++void StainlessBlockerRulesHandler::HandleGetRegionalLists(
++    const base::ListValue& args) {
++  if (args.size() != 1) {
++    return;
++  }
++  AllowJavascript();
++  ResolveJavascriptCallback(
++      args[0], DescribeRegionalLists(stainless_blocker::CustomRules::Get(
++                   Profile::FromWebUI(web_ui()))));
++}
++
++void StainlessBlockerRulesHandler::HandleSetRegionalList(
++    const base::ListValue& args) {
++  if (args.size() != 3 || !args[1].is_string() || !args[2].is_bool()) {
++    return;
++  }
++  AllowJavascript();
++  auto* rules =
++      stainless_blocker::CustomRules::Get(Profile::FromWebUI(web_ui()));
++  if (rules &&
++      std::ranges::contains(subresource_filter::GetRegionalRulesets(),
++                            args[1].GetString(),
++                            &subresource_filter::RegionalRuleset::language)) {
++    rules->SetRegionalList(args[1].GetString(), args[2].GetBool());
++  }
++  ResolveJavascriptCallback(args[0], DescribeRegionalLists(rules));
++}
++
+ }  // namespace settings
+diff --git a/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h b/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h
+index 8d0d8e1acf40e5ddfc1077dc078abf9a8271dcf5..758f538ab3026c9b69e7dab3198a11ebcc444de2 100644
+--- a/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h
++++ b/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h
+@@ -7,7 +7,8 @@
+ 
+ namespace settings {
+ 
+-// Lets the user edit the blocker rules of the profile on the ads page.
++// Lets the user choose regional lists and edit the blocker rules of the profile
++// on the ads page.
+ class StainlessBlockerRulesHandler : public SettingsPageUIHandler {
+  public:
+   StainlessBlockerRulesHandler();
+@@ -24,6 +25,8 @@ class StainlessBlockerRulesHandler : public SettingsPageUIHandler {
+  private:
+   void HandleGet(const base::ListValue& args);
+   void HandleSet(const base::ListValue& args);
++  void HandleGetRegionalLists(const base::ListValue& args);
++  void HandleSetRegionalList(const base::ListValue& args);
+ };
+ 
+ }  // namespace settings
+diff --git a/chrome/renderer/stainless_hiding/BUILD.gn b/chrome/renderer/stainless_hiding/BUILD.gn
+index fd802ef127deb6377d194acc00adbe146a566bd8..cb41e7688efc4427fc99e3beb5026e79c7124117 100644
+--- a/chrome/renderer/stainless_hiding/BUILD.gn
++++ b/chrome/renderer/stainless_hiding/BUILD.gn
+@@ -9,6 +9,14 @@ action("make_hiding_rules") {
+   inputs = stainless_filter_lists
+   outputs = [ "$target_gen_dir/hiding_rules_data.cc" ]
+   args = rebase_path(outputs + inputs, root_build_dir)
++  if (stainless_regional_lists != []) {
++    args += [ "--regional" ]
++    foreach(_language, stainless_regional_lists) {
++      _list = "$stainless_filter_lists_dir/$_language.txt"
++      inputs += [ _list ]
++      args += [ rebase_path(_list, root_build_dir) ]
++    }
++  }
+ }
+ 
+ source_set("hiding_rules") {
+diff --git a/chrome/renderer/stainless_hiding/element_hider.cc b/chrome/renderer/stainless_hiding/element_hider.cc
+index c0204229a9647243bfcfadff10fd3875cc4fea6c..a21b9f6264a2da107b7e7bd1fb3b3a101715fda7 100644
+--- a/chrome/renderer/stainless_hiding/element_hider.cc
++++ b/chrome/renderer/stainless_hiding/element_hider.cc
+@@ -3,6 +3,8 @@
+ #include "chrome/renderer/stainless_hiding/element_hider.h"
+ 
+ #include <string>
++#include <string_view>
++#include <vector>
+ 
+ #include "chrome/renderer/stainless_hiding/hiding_rules.h"
+ #include "components/subresource_filter/content/renderer/subresource_filter_agent.h"
+@@ -37,22 +39,20 @@ void ElementHider::DidCreateDocumentElement() {
+   const url::Origin origin = document.GetSecurityOrigin();
+   const url::SchemeHostPort site = origin.GetTupleOrPrecursorTupleIfOpaque();
+   const GURL url = document.Url();
+-  const bool with_generic = AllowsGenericRules(
+-      url.SchemeIsHTTPOrHTTPS() ? url : site.GetURL(), kGenericExceptions);
+-  const std::string& custom_rules = agent->CustomHidingRules();
+-  std::string sheet =
+-      StyleSheetForHost(site.host(), with_generic, kSiteRules, custom_rules);
+-  if (with_generic) {
+-    const std::string generic =
+-        GenericStyleSheetForHost(site.host(), kGenericStyleSheet, custom_rules);
+-    if (generic.empty()) {
+-      document.InsertSharedUserStyleSheet(kGenericStyleSheet);
+-    } else {
+-      sheet += generic;
++  std::vector<HidingRules> lists = {kBundledRules};
++  for (const std::string& language : agent->RegionalLists()) {
++    if (const HidingRules* rules = GetRegionalRules(language)) {
++      lists.push_back(*rules);
+     }
+   }
+-  if (!sheet.empty()) {
+-    document.InsertStyleSheet(blink::WebString::FromUtf8(sheet),
++  const StyleSheets sheets =
++      StyleSheetsForPage(url.SchemeIsHTTPOrHTTPS() ? url : site.GetURL(),
++                         site.host(), lists, agent->CustomHidingRules());
++  for (std::string_view sheet : sheets.shared) {
++    document.InsertSharedUserStyleSheet(sheet);
++  }
++  if (!sheets.own.empty()) {
++    document.InsertStyleSheet(blink::WebString::FromUtf8(sheets.own),
+                               /*key=*/nullptr, blink::WebCssOrigin::kUser);
+   }
+ }
+diff --git a/chrome/renderer/stainless_hiding/hiding_rules.cc b/chrome/renderer/stainless_hiding/hiding_rules.cc
+index 21739f81704c7e301d116bf55d7ff931d8d33139..a3d9d3fb46a25d3874ea27553784aa1a42bfc7a2 100644
+--- a/chrome/renderer/stainless_hiding/hiding_rules.cc
++++ b/chrome/renderer/stainless_hiding/hiding_rules.cc
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <optional>
+ #include <set>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/strings/strcat.h"
+@@ -20,7 +21,7 @@ namespace {
+ 
+ namespace proto = url_pattern_index::proto;
+ 
+-// Also the end of each line of kGenericStyleSheet.
++// Also the end of each line of a generic style sheet.
+ constexpr std::string_view kStyle = "{display:none!important}";
+ 
+ // The rules of exactly `domain`, found by binary search over the sorted lines.
+@@ -108,6 +109,44 @@ HostRules RulesOfHost(std::string_view host,
+   return rules;
+ }
+ 
++// `style_sheet` without the `cancelled` rules, or nullopt if it has none of
++// them.
++std::optional<std::string> WithoutRules(
++    std::string_view style_sheet,
++    const std::set<std::string_view>& cancelled) {
++  if (cancelled.empty()) {
++    return std::nullopt;
++  }
++  std::string sheet;
++  bool changed = false;
++  for (std::string_view line :
++       base::SplitStringPiece(style_sheet, "\n", base::KEEP_WHITESPACE,
++                              base::SPLIT_WANT_NONEMPTY)) {
++    const std::string_view selectors =
++        line.substr(0, line.size() - kStyle.size());
++    if (cancelled.contains(selectors)) {
++      changed = true;
++      continue;
++    }
++    // Only a list of plain classes and ids can be split at each comma.
++    std::vector<std::string_view> kept = {selectors};
++    if (std::ranges::all_of(selectors, [](char c) {
++          return base::IsAsciiAlphaNumeric(c) ||
++                 std::string_view(".#_-,").contains(c);
++        })) {
++      kept = base::SplitStringPiece(selectors, ",", base::KEEP_WHITESPACE,
++                                    base::SPLIT_WANT_NONEMPTY);
++      changed |= std::erase_if(kept, [&](std::string_view selector) {
++                   return cancelled.contains(selector);
++                 }) > 0;
++    }
++    if (!kept.empty()) {
++      base::StrAppend(&sheet, {base::JoinString(kept, ","), kStyle, "\n"});
++    }
++  }
++  return changed ? std::make_optional(std::move(sheet)) : std::nullopt;
++}
++
+ }  // namespace
+ 
+ bool AllowsGenericRules(const GURL& url, std::string_view exceptions) {
+@@ -135,64 +174,65 @@ bool AllowsGenericRules(const GURL& url, std::string_view exceptions) {
+   return true;
+ }
+ 
+-std::string StyleSheetForHost(std::string_view host,
+-                              bool with_generic,
+-                              std::string_view site_rules,
+-                              std::string_view custom_rules) {
+-  const HostRules bundled = RulesOfHost(host, with_generic, site_rules);
++StyleSheets::StyleSheets() = default;
++StyleSheets::StyleSheets(StyleSheets&&) = default;
++StyleSheets& StyleSheets::operator=(StyleSheets&&) = default;
++StyleSheets::~StyleSheets() = default;
++
++StyleSheets StyleSheetsForPage(const GURL& url,
++                               std::string_view host,
++                               base::span<const HidingRules> lists,
++                               std::string_view custom_rules) {
++  const bool with_generic = std::ranges::all_of(lists, [&](const auto& list) {
++    return AllowsGenericRules(url, list.generic_exceptions);
++  });
+   const HostRules custom =
+       RulesOfHost(host, /*with_generic=*/true, custom_rules);
++  std::vector<HostRules> rules;
++  std::set<std::string_view> cancelled = custom.cancelled;
++  for (const HidingRules& list : lists) {
++    rules.push_back(RulesOfHost(host, with_generic, list.site_rules));
++    cancelled.insert(rules.back().cancelled.begin(),
++                     rules.back().cancelled.end());
++  }
+ 
++  StyleSheets sheets;
+   // One rule for each selector: an invalid one voids only its own rule.
+-  std::string sheet;
+-  for (std::string_view selector : bundled.hidden) {
+-    if (!bundled.cancelled.contains(selector) &&
+-        !custom.cancelled.contains(selector)) {
+-      base::StrAppend(&sheet, {selector, kStyle, "\n"});
+-    }
+-  }
+-  for (std::string_view selector : custom.hidden) {
+-    if (!custom.cancelled.contains(selector)) {
+-      base::StrAppend(&sheet, {selector, kStyle, "\n"});
++  auto hide = [&sheets](const HostRules& from,
++                        const std::set<std::string_view>& except) {
++    for (std::string_view selector : from.hidden) {
++      if (!except.contains(selector)) {
++        base::StrAppend(&sheets.own, {selector, kStyle, "\n"});
++      }
+     }
++  };
++  for (const HostRules& list : rules) {
++    hide(list, cancelled);
+   }
+-  return sheet;
+-}
++  hide(custom, custom.cancelled);
+ 
+-std::string GenericStyleSheetForHost(std::string_view host,
+-                                     std::string_view generic_style_sheet,
+-                                     std::string_view custom_rules) {
+-  const HostRules custom =
+-      RulesOfHost(host, /*with_generic=*/true, custom_rules);
+-  if (custom.cancelled.empty()) {
+-    return "";
++  if (!with_generic) {
++    return sheets;
+   }
+-  std::string sheet;
+-  for (std::string_view line :
+-       base::SplitStringPiece(generic_style_sheet, "\n", base::KEEP_WHITESPACE,
+-                              base::SPLIT_WANT_NONEMPTY)) {
+-    const std::string_view selectors =
+-        line.substr(0, line.size() - kStyle.size());
+-    if (custom.cancelled.contains(selectors)) {
++  for (size_t i = 0; i < lists.size(); ++i) {
++    const std::string_view sheet = lists[i].generic_style_sheet;
++    if (sheet.empty()) {
+       continue;
+     }
+-    // Only a list of plain classes and ids can be split at each comma.
+-    std::vector<std::string_view> kept = {selectors};
+-    if (std::ranges::all_of(selectors, [](char c) {
+-          return base::IsAsciiAlphaNumeric(c) ||
+-                 std::string_view(".#_-,").contains(c);
+-        })) {
+-      kept = base::SplitStringPiece(selectors, ",", base::KEEP_WHITESPACE,
+-                                    base::SPLIT_WANT_NONEMPTY);
+-      std::erase_if(kept, [&](std::string_view selector) {
+-        return custom.cancelled.contains(selector);
+-      });
++    // The generic sheet of a list has no rule that the same list cancels.
++    std::set<std::string_view> others = custom.cancelled;
++    for (size_t j = 0; j < rules.size(); ++j) {
++      if (j != i) {
++        others.insert(rules[j].cancelled.begin(), rules[j].cancelled.end());
++      }
+     }
+-    if (!kept.empty()) {
+-      base::StrAppend(&sheet, {base::JoinString(kept, ","), kStyle, "\n"});
++    if (std::optional<std::string> copy = WithoutRules(sheet, others)) {
++      sheets.own += *copy;
++    } else {
++      sheets.shared.push_back(sheet);
+     }
+   }
+-  return sheet;
++  return sheets;
+ }
+ 
+ }  // namespace stainless_hiding
+diff --git a/chrome/renderer/stainless_hiding/hiding_rules.h b/chrome/renderer/stainless_hiding/hiding_rules.h
+index 83f9b1bc3f4f55240f147f7b2b505ef597328f83..6b0abb1c02dd13019289685ba78e41a49b9f40d4 100644
+--- a/chrome/renderer/stainless_hiding/hiding_rules.h
++++ b/chrome/renderer/stainless_hiding/hiding_rules.h
+@@ -5,33 +5,50 @@
+ 
+ #include <string>
+ #include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
+ 
+ class GURL;
+ 
+ namespace stainless_hiding {
+ 
+-// The element-hiding rules of the pinned filter lists. make_hiding_rules.py
++// The element-hiding rules of some pinned filter lists. make_hiding_rules.py
+ // generates them and describes the format.
+-extern const std::string_view kGenericStyleSheet;
+-extern const std::string_view kSiteRules;
+-extern const std::string_view kGenericExceptions;
++struct HidingRules {
++  std::string_view generic_style_sheet;
++  std::string_view site_rules;
++  std::string_view generic_exceptions;
++};
++
++// The rules that always apply.
++extern const HidingRules kBundledRules;
++
++// The rules of the regional list for `language`, or null.
++const HidingRules* GetRegionalRules(std::string_view language);
++
++struct StyleSheets {
++  StyleSheets();
++  StyleSheets(StyleSheets&&);
++  StyleSheets& operator=(StyleSheets&&);
++  ~StyleSheets();
++
++  // Some of the `generic_style_sheet`s, which many pages can share.
++  std::vector<std::string_view> shared;
++  // The other rules for the page, or "".
++  std::string own;
++};
+ 
+ // Whether the rules for every site apply to the page at `url`.
+ bool AllowsGenericRules(const GURL& url, std::string_view exceptions);
+ 
+-// The style sheet for `host` in addition to the generic one, or "".
+-// `with_generic` adds the rules for every site that this host does not cancel.
+-// `custom_rules`, in the format of kSiteRules, always apply and cancel others.
+-std::string StyleSheetForHost(std::string_view host,
+-                              bool with_generic,
+-                              std::string_view site_rules,
+-                              std::string_view custom_rules);
+-
+-// kGenericStyleSheet for a host where `custom_rules` cancel some rules, or ""
+-// if they cancel none and the shared sheet applies as it is.
+-std::string GenericStyleSheetForHost(std::string_view host,
+-                                     std::string_view generic_style_sheet,
+-                                     std::string_view custom_rules);
++// The style sheets for the page at `url`, whose rules are those for `host`. An
++// exception in one of the `lists` applies to all of them. `custom_rules`, in
++// the format of HidingRules::site_rules, always apply and cancel others.
++StyleSheets StyleSheetsForPage(const GURL& url,
++                               std::string_view host,
++                               base::span<const HidingRules> lists,
++                               std::string_view custom_rules);
+ 
+ }  // namespace stainless_hiding
+ 
+diff --git a/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc b/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc
+index d025358038f8186286a3910b0bb4a4a04e2423b9..2b85c2013fb70e33e3d9a089896cfc3d2f913a27 100644
+--- a/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc
++++ b/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc
+@@ -5,6 +5,7 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "base/containers/span.h"
+ #include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "url/gurl.h"
+@@ -12,7 +13,9 @@
+ namespace stainless_hiding {
+ namespace {
+ 
++using ::testing::ElementsAre;
+ using ::testing::HasSubstr;
++using ::testing::IsEmpty;
+ using ::testing::Not;
+ 
+ constexpr std::string_view kRules =
+@@ -22,30 +25,44 @@ constexpr std::string_view kRules =
+     "quiet.news.example\t-.box\t-.sometimes\n"
+     "shop.*\t+.shop-ad";
+ 
++// The rules that only the page at `host` gets. `with_generic` tells whether the
++// rules for every site apply to it.
++std::string OwnSheet(std::string_view host,
++                     bool with_generic,
++                     std::string_view site_rules,
++                     std::string_view custom_rules) {
++  const HidingRules list = {
++      .site_rules = site_rules,
++      .generic_exceptions = with_generic ? "" : "https://"};
++  return StyleSheetsForPage(GURL("https://page.test/"), host,
++                            base::span_from_ref(list), custom_rules)
++      .own;
++}
++
+ TEST(HidingRulesTest, FindsRulesOfTheHostAndItsParents) {
+-  EXPECT_EQ(StyleSheetForHost("www.news.example", false, kRules, ""),
++  EXPECT_EQ(OwnSheet("www.news.example", false, kRules, ""),
+             ".box{display:none!important}\n"
+             "div > .ad:has(a){display:none!important}\n");
+-  EXPECT_EQ(StyleSheetForHost("othernews.example", false, kRules, ""), "");
+-  EXPECT_EQ(StyleSheetForHost("", false, kRules, ""), "");
+-  EXPECT_EQ(StyleSheetForHost("news.example", false, "", ""), "");
++  EXPECT_EQ(OwnSheet("othernews.example", false, kRules, ""), "");
++  EXPECT_EQ(OwnSheet("", false, kRules, ""), "");
++  EXPECT_EQ(OwnSheet("news.example", false, "", ""), "");
+ }
+ 
+ TEST(HidingRulesTest, ASiteCancelsRules) {
+-  EXPECT_EQ(StyleSheetForHost("quiet.news.example", true, kRules, ""),
++  EXPECT_EQ(OwnSheet("quiet.news.example", true, kRules, ""),
+             ".always{display:none!important}\n"
+             "div > .ad:has(a){display:none!important}\n");
+-  EXPECT_EQ(StyleSheetForHost("elsewhere.test", true, kRules, ""),
++  EXPECT_EQ(OwnSheet("elsewhere.test", true, kRules, ""),
+             ".sometimes{display:none!important}\n"
+             ".always{display:none!important}\n");
+ }
+ 
+ TEST(HidingRulesTest, AStarStandsForThePublicSuffix) {
+   const std::string hidden = ".shop-ad{display:none!important}\n";
+-  EXPECT_EQ(StyleSheetForHost("www.shop.co.uk", false, kRules, ""), hidden);
+-  EXPECT_EQ(StyleSheetForHost("shop.com", false, kRules, ""), hidden);
+-  EXPECT_EQ(StyleSheetForHost("shop.elsewhere.com", false, kRules, ""), "");
+-  EXPECT_EQ(StyleSheetForHost("127.0.0.1", false, kRules, ""), "");
++  EXPECT_EQ(OwnSheet("www.shop.co.uk", false, kRules, ""), hidden);
++  EXPECT_EQ(OwnSheet("shop.com", false, kRules, ""), hidden);
++  EXPECT_EQ(OwnSheet("shop.elsewhere.com", false, kRules, ""), "");
++  EXPECT_EQ(OwnSheet("127.0.0.1", false, kRules, ""), "");
+ }
+ 
+ TEST(HidingRulesTest, PagesCanBeExemptFromTheGenericRules) {
+@@ -69,14 +86,14 @@ constexpr std::string_view kCustomRules =
+ 
+ TEST(HidingRulesTest, CustomRulesWinOverTheBundledOnes) {
+   // They apply where the bundled rules for every site do not.
+-  EXPECT_EQ(StyleSheetForHost("elsewhere.test", false, kRules, kCustomRules),
++  EXPECT_EQ(OwnSheet("elsewhere.test", false, kRules, kCustomRules),
+             ".mine{display:none!important}\n");
+-  EXPECT_EQ(StyleSheetForHost("news.example", false, kRules, kCustomRules),
++  EXPECT_EQ(OwnSheet("news.example", false, kRules, kCustomRules),
+             "div > .ad:has(a){display:none!important}\n"
+             ".mine{display:none!important}\n"
+             ".never{display:none!important}\n");
+   // A bundled exception does not cancel a custom rule.
+-  EXPECT_EQ(StyleSheetForHost("example", false, kRules, "example\t+.never"),
++  EXPECT_EQ(OwnSheet("example", false, kRules, "example\t+.never"),
+             ".never{display:none!important}\n");
+ }
+ 
+@@ -85,40 +102,93 @@ TEST(HidingRulesTest, CustomRulesCancelRulesForEverySite) {
+       ".one,#top,.everywhere,.two{display:none!important}\n"
+       ".a, .b{display:none!important}\n"
+       ".c, .everywhere{display:none!important}";
+-  EXPECT_EQ(GenericStyleSheetForHost("elsewhere.test", kSheet, ""), "");
+-  EXPECT_EQ(
+-      GenericStyleSheetForHost("elsewhere.test", kSheet, "news.example\t-#top"),
+-      "");
+-  EXPECT_EQ(GenericStyleSheetForHost("elsewhere.test", kSheet, kCustomRules),
++  const GURL url("https://page.test/");
++  const HidingRules list = {.generic_style_sheet = kSheet};
++  auto sheets_for = [&](std::string_view host, std::string_view custom) {
++    return StyleSheetsForPage(url, host, base::span_from_ref(list), custom);
++  };
++  EXPECT_THAT(sheets_for("elsewhere.test", "").shared, ElementsAre(kSheet));
++  EXPECT_THAT(sheets_for("elsewhere.test", "news.example\t-#top").shared,
++              ElementsAre(kSheet));
++  // The shared sheet also serves a page that cancels nothing in it.
++  EXPECT_THAT(sheets_for("elsewhere.test", "\t-.other").shared,
++              ElementsAre(kSheet));
++
++  StyleSheets sheets = sheets_for("elsewhere.test", "\t-.everywhere");
++  EXPECT_THAT(sheets.shared, IsEmpty());
++  EXPECT_EQ(sheets.own,
+             ".one,#top,.two{display:none!important}\n"
+             ".a, .b{display:none!important}\n"
+             ".c, .everywhere{display:none!important}\n");
+-  EXPECT_EQ(GenericStyleSheetForHost("www.news.example", kSheet, kCustomRules),
+-            ".one,.two{display:none!important}\n"
++  sheets = sheets_for("www.news.example", "news.example\t-#top\t-.a, .b");
++  EXPECT_THAT(sheets.shared, IsEmpty());
++  EXPECT_EQ(sheets.own,
++            ".one,.everywhere,.two{display:none!important}\n"
+             ".c, .everywhere{display:none!important}\n");
+ }
+ 
++TEST(HidingRulesTest, ListsShareTheirExceptions) {
++  constexpr std::string_view kMain = ".main,.both{display:none!important}";
++  constexpr std::string_view kRegional = ".regional{display:none!important}";
++  const HidingRules lists[] = {
++      {.generic_style_sheet = kMain,
++       .site_rules = "news.example\t+.box\t-.regional"},
++      {.generic_style_sheet = kRegional,
++       .site_rules = "news.example\t+.extra\t-.box\t-.main",
++       .generic_exceptions = "||quiet.example^"}};
++
++  StyleSheets sheets =
++      StyleSheetsForPage(GURL("https://other.test/"), "other.test", lists, "");
++  EXPECT_THAT(sheets.shared, ElementsAre(kMain, kRegional));
++  EXPECT_EQ(sheets.own, "");
++
++  sheets = StyleSheetsForPage(GURL("https://news.example/"), "news.example",
++                              lists, "");
++  EXPECT_THAT(sheets.shared, IsEmpty());
++  EXPECT_EQ(sheets.own,
++            ".extra{display:none!important}\n.both{display:none!important}\n");
++
++  // An exception of one list also turns off the general rules of the others.
++  sheets = StyleSheetsForPage(GURL("https://quiet.example/"), "quiet.example",
++                              lists, "\t+.mine");
++  EXPECT_THAT(sheets.shared, IsEmpty());
++  EXPECT_EQ(sheets.own, ".mine{display:none!important}\n");
++}
++
+ TEST(HidingRulesTest, TheBundledRulesAreComplete) {
+-  ASSERT_FALSE(kGenericStyleSheet.empty()) << "Built without filter lists";
+-  EXPECT_GT(kGenericStyleSheet.size(), 100'000u);
+-  EXPECT_GT(kSiteRules.size(), 200'000u);
++  ASSERT_FALSE(kBundledRules.generic_style_sheet.empty())
++      << "Built without filter lists";
++  EXPECT_GT(kBundledRules.generic_style_sheet.size(), 100'000u);
++  EXPECT_GT(kBundledRules.site_rules.size(), 200'000u);
+   // Every rule only hides.
+-  std::string_view rest = kGenericStyleSheet;
++  std::string_view rest = kBundledRules.generic_style_sheet;
+   while (!rest.empty()) {
+     const size_t end = rest.find('\n');
+     const std::string_view rule = rest.substr(0, end);
+     EXPECT_TRUE(rule.ends_with("{display:none!important}")) << rule;
+     rest = end == std::string_view::npos ? "" : rest.substr(end + 1);
+   }
+-  EXPECT_TRUE(
+-      AllowsGenericRules(GURL("https://news.example/"), kGenericExceptions));
+-  EXPECT_FALSE(
+-      AllowsGenericRules(GURL("http://127.0.0.1:8000/"), kGenericExceptions));
++  EXPECT_TRUE(AllowsGenericRules(GURL("https://news.example/"),
++                                 kBundledRules.generic_exceptions));
++  EXPECT_FALSE(AllowsGenericRules(GURL("http://127.0.0.1:8000/"),
++                                  kBundledRules.generic_exceptions));
+   // Extended selectors need scripts and must not reach a style sheet.
+   for (std::string_view extended :
+        {":has-text(", ":-abp-", ":style(", "+js("}) {
+-    EXPECT_THAT(std::string(kSiteRules), Not(HasSubstr(extended)));
++    EXPECT_THAT(std::string(kBundledRules.site_rules),
++                Not(HasSubstr(extended)));
++  }
++}
++
++TEST(HidingRulesTest, EveryRegionalListHidesElements) {
++  for (std::string_view language : {"ar", "de", "fr", "it", "zh"}) {
++    SCOPED_TRACE(language);
++    const HidingRules* rules = GetRegionalRules(language);
++    ASSERT_TRUE(rules);
++    EXPECT_FALSE(rules->generic_style_sheet.empty());
++    EXPECT_FALSE(rules->site_rules.empty());
+   }
++  EXPECT_FALSE(GetRegionalRules("xx"));
+ }
+ 
+ }  // namespace
+diff --git a/chrome/renderer/stainless_hiding/make_hiding_rules.py b/chrome/renderer/stainless_hiding/make_hiding_rules.py
+index 4f674bd03899549984a62f38189b880024746ca4..b685604c2441d7e5665cc6cbfa53d2ae570171e7 100644
+--- a/chrome/renderer/stainless_hiding/make_hiding_rules.py
++++ b/chrome/renderer/stainless_hiding/make_hiding_rules.py
+@@ -1,19 +1,21 @@
+ # Copyright 2026 Synctune Open
+ """Turns the element-hiding rules of the pinned filter lists into C++ data.
+ 
+-Usage: make_hiding_rules.py OUTPUT.cc [LIST...]
+-
+-It writes three texts:
+-  kGenericStyleSheet  The style sheet for every site.
+-  kSiteRules          One line per domain, sorted by its bytes:
+-                      DOMAIN {TAB (+|-) SELECTOR}. "+" hides on that domain and
+-                      its subdomains, "-" cancels a rule there. The line of the
+-                      empty domain has the rules for every site that some site
+-                      cancels. They are not in kGenericStyleSheet.
+-  kGenericExceptions  URL patterns, one per line, of the pages where rules for
+-                      every site do not apply.
++Usage: make_hiding_rules.py OUTPUT.cc [LIST... --regional LANGUAGE.txt...]
++
++It writes three texts for the lists that always apply, and for each regional
++list. They are the fields of HidingRules:
++  generic_style_sheet  The style sheet for every site.
++  site_rules           One line per domain, sorted by its bytes:
++                       DOMAIN {TAB (+|-) SELECTOR}. "+" hides on that domain and
++                       its subdomains, "-" cancels a rule there. The line of the
++                       empty domain has the rules for every site that some site
++                       cancels. They are not in generic_style_sheet.
++  generic_exceptions   URL patterns, one per line, of the pages where rules for
++                       every site do not apply.
+ """
+ 
++import pathlib
+ import re
+ import sys
+ 
+@@ -151,29 +153,40 @@ def literal(text):
+   return '\n'.join(parts) or '    ""'
+ 
+ 
+-def main(output, lists):
++def initializer(lists):
++  """The C++ initializer of the HidingRules for `lists`."""
+   rules = Rules()
+   for path in lists:
+     with open(path, encoding='utf-8') as file:
+       for line in file:
+         rules.add(line)
+-  sheet, site_rules, exceptions = rules.write()
++  texts = ',\n'.join(literal(text) for text in rules.write())
++  return (f'{{\n    // {rules.unsupported} unsupported rules were left out.\n'
++          f'{texts}}}')
++
++
++def main(output, lists):
++  regional = []
++  if '--regional' in lists:
++    split = lists.index('--regional')
++    lists, regional = lists[:split], lists[split + 1:]
++  cases = ''.join(f"""  if (language == "{pathlib.Path(path).stem}") {{
++    static constexpr HidingRules kRules = {initializer([path])};
++    return &kRules;
++  }}
++""" for path in regional)
+   with open(output, 'w', encoding='ascii') as file:
+     file.write(f"""// Generated by make_hiding_rules.py from the pinned filter lists.
+-// {rules.unsupported} unsupported rules were left out.
+ 
+ #include "chrome/renderer/stainless_hiding/hiding_rules.h"
+ 
+ namespace stainless_hiding {{
+ 
+-const std::string_view kGenericStyleSheet =
+-{literal(sheet)};
+-
+-const std::string_view kSiteRules =
+-{literal(site_rules)};
++const HidingRules kBundledRules = {initializer(lists)};
+ 
+-const std::string_view kGenericExceptions =
+-{literal(exceptions)};
++const HidingRules* GetRegionalRules(std::string_view language) {{
++{cases}  return nullptr;
++}}
+ 
+ }}  // namespace stainless_hiding
+ """)
+diff --git a/components/subresource_filter/content/DEPS b/components/subresource_filter/content/DEPS
+index 50001bc554448b49582255e1743c123d3819317d..e2fcf27d386ad936aee64ca2bb18a8d4850e7224 100644
+--- a/components/subresource_filter/content/DEPS
++++ b/components/subresource_filter/content/DEPS
+@@ -1,5 +1,6 @@
+ include_rules = [
+   "+components/subresource_filter/content/common",
++  "+components/subresource_filter/content/regional",
+   "+content/public/common",
+   "+ipc",
+   "+services/network/public/cpp",
+diff --git a/components/subresource_filter/content/browser/BUILD.gn b/components/subresource_filter/content/browser/BUILD.gn
+index ed02b8a41f6109001948b0df2ba7a7f4bab85bad..7ae673c5ef150d504a238b87decec0ff5c308903 100644
+--- a/components/subresource_filter/content/browser/BUILD.gn
++++ b/components/subresource_filter/content/browser/BUILD.gn
+@@ -68,6 +68,7 @@ static_library("browser") {
+     "//components/safe_browsing/core/browser/db:v5_get_hash_protocol_manager",
+     "//components/safe_browsing/core/common",
+     "//components/subresource_filter/content/common",
++    "//components/subresource_filter/content/regional",
+     "//components/ukm",
+     "//content/public/browser",
+     "//content/public/common",
+diff --git a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+index 4b6f44c03bdf9163b07585b2f1f9073fb7881f91..ad943c2e41cca102e30295a976e5f3e2a64f4605 100644
+--- a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
++++ b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+@@ -28,6 +28,7 @@
+ #include "components/subresource_filter/content/browser/utils.h"
+ #include "components/subresource_filter/content/common/utils.h"
+ #include "components/subresource_filter/content/mojom/subresource_filter.mojom.h"
++#include "components/subresource_filter/content/regional/regional_rulesets.h"
+ #include "components/subresource_filter/core/browser/async_document_subresource_filter.h"
+ #include "components/subresource_filter/core/browser/subresource_filter_constants.h"
+ #include "components/subresource_filter/core/browser/subresource_filter_features.h"
+@@ -766,8 +767,11 @@ VerifiedRuleset::Handle*
+ ContentSubresourceFilterThrottleManager::EnsureRulesetHandle() {
+   if (!ruleset_handle_) {
+     ruleset_handle_ = std::make_unique<VerifiedRuleset::Handle>(dealer_handle_);
+-    ruleset_handle_->set_custom_ruleset(GetCustomRuleset(
+-        web_contents_helper_->GetWebContents().GetBrowserContext()));
++    content::BrowserContext* context =
++        web_contents_helper_->GetWebContents().GetBrowserContext();
++    ruleset_handle_->set_custom_ruleset(GetCustomRuleset(context));
++    ruleset_handle_->set_regional_rulesets(
++        GetRegionalIndexes(GetRegionalLists(context)));
+   }
+   return ruleset_handle_.get();
+ }
+diff --git a/components/subresource_filter/content/browser/custom_ruleset.cc b/components/subresource_filter/content/browser/custom_ruleset.cc
+index 1b5b62686513f8b310099cf43a9889f25f247623..7ddb6429b761022d64d9a6de70f0912c721aa759 100644
+--- a/components/subresource_filter/content/browser/custom_ruleset.cc
++++ b/components/subresource_filter/content/browser/custom_ruleset.cc
+@@ -21,21 +21,21 @@ constexpr char kUserDataKey[] = "stainless_custom_ruleset";
+ struct CustomRuleset : public base::SupportsUserData::Data {
+   base::ReadOnlySharedMemoryRegion index;
+   std::string hiding_rules;
++  std::vector<std::string> regional_lists;
+ };
+ 
+ CustomRuleset* FromContext(content::BrowserContext* context) {
+   return static_cast<CustomRuleset*>(context->GetUserData(kUserDataKey));
+ }
+ 
+-}  // namespace
++CustomRuleset& GetOrCreate(content::BrowserContext* context) {
++  if (!FromContext(context)) {
++    context->SetUserData(kUserDataKey, std::make_unique<CustomRuleset>());
++  }
++  return *FromContext(context);
++}
+ 
+-void SetCustomRuleset(content::BrowserContext* context,
+-                      base::ReadOnlySharedMemoryRegion index,
+-                      std::string hiding_rules) {
+-  auto rules = std::make_unique<CustomRuleset>();
+-  rules->index = std::move(index);
+-  rules->hiding_rules = std::move(hiding_rules);
+-  context->SetUserData(kUserDataKey, std::move(rules));
++void SendToRenderProcesses(content::BrowserContext* context) {
+   for (auto it = content::RenderProcessHost::AllHostsIterator(); !it.IsAtEnd();
+        it.Advance()) {
+     if (it.GetCurrentValue()->GetBrowserContext() == context) {
+@@ -44,6 +44,17 @@ void SetCustomRuleset(content::BrowserContext* context,
+   }
+ }
+ 
++}  // namespace
++
++void SetCustomRuleset(content::BrowserContext* context,
++                      base::ReadOnlySharedMemoryRegion index,
++                      std::string hiding_rules) {
++  CustomRuleset& rules = GetOrCreate(context);
++  rules.index = std::move(index);
++  rules.hiding_rules = std::move(hiding_rules);
++  SendToRenderProcesses(context);
++}
++
+ base::ReadOnlySharedMemoryRegion GetCustomRuleset(
+     content::BrowserContext* context) {
+   const CustomRuleset* rules = FromContext(context);
+@@ -51,6 +62,17 @@ base::ReadOnlySharedMemoryRegion GetCustomRuleset(
+                                          : base::ReadOnlySharedMemoryRegion();
+ }
+ 
++void SetRegionalLists(content::BrowserContext* context,
++                      std::vector<std::string> languages) {
++  GetOrCreate(context).regional_lists = std::move(languages);
++  SendToRenderProcesses(context);
++}
++
++std::vector<std::string> GetRegionalLists(content::BrowserContext* context) {
++  const CustomRuleset* rules = FromContext(context);
++  return rules ? rules->regional_lists : std::vector<std::string>();
++}
++
+ void SendCustomRulesetToRenderProcess(content::RenderProcessHost* process) {
+   content::BrowserContext* context = process->GetBrowserContext();
+   const CustomRuleset* rules = FromContext(context);
+@@ -61,6 +83,7 @@ void SendCustomRulesetToRenderProcess(content::RenderProcessHost* process) {
+   process->GetChannel()->GetRemoteAssociatedInterface(&observer);
+   observer->SetCustomRulesForProcess(GetCustomRuleset(context),
+                                      rules->hiding_rules);
++  observer->SetRegionalListsForProcess(rules->regional_lists);
+ }
+ 
+ }  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/browser/custom_ruleset.h b/components/subresource_filter/content/browser/custom_ruleset.h
+index 329f9c46151ff2535b51ae3f4300fe64d6f5c73c..ff12da20f0bc19f6fb142269ec85e2eff8c7d79b 100644
+--- a/components/subresource_filter/content/browser/custom_ruleset.h
++++ b/components/subresource_filter/content/browser/custom_ruleset.h
+@@ -4,6 +4,7 @@
+ #define COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_CUSTOM_RULESET_H_
+ 
+ #include <string>
++#include <vector>
+ 
+ #include "base/memory/read_only_shared_memory_region.h"
+ 
+@@ -14,8 +15,9 @@ class RenderProcessHost;
+ 
+ namespace subresource_filter {
+ 
+-// The rules that the user of one BrowserContext wrote. They apply in addition
+-// to the ruleset that every context shares, and win over it.
++// The rules that the user of one BrowserContext wrote or turned on. They apply
++// in addition to the ruleset that every context shares. The ones that the user
++// wrote win over all others.
+ 
+ // Uses the rules from the next page load on, in place of the earlier ones.
+ // `index` is an indexed ruleset, or invalid without network rules.
+@@ -27,6 +29,12 @@ void SetCustomRuleset(content::BrowserContext* context,
+ base::ReadOnlySharedMemoryRegion GetCustomRuleset(
+     content::BrowserContext* context);
+ 
++// Uses the regional lists for `languages` from the next page load on.
++void SetRegionalLists(content::BrowserContext* context,
++                      std::vector<std::string> languages);
++
++std::vector<std::string> GetRegionalLists(content::BrowserContext* context);
++
+ // Gives a new process the rules of its context.
+ void SendCustomRulesetToRenderProcess(content::RenderProcessHost* process);
+ 
+diff --git a/components/subresource_filter/content/regional/BUILD.gn b/components/subresource_filter/content/regional/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b39afcce6c5448a09dd10c2bdff96fb8a8b8259
+--- /dev/null
++++ b/components/subresource_filter/content/regional/BUILD.gn
+@@ -0,0 +1,68 @@
++# Copyright 2026 Synctune Open
++
++import("//build/compiled_action.gni")
++import("//chrome/browser/stainless_blocker/filter_lists.gni")
++
++_indexes = []
++_index_targets = []
++
++# The engine keeps results for each ruleset by its id, so ids must differ.
++_id = 1
++foreach(_language, stainless_regional_lists) {
++  _list = "$stainless_filter_lists_dir/$_language.txt"
++  _unindexed = "$target_gen_dir/$_language.unindexed"
++  _index = "$target_gen_dir/$_language.index"
++
++  compiled_action("convert_$_language") {
++    tool = "//components/subresource_filter/tools:ruleset_converter"
++    inputs = [ _list ]
++    outputs = [ _unindexed ]
++    args = [
++      "--input_format=filter-list",
++      "--output_format=unindexed-ruleset",
++      "--input_files=" + rebase_path(_list, root_build_dir),
++      "--output_file=" + rebase_path(_unindexed, root_build_dir),
++    ]
++  }
++
++  compiled_action("index_$_language") {
++    tool = "//components/subresource_filter/tools:subresource_indexing_tool"
++    inputs = [ _unindexed ]
++    outputs = [ _index ]
++    args = [
++      rebase_path(_unindexed, root_build_dir),
++      rebase_path(_index, root_build_dir),
++      "--ruleset_id=$_id",
++    ]
++    deps = [ ":convert_$_language" ]
++  }
++  _indexes += [ _index ]
++  _index_targets += [ ":index_$_language" ]
++  _id += 1
++}
++
++# The indexes are part of the signed code, so all processes share one read-only
++# copy, and there is no file that could be missing or damaged.
++action("make_regional_rulesets") {
++  script = "make_regional_rulesets.py"
++  inputs = _indexes
++  outputs = [ "$target_gen_dir/regional_rulesets_data.cc" ]
++  args = [ rebase_path(outputs[0], root_build_dir) ]
++  if (stainless_filter_lists_dir != "") {
++    _manifest = "$stainless_filter_lists_dir/manifest.json"
++    inputs += [ _manifest ]
++    args += [ rebase_path(_manifest, root_build_dir) ]
++  }
++  args += rebase_path(_indexes, root_build_dir)
++  deps = _index_targets
++}
++
++source_set("regional") {
++  sources = [
++    "regional_rulesets.cc",
++    "regional_rulesets.h",
++  ]
++  sources += get_target_outputs(":make_regional_rulesets")
++  public_deps = [ "//base" ]
++  deps = [ ":make_regional_rulesets" ]
++}
+diff --git a/components/subresource_filter/content/regional/make_regional_rulesets.py b/components/subresource_filter/content/regional/make_regional_rulesets.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..87b51c18ec2eaf0ed936531f3bf03c8631c14bec
+--- /dev/null
++++ b/components/subresource_filter/content/regional/make_regional_rulesets.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++# Copyright 2026 Synctune Open
++"""Writes the indexed regional filter lists into a C++ file.
++
++Usage: make_regional_rulesets.py OUTPUT.cc [MANIFEST.json LANGUAGE.index...]
++"""
++
++import json
++import pathlib
++import sys
++
++BYTES_PER_LINE = 32
++
++
++def literal(data):
++  """The C++ string literals for `data`."""
++  return '\n'.join(
++      '    "' + ''.join(f'\\{byte:03o}'
++                        for byte in data[i:i + BYTES_PER_LINE]) + '"'
++      for i in range(0, len(data), BYTES_PER_LINE))
++
++
++def main(output, manifest=None, *indexes):
++  names = {}
++  if manifest:
++    with open(manifest, encoding='utf-8') as file:
++      names = {
++          entry['file'].removesuffix('.txt'): entry['name']
++          for entry in json.load(file)['regional']
++      }
++  arrays = []
++  entries = []
++  for path in map(pathlib.Path, indexes):
++    language = path.stem
++    data = path.read_bytes()
++    arrays.append(f'alignas(16) constexpr uint8_t k_{language}[] =\n'
++                  f'{literal(data)};\n')
++    entries.append(f'    {{"{language}", {json.dumps(names[language])}, '
++                   f'base::span(k_{language}).first<{len(data)}u>()}},\n')
++  if set(names) != {pathlib.Path(path).stem for path in indexes}:
++    sys.exit('filter_lists.gni and the manifest name different regional lists')
++  with open(output, 'w', encoding='ascii') as file:
++    file.write(f"""// Generated by make_regional_rulesets.py. Do not edit.
++
++#include <cstdint>
++
++#include "base/containers/span.h"
++#include "components/subresource_filter/content/regional/regional_rulesets.h"
++
++namespace subresource_filter {{
++
++namespace {{
++
++{''.join(arrays)}
++}}  // namespace
++
++base::span<const RegionalRuleset> GetRegionalRulesets() {{
++""")
++    if entries:
++      file.write('  static constexpr RegionalRuleset kRulesets[] = {\n'
++                 f'{"".join(entries)}  }};\n  return kRulesets;\n')
++    else:
++      file.write('  return {};\n')
++    file.write('}\n\n}  // namespace subresource_filter\n')
++
++
++if __name__ == '__main__':
++  main(*sys.argv[1:])
+diff --git a/components/subresource_filter/content/regional/regional_rulesets.cc b/components/subresource_filter/content/regional/regional_rulesets.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ba58dd9b52c9bb57416b6b34afa64e9d5c9913c
+--- /dev/null
++++ b/components/subresource_filter/content/regional/regional_rulesets.cc
+@@ -0,0 +1,20 @@
++// Copyright 2026 Synctune Open
++
++#include "components/subresource_filter/content/regional/regional_rulesets.h"
++
++#include <algorithm>
++
++namespace subresource_filter {
++
++std::vector<base::span<const uint8_t>> GetRegionalIndexes(
++    base::span<const std::string> languages) {
++  std::vector<base::span<const uint8_t>> indexes;
++  for (const RegionalRuleset& ruleset : GetRegionalRulesets()) {
++    if (std::ranges::contains(languages, ruleset.language)) {
++      indexes.push_back(ruleset.index);
++    }
++  }
++  return indexes;
++}
++
++}  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/regional/regional_rulesets.h b/components/subresource_filter/content/regional/regional_rulesets.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..900ca48cc669907748368958bec2957944646334
+--- /dev/null
++++ b/components/subresource_filter/content/regional/regional_rulesets.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_SUBRESOURCE_FILTER_CONTENT_REGIONAL_REGIONAL_RULESETS_H_
++#define COMPONENTS_SUBRESOURCE_FILTER_CONTENT_REGIONAL_REGIONAL_RULESETS_H_
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/memory/raw_ptr_exclusion.h"
++
++namespace subresource_filter {
++
++// A pinned filter list for the sites of one language.
++struct RegionalRuleset {
++  std::string_view language;  // ISO 639, which also identifies the list.
++  std::string_view name;
++  // An indexed ruleset. Not raw_span: this is constant data, which is never
++  // freed.
++  RAW_PTR_EXCLUSION base::span<const uint8_t> index;
++};
++
++// Sorted by language. Empty in a build without filter lists.
++base::span<const RegionalRuleset> GetRegionalRulesets();
++
++// The indexes for `languages`. Skips languages without a list.
++std::vector<base::span<const uint8_t>> GetRegionalIndexes(
++    base::span<const std::string> languages);
++
++}  // namespace subresource_filter
++
++#endif  // COMPONENTS_SUBRESOURCE_FILTER_CONTENT_REGIONAL_REGIONAL_RULESETS_H_
+diff --git a/components/subresource_filter/content/renderer/BUILD.gn b/components/subresource_filter/content/renderer/BUILD.gn
+index 75ce651d75d47c7ebcd36839700edae52498245c..e86263c3e6706f2f84d1bf1d4cab11afd9c593be 100644
+--- a/components/subresource_filter/content/renderer/BUILD.gn
++++ b/components/subresource_filter/content/renderer/BUILD.gn
+@@ -26,6 +26,7 @@ static_library("renderer") {
+   ]
+   deps = [
+     "//components/subresource_filter/content/common",
++    "//components/subresource_filter/content/regional",
+     "//content/public/common",
+     "//ipc",
+     "//third_party/blink/public:blink",
+diff --git a/components/subresource_filter/content/renderer/subresource_filter_agent.cc b/components/subresource_filter/content/renderer/subresource_filter_agent.cc
+index f2545b2ad9d32639fa70bd530aeff32a1a505f8d..11fef75c0d822c7faf9ec5600583c5ff27d3995c 100644
+--- a/components/subresource_filter/content/renderer/subresource_filter_agent.cc
++++ b/components/subresource_filter/content/renderer/subresource_filter_agent.cc
+@@ -13,6 +13,7 @@
+ #include "base/metrics/histogram_macros.h"
+ #include "base/time/time.h"
+ #include "components/subresource_filter/content/common/utils.h"
++#include "components/subresource_filter/content/regional/regional_rulesets.h"
+ #include "components/subresource_filter/content/renderer/unverified_ruleset_dealer.h"
+ #include "components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h"
+ #include "components/subresource_filter/core/common/document_subresource_filter.h"
+@@ -137,6 +138,10 @@ const std::string& SubresourceFilterAgent::CustomHidingRules() const {
+   return ruleset_dealer_->custom_hiding_rules();
+ }
+ 
++const std::vector<std::string>& SubresourceFilterAgent::RegionalLists() const {
++  return ruleset_dealer_->regional_lists();
++}
++
+ GURL SubresourceFilterAgent::GetDocumentURL() {
+   return render_frame()->GetWebFrame()->GetDocument().Url();
+ }
+@@ -372,6 +377,8 @@ void SubresourceFilterAgent::ConstructFilter(
+       url::Origin::Create(url), activation_state, std::move(ruleset),
+       std::move(first_disallowed_load_callback));
+   filter->SetCustomRuleset(ruleset_dealer_->GetCustomRuleset());
++  filter->SetRegionalRulesets(
++      GetRegionalIndexes(ruleset_dealer_->regional_lists()));
+   filter_for_last_created_document_ = filter->AsWeakPtr();
+   SetSubresourceFilterForCurrentDocument(std::move(filter));
+ }
+@@ -412,6 +419,8 @@ void SubresourceFilterAgent::WillCreateWorkerFetchContext(
+                              SignalFirstSubresourceDisallowedForCurrentDocument,
+                          weak_ptr_factory_.GetWeakPtr()));
+   builder->set_custom_ruleset(ruleset_dealer_->DuplicateCustomRuleset());
++  builder->set_regional_rulesets(
++      GetRegionalIndexes(ruleset_dealer_->regional_lists()));
+   worker_fetch_context->SetSubresourceFilterBuilder(std::move(builder));
+ }
+ 
+diff --git a/components/subresource_filter/content/renderer/subresource_filter_agent.h b/components/subresource_filter/content/renderer/subresource_filter_agent.h
+index 24db8215c49f771a379c7f7f5055571650f2cd3d..f052aefcef53e5d28dc76ab756503f6eeba23eae 100644
+--- a/components/subresource_filter/content/renderer/subresource_filter_agent.h
++++ b/components/subresource_filter/content/renderer/subresource_filter_agent.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ #include <string>
++#include <vector>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -58,6 +59,9 @@ class SubresourceFilterAgent
+   // The element-hiding rules that the user wrote.
+   const std::string& CustomHidingRules() const;
+ 
++  // The languages whose regional lists the user turned on.
++  const std::vector<std::string>& RegionalLists() const;
++
+  protected:
+   // Below methods are protected virtual so they can be mocked out in tests.
+ 
+diff --git a/components/subresource_filter/content/renderer/unverified_ruleset_dealer.cc b/components/subresource_filter/content/renderer/unverified_ruleset_dealer.cc
+index 3aade5f806ba9c9338f97fc62e3111ad154c1fcb..60e77c8ed72d41eb9ad60d94d49276092d8505a9 100644
+--- a/components/subresource_filter/content/renderer/unverified_ruleset_dealer.cc
++++ b/components/subresource_filter/content/renderer/unverified_ruleset_dealer.cc
+@@ -62,6 +62,11 @@ void UnverifiedRulesetDealer::SetCustomRulesForProcess(
+   custom_hiding_rules_ = hiding_rules;
+ }
+ 
++void UnverifiedRulesetDealer::SetRegionalListsForProcess(
++    const std::vector<std::string>& languages) {
++  regional_lists_ = languages;
++}
++
+ void UnverifiedRulesetDealer::OnRendererAssociatedRequest(
+     mojo::PendingAssociatedReceiver<mojom::SubresourceFilterRulesetObserver>
+         receiver) {
+diff --git a/components/subresource_filter/content/renderer/unverified_ruleset_dealer.h b/components/subresource_filter/content/renderer/unverified_ruleset_dealer.h
+index fa6fae208d3584ffa94ffc5a60ddd8dc6b44c3df..ece0646e29b5764f7269aaea248f0ed88bea7025 100644
+--- a/components/subresource_filter/content/renderer/unverified_ruleset_dealer.h
++++ b/components/subresource_filter/content/renderer/unverified_ruleset_dealer.h
+@@ -6,6 +6,7 @@
+ #define COMPONENTS_SUBRESOURCE_FILTER_CONTENT_RENDERER_UNVERIFIED_RULESET_DEALER_H_
+ 
+ #include <string>
++#include <vector>
+ 
+ #include "base/memory/read_only_shared_memory_region.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -45,6 +46,9 @@ class UnverifiedRulesetDealer : public RulesetDealer,
+   const std::string& custom_hiding_rules() const {
+     return custom_hiding_rules_;
+   }
++  const std::vector<std::string>& regional_lists() const {
++    return regional_lists_;
++  }
+ 
+  private:
+   // content::RenderThreadObserver overrides:
+@@ -57,6 +61,8 @@ class UnverifiedRulesetDealer : public RulesetDealer,
+   void SetRulesetForProcess(base::File ruleset_file) override;
+   void SetCustomRulesForProcess(base::ReadOnlySharedMemoryRegion ruleset,
+                                 const std::string& hiding_rules) override;
++  void SetRegionalListsForProcess(
++      const std::vector<std::string>& languages) override;
+ 
+   void OnRendererAssociatedRequest(
+       mojo::PendingAssociatedReceiver<mojom::SubresourceFilterRulesetObserver>
+@@ -72,6 +78,7 @@ class UnverifiedRulesetDealer : public RulesetDealer,
+   base::ReadOnlySharedMemoryRegion custom_region_;
+   scoped_refptr<const MemoryMappedRuleset> custom_ruleset_;
+   std::string custom_hiding_rules_;
++  std::vector<std::string> regional_lists_;
+ };
+ 
+ }  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
+index 99431f1028a349056584dbadbb536b797ffdfe07..bcdd8b74c33d58db275b08cad9f9f4ba4c0b6344 100644
+--- a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
++++ b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
+@@ -123,6 +123,12 @@ void WebDocumentSubresourceFilterImpl::SetCustomRuleset(
+   filter_.SetCustomRuleset(std::move(ruleset));
+ }
+ 
++void WebDocumentSubresourceFilterImpl::SetRegionalRulesets(
++    base::span<const base::span<const uint8_t>> rulesets) {
++  filter_.SetRegionalRulesets(
++      MemoryMappedRuleset::CreateFromConstantData(rulesets));
++}
++
+ uint64_t WebDocumentSubresourceFilterImpl::GetRulesetId() const {
+   return filter_.GetRulesetId();
+ }
+@@ -180,6 +186,7 @@ WebDocumentSubresourceFilterImpl::BuilderImpl::Build() {
+                      std::move(first_disallowed_load_callback_)));
+   filter->SetCustomRuleset(
+       MemoryMappedRuleset::CreateFromSharedMemory(custom_ruleset_));
++  filter->SetRegionalRulesets(regional_rulesets_);
+   return filter;
+ }
+ 
+diff --git a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
+index 28941d0f5b65ef95ed9e5cdb4f3c436d2f4cd171..86ea2a3166474a0748691c733f3924bd250144e8 100644
+--- a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
++++ b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
+@@ -7,8 +7,10 @@
+ 
+ #include <memory>
+ 
++#include "base/containers/span.h"
+ #include "base/files/file.h"
+ #include "base/functional/callback.h"
++#include "base/memory/raw_ptr_exclusion.h"
+ #include "base/memory/read_only_shared_memory_region.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -44,6 +46,10 @@ class WebDocumentSubresourceFilterImpl final
+     void set_custom_ruleset(base::ReadOnlySharedMemoryRegion ruleset) {
+       custom_ruleset_ = std::move(ruleset);
+     }
++    void set_regional_rulesets(
++        std::vector<base::span<const uint8_t>> rulesets) {
++      regional_rulesets_ = std::move(rulesets);
++    }
+ 
+     std::unique_ptr<blink::WebDocumentSubresourceFilter> Build() override;
+ 
+@@ -52,6 +58,8 @@ class WebDocumentSubresourceFilterImpl final
+     mojom::ActivationState activation_state_;
+     base::File ruleset_file_;
+     base::ReadOnlySharedMemoryRegion custom_ruleset_;
++    // Not raw_span: this is constant data, which is never freed.
++    RAW_PTR_EXCLUSION std::vector<base::span<const uint8_t>> regional_rulesets_;
+     base::OnceClosure first_disallowed_load_callback_;
+     scoped_refptr<base::SingleThreadTaskRunner> main_task_runner_;
+   };
+@@ -76,6 +84,9 @@ class WebDocumentSubresourceFilterImpl final
+   const DocumentSubresourceFilter& filter() const { return filter_; }
+ 
+   void SetCustomRuleset(scoped_refptr<const MemoryMappedRuleset> ruleset);
++  // `rulesets` are in the constant data of the program.
++  void SetRegionalRulesets(
++      base::span<const base::span<const uint8_t>> rulesets);
+ 
+   // blink::WebDocumentSubresourceFilter:
+   LoadPolicy GetLoadPolicy(const blink::WebURL& resourceUrl,
+diff --git a/components/subresource_filter/core/browser/async_document_subresource_filter.cc b/components/subresource_filter/core/browser/async_document_subresource_filter.cc
+index eec5ec46acbe900075641b66071f90794fc234cb..e8b5fc6739f0a55a17f7f98f844a75f8182e4820 100644
+--- a/components/subresource_filter/core/browser/async_document_subresource_filter.cc
++++ b/components/subresource_filter/core/browser/async_document_subresource_filter.cc
+@@ -110,7 +110,8 @@ AsyncDocumentSubresourceFilter::AsyncDocumentSubresourceFilter(
+       FROM_HERE,
+       base::BindOnce(&Core::Initialize, base::Unretained(core_.get()),
+                      std::move(params), ruleset_handle->ruleset_.get(),
+-                     ruleset_handle->custom_ruleset_.Duplicate(), uma_tag),
++                     ruleset_handle->custom_ruleset_.Duplicate(),
++                     ruleset_handle->regional_rulesets_, uma_tag),
+       base::BindOnce(&AsyncDocumentSubresourceFilter::OnActivateStateCalculated,
+                      weak_ptr_factory_.GetWeakPtr(),
+                      std::move(activation_state_callback)));
+@@ -136,7 +137,8 @@ AsyncDocumentSubresourceFilter::AsyncDocumentSubresourceFilter(
+       base::BindOnce(&Core::InitializeWithActivation,
+                      base::Unretained(core_.get()), activation_state,
+                      inherited_document_origin, ruleset_handle->ruleset_.get(),
+-                     ruleset_handle->custom_ruleset_.Duplicate(), uma_tag));
++                     ruleset_handle->custom_ruleset_.Duplicate(),
++                     ruleset_handle->regional_rulesets_, uma_tag));
+   OnActivateStateCalculated(base::DoNothing(), activation_state);
+ }
+ 
+@@ -274,6 +276,7 @@ mojom::ActivationState AsyncDocumentSubresourceFilter::Core::Initialize(
+     InitializationParams params,
+     VerifiedRuleset* verified_ruleset,
+     base::ReadOnlySharedMemoryRegion custom,
++    std::vector<base::span<const uint8_t>> regional,
+     std::string_view uma_tag) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   CHECK(verified_ruleset);
+@@ -287,6 +290,13 @@ mojom::ActivationState AsyncDocumentSubresourceFilter::Core::Initialize(
+       params.parent_activation_state, verified_ruleset->Get());
+   scoped_refptr<const MemoryMappedRuleset> custom_ruleset =
+       MemoryMappedRuleset::CreateFromSharedMemory(custom);
++  std::vector<scoped_refptr<const MemoryMappedRuleset>> regional_rulesets =
++      MemoryMappedRuleset::CreateFromConstantData(regional);
++  for (const auto& ruleset : regional_rulesets) {
++    activation_state = ComputeActivationState(params.document_url,
++                                              params.parent_document_origin,
++                                              activation_state, ruleset.get());
++  }
+   if (custom_ruleset) {
+     activation_state = ComputeActivationState(
+         params.document_url, params.parent_document_origin, activation_state,
+@@ -297,6 +307,7 @@ mojom::ActivationState AsyncDocumentSubresourceFilter::Core::Initialize(
+            activation_state.activation_level);
+   filter_.emplace(url::Origin::Create(params.document_url), activation_state,
+                   verified_ruleset->Get(), uma_tag);
++  filter_->SetRegionalRulesets(std::move(regional_rulesets));
+   filter_->SetCustomRuleset(std::move(custom_ruleset));
+ 
+   return activation_state;
+@@ -307,6 +318,7 @@ void AsyncDocumentSubresourceFilter::Core::InitializeWithActivation(
+     const url::Origin& inherited_document_origin,
+     VerifiedRuleset* verified_ruleset,
+     base::ReadOnlySharedMemoryRegion custom,
++    std::vector<base::span<const uint8_t>> regional,
+     std::string_view uma_tag) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   CHECK(verified_ruleset);
+@@ -322,6 +334,8 @@ void AsyncDocumentSubresourceFilter::Core::InitializeWithActivation(
+            activation_state.activation_level);
+   filter_.emplace(inherited_document_origin, activation_state,
+                   verified_ruleset->Get(), uma_tag);
++  filter_->SetRegionalRulesets(
++      MemoryMappedRuleset::CreateFromConstantData(regional));
+   filter_->SetCustomRuleset(
+       MemoryMappedRuleset::CreateFromSharedMemory(custom));
+ }
+diff --git a/components/subresource_filter/core/browser/async_document_subresource_filter.h b/components/subresource_filter/core/browser/async_document_subresource_filter.h
+index 69e1a199765fa135419db8885ea3067774c1f100..a221acd2370ec40e3eb96d128edf6d3607ca7a5e 100644
+--- a/components/subresource_filter/core/browser/async_document_subresource_filter.h
++++ b/components/subresource_filter/core/browser/async_document_subresource_filter.h
+@@ -10,6 +10,7 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include "base/containers/span.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -239,10 +240,12 @@ class AsyncDocumentSubresourceFilter::Core {
+ 
+   // Computes mojom::ActivationState from |params| and initializes a DSF using
+   // it. Returns the computed activation state.
+-  mojom::ActivationState Initialize(InitializationParams params,
+-                                    VerifiedRuleset* verified_ruleset,
+-                                    base::ReadOnlySharedMemoryRegion custom,
+-                                    std::string_view uma_tag);
++  mojom::ActivationState Initialize(
++      InitializationParams params,
++      VerifiedRuleset* verified_ruleset,
++      base::ReadOnlySharedMemoryRegion custom,
++      std::vector<base::span<const uint8_t>> regional,
++      std::string_view uma_tag);
+ 
+   // Initializes a DSF using the provided |activation_state|. Should only be
+   // used in certain uncommon situations. See the second
+@@ -251,6 +254,7 @@ class AsyncDocumentSubresourceFilter::Core {
+                                 const url::Origin& document_origin,
+                                 VerifiedRuleset* verified_ruleset,
+                                 base::ReadOnlySharedMemoryRegion custom,
++                                std::vector<base::span<const uint8_t>> regional,
+                                 std::string_view uma_tag);
+ 
+   std::optional<DocumentSubresourceFilter> filter_;
+diff --git a/components/subresource_filter/core/browser/verified_ruleset_dealer.h b/components/subresource_filter/core/browser/verified_ruleset_dealer.h
+index 193da45e95b56d9bc22fd2ab06691b1704c6c542..158e4c1603c00c8fd6b5001c9ab88d652948bc34 100644
+--- a/components/subresource_filter/core/browser/verified_ruleset_dealer.h
++++ b/components/subresource_filter/core/browser/verified_ruleset_dealer.h
+@@ -6,10 +6,13 @@
+ #define COMPONENTS_SUBRESOURCE_FILTER_CORE_BROWSER_VERIFIED_RULESET_DEALER_H_
+ 
+ #include <memory>
++#include <vector>
+ 
++#include "base/containers/span.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/raw_ptr_exclusion.h"
+ #include "base/memory/read_only_shared_memory_region.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -187,6 +190,11 @@ class VerifiedRuleset::Handle {
+     custom_ruleset_ = std::move(ruleset);
+   }
+ 
++  // Indexed rulesets in constant data that extend this one.
++  void set_regional_rulesets(std::vector<base::span<const uint8_t>> rulesets) {
++    regional_rulesets_ = std::move(rulesets);
++  }
++
+   base::WeakPtr<Handle> AsWeakPtr() { return weak_ptr_factory_.GetWeakPtr(); }
+ 
+  private:
+@@ -197,6 +205,8 @@ class VerifiedRuleset::Handle {
+   raw_ptr<base::SequencedTaskRunner> task_runner_;
+   std::unique_ptr<VerifiedRuleset, base::OnTaskRunnerDeleter> ruleset_;
+   base::ReadOnlySharedMemoryRegion custom_ruleset_;
++  // Not raw_span: this is constant data, which is never freed.
++  RAW_PTR_EXCLUSION std::vector<base::span<const uint8_t>> regional_rulesets_;
+   SEQUENCE_CHECKER(sequence_checker_);
+   base::WeakPtrFactory<Handle> weak_ptr_factory_{this};
+ };
+diff --git a/components/subresource_filter/core/common/document_subresource_filter.cc b/components/subresource_filter/core/common/document_subresource_filter.cc
+index 2abcceef75ec730a0c0454301c059eb92ab5a0b8..64e0e55db9e1c438a0dbc608c4ff17e8b4c9b48c 100644
+--- a/components/subresource_filter/core/common/document_subresource_filter.cc
++++ b/components/subresource_filter/core/common/document_subresource_filter.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "base/check.h"
+ #include "base/check_op.h"
++#include "base/hash/hash.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/strcat.h"
+ #include "base/time/time.h"
+@@ -42,6 +43,12 @@ DocumentSubresourceFilter::DocumentSubresourceFilter(
+ 
+ DocumentSubresourceFilter::~DocumentSubresourceFilter() = default;
+ 
++DocumentSubresourceFilter::RegionalRuleset::RegionalRuleset(
++    scoped_refptr<const MemoryMappedRuleset> data)
++    : ruleset(std::move(data)), matcher(ruleset->data()) {}
++
++DocumentSubresourceFilter::RegionalRuleset::~RegionalRuleset() = default;
++
+ void DocumentSubresourceFilter::SetCustomRuleset(
+     scoped_refptr<const MemoryMappedRuleset> ruleset) {
+   if (ruleset) {
+@@ -50,6 +57,14 @@ void DocumentSubresourceFilter::SetCustomRuleset(
+   }
+ }
+ 
++void DocumentSubresourceFilter::SetRegionalRulesets(
++    std::vector<scoped_refptr<const MemoryMappedRuleset>> rulesets) {
++  regional_rulesets_.clear();
++  for (auto& ruleset : rulesets) {
++    regional_rulesets_.emplace_back(std::move(ruleset));
++  }
++}
++
+ LoadPolicy DocumentSubresourceFilter::GetLoadPolicy(
+     const GURL& subresource_url,
+     url_pattern_index::proto::ElementType subresource_type,
+@@ -184,9 +199,12 @@ DocumentSubresourceFilter::FindMatchingUrlRule(
+ }
+ 
+ uint64_t DocumentSubresourceFilter::GetRulesetId() const {
+-  return custom_matcher_
+-             ? ruleset_matcher_.ruleset_id() ^ custom_matcher_->ruleset_id()
+-             : ruleset_matcher_.ruleset_id();
++  uint64_t id = ruleset_matcher_.ruleset_id();
++  for (const RegionalRuleset& regional : regional_rulesets_) {
++    id = base::HashCombine(id, regional.matcher.ruleset_id());
++  }
++  return custom_matcher_ ? base::HashCombine(id, custom_matcher_->ruleset_id())
++                         : id;
+ }
+ 
+ std::pair<const url_pattern_index::flat::UrlRule*,
+@@ -201,9 +219,7 @@ DocumentSubresourceFilter::FindRule(
+       return {rule, custom_ruleset_};
+     }
+   }
+-  const auto* rule = ruleset_matcher_.MatchedUrlRule(
+-      url, *document_origin_, element_type,
+-      activation_state_.generic_blocking_rules_disabled);
++  auto [rule, ruleset] = FindBundledRule(url, element_type);
+   // A custom exception has no custom rule to except, so it was not found above.
+   if (rule && custom_matcher_) {
+     if (const auto* exception = custom_matcher_->FindAllowRule(
+@@ -211,7 +227,57 @@ DocumentSubresourceFilter::FindRule(
+       return {exception, custom_ruleset_};
+     }
+   }
+-  return {rule, ruleset_};
++  return {rule, std::move(ruleset)};
++}
++
++std::pair<const url_pattern_index::flat::UrlRule*,
++          scoped_refptr<const MemoryMappedRuleset>>
++DocumentSubresourceFilter::FindBundledRule(
++    const GURL& url,
++    url_pattern_index::proto::ElementType element_type) const {
++  auto is_exception = [](const url_pattern_index::flat::UrlRule* rule) {
++    return rule->options() & url_pattern_index::flat::OptionFlag_IS_ALLOWLIST;
++  };
++  const auto* rule = ruleset_matcher_.MatchedUrlRule(
++      url, *document_origin_, element_type,
++      activation_state_.generic_blocking_rules_disabled);
++  if (regional_rulesets_.empty() || (rule && is_exception(rule))) {
++    return {rule, ruleset_};
++  }
++
++  scoped_refptr<const MemoryMappedRuleset> ruleset = ruleset_;
++  for (const RegionalRuleset& regional : regional_rulesets_) {
++    const auto* regional_rule = regional.matcher.MatchedUrlRule(
++        url, *document_origin_, element_type,
++        activation_state_.generic_blocking_rules_disabled);
++    if (regional_rule && is_exception(regional_rule)) {
++      return {regional_rule, regional.ruleset};
++    }
++    if (regional_rule && !rule) {
++      rule = regional_rule;
++      ruleset = regional.ruleset;
++    }
++  }
++  if (!rule) {
++    return {nullptr, ruleset_};
++  }
++  // A matcher only looks for exceptions to its own rules.
++  if (ruleset != ruleset_) {
++    if (const auto* exception = ruleset_matcher_.FindAllowRule(
++            url, *document_origin_, element_type)) {
++      return {exception, ruleset_};
++    }
++  }
++  for (const RegionalRuleset& regional : regional_rulesets_) {
++    if (ruleset == regional.ruleset) {
++      continue;
++    }
++    if (const auto* exception = regional.matcher.FindAllowRule(
++            url, *document_origin_, element_type)) {
++      return {exception, regional.ruleset};
++    }
++  }
++  return {rule, std::move(ruleset)};
+ }
+ 
+ }  // namespace subresource_filter
+diff --git a/components/subresource_filter/core/common/document_subresource_filter.h b/components/subresource_filter/core/common/document_subresource_filter.h
+index e7949c9c7a82827c522349fc7bf1db605bcc25ab..6fc15163f87b4a21cb9dce2017454c40c5cd3dea 100644
+--- a/components/subresource_filter/core/common/document_subresource_filter.h
++++ b/components/subresource_filter/core/common/document_subresource_filter.h
+@@ -8,6 +8,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <list>
+ #include <memory>
+ #include <optional>
+ #include <string_view>
+@@ -55,6 +56,11 @@ class DocumentSubresourceFilter {
+   // Adds rules that win over the ruleset, or does nothing for null.
+   void SetCustomRuleset(scoped_refptr<const MemoryMappedRuleset> ruleset);
+ 
++  // Uses `rulesets` as if they were part of the main ruleset: an exception in
++  // any of them applies to the rules of all, but not to the custom ones.
++  void SetRegionalRulesets(
++      std::vector<scoped_refptr<const MemoryMappedRuleset>> rulesets);
++
+   const mojom::ActivationState& activation_state() const {
+     return activation_state_;
+   }
+@@ -119,9 +125,23 @@ class DocumentSubresourceFilter {
+   FindRule(const GURL& url,
+            url_pattern_index::proto::ElementType element_type) const;
+ 
++  // The same for the bundled rulesets: the main one and the regional ones.
++  std::pair<const url_pattern_index::flat::UrlRule*,
++            scoped_refptr<const MemoryMappedRuleset>>
++  FindBundledRule(const GURL& url,
++                  url_pattern_index::proto::ElementType element_type) const;
++
+   mojom::ActivationState activation_state_;
+   const scoped_refptr<const MemoryMappedRuleset> ruleset_;
+   const IndexedRulesetMatcher ruleset_matcher_;
++  struct RegionalRuleset {
++    explicit RegionalRuleset(scoped_refptr<const MemoryMappedRuleset> data);
++    ~RegionalRuleset();
++
++    const scoped_refptr<const MemoryMappedRuleset> ruleset;
++    const IndexedRulesetMatcher matcher;
++  };
++  std::list<RegionalRuleset> regional_rulesets_;
+   scoped_refptr<const MemoryMappedRuleset> custom_ruleset_;
+   std::optional<IndexedRulesetMatcher> custom_matcher_;
+ 
+diff --git a/components/subresource_filter/core/common/memory_mapped_ruleset.cc b/components/subresource_filter/core/common/memory_mapped_ruleset.cc
+index 9c017e3d6244234cec39ba647f20dbd0255adf29..534a2bfc10132b9fe73ba95eaf94db459276c77a 100644
+--- a/components/subresource_filter/core/common/memory_mapped_ruleset.cc
++++ b/components/subresource_filter/core/common/memory_mapped_ruleset.cc
+@@ -40,6 +40,19 @@ scoped_refptr<MemoryMappedRuleset> MemoryMappedRuleset::CreateFromSharedMemory(
+   return ruleset->shared_.IsValid() ? ruleset : nullptr;
+ }
+ 
++// static
++std::vector<scoped_refptr<const MemoryMappedRuleset>>
++MemoryMappedRuleset::CreateFromConstantData(
++    base::span<const base::span<const uint8_t>> rulesets) {
++  std::vector<scoped_refptr<const MemoryMappedRuleset>> result;
++  for (base::span<const uint8_t> data : rulesets) {
++    auto ruleset = base::AdoptRef(new MemoryMappedRuleset());
++    ruleset->constant_ = data;
++    result.push_back(std::move(ruleset));
++  }
++  return result;
++}
++
+ // static
+ void MemoryMappedRuleset::SetMemoryMapFailuresForTesting(bool fail) {
+   g_fail_memory_map_initialization_for_testing = fail;
+diff --git a/components/subresource_filter/core/common/memory_mapped_ruleset.h b/components/subresource_filter/core/common/memory_mapped_ruleset.h
+index bf89a6b8c81e7616d61ee6f6d331f35c0223c2eb..66e9bf672b67d7b704d7e6e30ebce0a20d600209 100644
+--- a/components/subresource_filter/core/common/memory_mapped_ruleset.h
++++ b/components/subresource_filter/core/common/memory_mapped_ruleset.h
+@@ -8,9 +8,12 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <vector>
++
+ #include "base/compiler_specific.h"
+ #include "base/files/file.h"
+ #include "base/files/memory_mapped_file.h"
++#include "base/memory/raw_span.h"
+ #include "base/memory/read_only_shared_memory_region.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/memory/weak_ptr.h"
+@@ -31,12 +34,19 @@ class MemoryMappedRuleset final : public base::RefCounted<MemoryMappedRuleset> {
+   static scoped_refptr<MemoryMappedRuleset> CreateFromSharedMemory(
+       const base::ReadOnlySharedMemoryRegion& region);
+ 
++  // For rulesets in the constant data of the program.
++  static std::vector<scoped_refptr<const MemoryMappedRuleset>>
++  CreateFromConstantData(base::span<const base::span<const uint8_t>> rulesets);
++
+   MemoryMappedRuleset(const MemoryMappedRuleset&) = delete;
+   MemoryMappedRuleset& operator=(const MemoryMappedRuleset&) = delete;
+ 
+   static void SetMemoryMapFailuresForTesting(bool fail);
+ 
+   base::span<const uint8_t> data() const LIFETIME_BOUND {
++    if (!constant_.empty()) {
++      return constant_;
++    }
+     return shared_.IsValid() ? shared_.GetMemoryAsSpan<const uint8_t>()
+                              : ruleset_.bytes();
+   }
+@@ -53,6 +63,7 @@ class MemoryMappedRuleset final : public base::RefCounted<MemoryMappedRuleset> {
+   // Only one of these is valid.
+   base::MemoryMappedFile ruleset_;
+   base::ReadOnlySharedMemoryMapping shared_;
++  base::raw_span<const uint8_t> constant_;
+   base::WeakPtrFactory<MemoryMappedRuleset> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/components/subresource_filter/core/mojom/subresource_filter.mojom b/components/subresource_filter/core/mojom/subresource_filter.mojom
+index 340f454a31aee19f276d757e59371208466acdfc..0e4652f89f992f5ea83b6d4a0dec7f55c8da9a49 100644
+--- a/components/subresource_filter/core/mojom/subresource_filter.mojom
++++ b/components/subresource_filter/core/mojom/subresource_filter.mojom
+@@ -131,4 +131,8 @@ interface SubresourceFilterRulesetObserver {
+   SetCustomRulesForProcess(
+       mojo_base.mojom.ReadOnlySharedMemoryRegion? ruleset,
+       string hiding_rules);
++
++  // The languages whose regional lists apply to all subsequent document loads.
++  // The lists themselves are part of the program.
++  SetRegionalListsForProcess(array<string> languages);
+ };
+diff --git a/third_party/blink/public/web/web_document.h b/third_party/blink/public/web/web_document.h
+index ae2370b5e015610b5054d40cd4d9cc37bcab6dfc..bb6c00ad2d98a0ab8affc822cdbda40bd0899237 100644
+--- a/third_party/blink/public/web/web_document.h
++++ b/third_party/blink/public/web/web_document.h
+@@ -155,9 +155,9 @@ class BLINK_EXPORT WebDocument : public WebNode {
+       WebCssOrigin = WebCssOrigin::kAuthor,
+       BackForwardCacheAware = BackForwardCacheAware::kAllow);
+ 
+-  // Inserts the one style sheet that all documents of this process share, with
+-  // user origin. It is parsed once, so it can be large. `source_code` must be
+-  // the same ASCII text in every call.
++  // Inserts a style sheet that all documents of this process share, with user
++  // origin. It is parsed once, so it can be large. `source_code` must be ASCII
++  // text in the constant data of the program: its address identifies the sheet.
+   void InsertSharedUserStyleSheet(std::string_view source_code);
+ 
+   // Removes the CSS which was previously inserted by a call to
+diff --git a/third_party/blink/renderer/core/exported/web_document.cc b/third_party/blink/renderer/core/exported/web_document.cc
+index 251e144a8c4e93e19a48a5fb35267c6844b9b455..255c50a5b34985cdec25356606ed8e5081f59676 100644
+--- a/third_party/blink/renderer/core/exported/web_document.cc
++++ b/third_party/blink/renderer/core/exported/web_document.cc
+@@ -77,6 +77,7 @@
+ #include "third_party/blink/renderer/core/script_tools/model_context_supplement.h"
+ #include "third_party/blink/renderer/core/script_tools/script_tool_types.h"
+ #include "third_party/blink/renderer/core/speculation_rules/document_speculation_rules.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+@@ -305,12 +306,16 @@ WebStyleSheetKey WebDocument::InsertStyleSheet(
+ 
+ void WebDocument::InsertSharedUserStyleSheet(std::string_view source_code) {
+   // Quirks mode folds the case of class names and ids while parsing.
+-  static base::NoDestructor<Persistent<StyleSheetContents>> standard_sheet;
+-  static base::NoDestructor<Persistent<StyleSheetContents>> quirks_sheet;
++  using Sheets = GCedHeapHashMap<const char*, Member<StyleSheetContents>>;
++  static base::NoDestructor<Persistent<Sheets>> standard_sheets(
++      MakeGarbageCollected<Sheets>());
++  static base::NoDestructor<Persistent<Sheets>> quirks_sheets(
++      MakeGarbageCollected<Sheets>());
+   Document* document = Unwrap<Document>();
+   const bool quirks = document->InQuirksMode();
+-  Persistent<StyleSheetContents>& sheet =
+-      quirks ? *quirks_sheet : *standard_sheet;
++  Sheets& sheets = quirks ? **quirks_sheets : **standard_sheets;
++  Member<StyleSheetContents>& sheet =
++      sheets.insert(source_code.data(), nullptr).stored_value->value;
+   if (!sheet) {
+     sheet = MakeGarbageCollected<StyleSheetContents>(
+         MakeGarbageCollected<CSSParserContext>(

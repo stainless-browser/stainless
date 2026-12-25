@@ -973,6 +973,9 @@ struct BlockerProbe {
     /// quirks mode, which compares class names differently.
     listed_element: bool,
     listed_quirks_element: bool,
+    /// A script and an element that only the Italian list names.
+    regional_script: bool,
+    regional_element: bool,
     /// Elements that no rule matches are visible in both.
     plain_elements: bool,
 }
@@ -1005,9 +1008,11 @@ fn blocker_probe(driver: &Driver, session: &str, origin: &str) -> Result<Blocker
                 quirks.open();
                 quirks.write('<html><body></body></html>');
                 quirks.close();
-                Promise.all([load('/pagead/conversion.js'), load('/plain.js')]).then(([listed, plain]) => done({
+                Promise.all(['/pagead/conversion.js', '/plain.js', '/manzoni_hp.js'].map(load)).then(([listed, plain, regional]) => done({
                     listed,
                     plain,
+                    regional,
+                    regionalElement: shows(document, 'banner_pubblicita'),
                     element: shows(document, 'adLeaderboard'),
                     quirksMode: quirks.compatMode === 'BackCompat',
                     quirksElement: shows(quirks, 'adLeaderboard'),
@@ -1031,6 +1036,8 @@ fn blocker_probe(driver: &Driver, session: &str, origin: &str) -> Result<Blocker
         plain_script: field("plain")?,
         listed_element: field("element")?,
         listed_quirks_element: field("quirksElement")?,
+        regional_script: field("regional")?,
+        regional_element: field("regionalElement")?,
         plain_elements: field("plainElements")?,
     })
 }
@@ -1136,6 +1143,8 @@ fn check_custom_blocker_rules(driver: &Driver, session: &str, origin: &str) -> R
                 plain_script: false,
                 listed_element: true,
                 listed_quirks_element: true,
+                regional_script: true,
+                regional_element: true,
                 plain_elements: false,
             },
         "Custom blocker rules do not win over the lists: {custom:?}"
@@ -1153,10 +1162,72 @@ fn check_custom_blocker_rules(driver: &Driver, session: &str, origin: &str) -> R
                 plain_script: true,
                 listed_element: false,
                 listed_quirks_element: false,
+                regional_script: true,
+                regional_element: true,
                 plain_elements: true,
             },
         "Removed blocker rules still apply: {removed:?}"
     );
+    Ok(())
+}
+
+/// Clicks the switch of the Italian list and returns the languages that are on after it.
+fn toggle_italian_list(driver: &Driver, session: &str) -> Result<Vec<String>> {
+    let result = run_in_blocker_settings(
+        driver,
+        session,
+        r#"
+            const toggles = () => roots(page.shadowRoot)
+                .flatMap(r => Array.from(r.querySelectorAll('cr-toggle[data-language]')));
+            const wait = condition => new Promise((resolve, reject) => {
+                const poll = () => condition() ? resolve() :
+                    Date.now() > deadline ? reject(new Error(`Timed out: ${condition}`)) : setTimeout(poll, 50);
+                poll();
+            });
+            (async () => {
+                await wait(() => toggles().length > 0);
+                const italian = toggles().find(toggle => toggle.dataset.language === 'it');
+                const label = find('#regional-it').textContent;
+                const before = italian.checked;
+                italian.click();
+                await wait(() => italian.checked !== before);
+                // The answer of the browser process comes after the click.
+                await new Promise(resolve => setTimeout(resolve, 500));
+                done({label, on: toggles().filter(t => t.checked).map(t => t.dataset.language)});
+            })().catch(error => done({error: String(error)}));
+        "#,
+        json!([]),
+    )?;
+    ensure!(
+        result["label"] == "Italian",
+        "Cannot switch a regional list: {result}"
+    );
+    Ok(serde_json::from_value(result["on"].clone())?)
+}
+
+/// A regional list blocks and hides only while it is on.
+fn check_regional_list(driver: &Driver, session: &str, origin: &str) -> Result<()> {
+    for on in [true, false] {
+        let languages = toggle_italian_list(driver, session)?;
+        ensure!(
+            languages == if on { vec!["it"] } else { vec![] },
+            "The settings show the wrong regional lists: {languages:?}"
+        );
+        let probe = blocker_probe(driver, session, origin)?;
+        ensure!(
+            probe
+                == BlockerProbe {
+                    listed_script: false,
+                    plain_script: true,
+                    listed_element: false,
+                    listed_quirks_element: false,
+                    regional_script: !on,
+                    regional_element: !on,
+                    plain_elements: true,
+                },
+            "With the Italian list on: {on}, the page has {probe:?}"
+        );
+    }
     Ok(())
 }
 
@@ -1168,7 +1239,10 @@ fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Va
     loop {
         let probe = blocker_probe(driver, session, &origin)?;
         ensure!(
-            probe.plain_script && probe.plain_elements,
+            probe.plain_script
+                && probe.plain_elements
+                && probe.regional_script
+                && probe.regional_element,
             "The blocker stopped something that no rule matches: {probe:?}"
         );
         if !probe.listed_script {
@@ -1185,6 +1259,7 @@ fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Va
         std::thread::sleep(Duration::from_millis(500));
     }
     check_custom_blocker_rules(driver, session, &origin)?;
+    check_regional_list(driver, session, &origin)?;
     let page = run_in_blocker_settings(
         driver,
         session,
@@ -1206,6 +1281,8 @@ fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Va
                 plain_script: true,
                 listed_element: true,
                 listed_quirks_element: true,
+                regional_script: true,
+                regional_element: true,
                 plain_elements: true,
             },
         "Allowing ads on one site still blocks or hides something: {allowed:?}"
@@ -1214,6 +1291,7 @@ fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Va
         "blocked_by_default": true,
         "ad_elements_hidden_by_default": true,
         "custom_rules": true,
+        "regional_lists": true,
         "site_exception": true
     }))
 }
