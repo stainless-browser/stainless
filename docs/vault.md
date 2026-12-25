@@ -74,7 +74,7 @@ Chromium's password manager page, its export and **Delete browsing data** do not
 
 ## Import from another password manager
 
-1. Export your passwords there as **CSV**.
+1. Export your passwords there as **CSV**, or as an unencrypted **CXF** file, FIDO's exchange format.
 2. Choose the file under **Import a file from another password manager**. You see what is new, what the vault
    already has and what cannot be imported.
 3. Import, then **delete the file and empty the Trash**. It has every password in plain text.
@@ -82,8 +82,10 @@ Chromium's password manager page, its export and **Delete browsing data** do not
 - Titles, sites, user names, passwords, notes and keys for one-time codes are read. Column names of Chromium,
   Firefox, Apple Passwords, Bitwarden, LastPass, KeePassXC and Proton Pass are known; the first row must have them.
 - Items without a site are imported too. Those whose only site is plain HTTP or an app are not.
-- Folders, tags, custom fields, cards and files are not imported. Check before you delete anything in the other
-  password manager.
+- From CXF, API keys are read too, and custom fields go into the note. The list names what cannot be imported yet,
+  such as passkeys and cards.
+- Folders, tags and files are not imported, nor custom fields and cards from CSV. Check before you delete anything
+  in the other password manager.
 - Nothing in the vault is replaced.
 
 ## Import the passwords you have

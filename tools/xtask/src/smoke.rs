@@ -1581,7 +1581,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
             $('file').dispatchEvent(new Event('change'));
         };
         choose('not a list');
-        await until(() => status().includes('not a CSV file'));
+        await until(() => status().includes('cannot read passwords'));
         choose('name,url,username,password\nFrom a file,https://csv.example.test,csv-user,' + text + '\nOld,http://csv.example.test,csv-user,x\n');
         await until(() => $('file-summary').textContent.includes('1 new, 0 already in the vault, 1 cannot'));
         $('import-file-now').click();

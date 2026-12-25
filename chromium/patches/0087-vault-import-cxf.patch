@@ -1,0 +1,685 @@
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 003f7d78bee36f91dc7f411f7909772faf67ab3d..9bd826ed94ea0c86dcab552e1f86c058324c5b48 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -175,10 +175,10 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   </details>
+   <details id="import-file">
+     <summary>Import a file from another password manager</summary>
+-    <p>Export your passwords there as CSV and choose the file here. You see what
+-    is in it before anything is added.</p>
+-    <label for="file">CSV file</label>
+-    <input id="file" type="file" accept=".csv,text/csv">
++    <p>Export your passwords there as CSV, or as an unencrypted CXF file, and
++    choose the file here. You see what is in it before anything is added.</p>
++    <label for="file">CSV or CXF file</label>
++    <input id="file" type="file" accept=".csv,.json,.cxf">
+     <p id="file-summary"></p>
+     <ul id="file-list" aria-label="Items in the file"></ul>
+     <button id="import-file-now" type="button" hidden>Import</button>
+@@ -287,7 +287,7 @@ const failures = {
+   newer: 'A newer version of Stainless wrote this vault.',
+   bad_key: 'That is not a key for one-time codes that change with time.',
+   bad_site: 'One of the websites cannot be used. They need HTTPS.',
+-  wrong_file: 'That is not a CSV file with passwords that Stainless can read.',
++  wrong_file: 'Stainless cannot read passwords from that file.',
+   failed: 'That did not work. Nothing was changed.',
+ };
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index a232432c047909bcad79e1bd81ab4e4d81945683..7bc9628820fae0a51f0f2ebc243d5fb4ceb42b6f 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -214,7 +214,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   };
+   using ImportFileCallback =
+       base::OnceCallback<void(VaultResult, std::vector<FileEntry>)>;
+-  // `text` is a CSV file of another password manager.
++  // `text` is a CSV or CXF file of another password manager.
+   void ImportFile(const std::string& text,
+                   bool write,
+                   ImportFileCallback callback);
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 8c3879626574dd3f41982c3c0f9d227373cb48ce..261c38867a5d8a41e900df0af9b6cdf848f6ed40 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -44,8 +44,12 @@ source_set("worker") {
+   sources = [
+     "worker/handle_table.cc",
+     "worker/handle_table.h",
++    "worker/cxf.cc",
++    "worker/cxf.h",
+     "worker/import_file.cc",
+     "worker/import_file.h",
++    "worker/import_helpers.cc",
++    "worker/import_helpers.h",
+     "worker/item.cc",
+     "worker/item.h",
+     "worker/process_hardening.h",
+@@ -79,6 +83,7 @@ source_set("unit_tests") {
+     "vault_store_unittest.cc",
+     "vault_unittest.cc",
+     "worker/handle_table_unittest.cc",
++    "worker/cxf_unittest.cc",
+     "worker/import_file_unittest.cc",
+     "worker/item_unittest.cc",
+     "worker/vault_worker_unittest.cc",
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index f1db20814d7278aadf212b60b48b8cd0d1a449b5..e377a9998b44f3672631d6a722e9340aed88f92b 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -210,7 +210,7 @@ interface VaultWorker {
+   // vault already has it.
+   SavePassword(url.mojom.Origin origin, string username, string password)
+       => (bool saved, Change? change);
+-  // Reads a CSV file of another password manager, for Import(). Returns nothing
++  // Reads a CSV or CXF file of another password manager, for Import(). Returns nothing
+   // if it is something else.
+   ReadImportFile(string text) => (array<ItemContent>? items);
+   // Adds items from somewhere else. Without `write` it only says what would
+diff --git a/components/stainless_vault/vault_fuzz_unittest.cc b/components/stainless_vault/vault_fuzz_unittest.cc
+index 1bdedf9d28ffd5556aa7e3a35d937c80ca711b8f..8855d566e3c0fc3b0a25c28c8cad4fba6b1ac82a 100644
+--- a/components/stainless_vault/vault_fuzz_unittest.cc
++++ b/components/stainless_vault/vault_fuzz_unittest.cc
+@@ -92,7 +92,10 @@ void ReadsAnyImportFile(const std::string& text) {
+ }
+ FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyImportFile)
+     .WithSeeds({{"name,url,username,password,note,totp\n"
+-                 "a,https://a.test,\"b\",\"c\"\"\",d,e\n"}});
++                 "a,https://a.test,\"b\",\"c\"\"\",d,e\n"},
++                {R"({"version":{"major":1},"accounts":[{"items":[{"title":"a",)"
++                 R"("credentials":[{"type":"note","content":{"value":"b"}},)"
++                 R"({"type":"totp","secret":"GEZDGNBV"}]}]}]})"}});
+ 
+ }  // namespace
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/cxf.cc b/components/stainless_vault/worker/cxf.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..971477707c4d8f14baefee5830881fcda348ef87
+--- /dev/null
++++ b/components/stainless_vault/worker/cxf.cc
+@@ -0,0 +1,209 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/cxf.h"
++
++#include <string>
++#include <utility>
++
++#include "base/json/json_reader.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
++#include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/vault.h"
++#include "components/stainless_vault/worker/import_helpers.h"
++
++namespace stainless_vault {
++namespace {
++
++using base::DictValue;
++using base::ListValue;
++using mojom::Field;
++using mojom::ItemKind;
++
++std::string Text(const DictValue& dict, std::string_view name) {
++  const std::string* text = dict.FindString(name);
++  return text ? *text : std::string();
++}
++
++// The value of an EditableField.
++std::string FieldText(const DictValue& dict, std::string_view name) {
++  const DictValue* field = dict.FindDict(name);
++  return field ? Text(*field, "value") : std::string();
++}
++
++// The address that MakeOneTimeCode() reads.
++std::string OneTimeKey(const DictValue& totp) {
++  return base::StrCat(
++      {"otpauth://totp/?secret=",
++       base::EscapeQueryParamValue(Text(totp, "secret"), /*use_plus=*/false),
++       "&digits=", base::NumberToString(totp.FindInt("digits").value_or(6)),
++       "&period=", base::NumberToString(totp.FindInt("period").value_or(30)),
++       "&algorithm=",
++       base::EscapeQueryParamValue(Text(totp, "algorithm"),
++                                   /*use_plus=*/false)});
++}
++
++// One item can have several credentials. The first password, the first key for
++// codes and the notes belong together; everything else is an item of its own.
++class ItemReader {
++ public:
++  explicit ItemReader(const DictValue& item) : title_(Text(item, "title")) {
++    if (const DictValue* scope = item.FindDict("scope")) {
++      if (const ListValue* urls = scope->FindList("urls")) {
++        for (const base::Value& url : *urls) {
++          if (url.is_string()) {
++            addresses_.push_back(url.GetString());
++          }
++        }
++      }
++    }
++    sites_ = SitesFromAddresses(addresses_);
++  }
++
++  void Read(const DictValue& credential) {
++    const std::string type = Text(credential, "type");
++    if (type == "basic-auth") {
++      if (main_ && (main_->fields.contains(Field::kPassword) ||
++                    main_->fields.contains(Field::kUsername))) {
++        Finish(std::move(main_));
++      }
++      Main().fields[Field::kUsername] = FieldText(credential, "username");
++      Main().fields[Field::kPassword] = FieldText(credential, "password");
++    } else if (type == "totp") {
++      if (Main().fields.contains(Field::kOneTimeKey)) {
++        Finish(std::move(main_));
++      }
++      SetOneTimeKey(Main(), OneTimeKey(credential));
++    } else if (type == "note") {
++      notes_.push_back(FieldText(credential, "content"));
++    } else if (type == "custom-fields") {
++      ReadCustomFields(credential);
++    } else if (type == "api-key") {
++      auto token = New(ItemKind::kToken);
++      token->fields[Field::kUsername] = FieldText(credential, "username");
++      token->fields[Field::kToken] = FieldText(credential, "key");
++      const std::string url = FieldText(credential, "url");
++      if (!url.empty()) {
++        // It is only a reminder, and not worth losing the token.
++        std::vector<url::Origin> sites = SitesFromAddresses({url});
++        if (IsOriginAllowed(sites.front())) {
++          token->origins = std::move(sites);
++        } else {
++          AddToNote(*token, url);
++        }
++      }
++      Finish(std::move(token));
++    } else {
++      auto unknown = New(ItemKind::kNote);
++      unknown->title = base::StrCat({title_, " (", type, ")"});
++      items_.push_back(std::move(unknown));
++    }
++  }
++
++  std::vector<mojom::ItemContentPtr> TakeItems() {
++    if (!main_ && !notes_.empty()) {
++      main_ = New(ItemKind::kNote);
++    }
++    if (main_) {
++      for (const std::string& note : notes_) {
++        if (!note.empty()) {
++          AddToNote(*main_, note);
++        }
++      }
++      Finish(std::move(main_));
++    }
++    return std::move(items_);
++  }
++
++ private:
++  mojom::ItemContentPtr New(ItemKind kind) {
++    auto item = mojom::ItemContent::New();
++    item->kind = kind;
++    return item;
++  }
++
++  mojom::ItemContent& Main() {
++    if (!main_) {
++      main_ = New(ItemKind::kPassword);
++      main_->origins = sites_;
++    }
++    return *main_;
++  }
++
++  void Finish(mojom::ItemContentPtr item) {
++    SetTitle(*item, title_,
++             addresses_.empty() ? std::string_view() : addresses_.front());
++    items_.push_back(std::move(item));
++  }
++
++  void ReadCustomFields(const DictValue& credential) {
++    const ListValue* fields = credential.FindList("fields");
++    if (!fields) {
++      return;
++    }
++    std::string text = Text(credential, "label");
++    for (const base::Value& field : *fields) {
++      if (field.is_dict()) {
++        base::StrAppend(
++            &text, {text.empty() ? "" : "\n", Text(field.GetDict(), "label"),
++                    ": ", Text(field.GetDict(), "value")});
++      }
++    }
++    notes_.push_back(std::move(text));
++  }
++
++  const std::string title_;
++  // Points into the item.
++  std::vector<std::string_view> addresses_;
++  std::vector<url::Origin> sites_;
++  mojom::ItemContentPtr main_;
++  std::vector<std::string> notes_;
++  std::vector<mojom::ItemContentPtr> items_;
++};
++
++}  // namespace
++
++std::optional<std::vector<mojom::ItemContentPtr>> ReadCxf(
++    std::string_view json) {
++  const std::optional<DictValue> header =
++      base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!header || header->FindIntByDottedPath("version.major") != 1) {
++    return std::nullopt;
++  }
++  const ListValue* accounts = header->FindList("accounts");
++  if (!accounts) {
++    return std::nullopt;
++  }
++  std::vector<mojom::ItemContentPtr> result;
++  for (const base::Value& account : *accounts) {
++    const ListValue* items =
++        account.is_dict() ? account.GetDict().FindList("items") : nullptr;
++    if (!items) {
++      return std::nullopt;
++    }
++    for (const base::Value& item : *items) {
++      const ListValue* credentials =
++          item.is_dict() ? item.GetDict().FindList("credentials") : nullptr;
++      if (!credentials) {
++        return std::nullopt;
++      }
++      ItemReader reader(item.GetDict());
++      for (const base::Value& credential : *credentials) {
++        if (credential.is_dict()) {
++          reader.Read(credential.GetDict());
++        }
++      }
++      for (mojom::ItemContentPtr& read : reader.TakeItems()) {
++        result.push_back(std::move(read));
++      }
++      if (result.size() > kMaxItems) {
++        return std::nullopt;
++      }
++    }
++  }
++  return result;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/cxf.h b/components/stainless_vault/worker/cxf.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..200bbe95dbf5db43487e822855a96b9558afd617
+--- /dev/null
++++ b/components/stainless_vault/worker/cxf.h
+@@ -0,0 +1,23 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_CXF_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_CXF_H_
++
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++
++namespace stainless_vault {
++
++// Reads FIDO's Credential Exchange Format 1.0:
++// https://fidoalliance.org/specs/cx/cxf-v1.0-ps-errata-20260309.html
++// What the vault cannot keep becomes an item without fields, for the import to
++// refuse. Returns nothing if it is something else.
++std::optional<std::vector<mojom::ItemContentPtr>> ReadCxf(
++    std::string_view json);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_CXF_H_
+diff --git a/components/stainless_vault/worker/cxf_unittest.cc b/components/stainless_vault/worker/cxf_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e76396fcdb6e1467b2e97d4cc54f5d2f49a1abdc
+--- /dev/null
++++ b/components/stainless_vault/worker/cxf_unittest.cc
+@@ -0,0 +1,104 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/cxf.h"
++
++#include <string>
++
++#include "base/strings/strcat.h"
++#include "components/stainless_vault/worker/import_file.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++using mojom::Field;
++using mojom::ItemKind;
++
++std::string File(std::string_view items) {
++  return base::StrCat({R"({"version": {"major": 1, "minor": 0},
++      "exporterRpId": "example.test", "exporterDisplayName": "Synthetic",
++      "timestamp": 1700000000, "accounts": [{"id": "AA", "username": "",
++      "email": "", "collections": [], "items": [)",
++                       items, "]}]}"});
++}
++
++std::string Value(const mojom::ItemContent& item, Field field) {
++  const auto it = item.fields.find(field);
++  return it == item.fields.end() ? "" : it->second;
++}
++
++TEST(StainlessVaultCxfTest, ReadsWhatBelongsTogether) {
++  // Also through the way that files take.
++  const auto items = ReadImportFile(File(R"({
++      "id": "AQ", "title": "Example",
++      "scope": {"urls": ["https://example.test/login", "http://old.test"],
++                "androidApps": []},
++      "credentials": [
++        {"type": "note", "content": {"fieldType": "string", "value": "one"}},
++        {"type": "basic-auth",
++         "username": {"fieldType": "string", "value": "user"},
++         "password": {"fieldType": "concealed-string", "value": "secret"}},
++        {"type": "totp", "secret": "GEZDGNBVGY3TQOJQ", "period": 60,
++         "digits": 8, "algorithm": "sha256"},
++        {"type": "custom-fields", "label": "More", "fields": [
++          {"fieldType": "string", "label": "PIN", "value": "0000"}]}
++      ]})"));
++  ASSERT_TRUE(items);
++  ASSERT_EQ(items->size(), 1u);
++  const mojom::ItemContent& item = *items->front();
++  EXPECT_EQ(item.kind, ItemKind::kPassword);
++  EXPECT_EQ(item.title, "Example");
++  EXPECT_EQ(item.origins,
++            std::vector{url::Origin::Create(GURL("https://example.test"))});
++  EXPECT_EQ(Value(item, Field::kUsername), "user");
++  EXPECT_EQ(Value(item, Field::kPassword), "secret");
++  EXPECT_EQ(Value(item, Field::kOneTimeKey),
++            "otpauth://totp/?secret=GEZDGNBVGY3TQOJQ&digits=8&period=60"
++            "&algorithm=sha256");
++  EXPECT_EQ(Value(item, Field::kNote), "one\n\nMore\nPIN: 0000");
++}
++
++TEST(StainlessVaultCxfTest, ReadsTheRestOnItsOwn) {
++  const auto items = ReadCxf(File(R"(
++      {"id": "AQ", "title": "Two", "credentials": [
++        {"type": "basic-auth", "password": {"value": "first"}},
++        {"type": "basic-auth", "password": {"value": "second"}},
++        {"type": "api-key", "key": {"value": "token"},
++         "url": {"value": "https://api.example.test/v1"}},
++        {"type": "api-key", "key": {"value": "other"},
++         "url": {"value": "not an address"}},
++        {"type": "credit-card", "number": {"value": "0000"}}]},
++      {"id": "Ag", "title": "Only text", "credentials": [
++        {"type": "note", "content": {"value": "text"}}]},
++      {"id": "Aw", "title": "", "credentials": []})"));
++  ASSERT_TRUE(items);
++  ASSERT_EQ(items->size(), 6u);
++  const auto& all = *items;
++  EXPECT_EQ(Value(*all[0], Field::kPassword), "first");
++  EXPECT_EQ(all[1]->kind, ItemKind::kToken);
++  EXPECT_EQ(Value(*all[1], Field::kToken), "token");
++  EXPECT_EQ(all[1]->origins.size(), 1u);
++  EXPECT_TRUE(all[2]->origins.empty());
++  EXPECT_EQ(Value(*all[2], Field::kNote), "not an address");
++  // This one is refused, and says why.
++  EXPECT_EQ(all[3]->title, "Two (credit-card)");
++  EXPECT_TRUE(all[3]->fields.empty());
++  EXPECT_EQ(Value(*all[4], Field::kPassword), "second");
++  EXPECT_EQ(all[5]->kind, ItemKind::kNote);
++  EXPECT_EQ(all[5]->title, "Only text");
++}
++
++TEST(StainlessVaultCxfTest, RefusesOtherFiles) {
++  for (const char* text :
++       {"", "{}", "[]", R"({"version": {"major": 2}, "accounts": []})",
++        R"({"version": {"major": 1, "minor": 0}})",
++        R"({"version": {"major": 1}, "accounts": [{}]})",
++        R"({"version": {"major": 1}, "accounts": [{"items": [1]}]})"}) {
++    EXPECT_FALSE(ReadCxf(text)) << text;
++  }
++  EXPECT_TRUE(ReadCxf(File(""))->empty());
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/import_file.cc b/components/stainless_vault/worker/import_file.cc
+index 6e7483b9a6ce5fc8c607127eed16be05b12d29dd..9e19abbda65cb310bebd6047f19abe98bbed02e3 100644
+--- a/components/stainless_vault/worker/import_file.cc
++++ b/components/stainless_vault/worker/import_file.cc
+@@ -11,11 +11,9 @@
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+-#include "base/time/time.h"
+-#include "components/stainless_vault/public/cpp/allowed_origin.h"
+-#include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/vault.h"
+-#include "components/stainless_vault/worker/item.h"
++#include "components/stainless_vault/worker/cxf.h"
++#include "components/stainless_vault/worker/import_helpers.h"
+ 
+ namespace stainless_vault {
+ namespace {
+@@ -146,7 +144,7 @@ class Reader {
+     if (username.empty()) {
+       username = Get(row, Column::kEmail);
+     }
+-    std::string note = Get(row, Column::kNote);
++    const std::string note = Get(row, Column::kNote);
+     std::string sites = Get(row, Column::kSite);
+     // How LastPass marks a note.
+     if (sites == "http://sn") {
+@@ -157,36 +155,18 @@ class Reader {
+                          username.empty() && sites.empty()
+                      ? mojom::ItemKind::kNote
+                      : mojom::ItemKind::kPassword;
++    item->fields[mojom::Field::kNote] = note;
+     if (item->kind == mojom::ItemKind::kPassword) {
+-      item->origins =
+-          ReadSites(base::StrCat({sites, ",", Get(row, Column::kMoreSites)}));
++      // Bitwarden writes several addresses with commas.
++      const std::string all =
++          base::StrCat({sites, ",", Get(row, Column::kMoreSites)});
++      item->origins = SitesFromAddresses(base::SplitStringPiece(
++          all, ",\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY));
+       item->fields[mojom::Field::kUsername] = username;
+       item->fields[mojom::Field::kPassword] = password;
+-      if (MakeOneTimeCode(key, base::Time::UnixEpoch())) {
+-        item->fields[mojom::Field::kOneTimeKey] = key;
+-      } else if (!key.empty()) {
+-        // It must not get lost.
+-        base::StrAppend(&note, {note.empty() ? "" : "\n\n",
+-                                "Key for one-time codes: ", key});
+-      }
+-    }
+-    item->fields[mojom::Field::kNote] = note;
+-
+-    item->title =
+-        base::TrimWhitespaceASCII(Get(row, Column::kTitle), base::TRIM_ALL);
+-    if (item->title.empty() && !item->origins.empty()) {
+-      item->title = item->origins.front().host();
+-    }
+-    // Also for addresses that cannot be read.
+-    for (const std::string& other : {sites, username}) {
+-      if (item->title.empty()) {
+-        item->title = other;
+-      }
++      SetOneTimeKey(*item, key);
+     }
+-    if (item->title.empty()) {
+-      item->title = "Imported";
+-    }
+-    item->title = base::TruncateUTF8ToByteSize(item->title, kMaxTitle);
++    SetTitle(*item, Get(row, Column::kTitle), sites);
+     return item;
+   }
+ 
+@@ -196,26 +176,6 @@ class Reader {
+     return index && *index < row.size() ? row[*index] : std::string();
+   }
+ 
+-  // Bitwarden writes several with commas. If none can be used, this returns one
+-  // that cannot, so that the item is refused and does not lose its site.
+-  static std::vector<url::Origin> ReadSites(std::string_view text) {
+-    std::vector<url::Origin> sites;
+-    std::optional<url::Origin> refused;
+-    for (std::string_view part : base::SplitStringPiece(
+-             text, ",\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+-      url::Origin site = OriginFromText(part);
+-      if (!IsOriginAllowed(site)) {
+-        refused = std::move(site);
+-      } else if (!std::ranges::contains(sites, site)) {
+-        sites.push_back(std::move(site));
+-      }
+-    }
+-    if (sites.empty() && refused) {
+-      sites.push_back(*std::move(refused));
+-    }
+-    return sites;
+-  }
+-
+   std::array<std::optional<size_t>, static_cast<size_t>(Column::kMaxValue) + 1>
+       columns_;
+ };
+@@ -224,6 +184,9 @@ class Reader {
+ 
+ std::optional<std::vector<mojom::ItemContentPtr>> ReadImportFile(
+     std::string_view text) {
++  if (base::TrimWhitespaceASCII(text, base::TRIM_LEADING).starts_with('{')) {
++    return ReadCxf(text);
++  }
+   const std::optional<std::vector<Row>> rows = ReadCsv(text);
+   Reader reader;
+   if (!rows || rows->empty() || !reader.ReadHeader(rows->front())) {
+diff --git a/components/stainless_vault/worker/import_file.h b/components/stainless_vault/worker/import_file.h
+index 3b19bd8fa7af27dcf4e6005e8146b7031f47e3b0..456af37996573f994883c50b18cf3a7c4197b919 100644
+--- a/components/stainless_vault/worker/import_file.h
++++ b/components/stainless_vault/worker/import_file.h
+@@ -11,7 +11,7 @@
+ 
+ namespace stainless_vault {
+ 
+-// Reads a CSV file that another password manager wrote: passwords and notes.
++// Reads a CSV or CXF file that another password manager wrote.
+ // What the vault cannot keep is in the result too, for the import to refuse.
+ // Returns nothing if it is not such a file.
+ std::optional<std::vector<mojom::ItemContentPtr>> ReadImportFile(
+diff --git a/components/stainless_vault/worker/import_helpers.cc b/components/stainless_vault/worker/import_helpers.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd353e835548be2eaa5d5f73c7c15d1ef8257e69
+--- /dev/null
++++ b/components/stainless_vault/worker/import_helpers.cc
+@@ -0,0 +1,68 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/import_helpers.h"
++
++#include <algorithm>
++#include <optional>
++#include <utility>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "base/time/time.h"
++#include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/public/cpp/one_time_code.h"
++#include "components/stainless_vault/worker/item.h"
++
++namespace stainless_vault {
++
++std::vector<url::Origin> SitesFromAddresses(
++    const std::vector<std::string_view>& addresses) {
++  std::vector<url::Origin> sites;
++  std::optional<url::Origin> refused;
++  for (std::string_view address : addresses) {
++    url::Origin site = OriginFromText(address);
++    if (!IsOriginAllowed(site)) {
++      refused = std::move(site);
++    } else if (!std::ranges::contains(sites, site)) {
++      sites.push_back(std::move(site));
++    }
++  }
++  if (sites.empty() && refused) {
++    sites.push_back(*std::move(refused));
++  }
++  return sites;
++}
++
++void SetTitle(mojom::ItemContent& item,
++              std::string_view title,
++              std::string_view address) {
++  const auto username = item.fields.find(mojom::Field::kUsername);
++  const std::string host =
++      item.origins.empty() ? std::string() : item.origins.front().host();
++  item.title = "Imported";
++  for (std::string_view text :
++       {title, std::string_view(host), address,
++        username == item.fields.end() ? std::string_view()
++                                      : std::string_view(username->second)}) {
++    text = base::TrimWhitespaceASCII(text, base::TRIM_ALL);
++    if (!text.empty()) {
++      item.title = base::TruncateUTF8ToByteSize(text, kMaxTitle);
++      return;
++    }
++  }
++}
++
++void AddToNote(mojom::ItemContent& item, std::string_view text) {
++  std::string& note = item.fields[mojom::Field::kNote];
++  base::StrAppend(&note, {note.empty() ? "" : "\n\n", text});
++}
++
++void SetOneTimeKey(mojom::ItemContent& item, const std::string& key) {
++  if (MakeOneTimeCode(key, base::Time::UnixEpoch())) {
++    item.fields[mojom::Field::kOneTimeKey] = key;
++  } else if (!key.empty()) {
++    AddToNote(item, base::StrCat({"Key for one-time codes: ", key}));
++  }
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/import_helpers.h b/components/stainless_vault/worker/import_helpers.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b99c0abd8025f632eb55b1d0bbb27e6ee793850
+--- /dev/null
++++ b/components/stainless_vault/worker/import_helpers.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_IMPORT_HELPERS_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_IMPORT_HELPERS_H_
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "url/origin.h"
++
++namespace stainless_vault {
++
++// The sites that the vault can fill. If there are only others, the result has
++// one of them, so that the item is refused and does not lose its site.
++std::vector<url::Origin> SitesFromAddresses(
++    const std::vector<std::string_view>& addresses);
++
++// Uses the first that is not empty: `title`, the site, `address`, the user
++// name.
++void SetTitle(mojom::ItemContent& item,
++              std::string_view title,
++              std::string_view address);
++
++// Adds a paragraph to the note.
++void AddToNote(mojom::ItemContent& item, std::string_view text);
++
++// A key that cannot be used goes into the note, so that it does not get lost.
++void SetOneTimeKey(mojom::ItemContent& item, const std::string& key);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_IMPORT_HELPERS_H_
