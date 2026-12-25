@@ -1265,6 +1265,51 @@ pub(super) fn verify_release(workspace: &Workspace, directory: &Path) -> Result<
     Ok(())
 }
 
+/// The commits that reached `main` since the previous preview, for the release's page on GitHub.
+/// Pull requests are squashed, so each is one commit whose subject ends with its number.
+fn merged_changes(root: &Path, tag: &str, revision: &str) -> Result<String> {
+    let git = |arguments: &[&str]| {
+        output(Command::new("git").current_dir(root).args(arguments))
+            .context("Cannot list the merged changes")
+    };
+    let previous = git(&[
+        "describe",
+        "--tags",
+        "--abbrev=0",
+        "--match",
+        "stainless-preview-v*",
+        "--exclude",
+        tag,
+        revision,
+    ])?;
+    let previous = previous.trim();
+    let range = format!("{previous}..{revision}");
+    let log = git(&[
+        "log",
+        "--first-parent",
+        "--reverse",
+        "--format=%h %s",
+        &range,
+    ])?;
+    let mut changes = String::from("## Merged since the previous release\n\n");
+    for line in log.lines() {
+        let (hash, subject) = line.split_once(' ').context("Unexpected git log line")?;
+        let has_number = subject
+            .strip_suffix(')')
+            .and_then(|rest| rest.rsplit_once("(#"))
+            .is_some_and(|(_, number)| number.parse::<u32>().is_ok());
+        changes.push_str(&if has_number {
+            format!("- {subject}\n")
+        } else {
+            format!("- {subject} ({hash})\n")
+        });
+    }
+    changes.push_str(&format!(
+        "\n[All changes](https://github.com/{REPOSITORY}/compare/{previous}...{tag})\n"
+    ));
+    Ok(changes)
+}
+
 pub(super) fn publish(workspace: &Workspace, directory: &Path) -> Result<()> {
     let VerifiedPackage {
         feed,
@@ -1274,13 +1319,23 @@ pub(super) fn publish(workspace: &Workspace, directory: &Path) -> Result<()> {
     } = verify_package(workspace, directory)?;
     let revision = revision.as_str();
     let tag = feed.release_tag;
+    // The previous release may have been tagged from another checkout.
+    run(Command::new("git").current_dir(&workspace.root).args([
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        &format!("https://github.com/{REPOSITORY}.git"),
+        "refs/tags/stainless-preview-v*:refs/tags/stainless-preview-v*",
+    ]))?;
+    let changes = merged_changes(&workspace.root, &tag, revision)?;
     let updates = if signed {
         "The update feed, including the payload's SHA-256, is signed with a Stainless update key; the app itself has no Apple Developer ID signature."
     } else {
         "Payloads are checked by SHA-256, not by an independent publisher signature."
     };
     let notes = format!(
-        "Unsigned/unnotarized Apple Silicon macOS preview candidate.\n\n\
+        "{changes}\n## About this build\n\n\
+        Unsigned/unnotarized Apple Silicon macOS preview candidate.\n\n\
         Product `{}`; source `{revision}`; Chromium `{}` (`{}`). Built and packaged on the maintainer's build Mac; \
         release CI re-verified the SHA256SUMS, source tag, license/security policy, current Chromium stable and \
         dependency advisories before publishing.\n\n\
@@ -1325,6 +1380,59 @@ pub(super) fn publish(workspace: &Workspace, directory: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_what_was_merged_since_the_previous_release() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let git = |arguments: &[&str]| {
+            output(
+                Command::new("git")
+                    .current_dir(root)
+                    .args([
+                        "-c",
+                        "user.name=Synthetic",
+                        "-c",
+                        "user.email=synthetic@example.invalid",
+                        "-c",
+                        "commit.gpgSign=false",
+                        "-c",
+                        "tag.gpgSign=false",
+                    ])
+                    .args(arguments),
+            )
+        };
+        let commit = |subject: &str| git(&["commit", "--quiet", "--allow-empty", "-m", subject]);
+        git(&["init", "--quiet"])?;
+        commit("Old change (#1)")?;
+        git(&[
+            "tag",
+            "-a",
+            "-m",
+            "old",
+            "stainless-preview-v0.1.0-preview.1",
+        ])?;
+        git(&["tag", "stainless-models-v1"])?;
+        commit("First change (#2)")?;
+        commit("Fix (see #2)")?;
+        // Publishing again after the tag was made.
+        let tag = "stainless-preview-v0.1.0-preview.2";
+        git(&["tag", "-a", "-m", "new", tag])?;
+        let hash = git(&["rev-parse", "--short", "HEAD"])?;
+
+        assert_eq!(
+            merged_changes(root, tag, "HEAD")?,
+            format!(
+                "## Merged since the previous release\n\n\
+                - First change (#2)\n\
+                - Fix (see #2) ({})\n\n\
+                [All changes](https://github.com/{REPOSITORY}/compare/\
+                stainless-preview-v0.1.0-preview.1...{tag})\n",
+                hash.trim()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     #[cfg(target_os = "macos")]
