@@ -134,6 +134,20 @@ has the time of its upstream commit as its version.
 To add a regional list, add its entry to `manifest.json` and its language to `filter_lists.gni` in
 the Chromium patches. Check its license first: many regional lists have another one.
 
+## Tests
+
+`stainless_privacy_unittests` ([how to build it](build-macos.md)) covers the lists, your own rules
+and the hiding rules, and smoke checks them in the browser. After a change to the Chromium patches
+in `components/subresource_filter`, also run Chromium's own filter tests. They open no windows:
+
+```sh
+autoninja -C out/Stainless components_unittests
+out/Stainless/components_unittests --gtest_filter='*SubresourceFilter*:*Ruleset*:*UrlPatternIndex*'
+```
+
+Patch [`0062`](../chromium/patches/0062-filter-test-expectations.patch) changes the ones that
+expected Chromium's behavior: filtering only listed sites, and saving which sites were filtered.
+
 ## License
 
 EasyList and EasyPrivacy are by [The EasyList authors](https://easylist.to/), under
