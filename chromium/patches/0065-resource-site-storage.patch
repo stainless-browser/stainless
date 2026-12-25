@@ -1,0 +1,506 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 6ee031f93cd0534abdf0363fa4fc8f9da84e7160..b65d37b28c7aa86c53d2d85b2ab4ea8e9f747d0b 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4372,7 +4372,7 @@ If this page isn’t working as expected, try allowing optimization.
+         Only this Incognito window's tab details are shown. Normal windows, other Chromium profiles and other private windows are hidden.
+       </message>
+       <message name="IDS_STAINLESS_RESOURCES_EXPLANATION" desc="Honest local process-level units, shared attribution and measurement boundaries." translateable="false">
+-        One row per process. CPU, memory and network are Chromium process measurements, not per-tab allocations. 100% CPU is one core and can exceed 100%; memory is footprint in MiB (1 MiB = 1,048,576 bytes); network is data sent and received in the last sample, in KiB per second (1 KiB = 1,024 bytes). Traffic that Chromium cannot link to a tab counts toward the browser process. Renderer totals include shared tabs, frames, cached pages and workers. Browser, GPU and utility totals may include this browser instance's other normal or private profiles; their details stay hidden. This is not a complete profile total.
++        One row per process. CPU, memory and network are Chromium process measurements, not per-tab allocations. 100% CPU is one core and can exceed 100%; memory is footprint in MiB (1 MiB = 1,048,576 bytes); network is data sent and received in the last sample, in KiB per second (1 KiB = 1,024 bytes). Traffic that Chromium cannot link to a tab counts toward the browser process. Site storage is what the sites of the row's tabs keep on this Mac, in MiB; it belongs to the site, not to the tab, and stays when the tab closes. Cookies and the cache of loaded files are not in it. Renderer totals include shared tabs, frames, cached pages and workers. Browser, GPU and utility totals may include this browser instance's other normal or private profiles; their details stay hidden. This is not a complete profile total.
+       </message>
+       <message name="IDS_STAINLESS_RESOURCES_TASK" desc="Owned tab titles or generic shared process type column." translateable="false">
+         Process / this window's tabs
+@@ -4392,6 +4392,12 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_RESOURCES_NETWORK" desc="Bytes sent and received per second by a whole process, displayed in kibibytes." translateable="false">
+         Network (KiB/s)
+       </message>
++      <message name="IDS_STAINLESS_RESOURCES_STORAGE" desc="Disk space used by the sites of the tabs in a row, displayed in mebibytes." translateable="false">
++        Site storage (MiB)
++      </message>
++      <message name="IDS_STAINLESS_RESOURCES_NO_SITE" desc="Short value for a row that has no website, so that it has no site storage." translateable="false">
++        n/a
++      </message>
+       <message name="IDS_STAINLESS_RESOURCES_TABLE" desc="Accessible name of the native resource table." translateable="false">
+         Local tab and process resource overview
+       </message>
+diff --git a/chrome/browser/stainless_resources/BUILD.gn b/chrome/browser/stainless_resources/BUILD.gn
+index 2704e887b18eaefb8e035c3b055616bd95fc54ea..2327ac100fa709fb5debf216b2e38f39c9ec41d0 100644
+--- a/chrome/browser/stainless_resources/BUILD.gn
++++ b/chrome/browser/stainless_resources/BUILD.gn
+@@ -1,5 +1,28 @@
+ # Copyright 2026 Synctune Open
+ 
++source_set("site_storage") {
++  sources = [
++    "site_storage.cc",
++    "site_storage.h",
++  ]
++  public_deps = [
++    "//base",
++    "//url",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "site_storage_unittest.cc" ]
++  deps = [
++    ":site_storage",
++    "//base",
++    "//base/test:test_support",
++    "//testing/gtest",
++    "//url",
++  ]
++}
++
+ source_set("stainless_resources") {
+   sources = [
+     "resource_controls.cc",
+diff --git a/chrome/browser/stainless_resources/site_storage.cc b/chrome/browser/stainless_resources/site_storage.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0e3fe6a06598e7168a6686b4f468fb3c8f759de
+--- /dev/null
++++ b/chrome/browser/stainless_resources/site_storage.cc
+@@ -0,0 +1,54 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_resources/site_storage.h"
++
++#include <set>
++#include <utility>
++
++#include "base/functional/bind.h"
++
++namespace stainless {
++
++SiteStorage::SiteStorage(Measure measure) : measure_(std::move(measure)) {}
++SiteStorage::~SiteStorage() = default;
++
++SiteStorage::Reading SiteStorage::Get(const std::vector<GURL>& pages) {
++  std::set<url::Origin> origins;
++  for (const GURL& page : pages) {
++    if (page.SchemeIsHTTPOrHTTPS()) {
++      origins.insert(url::Origin::Create(page));
++    }
++  }
++  if (origins.empty()) {
++    return {Reading::State::kNoSite};
++  }
++  Reading total{Reading::State::kReady};
++  const base::TimeTicks now = base::TimeTicks::Now();
++  for (const url::Origin& origin : origins) {
++    if (Site& site = sites_[origin];
++        site.asked.is_null() || now - site.asked >= kRefreshInterval) {
++      site.asked = now;
++      measure_.Run(origin, base::BindOnce(&SiteStorage::OnMeasured,
++                                          weak_factory_.GetWeakPtr(), origin));
++    }
++    const Site& site = sites_[origin];
++    if (!site.measured) {
++      total.state = Reading::State::kCollecting;
++    } else if (!site.bytes) {
++      // A total without this site would be too low.
++      return {Reading::State::kUnavailable};
++    } else {
++      total.bytes += *site.bytes;
++    }
++  }
++  return total;
++}
++
++void SiteStorage::OnMeasured(const url::Origin& origin,
++                             std::optional<base::ByteSize> bytes) {
++  Site& site = sites_[origin];
++  site.measured = true;
++  site.bytes = bytes;
++}
++
++}  // namespace stainless
+diff --git a/chrome/browser/stainless_resources/site_storage.h b/chrome/browser/stainless_resources/site_storage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0d239053df72f7ac2f6c397d0ad047e03a989c3
+--- /dev/null
++++ b/chrome/browser/stainless_resources/site_storage.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RESOURCES_SITE_STORAGE_H_
++#define CHROME_BROWSER_STAINLESS_RESOURCES_SITE_STORAGE_H_
++
++#include <map>
++#include <optional>
++#include <vector>
++
++#include "base/byte_size.h"
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace stainless {
++
++// How much sites keep on disk, as Chromium's storage quota counts it.
++// Measurements are kept in memory and repeated while they are asked for.
++class SiteStorage {
++ public:
++  // Answers with nothing if the usage cannot be read.
++  using MeasureCallback =
++      base::OnceCallback<void(std::optional<base::ByteSize>)>;
++  using Measure =
++      base::RepeatingCallback<void(const url::Origin&, MeasureCallback)>;
++
++  struct Reading {
++    enum class State { kNoSite, kCollecting, kUnavailable, kReady };
++    State state;
++    // Only for kReady.
++    base::ByteSize bytes;
++  };
++
++  static constexpr base::TimeDelta kRefreshInterval = base::Seconds(10);
++
++  explicit SiteStorage(Measure measure);
++  SiteStorage(const SiteStorage&) = delete;
++  SiteStorage& operator=(const SiteStorage&) = delete;
++  ~SiteStorage();
++
++  // The storage of the sites of these pages together. Pages of the same site
++  // count once, and pages that are not from the web do not count.
++  Reading Get(const std::vector<GURL>& pages);
++
++ private:
++  struct Site {
++    bool measured = false;
++    std::optional<base::ByteSize> bytes;
++    // Null while the site was never asked for.
++    base::TimeTicks asked;
++  };
++
++  void OnMeasured(const url::Origin& origin,
++                  std::optional<base::ByteSize> bytes);
++
++  const Measure measure_;
++  std::map<url::Origin, Site> sites_;
++  base::WeakPtrFactory<SiteStorage> weak_factory_{this};
++};
++
++}  // namespace stainless
++
++#endif  // CHROME_BROWSER_STAINLESS_RESOURCES_SITE_STORAGE_H_
+diff --git a/chrome/browser/stainless_resources/site_storage_unittest.cc b/chrome/browser/stainless_resources/site_storage_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..55dce7819fa5bf23cdc8f7ab2b992b236869e885
+--- /dev/null
++++ b/chrome/browser/stainless_resources/site_storage_unittest.cc
+@@ -0,0 +1,87 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_resources/site_storage.h"
++
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless {
++namespace {
++
++using State = SiteStorage::Reading::State;
++
++class SiteStorageTest : public testing::Test {
++ protected:
++  // Answers the oldest question.
++  void Answer(std::optional<base::ByteSize> bytes) {
++    ASSERT_FALSE(asked_.empty());
++    auto callback = std::move(asked_.front().second);
++    asked_.erase(asked_.begin());
++    std::move(callback).Run(bytes);
++  }
++
++  base::test::TaskEnvironment task_environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  std::vector<std::pair<url::Origin, SiteStorage::MeasureCallback>> asked_;
++  SiteStorage storage_{base::BindLambdaForTesting(
++      [this](const url::Origin& origin, SiteStorage::MeasureCallback callback) {
++        asked_.emplace_back(origin, std::move(callback));
++      })};
++};
++
++TEST_F(SiteStorageTest, AddsEachSiteOnce) {
++  const std::vector<GURL> pages = {GURL("https://a.example/1"),
++                                   GURL("https://a.example/2"),
++                                   GURL("https://b.example/")};
++  EXPECT_EQ(storage_.Get(pages).state, State::kCollecting);
++  ASSERT_EQ(asked_.size(), 2u);
++  Answer(base::MiB(3));
++  // Half of the answer is not a total.
++  EXPECT_EQ(storage_.Get(pages).state, State::kCollecting);
++  Answer(base::MiB(1));
++  EXPECT_EQ(storage_.Get(pages).state, State::kReady);
++  EXPECT_EQ(storage_.Get(pages).bytes, base::MiB(4));
++  EXPECT_EQ(storage_.Get({pages[2]}).bytes, base::MiB(1));
++  EXPECT_TRUE(asked_.empty());
++}
++
++TEST_F(SiteStorageTest, PagesOutsideTheWebHaveNoSite) {
++  EXPECT_EQ(storage_.Get({}).state, State::kNoSite);
++  EXPECT_EQ(storage_
++                .Get({GURL("chrome://settings"), GURL("about:blank"),
++                      GURL("file:///tmp/a.html"), GURL()})
++                .state,
++            State::kNoSite);
++  EXPECT_TRUE(asked_.empty());
++}
++
++TEST_F(SiteStorageTest, FailureIsNotZero) {
++  const std::vector<GURL> pages = {GURL("https://a.example"),
++                                   GURL("https://b.example")};
++  storage_.Get(pages);
++  Answer(std::nullopt);
++  Answer(base::MiB(1));
++  EXPECT_EQ(storage_.Get(pages).state, State::kUnavailable);
++}
++
++TEST_F(SiteStorageTest, MeasuresAgainLaterAndKeepsTheOldValueMeanwhile) {
++  const std::vector<GURL> pages = {GURL("https://a.example")};
++  storage_.Get(pages);
++  Answer(base::MiB(1));
++  task_environment_.FastForwardBy(SiteStorage::kRefreshInterval / 2);
++  storage_.Get(pages);
++  EXPECT_TRUE(asked_.empty());
++  task_environment_.FastForwardBy(SiteStorage::kRefreshInterval / 2);
++  EXPECT_EQ(storage_.Get(pages).bytes, base::MiB(1));
++  ASSERT_EQ(asked_.size(), 1u);
++  Answer(base::MiB(2));
++  EXPECT_EQ(storage_.Get(pages).bytes, base::MiB(2));
++}
++
++}  // namespace
++}  // namespace stainless
+diff --git a/chrome/browser/ui/views/BUILD.gn b/chrome/browser/ui/views/BUILD.gn
+index 8cfb3b783eafeed5aaed9cc10e03786d01fa1339..5ffc992f2d178e03a68ae2689bb1a9c818c74a4a 100644
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -186,6 +186,7 @@ source_set("browser_commands_views") {
+       "//chrome/browser/search_engines",
+       "//chrome/browser/stainless_local",
+       "//chrome/browser/stainless_resources",
++      "//chrome/browser/stainless_resources:site_storage",
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_threats:prefs",
+       "//chrome/browser/ui/actions:actions_headers",
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm b/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm
+index 27cc39f265ee25cec534e55f7d187bdd600c22aa..c23c7dc083fe7a55b214a385b32ec25ce3cf8258 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm
++++ b/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm
+@@ -241,6 +241,8 @@ class StainlessResourceOverviewBrowserTest : public InProcessBrowserTest {
+                     manager->GetProcessTotalNetworkUsage(row.task_id));
+           EXPECT_EQ(base::FormatDouble(row.network->InKiBF(), 1),
+                     view->GetText(index, IDS_STAINLESS_RESOURCES_NETWORK));
++          EXPECT_FALSE(
++              view->GetText(index, IDS_STAINLESS_RESOURCES_STORAGE).empty());
+         }
+         LOG(INFO) << "RESOURCE_FIXTURE task=" << row.task_id
+                   << " pid=" << *row.process_id << " cpu_percent=" << *row.cpu
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_view.cc b/chrome/browser/ui/views/stainless_resource_overview_view.cc
+index eccf67a63ad3577c367e89951ac4064fc5464063..f845b71ce49f723b15abee0e612eeca42067acc7 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_view.cc
++++ b/chrome/browser/ui/views/stainless_resource_overview_view.cc
+@@ -12,6 +12,7 @@
+ #include "base/i18n/number_formatting.h"
+ #include "base/logging.h"
+ #include "base/notreached.h"
++#include "base/numerics/safe_conversions.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -37,7 +38,11 @@
+ #include "content/public/browser/reload_type.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
++#include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
++#include "storage/browser/quota/quota_manager.h"
++#include "storage/browser/quota/quota_manager_proxy.h"
++#include "third_party/blink/public/common/storage_key/storage_key.h"
+ #include "ui/actions/actions.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -181,6 +186,9 @@ StainlessResourceOverviewView::StainlessResourceOverviewView(
+               task_manager::REFRESH_TYPE_MEMORY_FOOTPRINT |
+               task_manager::REFRESH_TYPE_NETWORK_USAGE),
+       browser_(browser->GetWeakPtr()),
++      site_storage_(
++          base::BindRepeating(&StainlessResourceOverviewView::MeasureStorage,
++                              base::Unretained(this))),
+       return_focus_(std::make_unique<views::ViewTracker>()) {
+   registration_.emplace(browser->GetUnownedUserDataHost(), *this);
+   auto* focus =
+@@ -211,6 +219,7 @@ StainlessResourceOverviewView::StainlessResourceOverviewView(
+       {IDS_STAINLESS_RESOURCES_CPU, ui::TableColumn::RIGHT, 100, 0},
+       {IDS_STAINLESS_RESOURCES_MEMORY, ui::TableColumn::RIGHT, 180, 0},
+       {IDS_STAINLESS_RESOURCES_NETWORK, ui::TableColumn::RIGHT, 130, 0},
++      {IDS_STAINLESS_RESOURCES_STORAGE, ui::TableColumn::RIGHT, 140, 0},
+   };
+   auto table = std::make_unique<views::TableView>(
+       this, columns, views::TableType::kTextOnly, true);
+@@ -313,7 +322,7 @@ StainlessResourceOverviewView::StainlessResourceOverviewView(
+         views::ViewAccessibility::LiveRegionStatus::kPolite);
+   }
+   table_->SetObserver(this);
+-  SetPreferredSize(gfx::Size(1100, 760));
++  SetPreferredSize(gfx::Size(1240, 760));
+ }
+ 
+ StainlessResourceOverviewView::~StainlessResourceOverviewView() {
+@@ -357,6 +366,44 @@ std::u16string StainlessResourceOverviewView::FormatNetwork(
+                : Text(IDS_STAINLESS_RESOURCES_UNAVAILABLE);
+ }
+ 
++std::u16string StainlessResourceOverviewView::FormatStorage(
++    const stainless::SiteStorage::Reading& reading) {
++  using State = stainless::SiteStorage::Reading::State;
++  switch (reading.state) {
++    case State::kNoSite:
++      return Text(IDS_STAINLESS_RESOURCES_NO_SITE);
++    case State::kCollecting:
++      return Text(IDS_STAINLESS_RESOURCES_COLLECTING);
++    case State::kUnavailable:
++      return Text(IDS_STAINLESS_RESOURCES_UNAVAILABLE);
++    case State::kReady:
++      return base::FormatDouble(reading.bytes.InMiBF(), 1);
++  }
++  NOTREACHED();
++}
++
++void StainlessResourceOverviewView::MeasureStorage(
++    const url::Origin& origin,
++    stainless::SiteStorage::MeasureCallback callback) {
++  browser_->GetProfile()
++      ->GetDefaultStoragePartition()
++      ->GetQuotaManager()
++      ->proxy()
++      ->GetStorageKeyUsageWithBreakdown(
++          blink::StorageKey::CreateFirstParty(origin),
++          base::BindOnce(
++              [](stainless::SiteStorage::MeasureCallback callback,
++                 int64_t usage, blink::mojom::UsageBreakdownPtr breakdown) {
++                // There is no breakdown if the usage could not be read.
++                std::move(callback).Run(
++                    breakdown && usage >= 0
++                        ? std::optional(base::ByteSize(
++                              base::checked_cast<uint64_t>(usage)))
++                        : std::nullopt);
++              },
++              std::move(callback)));
++}
++
+ bool StainlessResourceOverviewView::NetworkSampled(
+     task_manager::TaskId id) const {
+   auto samples = network_samples_.find(id);
+@@ -381,6 +428,8 @@ std::u16string StainlessResourceOverviewView::GetText(size_t row,
+     case IDS_STAINLESS_RESOURCES_NETWORK:
+       return FormatNetwork(item.network,
+                            item.network_sampled || item.task_id == -1);
++    case IDS_STAINLESS_RESOURCES_STORAGE:
++      return FormatStorage(item.storage);
+     default:
+       NOTREACHED();
+   }
+@@ -394,7 +443,9 @@ std::u16string StainlessResourceOverviewView::GetTooltip(size_t row) const {
+          Text(IDS_STAINLESS_RESOURCES_MEMORY) + u": " +
+          GetText(row, IDS_STAINLESS_RESOURCES_MEMORY) + u"\n" +
+          Text(IDS_STAINLESS_RESOURCES_NETWORK) + u": " +
+-         GetText(row, IDS_STAINLESS_RESOURCES_NETWORK);
++         GetText(row, IDS_STAINLESS_RESOURCES_NETWORK) + u"\n" +
++         Text(IDS_STAINLESS_RESOURCES_STORAGE) + u": " +
++         GetText(row, IDS_STAINLESS_RESOURCES_STORAGE);
+ }
+ 
+ void StainlessResourceOverviewView::SetObserver(
+@@ -413,6 +464,7 @@ void StainlessResourceOverviewView::RefreshRows(
+     selected = std::pair(rows_[*row].task_id, rows_[*row].tab_id);
+   }
+   std::map<SessionID, std::u16string> owned_tabs;
++  std::map<SessionID, GURL> pages;
+   // Provider titles can contain other profiles' URLs. Read only owned tabs.
+   auto* strip = browser_->GetTabStripModel();
+   for (int index = 0; index < strip->count(); ++index) {
+@@ -432,6 +484,7 @@ void StainlessResourceOverviewView::RefreshRows(
+             title);
+       }
+       owned_tabs.emplace(id, std::move(title));
++      pages.emplace(id, contents->GetLastCommittedURL());
+     }
+   }
+   std::vector<Row> rows;
+@@ -513,6 +566,13 @@ void StainlessResourceOverviewView::RefreshRows(
+       rows.push_back(std::move(row));
+     }
+   }
++  for (auto& row : rows) {
++    std::vector<GURL> urls;
++    for (auto tab : row.tabs) {
++      urls.push_back(pages.at(tab));
++    }
++    row.storage = site_storage_.Get(urls);
++  }
+   const bool same_rows =
+       std::ranges::equal(rows, rows_, [](const Row& left, const Row& right) {
+         return left.task_id == right.task_id && left.tab_id == right.tab_id;
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_view.h b/chrome/browser/ui/views/stainless_resource_overview_view.h
+index fe7db04c07bcc667f5a3a9111bf1c8f82c7cc3ef..463319ff0b7c412f1af3f3697e40f7ad15978770 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_view.h
++++ b/chrome/browser/ui/views/stainless_resource_overview_view.h
+@@ -16,6 +16,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/process/process_handle.h"
+ #include "base/scoped_observation.h"
++#include "chrome/browser/stainless_resources/site_storage.h"
+ #include "chrome/browser/task_manager/task_manager_observer.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "components/prefs/pref_change_registrar.h"
+@@ -96,6 +97,7 @@ class StainlessResourceOverviewView : public views::View,
+     std::optional<base::ByteSize> memory;
+     bool network_sampled = false;
+     std::optional<base::ByteSize> network;
++    stainless::SiteStorage::Reading storage;
+   };
+ 
+   static std::u16string FormatCPU(std::optional<double> value, bool sampled);
+@@ -103,6 +105,11 @@ class StainlessResourceOverviewView : public views::View,
+                                      bool sampled);
+   static std::u16string FormatNetwork(std::optional<base::ByteSize> value,
+                                       bool sampled);
++  static std::u16string FormatStorage(
++      const stainless::SiteStorage::Reading& reading);
++  // Asks Chromium how much `origin` stores in this window's profile.
++  void MeasureStorage(const url::Origin& origin,
++                      stainless::SiteStorage::MeasureCallback callback);
+   bool NetworkSampled(task_manager::TaskId id) const;
+   void RefreshRows(std::optional<task_manager::TaskId> removing = std::nullopt);
+   const Row* SelectedRow() const;
+@@ -150,6 +157,7 @@ class StainlessResourceOverviewView : public views::View,
+   // The first network sample can hold bytes counted before this view asked for
+   // rates, so a rate is shown only from the second one.
+   std::map<task_manager::TaskId, int> network_samples_;
++  stainless::SiteStorage site_storage_;
+   std::unique_ptr<views::ViewTracker> return_focus_;
+   std::optional<ui::ScopedUnownedUserData<StainlessResourceOverviewView>>
+       registration_;
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index c5dec95ab3fa8b871e3932322df66836f2e4c769..64125012fcff140d61e61c7bb531339a9e8eb02c 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1459,6 +1459,7 @@ if (!is_android) {
+         "//base/test:run_all_unittests",
+         "//chrome/browser/stainless_audit:unit_tests",
+         "//chrome/browser/stainless_blocker:unit_tests",
++        "//chrome/browser/stainless_resources:unit_tests",
+         "//chrome/browser/stainless_search:unit_tests",
+         "//chrome/browser/stainless_startup:unit_tests",
+         "//chrome/browser/stainless_threats:unit_tests",

@@ -1,6 +1,6 @@
 # Spaces
 
-*Current source.* Not in an installed preview yet.
+*From preview.17.*
 
 A space is a window with a name, such as Work or Travel. It keeps the tabs of one thing together, so you
 can switch between them instead of searching through windows.

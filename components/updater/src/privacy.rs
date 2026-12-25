@@ -17,6 +17,8 @@ pub enum Change {
     },
     /// The user's own rules, by their number.
     OwnRules(u32),
+    /// The user's firewall rules, by their number.
+    FirewallRules(u32),
     /// A regional list, by its language.
     RegionalList {
         language: String,
@@ -24,8 +26,11 @@ pub enum Change {
     },
     /// The lists of dangerous sites.
     ThreatProtection(bool),
+    /// Whether downloaded programs wait for the user's confirmation.
+    HoldRiskyDownloads(bool),
     HttpsFirst(HttpsFirst),
     SecureDns(SecureDns),
+    Proxy(Proxy),
     /// Whether certificates that were added in Keychain Access are trusted.
     KeychainCertificates(bool),
     /// The certificates that were added in the browser itself.
@@ -46,6 +51,13 @@ pub enum SecureDns {
     Secure,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Proxy {
+    System,
+    Direct,
+    Own,
+}
+
 impl Change {
     /// Reads the arguments that the browser passes: the setting, then its new value.
     pub fn parse(arguments: &[String]) -> Result<Self> {
@@ -57,6 +69,12 @@ impl Change {
             ["own-rules", count] => {
                 Self::OwnRules(count.parse().ok().context("Invalid number of rules")?)
             }
+            ["firewall-rules", count] => Self::FirewallRules(
+                count
+                    .parse()
+                    .ok()
+                    .context("Invalid number of firewall rules")?,
+            ),
             ["regional-list", language, value] => {
                 ensure!(
                     language.len() == 2 && language.bytes().all(|byte| byte.is_ascii_lowercase()),
@@ -68,12 +86,16 @@ impl Change {
                 }
             }
             ["threat-protection", value] => Self::ThreatProtection(switch(value)?),
+            ["hold-risky-downloads", value] => Self::HoldRiskyDownloads(switch(value)?),
             ["https-first", "off"] => Self::HttpsFirst(HttpsFirst::Off),
             ["https-first", "balanced"] => Self::HttpsFirst(HttpsFirst::Balanced),
             ["https-first", "strict"] => Self::HttpsFirst(HttpsFirst::Strict),
             ["secure-dns", "off"] => Self::SecureDns(SecureDns::Off),
             ["secure-dns", "automatic"] => Self::SecureDns(SecureDns::Automatic),
             ["secure-dns", "secure"] => Self::SecureDns(SecureDns::Secure),
+            ["proxy", "system"] => Self::Proxy(Proxy::System),
+            ["proxy", "direct"] => Self::Proxy(Proxy::Direct),
+            ["proxy", "own"] => Self::Proxy(Proxy::Own),
             ["keychain-certificates", value] => Self::KeychainCertificates(switch(value)?),
             ["own-certificates", "changed"] => Self::OwnCertificates,
             // The arguments are not repeated: they could hold what must not be recorded.
@@ -86,10 +108,13 @@ impl Change {
             Self::Blocker(_) => "blocker",
             Self::BlockerException { .. } => "blocker-exception",
             Self::OwnRules(_) => "own-rules",
+            Self::FirewallRules(_) => "firewall-rules",
             Self::RegionalList { .. } => "regional-list",
             Self::ThreatProtection(_) => "threat-protection",
+            Self::HoldRiskyDownloads(_) => "hold-risky-downloads",
             Self::HttpsFirst(_) => "https-first",
             Self::SecureDns(_) => "secure-dns",
+            Self::Proxy(_) => "proxy",
             Self::KeychainCertificates(_) => "keychain-certificates",
             Self::OwnCertificates => "own-certificates",
         }
@@ -100,14 +125,18 @@ impl Change {
             Self::Blocker(on)
             | Self::RegionalList { on, .. }
             | Self::ThreatProtection(on)
+            | Self::HoldRiskyDownloads(on)
             | Self::KeychainCertificates(on) => if *on { "on" } else { "off" }.into(),
             Self::BlockerException { added } => if *added { "added" } else { "removed" }.into(),
-            Self::OwnRules(_) | Self::OwnCertificates => "changed".into(),
+            Self::OwnRules(_) | Self::FirewallRules(_) | Self::OwnCertificates => "changed".into(),
             Self::HttpsFirst(HttpsFirst::Off) | Self::SecureDns(SecureDns::Off) => "off".into(),
             Self::HttpsFirst(HttpsFirst::Balanced) => "balanced".into(),
             Self::HttpsFirst(HttpsFirst::Strict) => "strict".into(),
             Self::SecureDns(SecureDns::Automatic) => "automatic".into(),
             Self::SecureDns(SecureDns::Secure) => "secure".into(),
+            Self::Proxy(Proxy::System) => "system".into(),
+            Self::Proxy(Proxy::Direct) => "direct".into(),
+            Self::Proxy(Proxy::Own) => "own".into(),
         }
     }
 
@@ -121,6 +150,10 @@ impl Change {
             Self::BlockerException { added: false } => {
                 "Blocking was turned on again for a site. The site is not recorded.".into()
             }
+            Self::FirewallRules(1) => "Your firewall rules changed: 1 rule applies.".into(),
+            Self::FirewallRules(count) => {
+                format!("Your firewall rules changed: {count} rules apply.")
+            }
             Self::OwnRules(1) => "Your own blocker rules changed: 1 rule applies.".into(),
             Self::OwnRules(count) => {
                 format!("Your own blocker rules changed: {count} rules apply.")
@@ -133,6 +166,13 @@ impl Change {
                 "Warnings about dangerous sites were turned {}.",
                 if *on { "on" } else { "off" }
             ),
+            Self::HoldRiskyDownloads(true) => {
+                "Downloaded programs, installers and scripts always wait until you keep them."
+                    .into()
+            }
+            Self::HoldRiskyDownloads(false) => {
+                "Downloaded programs, installers and scripts no longer always wait.".into()
+            }
             Self::HttpsFirst(HttpsFirst::Off) => "Unencrypted sites open without a warning.".into(),
             Self::HttpsFirst(HttpsFirst::Balanced) => {
                 "Stainless warns before most unencrypted sites.".into()
@@ -146,6 +186,11 @@ impl Change {
             }
             Self::SecureDns(SecureDns::Secure) => {
                 "Only secure DNS is used. The provider is not recorded.".into()
+            }
+            Self::Proxy(Proxy::System) => "This Mac's proxy settings are used.".into(),
+            Self::Proxy(Proxy::Direct) => "No proxy is used.".into(),
+            Self::Proxy(Proxy::Own) => {
+                "Your own proxy is used. Its address is not recorded.".into()
             }
             Self::KeychainCertificates(true) => {
                 "Certificates added in Keychain Access are trusted.".into()
@@ -184,14 +229,20 @@ mod tests {
             ("blocker-exception added", "blocker-exception", "added"),
             ("blocker-exception removed", "blocker-exception", "removed"),
             ("own-rules 12", "own-rules", "changed"),
+            ("firewall-rules 3", "firewall-rules", "changed"),
             ("regional-list it on", "regional-list", "on"),
             ("threat-protection off", "threat-protection", "off"),
+            ("hold-risky-downloads on", "hold-risky-downloads", "on"),
+            ("hold-risky-downloads off", "hold-risky-downloads", "off"),
             ("https-first off", "https-first", "off"),
             ("https-first balanced", "https-first", "balanced"),
             ("https-first strict", "https-first", "strict"),
             ("secure-dns off", "secure-dns", "off"),
             ("secure-dns automatic", "secure-dns", "automatic"),
             ("secure-dns secure", "secure-dns", "secure"),
+            ("proxy system", "proxy", "system"),
+            ("proxy direct", "proxy", "direct"),
+            ("proxy own", "proxy", "own"),
             ("keychain-certificates on", "keychain-certificates", "on"),
             ("own-certificates changed", "own-certificates", "changed"),
         ] {
@@ -230,6 +281,7 @@ mod tests {
             "blocker-exception added site.example",
             "own-rules ||site.example^",
             "own-rules -1",
+            "firewall-rules block site.example",
             "regional-list site.example on",
             "regional-list IT on",
             "secure-dns https://dns.example/query",
