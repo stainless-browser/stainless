@@ -251,7 +251,7 @@ fn every_mode_denies_unimplemented_capabilities() {
             assert!(matches!(policy.history, HistoryPolicy::Unavailable));
             assert!(matches!(policy.extensions, ExtensionPolicy::Unavailable));
             assert!(!policy.local_passwords && !policy.user_directed_downloads);
-            assert!(!policy.direct_network, "{mode:?}");
+            assert!(!policy.direct_network && !policy.strict_tls, "{mode:?}");
         }
     }
 }

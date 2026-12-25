@@ -1,0 +1,137 @@
+diff --git a/chrome/browser/policy/chrome_browser_policy_connector.cc b/chrome/browser/policy/chrome_browser_policy_connector.cc
+index e7fe559e07eb6a2168b2e00a7a848209f9dd9521..8531d97721e93d85a0788c46ab86cd710b4a124e 100644
+--- a/chrome/browser/policy/chrome_browser_policy_connector.cc
++++ b/chrome/browser/policy/chrome_browser_policy_connector.cc
+@@ -119,11 +119,10 @@ class StainlessPolicyProvider final : public ConfigurationPolicyProvider {
+     for (const char* name :
+          {"AccessibilityImageLabelsEnabled", "AlternateErrorPagesEnabled",
+           "AutofillCreditCardEnabled", "BrowserGuestModeEnabled",
+-          "CloudReportingEnabled",
+-          "CloudProfileReportingEnabled", "EnableMediaRouter",
+-          "LiveCaptionEnabled", "LiveTranslateEnabled",
+-          "MetricsReportingEnabled",
+-          "PrivacySandboxAdMeasurementEnabled", "PrivacySandboxAdTopicsEnabled",
++          "CloudReportingEnabled", "CloudProfileReportingEnabled",
++          "EnableMediaRouter", "LiveCaptionEnabled", "LiveTranslateEnabled",
++          "MetricsReportingEnabled", "PrivacySandboxAdMeasurementEnabled",
++          "PrivacySandboxAdTopicsEnabled",
+           "PrivacySandboxSiteEnabledAdsEnabled", "SearchSuggestEnabled",
+           "SpellCheckServiceEnabled", "TranslateEnabled",
+           "UrlKeyedAnonymizedDataCollectionEnabled", "UserFeedbackAllowed",
+@@ -148,6 +147,11 @@ class StainlessPolicyProvider final : public ConfigurationPolicyProvider {
+       blocked_extensions.Append("*");
+       set("ExtensionInstallBlocklist",
+           base::Value(std::move(blocked_extensions)));
++      // Warn before every unencrypted site, and allow no way past a
++      // certificate error or blocked unencrypted content.
++      set("HttpsOnlyMode", base::Value("force_enabled"));
++      set("SSLErrorOverrideAllowed", base::Value(false));
++      set("DefaultInsecureContentSetting", base::Value(2));
+     }
+     if (managed_mode == "guest") {
+       // Guest's root lives on a RAM disk. Block the paths that write files
+diff --git a/chrome/browser/ui/views/stainless_mode_policy_browsertest.cc b/chrome/browser/ui/views/stainless_mode_policy_browsertest.cc
+index 80defa23d692a45029922aaddbc2224412520a18..5245eb60f28cdc49b7fbfe9c7a6fd0bbab91b2fb 100644
+--- a/chrome/browser/ui/views/stainless_mode_policy_browsertest.cc
++++ b/chrome/browser/ui/views/stainless_mode_policy_browsertest.cc
+@@ -18,6 +18,7 @@
+ #include "chrome/test/base/in_process_browser_test.h"
+ #include "chrome/test/base/ui_test_utils.h"
+ #include "components/content_settings/core/browser/host_content_settings_map.h"
++#include "components/content_settings/core/common/pref_names.h"
+ #include "components/history/core/browser/history_service.h"
+ #include "components/password_manager/core/common/password_manager_pref_names.h"
+ #include "components/policy/core/common/policy_pref_names.h"
+@@ -39,13 +40,14 @@ struct ModeRow {
+   bool downloads;
+   bool save_as_pdf;
+   bool file_system_writes;
++  bool strict_tls;
+ };
+ 
+ // Standard, managed Incognito and Guest rows of the matrix.
+ constexpr ModeRow kRows[] = {
+-    {"standard", false, true, true, true, true, true, true, true},
+-    {"incognito", true, false, false, false, false, true, true, true},
+-    {"guest", true, false, false, false, false, false, false, false},
++    {"standard", false, true, true, true, true, true, true, true, false},
++    {"incognito", true, false, false, false, false, true, true, true, true},
++    {"guest", true, false, false, false, false, false, false, false, true},
+ };
+ 
+ }  // namespace
+@@ -56,8 +58,7 @@ class StainlessModePolicyMatrixBrowserTest
+  protected:
+   void SetUpCommandLine(base::CommandLine* command_line) override {
+     InProcessBrowserTest::SetUpCommandLine(command_line);
+-    command_line->AppendSwitchASCII("stainless-managed-mode",
+-                                    GetParam().mode);
++    command_line->AppendSwitchASCII("stainless-managed-mode", GetParam().mode);
+     if (GetParam().off_the_record) {
+       command_line->AppendSwitch("incognito");
+       command_line->AppendSwitch("disable-extensions");
+@@ -82,8 +83,9 @@ IN_PROC_BROWSER_TEST_P(StainlessModePolicyMatrixBrowserTest,
+   // Storage and identity: private modes browse in an off-the-record profile
+   // and cannot open a regular window.
+   EXPECT_EQ(row.off_the_record, browser()->GetProfile()->IsOffTheRecord());
+-  EXPECT_EQ(row.off_the_record ? 2 : 0,
+-            prefs().GetInteger(policy::policy_prefs::kIncognitoModeAvailability));
++  EXPECT_EQ(
++      row.off_the_record ? 2 : 0,
++      prefs().GetInteger(policy::policy_prefs::kIncognitoModeAvailability));
+   EXPECT_EQ(row.add_profiles,
+             local_state().GetBoolean(prefs::kBrowserAddPersonEnabled));
+ 
+@@ -95,7 +97,8 @@ IN_PROC_BROWSER_TEST_P(StainlessModePolicyMatrixBrowserTest,
+   const GURL page = embedded_test_server()->GetURL("/title1.html");
+   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), page));
+   ui_test_utils::HistoryEnumerator enumerator(original());
+-  EXPECT_EQ(row.records_history, std::ranges::contains(enumerator.urls(), page));
++  EXPECT_EQ(row.records_history,
++            std::ranges::contains(enumerator.urls(), page));
+ 
+   // Extensions.
+   const base::ListValue& denied =
+@@ -105,9 +108,9 @@ IN_PROC_BROWSER_TEST_P(StainlessModePolicyMatrixBrowserTest,
+                                  "disable-extensions"));
+ 
+   // Local passwords.
+-  EXPECT_EQ(row.local_passwords,
+-            prefs().GetBoolean(
+-                password_manager::prefs::kCredentialsEnableService));
++  EXPECT_EQ(
++      row.local_passwords,
++      prefs().GetBoolean(password_manager::prefs::kCredentialsEnableService));
+   EXPECT_EQ(row.local_passwords,
+             prefs().IsUserModifiablePreference(
+                 password_manager::prefs::kCredentialsEnableService));
+@@ -117,13 +120,22 @@ IN_PROC_BROWSER_TEST_P(StainlessModePolicyMatrixBrowserTest,
+             prefs().GetInteger(policy::policy_prefs::kDownloadRestrictions));
+   EXPECT_EQ(row.save_as_pdf,
+             !std::ranges::contains(prefs().GetList(prefs::kPrinterTypeDenyList),
+-                            base::Value("pdf")));
+-  EXPECT_EQ(row.file_system_writes ? CONTENT_SETTING_ASK
+-                                   : CONTENT_SETTING_BLOCK,
+-            HostContentSettingsMapFactory::GetForProfile(
+-                browser()->GetProfile())
+-                ->GetDefaultContentSetting(
+-                    ContentSettingsType::FILE_SYSTEM_WRITE_GUARD));
++                                   base::Value("pdf")));
++  EXPECT_EQ(
++      row.file_system_writes ? CONTENT_SETTING_ASK : CONTENT_SETTING_BLOCK,
++      HostContentSettingsMapFactory::GetForProfile(browser()->GetProfile())
++          ->GetDefaultContentSetting(
++              ContentSettingsType::FILE_SYSTEM_WRITE_GUARD));
++
++  // Encryption: private modes warn before unencrypted sites and offer no way
++  // past a certificate error or blocked unencrypted content.
++  EXPECT_EQ(row.strict_tls, prefs().GetBoolean(prefs::kHttpsOnlyModeEnabled));
++  EXPECT_EQ(row.strict_tls,
++            prefs().IsManagedPreference(prefs::kHttpsOnlyModeEnabled));
++  EXPECT_EQ(!row.strict_tls,
++            prefs().GetBoolean(prefs::kSSLErrorOverrideAllowed));
++  EXPECT_EQ(row.strict_tls, prefs().IsManagedPreference(
++                                prefs::kManagedDefaultInsecureContentSetting));
+ 
+   // Private modes cannot keep a background browser alive.
+   if (row.off_the_record) {
