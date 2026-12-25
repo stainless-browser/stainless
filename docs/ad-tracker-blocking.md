@@ -27,7 +27,7 @@ This first version has limits:
   400 of 25,000 rules that need a script, such as those that look for a text, or that restyle a page
   instead of hiding a part of it. If the lists name a whole site as an exception for the general
   rules, only the rules written for that site apply to it.
-- There are no custom rules, regional lists, scriptlets or list of blocked requests per page yet.
+- There are no regional lists, scriptlets or list of blocked requests per page yet.
 
 ## When a site does not work
 
@@ -40,6 +40,31 @@ site information panel next to the address. After 30 days the site is filtered a
 trackers** lists every exception, removes them, and turns blocking off for the whole profile.
 You cannot add a site there. Choosing **Allow** for ads and trackers in one site's own settings page
 adds an exception that does not expire.
+
+## Your own rules
+
+**Settings > Privacy and security > Site settings > Additional content settings > Ads and
+trackers > Your rules** takes one rule per line, in the syntax of EasyList:
+
+| Rule | Effect |
+| --- | --- |
+| `\|\|ads.example.com^` | Blocks requests to this site and its subdomains, in any page |
+| `\|\|ads.example.com^$script,domain=news.example` | The same, only for scripts in pages of `news.example` |
+| `@@\|\|cdn.example.com^` | Allows requests that a list blocks |
+| `@@\|\|news.example^$document` | Turns blocking and hiding off on this site |
+| `example.com##.banner` | Hides elements on this site. Without a site, it hides them everywhere |
+| `example.com#@#.banner` | Shows elements that a rule with the same selector hides |
+| `! A note` | Does nothing |
+
+Your rules win over the built-in lists. They apply to pages that you open or reload after you
+choose **Save rules**. A site that is allowed to show ads is not filtered by them either.
+
+The page names each line that cannot be used, by its number. These are regular expressions,
+rules for popup windows, options that the engine does not have, and hiding rules that need a
+script. The other lines still apply. The limit is 256 KB, which is some thousands of rules.
+
+The rules belong to one profile and are saved in it as plain text. Incognito windows of the profile
+use them too. They are not in [settings files](settings-transfer.md).
 
 ## Which rule blocked a request
 

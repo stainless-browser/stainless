@@ -1,0 +1,2186 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 83fd47bb07f8a535bcd048be444236cc134922f9..e3d6859f849816eeb03e63f82b757aa9cb5b2797 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3537,6 +3537,30 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_UPDATES_VIA_MENU" desc="Explains the native Stainless updater rather than Google updater." translateable="false">
+         Stainless preview updates are handled by the Stainless Updates menu.
+       </message>
++      <message name="IDS_STAINLESS_BLOCKER_RULES" desc="Title of the section with blocker rules that the user wrote." translateable="false">
++        Your rules
++      </message>
++      <message name="IDS_STAINLESS_BLOCKER_RULES_DESCRIPTION" desc="Explains the syntax and effect of custom blocker rules." translateable="false">
++        One rule per line, in the syntax of EasyList. Your rules win over the built-in lists. They apply to pages you open or reload after saving, except on sites that are allowed to show ads.
++      </message>
++      <message name="IDS_STAINLESS_BLOCKER_RULES_EXAMPLES" desc="Example custom blocker rules. Do not change the rules themselves." translateable="false">
++        ||ads.example.com^ blocks a site in other pages. @@||cdn.example.com^ allows one. example.com##.banner hides a part of a page, and example.com#@#.banner shows it again.
++      </message>
++      <message name="IDS_STAINLESS_BLOCKER_RULES_SAVE" desc="Button that saves the custom blocker rules." translateable="false">
++        Save rules
++      </message>
++      <message name="IDS_STAINLESS_BLOCKER_RULES_COUNT" desc="How many custom blocker rules apply." translateable="false">
++        Rules in use: <ph name="COUNT">$1<ex>12</ex></ph>
++      </message>
++      <message name="IDS_STAINLESS_BLOCKER_RULES_REJECTED" desc="A line of the custom blocker rules that has no effect." translateable="false">
++        Line <ph name="LINE">$1<ex>3</ex></ph> cannot be used: <ph name="TEXT">$2<ex>/banner[0-9]+/</ex></ph>
++      </message>
++      <message name="IDS_STAINLESS_BLOCKER_RULES_MORE_REJECTED" desc="How many more lines of the custom rules have no effect." translateable="false">
++        Other lines that cannot be used: <ph name="COUNT">$1<ex>4</ex></ph>
++      </message>
++      <message name="IDS_STAINLESS_BLOCKER_RULES_TOO_LONG" desc="The custom blocker rules exceed the size limit." translateable="false">
++        Nothing was saved. The rules are longer than 256 KB.
++      </message>
+       <message name="IDS_STAINLESS_THREAT_PROTECTION_UNAVAILABLE" desc="Required note about the limits of Stainless threat protection, not a setting." translateable="false">
+         Google Safe Browsing and download-reputation checks are not included. Stainless blocks domains on open threat lists instead; it cannot scan downloads or recognize new dangerous pages that are not listed yet. Normal HTTPS certificate validation remains enabled.
+       </message>
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+index 9d42ae7d67092eb0b7932498543538f7560b7a1b..fcb9dcd290f5c7f71b21221628f8d5947b2a070d 100644
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -468,6 +468,7 @@ source_set("impl") {
+ 
+   if (is_mac) {
+     deps += [
++      "//chrome/browser/stainless_blocker:custom_rules",
+       "//chrome/browser/stainless_local",
+       "//chrome/browser/stainless_search:core",
+       "//chrome/browser/stainless_resources",
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 07282aad3402ed6ae29a1edd879fb576d0179519..1ba19f95caf5a61eaea96666c1b33c7d16f83b81 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -522,6 +522,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/media/webrtc/system_media_capture_permissions_stats_mac.h"
++#include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_local/local_broker.h"
+ #include "chrome/browser/stainless_site_compatibility/site_compatibility.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+@@ -2163,6 +2164,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   TRACE_EVENT0("browser", "chrome::RegisterProfilePrefs");
+ #if BUILDFLAG(IS_MAC)
+   registry->RegisterDictionaryPref(stainless::kKeyboardShortcutsPref);
++  stainless_blocker::RegisterProfilePrefs(registry);
+   stainless_local::RegisterProfilePrefs(registry);
+   stainless_search::RegisterProfilePrefs(registry);
+   stainless::RegisterSiteCompatibilityProfilePrefs(registry);
+diff --git a/chrome/browser/profiles/BUILD.gn b/chrome/browser/profiles/BUILD.gn
+index 70823376133f0788a10ed0d74572b25d02c80067..69f1db53d6f3969ef8542390315d040f89ec7371 100644
+--- a/chrome/browser/profiles/BUILD.gn
++++ b/chrome/browser/profiles/BUILD.gn
+@@ -874,6 +874,7 @@ source_set("profiles_extra_parts_impl") {
+     "//chrome/browser/skills",
+     "//chrome/browser/speech",
+     "//chrome/browser/ssl",
++    "//chrome/browser/stainless_blocker:custom_rules",
+     "//chrome/browser/stainless_resources",
+     "//chrome/browser/storage",
+     "//chrome/browser/storage_access_api",
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index 971190bc1dc94f93ba09acfee780239d6a958157..1b7c1e476ae0432c13fe51ff745b308cfb2e5ff1 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -214,6 +214,7 @@
+ #include "chrome/browser/push_messaging/push_messaging_service_factory.h"
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/push_messaging/stainless_push_messaging_service.h"
++#include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_local/local_models.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+ #endif
+@@ -1382,6 +1383,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+   PushMessagingServiceFactory::GetInstance();
+ #if BUILDFLAG(IS_MAC)
+   stainless::EnsurePushMessagingServiceFactory();
++  stainless_blocker::EnsureCustomRulesFactory();
+   stainless_local::EnsureLocalModelsFactory();
+   stainless::EnsureResourceLimiterFactory();
+ #endif
+diff --git a/chrome/browser/resources/settings/BUILD.gn b/chrome/browser/resources/settings/BUILD.gn
+index 5fe7ea79ff99be06f56b0adf62692abeb5964aa3..6f12c8a65fd20074a034e033409c0cd4b95f8a1c 100644
+--- a/chrome/browser/resources/settings/BUILD.gn
++++ b/chrome/browser/resources/settings/BUILD.gn
+@@ -794,6 +794,7 @@ build_webui("build") {
+     "site_favicon.css",
+     "site_settings/action_link.css",
+     "site_settings/add_site_dialog.css",
++    "site_settings/ads_page.css",
+     "site_settings/all_sites.css",
+     "site_settings/category_setting_exceptions.css",
+     "site_settings/chooser_exception_list.css",
+diff --git a/chrome/browser/resources/settings/site_settings/ads_page.css b/chrome/browser/resources/settings/site_settings/ads_page.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..4946d92c27ad93d7727e79d909176b163c4ae948
+--- /dev/null
++++ b/chrome/browser/resources/settings/site_settings/ads_page.css
+@@ -0,0 +1,27 @@
++/* Copyright 2026 Synctune Open */
++
++/* #css_wrapper_metadata_start
++ * #type=style-lit
++ * #import=../settings_shared_lit.css.js
++ * #include=settings-shared-lit
++ * #css_wrapper_metadata_end */
++
++#rules {
++  border-top: var(--cr-separator-line);
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 16px var(--cr-section-padding);
++}
++
++#rules h2 {
++  margin: 0;
++}
++
++#saveRules {
++  align-self: flex-start;
++}
++
++#rulesStatus {
++  overflow-wrap: anywhere;
++}
+diff --git a/chrome/browser/resources/settings/site_settings/ads_page.html b/chrome/browser/resources/settings/site_settings/ads_page.html
+index 9b44fadf1e39489db096cb695100121349785d0f..34d983bb31dd8789e1a69e209a8b405435980531 100644
+--- a/chrome/browser/resources/settings/site_settings/ads_page.html
++++ b/chrome/browser/resources/settings/site_settings/ads_page.html
+@@ -23,4 +23,20 @@ import {ContentSettingsTypes} from './constants.js';
+       block-header="$i18n{siteSettingsAdsBlockedExceptions}"
+       .searchFilter="${this.searchTerm_}">
+   </category-setting-exceptions>
++  <div id="rules">
++    <h2 class="cr-title-text">$i18n{stainlessBlockerRules}</h2>
++    <div class="secondary">$i18n{stainlessBlockerRulesDescription}</div>
++    <div class="secondary">$i18n{stainlessBlockerRulesExamples}</div>
++    <cr-textarea id="rulesInput" label="$i18n{stainlessBlockerRules}" rows="8"
++        maxlength="1000000" .value="${this.rulesText_}"
++        @value-changed="${this.onRulesValueChanged_}">
++    </cr-textarea>
++    <cr-button id="saveRules" ?disabled="${!this.canSaveRules_()}"
++        @click="${this.onSaveRulesClick_}">
++      $i18n{stainlessBlockerRulesSave}
++    </cr-button>
++    <div id="rulesStatus" class="secondary" role="status">
++      ${this.getRulesMessages_().map(item => html`<div>${item}</div>`)}
++    </div>
++  </div>
+ </settings-subpage>
+diff --git a/chrome/browser/resources/settings/site_settings/ads_page.ts b/chrome/browser/resources/settings/site_settings/ads_page.ts
+index b40acceea48f4c3b09c42b10765c9f1234e60c5b..aeead4f02055360efb21ad0d302f0af77fc9781c 100644
+--- a/chrome/browser/resources/settings/site_settings/ads_page.ts
++++ b/chrome/browser/resources/settings/site_settings/ads_page.ts
+@@ -5,16 +5,31 @@
+ import './category_setting_exceptions.js';
+ import './settings_category_default_radio_group.js';
+ import '../settings_page/settings_subpage.js';
++import 'chrome://resources/cr_elements/cr_button/cr_button.js';
++import 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
+ 
++import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
++import {sendWithPromise} from 'chrome://resources/js/cr.js';
+ import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ 
+ import {SettingsViewMixinLit} from '../settings_page/settings_view_mixin_lit.js';
+ import {getCss as getSettingsSharedCss} from '../settings_shared_lit.css.js';
+ 
++import {getCss} from './ads_page.css.js';
+ import {getHtml} from './ads_page.html.js';
+ import {getCss as getSiteSettingsSharedCss} from './site_settings_shared_lit.css.js';
+ 
+-const AdsPageElementBase = SettingsViewMixinLit(CrLitElement);
++// Keep in sync with stainless_blocker_rules_handler.cc.
++interface BlockerRules {
++  saved: boolean;
++  text: string;
++  count: number;
++  rejected: Array<{line: number, text: string}>;
++}
++
++const MAX_REJECTED_SHOWN = 20;
++
++const AdsPageElementBase = SettingsViewMixinLit(I18nMixinLit(CrLitElement));
+ 
+ export class AdsPageElement extends AdsPageElementBase {
+   static get is() {
+@@ -25,6 +40,7 @@ export class AdsPageElement extends AdsPageElementBase {
+     return [
+       getSettingsSharedCss(),
+       getSiteSettingsSharedCss(),
++      getCss(),
+     ];
+   }
+ 
+@@ -35,10 +51,58 @@ export class AdsPageElement extends AdsPageElementBase {
+   static override get properties() {
+     return {
+       searchTerm_: {type: String},
++      rules_: {type: Object},
++      rulesText_: {type: String},
+     };
+   }
+ 
+   protected accessor searchTerm_: string = '';
++  private accessor rules_: BlockerRules|null = null;
++  protected accessor rulesText_: string = '';
++
++  override connectedCallback() {
++    super.connectedCallback();
++    sendWithPromise<BlockerRules>('stainlessGetBlockerRules').then(rules => {
++      this.rules_ = rules;
++      this.rulesText_ = rules.text;
++    });
++  }
++
++  protected onRulesValueChanged_(e: CustomEvent<{value: string}>) {
++    this.rulesText_ = e.detail.value;
++  }
++
++  protected canSaveRules_(): boolean {
++    return this.rules_ !== null && this.rulesText_ !== this.rules_.text;
++  }
++
++  protected async onSaveRulesClick_() {
++    this.rules_ = await sendWithPromise<BlockerRules>(
++        'stainlessSetBlockerRules', this.rulesText_);
++  }
++
++  protected getRulesMessages_(): string[] {
++    if (!this.rules_) {
++      return [];
++    }
++    if (!this.rules_.saved) {
++      return [this.i18n('stainlessBlockerRulesTooLong')];
++    }
++    const {count, rejected} = this.rules_;
++    const messages = rejected.slice(0, MAX_REJECTED_SHOWN)
++                         .map(
++                             ({line, text}) => this.i18n(
++                                 'stainlessBlockerRulesRejected', line, text));
++    if (rejected.length > MAX_REJECTED_SHOWN) {
++      messages.push(this.i18n(
++          'stainlessBlockerRulesMoreRejected',
++          rejected.length - MAX_REJECTED_SHOWN));
++    }
++    if (count > 0) {
++      messages.unshift(this.i18n('stainlessBlockerRulesCount', count));
++    }
++    return messages;
++  }
+ 
+   protected onSearchTermChanged_(e: CustomEvent<{value: string}>) {
+     this.searchTerm_ = e.detail.value;
+diff --git a/chrome/browser/stainless_blocker/BUILD.gn b/chrome/browser/stainless_blocker/BUILD.gn
+index ae6d0fcbfab1da57aec86324a1f1b96fd5987369..1c47df4ac427fc6d35afbb003fefca76ecb6731f 100644
+--- a/chrome/browser/stainless_blocker/BUILD.gn
++++ b/chrome/browser/stainless_blocker/BUILD.gn
+@@ -86,10 +86,45 @@ source_set("stainless_blocker") {
+   ]
+ }
+ 
++source_set("rule_compiler") {
++  sources = [
++    "rule_compiler.cc",
++    "rule_compiler.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    "//components/subresource_filter/core/common",
++    "//components/subresource_filter/tools/rule_parser",
++    "//components/url_pattern_index/proto:url_pattern_index",
++    "//url",
++  ]
++}
++
++source_set("custom_rules") {
++  sources = [
++    "custom_rules.cc",
++    "custom_rules.h",
++  ]
++  public_deps = [
++    ":rule_compiler",
++    "//base",
++    "//components/keyed_service/core",
++    "//components/prefs",
++  ]
++  deps = [
++    "//chrome/browser/profiles:profile",
++    "//components/subresource_filter/content/browser",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "blocker_unittest.cc" ]
++  sources = [
++    "blocker_unittest.cc",
++    "rule_compiler_unittest.cc",
++  ]
+   deps = [
++    ":rule_compiler",
+     ":rules_header",
+     "//base",
+     "//base/test:test_support",
+@@ -98,9 +133,11 @@ source_set("unit_tests") {
+     "//components/subresource_filter/content/browser",
+     "//components/subresource_filter/core/browser",
+     "//components/subresource_filter/core/common",
++    "//components/subresource_filter/core/mojom",
+     "//components/sync_preferences:test_support",
+     "//components/url_pattern_index",
+     "//components/url_pattern_index/proto:url_pattern_index",
++    "//testing/gmock",
+     "//testing/gtest",
+     "//url",
+   ]
+diff --git a/chrome/browser/stainless_blocker/custom_rules.cc b/chrome/browser/stainless_blocker/custom_rules.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1701c384446f8dc776bb6b3dd0ca779b0e8273f8
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/custom_rules.cc
+@@ -0,0 +1,110 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_blocker/custom_rules.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++#include "components/subresource_filter/content/browser/custom_ruleset.h"
++
++namespace stainless_blocker {
++
++namespace {
++
++class CustomRulesFactory final : public ProfileKeyedServiceFactory {
++ public:
++  static CustomRulesFactory* Get() {
++    static base::NoDestructor<CustomRulesFactory> factory;
++    return factory.get();
++  }
++
++  // An Incognito window has processes of its own, which need the rules too.
++  CustomRulesFactory()
++      : ProfileKeyedServiceFactory(
++            "StainlessCustomRules",
++            ProfileSelections::Builder()
++                .WithRegular(ProfileSelection::kOwnInstance)
++                .WithGuest(ProfileSelection::kOwnInstance)
++                .WithSystem(ProfileSelection::kNone)
++                .Build()) {}
++
++  CustomRules* ForProfile(Profile* profile) {
++    return static_cast<CustomRules*>(
++        GetServiceForBrowserContext(profile, /*create=*/true));
++  }
++
++ private:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override {
++    return std::make_unique<CustomRules>(Profile::FromBrowserContext(context));
++  }
++
++  bool ServiceIsCreatedWithBrowserContext() const override { return true; }
++};
++
++}  // namespace
++
++void RegisterProfilePrefs(PrefRegistrySimple* registry) {
++  registry->RegisterStringPref(kCustomRulesPref, "");
++}
++
++CustomRules::CustomRules(Profile* profile) : profile_(profile) {
++  registrar_.Init(profile->GetPrefs());
++  registrar_.Add(kCustomRulesPref, base::BindRepeating(&CustomRules::Apply,
++                                                       base::Unretained(this)));
++  if (!GetText().empty()) {
++    Apply();
++  }
++}
++
++CustomRules::~CustomRules() = default;
++
++// static
++CustomRules* CustomRules::Get(Profile* profile) {
++  return CustomRulesFactory::Get()->ForProfile(profile);
++}
++
++std::string CustomRules::GetText() const {
++  return registrar_.prefs()->GetString(kCustomRulesPref);
++}
++
++bool CustomRules::SetText(std::string_view text) {
++  if (text.size() > kMaximumCustomRulesSize) {
++    return false;
++  }
++  registrar_.prefs()->SetString(kCustomRulesPref, text);
++  return true;
++}
++
++void CustomRules::Shutdown() {
++  registrar_.Reset();
++  profile_ = nullptr;
++}
++
++void CustomRules::Apply() {
++  CompiledRules rules;
++  const std::string text = GetText();
++  if (text.size() <= kMaximumCustomRulesSize) {
++    rules = CompileRules(text);
++  } else {
++    LOG(ERROR) << "The custom blocker rules in the profile are too long. They "
++                  "do not apply.";
++  }
++  rule_count_ = rules.rule_count;
++  rejected_ = std::move(rules.rejected);
++  subresource_filter::SetCustomRuleset(profile_, std::move(rules.index),
++                                       std::move(rules.hiding_rules));
++}
++
++void EnsureCustomRulesFactory() {
++  CustomRulesFactory::Get();
++}
++
++}  // namespace stainless_blocker
+diff --git a/chrome/browser/stainless_blocker/custom_rules.h b/chrome/browser/stainless_blocker/custom_rules.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..186c87c40c8680684d6f8e23e796d4e5a41deec6
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/custom_rules.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_BLOCKER_CUSTOM_RULES_H_
++#define CHROME_BROWSER_STAINLESS_BLOCKER_CUSTOM_RULES_H_
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "chrome/browser/stainless_blocker/rule_compiler.h"
++#include "components/keyed_service/core/keyed_service.h"
++#include "components/prefs/pref_change_registrar.h"
++
++class PrefRegistrySimple;
++class Profile;
++
++namespace stainless_blocker {
++
++inline constexpr char kCustomRulesPref[] = "stainless.blocker.custom_rules";
++
++// Compiling happens before the first page of a profile can load.
++inline constexpr size_t kMaximumCustomRulesSize = 256 * 1024;
++
++void RegisterProfilePrefs(PrefRegistrySimple* registry);
++
++// Applies the blocker rules that the user wrote in one profile.
++class CustomRules : public KeyedService {
++ public:
++  explicit CustomRules(Profile* profile);
++  CustomRules(const CustomRules&) = delete;
++  CustomRules& operator=(const CustomRules&) = delete;
++  ~CustomRules() override;
++
++  // Null for profiles that show no web pages.
++  static CustomRules* Get(Profile* profile);
++
++  std::string GetText() const;
++  // Saves and applies `text`. Returns false, and changes nothing, if it is
++  // longer than kMaximumCustomRulesSize.
++  bool SetText(std::string_view text);
++
++  size_t rule_count() const { return rule_count_; }
++  const std::vector<RejectedRule>& rejected() const { return rejected_; }
++
++  // KeyedService:
++  void Shutdown() override;
++
++ private:
++  void Apply();
++
++  raw_ptr<Profile> profile_;
++  PrefChangeRegistrar registrar_;
++  size_t rule_count_ = 0;
++  std::vector<RejectedRule> rejected_;
++};
++
++void EnsureCustomRulesFactory();
++
++}  // namespace stainless_blocker
++
++#endif  // CHROME_BROWSER_STAINLESS_BLOCKER_CUSTOM_RULES_H_
+diff --git a/chrome/browser/stainless_blocker/rule_compiler.cc b/chrome/browser/stainless_blocker/rule_compiler.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..61b788a10fb602568222613566fba399c4752bdd
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/rule_compiler.cc
+@@ -0,0 +1,217 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_blocker/rule_compiler.h"
++
++#include <map>
++#include <optional>
++#include <utility>
++
++#include "base/containers/fixed_flat_set.h"
++#include "base/containers/span.h"
++#include "base/hash/hash.h"
++#include "base/logging.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "components/subresource_filter/core/common/indexed_ruleset.h"
++#include "components/subresource_filter/tools/rule_parser/rule_parser.h"
++#include "components/url_pattern_index/proto/rules.pb.h"
++#include "url/gurl.h"
++
++namespace stainless_blocker {
++
++namespace {
++
++// Keep in sync with make_hiding_rules.py. Other names are extended selectors
++// that need scripts, such as :has-text().
++constexpr auto kPseudoClasses = base::MakeFixedFlatSet<std::string_view>(
++    {"active",        "after",      "before",         "checked",
++     "disabled",      "empty",      "enabled",        "first-child",
++     "first-of-type", "has",        "hover",          "is",
++     "lang",          "last-child", "last-of-type",   "link",
++     "not",           "nth-child",  "nth-last-child", "nth-last-of-type",
++     "nth-of-type",   "only-child", "only-of-type",   "root",
++     "target",        "visited",    "where"});
++
++// Whether `selector` stays inside its own style rule and needs no script. The
++// engine ignores a rule whose selector is wrong in another way.
++bool IsSupportedSelector(std::string_view selector) {
++  if (selector.empty() || selector[0] == '+' || selector[0] == '^') {
++    return false;
++  }
++  std::string open;  // The brackets that are open, and the quote.
++  for (size_t i = 0; i < selector.size(); ++i) {
++    const char c = selector[i];
++    if (base::IsAsciiControl(c)) {
++      return false;
++    }
++    if (c == '\\') {
++      if (++i == selector.size() || base::IsAsciiControl(selector[i])) {
++        return false;
++      }
++      continue;
++    }
++    const char last = open.empty() ? '\0' : open.back();
++    if (last == '"' || last == '\'') {
++      if (c == last) {
++        open.pop_back();
++      }
++      continue;
++    }
++    switch (c) {
++      case '{':
++      case '}':
++        return false;
++      case '/':
++        if (selector.substr(i).starts_with("/*")) {
++          return false;
++        }
++        break;
++      case '"':
++      case '\'':
++      case '(':
++      case '[':
++        open.push_back(c);
++        break;
++      case ')':
++      case ']':
++        if (last != (c == ')' ? '(' : '[')) {
++          return false;
++        }
++        open.pop_back();
++        break;
++      case ':': {
++        if (last == '[') {
++          break;
++        }
++        const size_t begin = selector.find_first_not_of(':', i);
++        size_t end = begin;
++        while (end < selector.size() &&
++               (base::IsAsciiAlpha(selector[end]) || selector[end] == '-')) {
++          ++end;
++        }
++        if (begin == std::string_view::npos ||
++            !kPseudoClasses.contains(
++                base::ToLowerASCII(selector.substr(begin, end - begin)))) {
++          return false;
++        }
++        i = end - 1;
++        break;
++      }
++    }
++  }
++  return open.empty();
++}
++
++// The name that a page's address has for `domain`, which can end in ".*".
++std::optional<std::string> CanonicalDomain(std::string_view domain) {
++  std::string_view suffix;
++  if (auto name = base::RemoveSuffix(domain, ".*")) {
++    domain = *name;
++    suffix = ".*";
++  }
++  if (domain.empty() ||
++      domain.find_first_of("/:@?#*\\ \t") != std::string_view::npos) {
++    return std::nullopt;
++  }
++  const GURL url(base::StrCat({"https://", domain, "/"}));
++  if (!url.is_valid() || !url.has_host()) {
++    return std::nullopt;
++  }
++  return base::StrCat({url.host(), suffix});
++}
++
++// The hiding rules of each domain. "" has those for every site.
++using HidingRules = std::map<std::string, std::vector<std::string>>;
++
++bool AddHidingRule(const subresource_filter::StyleRule& rule,
++                   HidingRules& rules) {
++  const std::string_view selector =
++      base::TrimWhitespaceASCII(rule.selector, base::TRIM_ALL);
++  if (!IsSupportedSelector(selector)) {
++    return false;
++  }
++  std::vector<std::string> domains;
++  for (const std::string& name : rule.domains) {
++    std::optional<std::string> domain = CanonicalDomain(name);
++    if (!domain) {
++      return false;
++    }
++    domains.push_back(*std::move(domain));
++  }
++  if (domains.empty()) {
++    domains.emplace_back();
++  }
++  for (const std::string& domain : domains) {
++    rules[domain].push_back(
++        base::StrCat({rule.is_allowlist ? "-" : "+", selector}));
++  }
++  return true;
++}
++
++}  // namespace
++
++CompiledRules::CompiledRules() = default;
++CompiledRules::CompiledRules(CompiledRules&&) = default;
++CompiledRules& CompiledRules::operator=(CompiledRules&&) = default;
++CompiledRules::~CompiledRules() = default;
++
++CompiledRules CompileRules(std::string_view text) {
++  CompiledRules result;
++  // The engine separates its caches by this number.
++  subresource_filter::RulesetIndexer indexer(base::FastHash(text));
++  subresource_filter::RuleParser parser;
++  HidingRules hiding_rules;
++  bool has_network_rule = false;
++  size_t line_number = 0;
++  for (std::string_view line : base::SplitStringPiece(
++           text, "\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    ++line_number;
++    if (line.empty() || line[0] == '!' || line[0] == '[') {
++      continue;
++    }
++    bool added = false;
++    switch (parser.Parse(line)) {
++      case url_pattern_index::proto::RULE_TYPE_URL:
++        // The parser takes notes, hosts files and extended hiding rules such as
++        // "example.com#?#.ad" for addresses, but none can match a request.
++        added = base::IsStringASCII(line) &&
++                line.find_first_of(" \t#") == std::string_view::npos &&
++                indexer.AddUrlRule(parser.url_rule().ToProtobuf());
++        has_network_rule |= added;
++        break;
++      case url_pattern_index::proto::RULE_TYPE_STYLE:
++        added = AddHidingRule(parser.style_rule(), hiding_rules);
++        break;
++      default:
++        break;
++    }
++    if (added) {
++      ++result.rule_count;
++    } else {
++      result.rejected.push_back({line_number, std::string(line)});
++    }
++  }
++
++  if (has_network_rule) {
++    indexer.Finish();
++    base::MappedReadOnlyRegion memory =
++        base::ReadOnlySharedMemoryRegion::Create(indexer.data().size());
++    if (memory.IsValid()) {
++      base::span(memory.mapping).copy_from(indexer.data());
++      result.index = std::move(memory.region);
++    } else {
++      LOG(ERROR) << "No shared memory for the custom blocker rules. They do "
++                    "not apply.";
++    }
++  }
++  std::vector<std::string> lines;
++  for (const auto& [domain, rules] : hiding_rules) {
++    lines.push_back(
++        base::StrCat({domain, "\t", base::JoinString(rules, "\t")}));
++  }
++  result.hiding_rules = base::JoinString(lines, "\n");
++  return result;
++}
++
++}  // namespace stainless_blocker
+diff --git a/chrome/browser/stainless_blocker/rule_compiler.h b/chrome/browser/stainless_blocker/rule_compiler.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..877e1c75b743bcff3b092d1be0c9567205699a23
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/rule_compiler.h
+@@ -0,0 +1,43 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_BLOCKER_RULE_COMPILER_H_
++#define CHROME_BROWSER_STAINLESS_BLOCKER_RULE_COMPILER_H_
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/memory/read_only_shared_memory_region.h"
++
++namespace stainless_blocker {
++
++struct RejectedRule {
++  size_t line;  // Counted from 1.
++  std::string text;
++
++  friend bool operator==(const RejectedRule&, const RejectedRule&) = default;
++};
++
++struct CompiledRules {
++  CompiledRules();
++  CompiledRules(CompiledRules&&);
++  CompiledRules& operator=(CompiledRules&&);
++  ~CompiledRules();
++
++  // The indexed network rules. Invalid if there are none.
++  base::ReadOnlySharedMemoryRegion index;
++  // In the format of kSiteRules in chrome/renderer/stainless_hiding.
++  std::string hiding_rules;
++  size_t rule_count = 0;
++  std::vector<RejectedRule> rejected;
++};
++
++// Compiles rules in the syntax of the filter lists, one per line. Empty lines
++// and comments ("!" or "[") are skipped. Lines that cannot work here, such as
++// regular expressions, are rejected instead of doing nothing.
++CompiledRules CompileRules(std::string_view text);
++
++}  // namespace stainless_blocker
++
++#endif  // CHROME_BROWSER_STAINLESS_BLOCKER_RULE_COMPILER_H_
+diff --git a/chrome/browser/stainless_blocker/rule_compiler_unittest.cc b/chrome/browser/stainless_blocker/rule_compiler_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4af64c8046f814180a4ceb04251777564926c0c4
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/rule_compiler_unittest.cc
+@@ -0,0 +1,145 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_blocker/rule_compiler.h"
++
++#include <string>
++#include <string_view>
++
++#include "base/files/file.h"
++#include "base/memory/scoped_refptr.h"
++#include "components/subresource_filter/core/common/document_subresource_filter.h"
++#include "components/subresource_filter/core/common/load_policy.h"
++#include "components/subresource_filter/core/common/memory_mapped_ruleset.h"
++#include "components/subresource_filter/core/mojom/subresource_filter.mojom.h"
++#include "components/url_pattern_index/proto/rules.pb.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace stainless_blocker {
++namespace {
++
++namespace proto = url_pattern_index::proto;
++using subresource_filter::DocumentSubresourceFilter;
++using subresource_filter::LoadPolicy;
++using subresource_filter::MemoryMappedRuleset;
++using ::testing::ElementsAre;
++using ::testing::IsEmpty;
++
++scoped_refptr<MemoryMappedRuleset> Ruleset(std::string_view text) {
++  return MemoryMappedRuleset::CreateFromSharedMemory(CompileRules(text).index);
++}
++
++// How a page at news.example with the bundled rules `bundled` and the user's
++// rules `custom` treats a request.
++LoadPolicy Policy(std::string_view bundled,
++                  std::string_view custom,
++                  std::string_view url,
++                  proto::ElementType type = proto::ELEMENT_TYPE_SCRIPT) {
++  subresource_filter::mojom::ActivationState state;
++  state.activation_level = subresource_filter::mojom::ActivationLevel::kEnabled;
++  DocumentSubresourceFilter filter(
++      url::Origin::Create(GURL("https://news.example/")), state,
++      Ruleset(bundled), "Test");
++  filter.SetCustomRuleset(Ruleset(custom));
++  return filter.GetLoadPolicy(GURL(url), type);
++}
++
++constexpr std::string_view kAd = "https://ads.example/a.js";
++
++TEST(RuleCompilerTest, CustomRulesWinOverTheBundledOnes) {
++  EXPECT_EQ(Policy("||ads.example^", "", kAd), LoadPolicy::DISALLOW);
++  EXPECT_EQ(Policy("||ads.example^", "||other.example^", kAd),
++            LoadPolicy::DISALLOW);
++  EXPECT_EQ(Policy("||other.example^", "||ads.example^", kAd),
++            LoadPolicy::DISALLOW);
++  EXPECT_EQ(Policy("||ads.example^", "@@||ads.example^", kAd),
++            LoadPolicy::EXPLICITLY_ALLOW);
++  EXPECT_EQ(Policy("||ads.example^\n@@||ads.example^", "||ads.example^", kAd),
++            LoadPolicy::DISALLOW);
++  EXPECT_EQ(Policy("||ads.example^", "||ads.example^\n@@||ads.example^", kAd),
++            LoadPolicy::EXPLICITLY_ALLOW);
++  EXPECT_EQ(Policy("||ads.example^", "@@||ads.example^", kAd,
++                   proto::ELEMENT_TYPE_SUBDOCUMENT),
++            LoadPolicy::EXPLICITLY_ALLOW);
++}
++
++TEST(RuleCompilerTest, OptionsLimitARule) {
++  EXPECT_EQ(Policy("||other.example^", "||ads.example^$image", kAd),
++            LoadPolicy::ALLOW);
++  EXPECT_EQ(
++      Policy("||other.example^", "||ads.example^$domain=news.example", kAd),
++      LoadPolicy::DISALLOW);
++  EXPECT_EQ(
++      Policy("||other.example^", "||ads.example^$domain=other.example", kAd),
++      LoadPolicy::ALLOW);
++}
++
++TEST(RuleCompilerTest, SkipsCommentsAndCountsRules) {
++  const CompiledRules rules = CompileRules(
++      "! A note\r\n[Adblock Plus]\r\n\r\n||ads.example^\r\n  ##.box  \r\n");
++  EXPECT_TRUE(rules.index.IsValid());
++  EXPECT_EQ(rules.rule_count, 2u);
++  EXPECT_THAT(rules.rejected, IsEmpty());
++  EXPECT_EQ(rules.hiding_rules, "\t+.box");
++}
++
++TEST(RuleCompilerTest, NoRulesMakeNoIndex) {
++  const CompiledRules rules = CompileRules("##.box");
++  EXPECT_FALSE(rules.index.IsValid());
++  EXPECT_EQ(MemoryMappedRuleset::CreateFromSharedMemory(rules.index), nullptr);
++  EXPECT_EQ(CompileRules("").hiding_rules, "");
++}
++
++TEST(RuleCompilerTest, SortsHidingRulesByDomain) {
++  EXPECT_EQ(CompileRules("Shop.example,news.example##.ad\n"
++                         "news.example#@#.box\n"
++                         "shop.*##div:has(> a[href*=\"{x}\"])\n"
++                         "b\u00fccher.example##.\u00fcber\n"
++                         "#@#.ok")
++                .hiding_rules,
++            "\t-.ok\n"
++            "news.example\t+.ad\t-.box\n"
++            "shop.*\t+div:has(> a[href*=\"{x}\"])\n"
++            "shop.example\t+.ad\n"
++            "xn--bcher-kva.example\t+.\u00fcber");
++}
++
++TEST(RuleCompilerTest, RejectsWhatCannotWork) {
++  for (std::string_view line : {"/banner[0-9]+/",
++                                "||ads.example^$redirect=noop.js",
++                                "||ads.example^$popup",
++                                "@@||news.example^$generichide",
++                                "0.0.0.0 ads.example",
++                                "just a note",
++                                "example.com##",
++                                "example.com#?#.ad",
++                                "##.ad:has-text(Sponsored)",
++                                "##+js(set, a, 1)",
++                                "##.ad{color:red}",
++                                "##.a } body { color: red",
++                                "##.ad /* x",
++                                "##.ad[title=\"x]",
++                                "##.ad)",
++                                "##.ad:is(.b",
++                                "##.ad\\",
++                                "a b##.ad",
++                                "x/y##.ad",
++                                "~news.example##.ad"}) {
++    const CompiledRules rules = CompileRules(line);
++    EXPECT_EQ(rules.rule_count, 0u) << line;
++    EXPECT_THAT(rules.rejected, ElementsAre(RejectedRule{1, std::string(line)}))
++        << line;
++    EXPECT_FALSE(rules.index.IsValid()) << line;
++    EXPECT_EQ(rules.hiding_rules, "") << line;
++  }
++}
++
++TEST(RuleCompilerTest, NamesTheRejectedLine) {
++  EXPECT_THAT(CompileRules("||ads.example^\n\nnot a rule\n").rejected,
++              ElementsAre(RejectedRule{3, "not a rule"}));
++}
++
++}  // namespace
++}  // namespace stainless_blocker
+diff --git a/chrome/browser/ui/webui/settings/BUILD.gn b/chrome/browser/ui/webui/settings/BUILD.gn
+index 049a0f13bc55e6d267bc79def719938d3fd61983..815df6e3cbf4a34e95aef3a43541e09aef37453d 100644
+--- a/chrome/browser/ui/webui/settings/BUILD.gn
++++ b/chrome/browser/ui/webui/settings/BUILD.gn
+@@ -67,6 +67,7 @@ source_set("settings") {
+   ]
+   if (is_mac) {
+     sources += [
++      "stainless_blocker_rules_handler.h",
+       "stainless_local_services_handler.h",
+       "stainless_threat_protection_handler.h",
+     ]
+@@ -404,11 +405,13 @@ source_set("impl") {
+     sources += [
+       "mac_system_settings_handler.cc",
+       "settings_utils_mac.mm",
++      "stainless_blocker_rules_handler.cc",
+       "stainless_local_services_handler.cc",
+       "stainless_threat_protection_handler.cc",
+     ]
+     deps += [
+       "//chrome/browser/push_messaging",
++      "//chrome/browser/stainless_blocker:custom_rules",
+       "//chrome/browser/stainless_local",
+       "//chrome/browser/stainless_threats",
+     ]
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index ad905d3bc0cbaa9ed6383f53f029f7e52f526a7a..f37885abcc2863b174db756e24bf3d2a48d2311a 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -2640,6 +2640,14 @@ void AddPrivacyStrings(content::WebUIDataSource* html_source,
+       {"siteSettingsSublabel", IDS_SETTINGS_PERMISSIONS_DESCRIPTION},
+       {"securityPageTitle", IDS_SETTINGS_SECURITY},
+       {"securityPageDescription", IDS_STAINLESS_SECURITY_DESCRIPTION},
++      {"stainlessBlockerRules", IDS_STAINLESS_BLOCKER_RULES},
++      {"stainlessBlockerRulesDescription", IDS_STAINLESS_BLOCKER_RULES_DESCRIPTION},
++      {"stainlessBlockerRulesExamples", IDS_STAINLESS_BLOCKER_RULES_EXAMPLES},
++      {"stainlessBlockerRulesSave", IDS_STAINLESS_BLOCKER_RULES_SAVE},
++      {"stainlessBlockerRulesCount", IDS_STAINLESS_BLOCKER_RULES_COUNT},
++      {"stainlessBlockerRulesRejected", IDS_STAINLESS_BLOCKER_RULES_REJECTED},
++      {"stainlessBlockerRulesMoreRejected", IDS_STAINLESS_BLOCKER_RULES_MORE_REJECTED},
++      {"stainlessBlockerRulesTooLong", IDS_STAINLESS_BLOCKER_RULES_TOO_LONG},
+       {"stainlessThreatProtectionUnavailable",
+        IDS_STAINLESS_THREAT_PROTECTION_UNAVAILABLE},
+       {"stainlessThreatProtectionLabel", IDS_STAINLESS_THREAT_PROTECTION_LABEL},
+diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
+index d1ad77d08023adc1224a0756b3802ba1aa39f4ce..2263a2aaeed092f80a72fcaafd12fb5038cf2528 100644
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -210,6 +210,7 @@
+ #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h"
+ #include "chrome/browser/ui/webui/settings/stainless_local_services_handler.h"
+ #include "chrome/browser/ui/webui/settings/stainless_threat_protection_handler.h"
+ #include "chrome/browser/ui/webui/settings/mac_system_settings_handler.h"
+@@ -331,6 +332,7 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
+ 
+ #if BUILDFLAG(IS_MAC)
+   AddSettingsPageUIHandler(std::make_unique<MacSystemSettingsHandler>());
++  AddSettingsPageUIHandler(std::make_unique<StainlessBlockerRulesHandler>());
+   AddSettingsPageUIHandler(std::make_unique<StainlessLocalServicesHandler>());
+   AddSettingsPageUIHandler(
+       std::make_unique<StainlessThreatProtectionHandler>());
+diff --git a/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.cc b/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae92a963d41354eea8c697dae1f2fed8294c7d25
+--- /dev/null
++++ b/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.cc
+@@ -0,0 +1,72 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_blocker/custom_rules.h"
++#include "content/public/browser/web_ui.h"
++
++namespace settings {
++
++namespace {
++
++// Keep in sync with BlockerRules in ads_page.ts.
++base::DictValue Describe(const stainless_blocker::CustomRules* rules,
++                         bool saved) {
++  base::ListValue rejected;
++  if (rules) {
++    for (const auto& rule : rules->rejected()) {
++      rejected.Append(base::DictValue()
++                          .Set("line", static_cast<int>(rule.line))
++                          .Set("text", rule.text));
++    }
++  }
++  return base::DictValue()
++      .Set("saved", saved)
++      .Set("text", rules ? rules->GetText() : "")
++      .Set("count", rules ? static_cast<int>(rules->rule_count()) : 0)
++      .Set("rejected", std::move(rejected));
++}
++
++}  // namespace
++
++StainlessBlockerRulesHandler::StainlessBlockerRulesHandler() = default;
++StainlessBlockerRulesHandler::~StainlessBlockerRulesHandler() = default;
++
++void StainlessBlockerRulesHandler::RegisterMessages() {
++  web_ui()->RegisterMessageCallback(
++      "stainlessGetBlockerRules",
++      base::BindRepeating(&StainlessBlockerRulesHandler::HandleGet,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "stainlessSetBlockerRules",
++      base::BindRepeating(&StainlessBlockerRulesHandler::HandleSet,
++                          base::Unretained(this)));
++}
++
++void StainlessBlockerRulesHandler::HandleGet(const base::ListValue& args) {
++  if (args.size() != 1) {
++    return;
++  }
++  AllowJavascript();
++  ResolveJavascriptCallback(args[0],
++                            Describe(stainless_blocker::CustomRules::Get(
++                                         Profile::FromWebUI(web_ui())),
++                                     /*saved=*/true));
++}
++
++void StainlessBlockerRulesHandler::HandleSet(const base::ListValue& args) {
++  if (args.size() != 2 || !args[1].is_string()) {
++    return;
++  }
++  AllowJavascript();
++  auto* rules =
++      stainless_blocker::CustomRules::Get(Profile::FromWebUI(web_ui()));
++  const bool saved = rules && rules->SetText(args[1].GetString());
++  ResolveJavascriptCallback(args[0], Describe(rules, saved));
++}
++
++}  // namespace settings
+diff --git a/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h b/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d0d8e1acf40e5ddfc1077dc078abf9a8271dcf5
+--- /dev/null
++++ b/chrome/browser/ui/webui/settings/stainless_blocker_rules_handler.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_UI_WEBUI_SETTINGS_STAINLESS_BLOCKER_RULES_HANDLER_H_
++#define CHROME_BROWSER_UI_WEBUI_SETTINGS_STAINLESS_BLOCKER_RULES_HANDLER_H_
++
++#include "chrome/browser/ui/webui/settings/settings_page_ui_handler.h"
++
++namespace settings {
++
++// Lets the user edit the blocker rules of the profile on the ads page.
++class StainlessBlockerRulesHandler : public SettingsPageUIHandler {
++ public:
++  StainlessBlockerRulesHandler();
++  StainlessBlockerRulesHandler(const StainlessBlockerRulesHandler&) = delete;
++  StainlessBlockerRulesHandler& operator=(const StainlessBlockerRulesHandler&) =
++      delete;
++  ~StainlessBlockerRulesHandler() override;
++
++  // SettingsPageUIHandler:
++  void RegisterMessages() override;
++  void OnJavascriptAllowed() override {}
++  void OnJavascriptDisallowed() override {}
++
++ private:
++  void HandleGet(const base::ListValue& args);
++  void HandleSet(const base::ListValue& args);
++};
++
++}  // namespace settings
++
++#endif  // CHROME_BROWSER_UI_WEBUI_SETTINGS_STAINLESS_BLOCKER_RULES_HANDLER_H_
+diff --git a/chrome/renderer/stainless_hiding/element_hider.cc b/chrome/renderer/stainless_hiding/element_hider.cc
+index 821f1a5fee994a938e9d73c6c2b9be9485039e5e..c0204229a9647243bfcfadff10fd3875cc4fea6c 100644
+--- a/chrome/renderer/stainless_hiding/element_hider.cc
++++ b/chrome/renderer/stainless_hiding/element_hider.cc
+@@ -39,11 +39,18 @@ void ElementHider::DidCreateDocumentElement() {
+   const GURL url = document.Url();
+   const bool with_generic = AllowsGenericRules(
+       url.SchemeIsHTTPOrHTTPS() ? url : site.GetURL(), kGenericExceptions);
++  const std::string& custom_rules = agent->CustomHidingRules();
++  std::string sheet =
++      StyleSheetForHost(site.host(), with_generic, kSiteRules, custom_rules);
+   if (with_generic) {
+-    document.InsertSharedUserStyleSheet(kGenericStyleSheet);
++    const std::string generic =
++        GenericStyleSheetForHost(site.host(), kGenericStyleSheet, custom_rules);
++    if (generic.empty()) {
++      document.InsertSharedUserStyleSheet(kGenericStyleSheet);
++    } else {
++      sheet += generic;
++    }
+   }
+-  const std::string sheet =
+-      StyleSheetForHost(site.host(), with_generic, kSiteRules);
+   if (!sheet.empty()) {
+     document.InsertStyleSheet(blink::WebString::FromUtf8(sheet),
+                               /*key=*/nullptr, blink::WebCssOrigin::kUser);
+diff --git a/chrome/renderer/stainless_hiding/hiding_rules.cc b/chrome/renderer/stainless_hiding/hiding_rules.cc
+index f5116982727706783d0339e2fe9873d49a363242..21739f81704c7e301d116bf55d7ff931d8d33139 100644
+--- a/chrome/renderer/stainless_hiding/hiding_rules.cc
++++ b/chrome/renderer/stainless_hiding/hiding_rules.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "chrome/renderer/stainless_hiding/hiding_rules.h"
+ 
++#include <algorithm>
+ #include <optional>
+ #include <set>
+ #include <vector>
+@@ -19,6 +20,9 @@ namespace {
+ 
+ namespace proto = url_pattern_index::proto;
+ 
++// Also the end of each line of kGenericStyleSheet.
++constexpr std::string_view kStyle = "{display:none!important}";
++
+ // The rules of exactly `domain`, found by binary search over the sorted lines.
+ std::vector<std::string_view> RulesOfDomain(std::string_view domain,
+                                             std::string_view site_rules) {
+@@ -72,6 +76,38 @@ std::vector<std::string> DomainsOf(std::string_view host) {
+   return domains;
+ }
+ 
++struct HostRules {
++  std::vector<std::string_view> hidden;
++  std::set<std::string_view> cancelled;
++};
++
++HostRules RulesOfHost(std::string_view host,
++                      bool with_generic,
++                      std::string_view site_rules) {
++  HostRules rules;
++  auto add = [&](std::string_view domain) {
++    for (std::string_view rule : RulesOfDomain(domain, site_rules)) {
++      if (rule.starts_with('+')) {
++        rules.hidden.push_back(rule.substr(1));
++      } else {
++        rules.cancelled.insert(rule.substr(1));
++      }
++    }
++  };
++  if (site_rules.empty()) {
++    return rules;
++  }
++  if (with_generic) {
++    add("");
++  }
++  if (!host.empty()) {
++    for (const std::string& domain : DomainsOf(host)) {
++      add(domain);
++    }
++  }
++  return rules;
++}
++
+ }  // namespace
+ 
+ bool AllowsGenericRules(const GURL& url, std::string_view exceptions) {
+@@ -101,32 +137,59 @@ bool AllowsGenericRules(const GURL& url, std::string_view exceptions) {
+ 
+ std::string StyleSheetForHost(std::string_view host,
+                               bool with_generic,
+-                              std::string_view site_rules) {
+-  std::vector<std::string_view> hidden;
+-  std::set<std::string_view> cancelled;
+-  auto add = [&](std::string_view domain) {
+-    for (std::string_view rule : RulesOfDomain(domain, site_rules)) {
+-      if (rule.starts_with('+')) {
+-        hidden.push_back(rule.substr(1));
+-      } else {
+-        cancelled.insert(rule.substr(1));
+-      }
++                              std::string_view site_rules,
++                              std::string_view custom_rules) {
++  const HostRules bundled = RulesOfHost(host, with_generic, site_rules);
++  const HostRules custom =
++      RulesOfHost(host, /*with_generic=*/true, custom_rules);
++
++  // One rule for each selector: an invalid one voids only its own rule.
++  std::string sheet;
++  for (std::string_view selector : bundled.hidden) {
++    if (!bundled.cancelled.contains(selector) &&
++        !custom.cancelled.contains(selector)) {
++      base::StrAppend(&sheet, {selector, kStyle, "\n"});
+     }
+-  };
+-  if (with_generic) {
+-    add("");
+   }
+-  if (!host.empty()) {
+-    for (const std::string& domain : DomainsOf(host)) {
+-      add(domain);
++  for (std::string_view selector : custom.hidden) {
++    if (!custom.cancelled.contains(selector)) {
++      base::StrAppend(&sheet, {selector, kStyle, "\n"});
+     }
+   }
++  return sheet;
++}
+ 
+-  // One rule for each selector: an invalid one voids only its own rule.
++std::string GenericStyleSheetForHost(std::string_view host,
++                                     std::string_view generic_style_sheet,
++                                     std::string_view custom_rules) {
++  const HostRules custom =
++      RulesOfHost(host, /*with_generic=*/true, custom_rules);
++  if (custom.cancelled.empty()) {
++    return "";
++  }
+   std::string sheet;
+-  for (std::string_view selector : hidden) {
+-    if (!cancelled.contains(selector)) {
+-      base::StrAppend(&sheet, {selector, "{display:none!important}\n"});
++  for (std::string_view line :
++       base::SplitStringPiece(generic_style_sheet, "\n", base::KEEP_WHITESPACE,
++                              base::SPLIT_WANT_NONEMPTY)) {
++    const std::string_view selectors =
++        line.substr(0, line.size() - kStyle.size());
++    if (custom.cancelled.contains(selectors)) {
++      continue;
++    }
++    // Only a list of plain classes and ids can be split at each comma.
++    std::vector<std::string_view> kept = {selectors};
++    if (std::ranges::all_of(selectors, [](char c) {
++          return base::IsAsciiAlphaNumeric(c) ||
++                 std::string_view(".#_-,").contains(c);
++        })) {
++      kept = base::SplitStringPiece(selectors, ",", base::KEEP_WHITESPACE,
++                                    base::SPLIT_WANT_NONEMPTY);
++      std::erase_if(kept, [&](std::string_view selector) {
++        return custom.cancelled.contains(selector);
++      });
++    }
++    if (!kept.empty()) {
++      base::StrAppend(&sheet, {base::JoinString(kept, ","), kStyle, "\n"});
+     }
+   }
+   return sheet;
+diff --git a/chrome/renderer/stainless_hiding/hiding_rules.h b/chrome/renderer/stainless_hiding/hiding_rules.h
+index 48394423002efb5d6cbe7281f0c922276ef9dead..83f9b1bc3f4f55240f147f7b2b505ef597328f83 100644
+--- a/chrome/renderer/stainless_hiding/hiding_rules.h
++++ b/chrome/renderer/stainless_hiding/hiding_rules.h
+@@ -21,9 +21,17 @@ bool AllowsGenericRules(const GURL& url, std::string_view exceptions);
+ 
+ // The style sheet for `host` in addition to the generic one, or "".
+ // `with_generic` adds the rules for every site that this host does not cancel.
++// `custom_rules`, in the format of kSiteRules, always apply and cancel others.
+ std::string StyleSheetForHost(std::string_view host,
+                               bool with_generic,
+-                              std::string_view site_rules);
++                              std::string_view site_rules,
++                              std::string_view custom_rules);
++
++// kGenericStyleSheet for a host where `custom_rules` cancel some rules, or ""
++// if they cancel none and the shared sheet applies as it is.
++std::string GenericStyleSheetForHost(std::string_view host,
++                                     std::string_view generic_style_sheet,
++                                     std::string_view custom_rules);
+ 
+ }  // namespace stainless_hiding
+ 
+diff --git a/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc b/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc
+index ec0322a0913243cbf5ebffd11d430496c1afba5c..d025358038f8186286a3910b0bb4a4a04e2423b9 100644
+--- a/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc
++++ b/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc
+@@ -23,29 +23,29 @@ constexpr std::string_view kRules =
+     "shop.*\t+.shop-ad";
+ 
+ TEST(HidingRulesTest, FindsRulesOfTheHostAndItsParents) {
+-  EXPECT_EQ(StyleSheetForHost("www.news.example", false, kRules),
++  EXPECT_EQ(StyleSheetForHost("www.news.example", false, kRules, ""),
+             ".box{display:none!important}\n"
+             "div > .ad:has(a){display:none!important}\n");
+-  EXPECT_EQ(StyleSheetForHost("othernews.example", false, kRules), "");
+-  EXPECT_EQ(StyleSheetForHost("", false, kRules), "");
+-  EXPECT_EQ(StyleSheetForHost("news.example", false, ""), "");
++  EXPECT_EQ(StyleSheetForHost("othernews.example", false, kRules, ""), "");
++  EXPECT_EQ(StyleSheetForHost("", false, kRules, ""), "");
++  EXPECT_EQ(StyleSheetForHost("news.example", false, "", ""), "");
+ }
+ 
+ TEST(HidingRulesTest, ASiteCancelsRules) {
+-  EXPECT_EQ(StyleSheetForHost("quiet.news.example", true, kRules),
++  EXPECT_EQ(StyleSheetForHost("quiet.news.example", true, kRules, ""),
+             ".always{display:none!important}\n"
+             "div > .ad:has(a){display:none!important}\n");
+-  EXPECT_EQ(StyleSheetForHost("elsewhere.test", true, kRules),
++  EXPECT_EQ(StyleSheetForHost("elsewhere.test", true, kRules, ""),
+             ".sometimes{display:none!important}\n"
+             ".always{display:none!important}\n");
+ }
+ 
+ TEST(HidingRulesTest, AStarStandsForThePublicSuffix) {
+   const std::string hidden = ".shop-ad{display:none!important}\n";
+-  EXPECT_EQ(StyleSheetForHost("www.shop.co.uk", false, kRules), hidden);
+-  EXPECT_EQ(StyleSheetForHost("shop.com", false, kRules), hidden);
+-  EXPECT_EQ(StyleSheetForHost("shop.elsewhere.com", false, kRules), "");
+-  EXPECT_EQ(StyleSheetForHost("127.0.0.1", false, kRules), "");
++  EXPECT_EQ(StyleSheetForHost("www.shop.co.uk", false, kRules, ""), hidden);
++  EXPECT_EQ(StyleSheetForHost("shop.com", false, kRules, ""), hidden);
++  EXPECT_EQ(StyleSheetForHost("shop.elsewhere.com", false, kRules, ""), "");
++  EXPECT_EQ(StyleSheetForHost("127.0.0.1", false, kRules, ""), "");
+ }
+ 
+ TEST(HidingRulesTest, PagesCanBeExemptFromTheGenericRules) {
+@@ -63,6 +63,41 @@ TEST(HidingRulesTest, PagesCanBeExemptFromTheGenericRules) {
+   EXPECT_TRUE(AllowsGenericRules(GURL("https://news.example/"), ""));
+ }
+ 
++constexpr std::string_view kCustomRules =
++    "\t+.mine\t-.everywhere\n"
++    "news.example\t+.never\t-.box\t-#top\t-.a, .b";
++
++TEST(HidingRulesTest, CustomRulesWinOverTheBundledOnes) {
++  // They apply where the bundled rules for every site do not.
++  EXPECT_EQ(StyleSheetForHost("elsewhere.test", false, kRules, kCustomRules),
++            ".mine{display:none!important}\n");
++  EXPECT_EQ(StyleSheetForHost("news.example", false, kRules, kCustomRules),
++            "div > .ad:has(a){display:none!important}\n"
++            ".mine{display:none!important}\n"
++            ".never{display:none!important}\n");
++  // A bundled exception does not cancel a custom rule.
++  EXPECT_EQ(StyleSheetForHost("example", false, kRules, "example\t+.never"),
++            ".never{display:none!important}\n");
++}
++
++TEST(HidingRulesTest, CustomRulesCancelRulesForEverySite) {
++  constexpr std::string_view kSheet =
++      ".one,#top,.everywhere,.two{display:none!important}\n"
++      ".a, .b{display:none!important}\n"
++      ".c, .everywhere{display:none!important}";
++  EXPECT_EQ(GenericStyleSheetForHost("elsewhere.test", kSheet, ""), "");
++  EXPECT_EQ(
++      GenericStyleSheetForHost("elsewhere.test", kSheet, "news.example\t-#top"),
++      "");
++  EXPECT_EQ(GenericStyleSheetForHost("elsewhere.test", kSheet, kCustomRules),
++            ".one,#top,.two{display:none!important}\n"
++            ".a, .b{display:none!important}\n"
++            ".c, .everywhere{display:none!important}\n");
++  EXPECT_EQ(GenericStyleSheetForHost("www.news.example", kSheet, kCustomRules),
++            ".one,.two{display:none!important}\n"
++            ".c, .everywhere{display:none!important}\n");
++}
++
+ TEST(HidingRulesTest, TheBundledRulesAreComplete) {
+   ASSERT_FALSE(kGenericStyleSheet.empty()) << "Built without filter lists";
+   EXPECT_GT(kGenericStyleSheet.size(), 100'000u);
+diff --git a/components/subresource_filter/content/browser/BUILD.gn b/components/subresource_filter/content/browser/BUILD.gn
+index 41e369ef513fffa527ce1e3e191540f5052cd27e..ed02b8a41f6109001948b0df2ba7a7f4bab85bad 100644
+--- a/components/subresource_filter/content/browser/BUILD.gn
++++ b/components/subresource_filter/content/browser/BUILD.gn
+@@ -20,6 +20,8 @@ static_library("browser") {
+     "content_subresource_filter_throttle_manager.h",
+     "content_subresource_filter_web_contents_helper.cc",
+     "content_subresource_filter_web_contents_helper.h",
++    "custom_ruleset.cc",
++    "custom_ruleset.h",
+     "devtools_interaction_tracker.cc",
+     "devtools_interaction_tracker.h",
+     "navigation_console_logger.cc",
+diff --git a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+index bee91374deff8ef79c743301fb67b2773ab7dff4..4b6f44c03bdf9163b07585b2f1f9073fb7881f91 100644
+--- a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
++++ b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+@@ -20,6 +20,7 @@
+ #include "components/subresource_filter/content/browser/activation_state_computing_navigation_throttle.h"
+ #include "components/subresource_filter/content/browser/ad_tagging_utils.h"
+ #include "components/subresource_filter/content/browser/content_subresource_filter_web_contents_helper.h"
++#include "components/subresource_filter/content/browser/custom_ruleset.h"
+ #include "components/subresource_filter/content/browser/page_load_statistics.h"
+ #include "components/subresource_filter/content/browser/profile_interaction_manager.h"
+ #include "components/subresource_filter/content/browser/safe_browsing_child_navigation_throttle.h"
+@@ -567,10 +568,9 @@ void ContentSubresourceFilterThrottleManager::OnChildFrameNavigationEvaluated(
+ 
+   // TODO(crbug.com/347625215): This is rarely hit. After fixing, upgrade to a
+   // CHECK.
+-  DCHECK_EQ(
+-      ad_evidence.parent_is_ad(),
+-      IsFrameTaggedAsAd(navigation_handle->GetParentFrameOrOuterDocument()
+-                            ->GetFrameTreeNodeId()));
++  DCHECK_EQ(ad_evidence.parent_is_ad(),
++            IsFrameTaggedAsAd(navigation_handle->GetParentFrameOrOuterDocument()
++                                  ->GetFrameTreeNodeId()));
+ 
+   ad_evidence.UpdateFilterListResult(
+       InterpretLoadPolicyAsEvidence(load_policy));
+@@ -766,6 +766,8 @@ VerifiedRuleset::Handle*
+ ContentSubresourceFilterThrottleManager::EnsureRulesetHandle() {
+   if (!ruleset_handle_) {
+     ruleset_handle_ = std::make_unique<VerifiedRuleset::Handle>(dealer_handle_);
++    ruleset_handle_->set_custom_ruleset(GetCustomRuleset(
++        web_contents_helper_->GetWebContents().GetBrowserContext()));
+   }
+   return ruleset_handle_.get();
+ }
+diff --git a/components/subresource_filter/content/browser/custom_ruleset.cc b/components/subresource_filter/content/browser/custom_ruleset.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b5b62686513f8b310099cf43a9889f25f247623
+--- /dev/null
++++ b/components/subresource_filter/content/browser/custom_ruleset.cc
+@@ -0,0 +1,66 @@
++// Copyright 2026 Synctune Open
++
++#include "components/subresource_filter/content/browser/custom_ruleset.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/supports_user_data.h"
++#include "components/subresource_filter/core/mojom/subresource_filter.mojom.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/render_process_host.h"
++#include "ipc/ipc_channel_proxy.h"
++#include "mojo/public/cpp/bindings/associated_remote.h"
++
++namespace subresource_filter {
++
++namespace {
++
++constexpr char kUserDataKey[] = "stainless_custom_ruleset";
++
++struct CustomRuleset : public base::SupportsUserData::Data {
++  base::ReadOnlySharedMemoryRegion index;
++  std::string hiding_rules;
++};
++
++CustomRuleset* FromContext(content::BrowserContext* context) {
++  return static_cast<CustomRuleset*>(context->GetUserData(kUserDataKey));
++}
++
++}  // namespace
++
++void SetCustomRuleset(content::BrowserContext* context,
++                      base::ReadOnlySharedMemoryRegion index,
++                      std::string hiding_rules) {
++  auto rules = std::make_unique<CustomRuleset>();
++  rules->index = std::move(index);
++  rules->hiding_rules = std::move(hiding_rules);
++  context->SetUserData(kUserDataKey, std::move(rules));
++  for (auto it = content::RenderProcessHost::AllHostsIterator(); !it.IsAtEnd();
++       it.Advance()) {
++    if (it.GetCurrentValue()->GetBrowserContext() == context) {
++      SendCustomRulesetToRenderProcess(it.GetCurrentValue());
++    }
++  }
++}
++
++base::ReadOnlySharedMemoryRegion GetCustomRuleset(
++    content::BrowserContext* context) {
++  const CustomRuleset* rules = FromContext(context);
++  return rules && rules->index.IsValid() ? rules->index.Duplicate()
++                                         : base::ReadOnlySharedMemoryRegion();
++}
++
++void SendCustomRulesetToRenderProcess(content::RenderProcessHost* process) {
++  content::BrowserContext* context = process->GetBrowserContext();
++  const CustomRuleset* rules = FromContext(context);
++  if (!rules || !process->GetChannel()) {
++    return;
++  }
++  mojo::AssociatedRemote<mojom::SubresourceFilterRulesetObserver> observer;
++  process->GetChannel()->GetRemoteAssociatedInterface(&observer);
++  observer->SetCustomRulesForProcess(GetCustomRuleset(context),
++                                     rules->hiding_rules);
++}
++
++}  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/browser/custom_ruleset.h b/components/subresource_filter/content/browser/custom_ruleset.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..329f9c46151ff2535b51ae3f4300fe64d6f5c73c
+--- /dev/null
++++ b/components/subresource_filter/content/browser/custom_ruleset.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_CUSTOM_RULESET_H_
++#define COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_CUSTOM_RULESET_H_
++
++#include <string>
++
++#include "base/memory/read_only_shared_memory_region.h"
++
++namespace content {
++class BrowserContext;
++class RenderProcessHost;
++}  // namespace content
++
++namespace subresource_filter {
++
++// The rules that the user of one BrowserContext wrote. They apply in addition
++// to the ruleset that every context shares, and win over it.
++
++// Uses the rules from the next page load on, in place of the earlier ones.
++// `index` is an indexed ruleset, or invalid without network rules.
++void SetCustomRuleset(content::BrowserContext* context,
++                      base::ReadOnlySharedMemoryRegion index,
++                      std::string hiding_rules);
++
++// The network rules of `context`, or an invalid region.
++base::ReadOnlySharedMemoryRegion GetCustomRuleset(
++    content::BrowserContext* context);
++
++// Gives a new process the rules of its context.
++void SendCustomRulesetToRenderProcess(content::RenderProcessHost* process);
++
++}  // namespace subresource_filter
++
++#endif  // COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_CUSTOM_RULESET_H_
+diff --git a/components/subresource_filter/content/browser/safe_browsing_ruleset_publisher.cc b/components/subresource_filter/content/browser/safe_browsing_ruleset_publisher.cc
+index 86571f263e84ca4ae15efbbfd828cf9c1a239b4f..195170ba82de086d5a73aee0645d76bcb565d2f9 100644
+--- a/components/subresource_filter/content/browser/safe_browsing_ruleset_publisher.cc
++++ b/components/subresource_filter/content/browser/safe_browsing_ruleset_publisher.cc
+@@ -11,6 +11,7 @@
+ #include "base/check.h"
+ #include "base/files/file.h"
+ #include "base/memory/ref_counted.h"
++#include "components/subresource_filter/content/browser/custom_ruleset.h"
+ #include "components/subresource_filter/content/browser/ruleset_service.h"
+ #include "components/subresource_filter/content/browser/safe_browsing_ruleset_publisher.h"
+ #include "components/subresource_filter/core/mojom/subresource_filter.mojom.h"
+@@ -40,6 +41,7 @@ void SafeBrowsingRulesetPublisher::SendRulesetToRenderProcess(
+       subresource_filter;
+   rph->GetChannel()->GetRemoteAssociatedInterface(&subresource_filter);
+   subresource_filter->SetRulesetForProcess(file->Duplicate());
++  SendCustomRulesetToRenderProcess(rph);
+ }
+ 
+ }  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/renderer/subresource_filter_agent.cc b/components/subresource_filter/content/renderer/subresource_filter_agent.cc
+index 03c01f193ee79c6b551e842a210d11fd011a28fd..f2545b2ad9d32639fa70bd530aeff32a1a505f8d 100644
+--- a/components/subresource_filter/content/renderer/subresource_filter_agent.cc
++++ b/components/subresource_filter/content/renderer/subresource_filter_agent.cc
+@@ -133,6 +133,10 @@ bool SubresourceFilterAgent::IsFilteringCurrentDocument() const {
+          !state.filtering_disabled_for_document;
+ }
+ 
++const std::string& SubresourceFilterAgent::CustomHidingRules() const {
++  return ruleset_dealer_->custom_hiding_rules();
++}
++
+ GURL SubresourceFilterAgent::GetDocumentURL() {
+   return render_frame()->GetWebFrame()->GetDocument().Url();
+ }
+@@ -367,6 +371,7 @@ void SubresourceFilterAgent::ConstructFilter(
+   auto filter = std::make_unique<WebDocumentSubresourceFilterImpl>(
+       url::Origin::Create(url), activation_state, std::move(ruleset),
+       std::move(first_disallowed_load_callback));
++  filter->SetCustomRuleset(ruleset_dealer_->GetCustomRuleset());
+   filter_for_last_created_document_ = filter->AsWeakPtr();
+   SetSubresourceFilterForCurrentDocument(std::move(filter));
+ }
+@@ -398,14 +403,16 @@ void SubresourceFilterAgent::WillCreateWorkerFetchContext(
+     return;
+   }
+ 
+-  worker_fetch_context->SetSubresourceFilterBuilder(
++  auto builder =
+       std::make_unique<WebDocumentSubresourceFilterImpl::BuilderImpl>(
+           url::Origin::Create(GetDocumentURL()),
+           filter_for_last_created_document_->filter().activation_state(),
+           std::move(ruleset_file),
+           base::BindOnce(&SubresourceFilterAgent::
+                              SignalFirstSubresourceDisallowedForCurrentDocument,
+-                         weak_ptr_factory_.GetWeakPtr())));
++                         weak_ptr_factory_.GetWeakPtr()));
++  builder->set_custom_ruleset(ruleset_dealer_->DuplicateCustomRuleset());
++  worker_fetch_context->SetSubresourceFilterBuilder(std::move(builder));
+ }
+ 
+ void SubresourceFilterAgent::OnOverlayPopupAdDetected() {
+diff --git a/components/subresource_filter/content/renderer/subresource_filter_agent.h b/components/subresource_filter/content/renderer/subresource_filter_agent.h
+index e2757ea10c297f368eb6b2aeb92630309ae2928d..24db8215c49f771a379c7f7f5055571650f2cd3d 100644
+--- a/components/subresource_filter/content/renderer/subresource_filter_agent.h
++++ b/components/subresource_filter/content/renderer/subresource_filter_agent.h
+@@ -6,6 +6,7 @@
+ #define COMPONENTS_SUBRESOURCE_FILTER_CONTENT_RENDERER_SUBRESOURCE_FILTER_AGENT_H_
+ 
+ #include <memory>
++#include <string>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -54,6 +55,9 @@ class SubresourceFilterAgent
+   // Whether requests of the current document that match a rule are blocked.
+   bool IsFilteringCurrentDocument() const;
+ 
++  // The element-hiding rules that the user wrote.
++  const std::string& CustomHidingRules() const;
++
+  protected:
+   // Below methods are protected virtual so they can be mocked out in tests.
+ 
+diff --git a/components/subresource_filter/content/renderer/unverified_ruleset_dealer.cc b/components/subresource_filter/content/renderer/unverified_ruleset_dealer.cc
+index 7e1ce0d718906e2a12e5cdd3edbc107ff08fe3bf..3aade5f806ba9c9338f97fc62e3111ad154c1fcb 100644
+--- a/components/subresource_filter/content/renderer/unverified_ruleset_dealer.cc
++++ b/components/subresource_filter/content/renderer/unverified_ruleset_dealer.cc
+@@ -16,6 +16,11 @@ namespace subresource_filter {
+ UnverifiedRulesetDealer::UnverifiedRulesetDealer() = default;
+ UnverifiedRulesetDealer::~UnverifiedRulesetDealer() = default;
+ 
++scoped_refptr<const MemoryMappedRuleset>
++UnverifiedRulesetDealer::GetCustomRuleset() const {
++  return custom_ruleset_;
++}
++
+ void UnverifiedRulesetDealer::RegisterMojoInterfaces(
+     blink::AssociatedInterfaceRegistry* associated_interfaces) {
+   // base::Unretained can be used here because the associated_interfaces
+@@ -49,6 +54,14 @@ void UnverifiedRulesetDealer::SetRulesetForProcess(base::File ruleset_file) {
+   }
+ }
+ 
++void UnverifiedRulesetDealer::SetCustomRulesForProcess(
++    base::ReadOnlySharedMemoryRegion ruleset,
++    const std::string& hiding_rules) {
++  custom_region_ = std::move(ruleset);
++  custom_ruleset_ = MemoryMappedRuleset::CreateFromSharedMemory(custom_region_);
++  custom_hiding_rules_ = hiding_rules;
++}
++
+ void UnverifiedRulesetDealer::OnRendererAssociatedRequest(
+     mojo::PendingAssociatedReceiver<mojom::SubresourceFilterRulesetObserver>
+         receiver) {
+diff --git a/components/subresource_filter/content/renderer/unverified_ruleset_dealer.h b/components/subresource_filter/content/renderer/unverified_ruleset_dealer.h
+index ecce080a23fd5c2350f1dd6318bd10a92b2ab8e2..fa6fae208d3584ffa94ffc5a60ddd8dc6b44c3df 100644
+--- a/components/subresource_filter/content/renderer/unverified_ruleset_dealer.h
++++ b/components/subresource_filter/content/renderer/unverified_ruleset_dealer.h
+@@ -5,6 +5,10 @@
+ #ifndef COMPONENTS_SUBRESOURCE_FILTER_CONTENT_RENDERER_UNVERIFIED_RULESET_DEALER_H_
+ #define COMPONENTS_SUBRESOURCE_FILTER_CONTENT_RENDERER_UNVERIFIED_RULESET_DEALER_H_
+ 
++#include <string>
++
++#include "base/memory/read_only_shared_memory_region.h"
++#include "base/memory/scoped_refptr.h"
+ #include "components/subresource_filter/core/common/ruleset_dealer.h"
+ #include "components/subresource_filter/core/mojom/subresource_filter.mojom.h"
+ #include "content/public/renderer/render_thread_observer.h"
+@@ -32,6 +36,16 @@ class UnverifiedRulesetDealer : public RulesetDealer,
+ 
+   ~UnverifiedRulesetDealer() override;
+ 
++  // The rules that the user wrote: the network rules, or null, their memory for
++  // use on another thread, and the hiding rules.
++  scoped_refptr<const MemoryMappedRuleset> GetCustomRuleset() const;
++  base::ReadOnlySharedMemoryRegion DuplicateCustomRuleset() const {
++    return custom_region_.Duplicate();
++  }
++  const std::string& custom_hiding_rules() const {
++    return custom_hiding_rules_;
++  }
++
+  private:
+   // content::RenderThreadObserver overrides:
+   void RegisterMojoInterfaces(
+@@ -41,6 +55,8 @@ class UnverifiedRulesetDealer : public RulesetDealer,
+ 
+   // mojom::SubresourceFilterRulesetObserver overrides:
+   void SetRulesetForProcess(base::File ruleset_file) override;
++  void SetCustomRulesForProcess(base::ReadOnlySharedMemoryRegion ruleset,
++                                const std::string& hiding_rules) override;
+ 
+   void OnRendererAssociatedRequest(
+       mojo::PendingAssociatedReceiver<mojom::SubresourceFilterRulesetObserver>
+@@ -52,6 +68,10 @@ class UnverifiedRulesetDealer : public RulesetDealer,
+   // Intentional violation of the RulesetDealer weak-ptr based contract. Only
+   // used when the kSubresourceFilterPrewarm experiment is enabled.
+   scoped_refptr<const MemoryMappedRuleset> cached_ruleset_;
++
++  base::ReadOnlySharedMemoryRegion custom_region_;
++  scoped_refptr<const MemoryMappedRuleset> custom_ruleset_;
++  std::string custom_hiding_rules_;
+ };
+ 
+ }  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
+index deb50a13bd7711f3db33303e6c794de45acfd0c4..99431f1028a349056584dbadbb536b797ffdfe07 100644
+--- a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
++++ b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
+@@ -118,6 +118,11 @@ bool WebDocumentSubresourceFilterImpl::IsDryRun() {
+          mojom::ActivationLevel::kDryRun;
+ }
+ 
++void WebDocumentSubresourceFilterImpl::SetCustomRuleset(
++    scoped_refptr<const MemoryMappedRuleset> ruleset) {
++  filter_.SetCustomRuleset(std::move(ruleset));
++}
++
+ uint64_t WebDocumentSubresourceFilterImpl::GetRulesetId() const {
+   return filter_.GetRulesetId();
+ }
+@@ -169,10 +174,13 @@ WebDocumentSubresourceFilterImpl::BuilderImpl::Build() {
+   if (!ruleset) {
+     return nullptr;
+   }
+-  return std::make_unique<WebDocumentSubresourceFilterImpl>(
++  auto filter = std::make_unique<WebDocumentSubresourceFilterImpl>(
+       document_origin_, activation_state_, std::move(ruleset),
+       base::BindOnce(&ProxyToTaskRunner, main_task_runner_,
+                      std::move(first_disallowed_load_callback_)));
++  filter->SetCustomRuleset(
++      MemoryMappedRuleset::CreateFromSharedMemory(custom_ruleset_));
++  return filter;
+ }
+ 
+ }  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
+index 7a7745f3e53c6f5b0daa20a4f15be1f9f2bfc504..28941d0f5b65ef95ed9e5cdb4f3c436d2f4cd171 100644
+--- a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
++++ b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
+@@ -9,6 +9,7 @@
+ 
+ #include "base/files/file.h"
+ #include "base/functional/callback.h"
++#include "base/memory/read_only_shared_memory_region.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -40,12 +41,17 @@ class WebDocumentSubresourceFilterImpl final
+ 
+     ~BuilderImpl() override;
+ 
++    void set_custom_ruleset(base::ReadOnlySharedMemoryRegion ruleset) {
++      custom_ruleset_ = std::move(ruleset);
++    }
++
+     std::unique_ptr<blink::WebDocumentSubresourceFilter> Build() override;
+ 
+    private:
+     url::Origin document_origin_;
+     mojom::ActivationState activation_state_;
+     base::File ruleset_file_;
++    base::ReadOnlySharedMemoryRegion custom_ruleset_;
+     base::OnceClosure first_disallowed_load_callback_;
+     scoped_refptr<base::SingleThreadTaskRunner> main_task_runner_;
+   };
+@@ -69,6 +75,8 @@ class WebDocumentSubresourceFilterImpl final
+ 
+   const DocumentSubresourceFilter& filter() const { return filter_; }
+ 
++  void SetCustomRuleset(scoped_refptr<const MemoryMappedRuleset> ruleset);
++
+   // blink::WebDocumentSubresourceFilter:
+   LoadPolicy GetLoadPolicy(const blink::WebURL& resourceUrl,
+                            network::mojom::RequestDestination,
+diff --git a/components/subresource_filter/core/browser/async_document_subresource_filter.cc b/components/subresource_filter/core/browser/async_document_subresource_filter.cc
+index ce3976d0193c75384dd043461bdb3d10dada0678..eec5ec46acbe900075641b66071f90794fc234cb 100644
+--- a/components/subresource_filter/core/browser/async_document_subresource_filter.cc
++++ b/components/subresource_filter/core/browser/async_document_subresource_filter.cc
+@@ -110,7 +110,7 @@ AsyncDocumentSubresourceFilter::AsyncDocumentSubresourceFilter(
+       FROM_HERE,
+       base::BindOnce(&Core::Initialize, base::Unretained(core_.get()),
+                      std::move(params), ruleset_handle->ruleset_.get(),
+-                     uma_tag),
++                     ruleset_handle->custom_ruleset_.Duplicate(), uma_tag),
+       base::BindOnce(&AsyncDocumentSubresourceFilter::OnActivateStateCalculated,
+                      weak_ptr_factory_.GetWeakPtr(),
+                      std::move(activation_state_callback)));
+@@ -132,10 +132,11 @@ AsyncDocumentSubresourceFilter::AsyncDocumentSubresourceFilter(
+   // See previous constructor for the safety of posting |ruleset_handle|'s
+   // VerifiedRuleset pointer.
+   task_runner_->PostTask(
+-      FROM_HERE, base::BindOnce(&Core::InitializeWithActivation,
+-                                base::Unretained(core_.get()), activation_state,
+-                                inherited_document_origin,
+-                                ruleset_handle->ruleset_.get(), uma_tag));
++      FROM_HERE,
++      base::BindOnce(&Core::InitializeWithActivation,
++                     base::Unretained(core_.get()), activation_state,
++                     inherited_document_origin, ruleset_handle->ruleset_.get(),
++                     ruleset_handle->custom_ruleset_.Duplicate(), uma_tag));
+   OnActivateStateCalculated(base::DoNothing(), activation_state);
+ }
+ 
+@@ -272,6 +273,7 @@ void AsyncDocumentSubresourceFilter::Core::SetActivationState(
+ mojom::ActivationState AsyncDocumentSubresourceFilter::Core::Initialize(
+     InitializationParams params,
+     VerifiedRuleset* verified_ruleset,
++    base::ReadOnlySharedMemoryRegion custom,
+     std::string_view uma_tag) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   CHECK(verified_ruleset);
+@@ -283,11 +285,19 @@ mojom::ActivationState AsyncDocumentSubresourceFilter::Core::Initialize(
+   mojom::ActivationState activation_state = ComputeActivationState(
+       params.document_url, params.parent_document_origin,
+       params.parent_activation_state, verified_ruleset->Get());
++  scoped_refptr<const MemoryMappedRuleset> custom_ruleset =
++      MemoryMappedRuleset::CreateFromSharedMemory(custom);
++  if (custom_ruleset) {
++    activation_state = ComputeActivationState(
++        params.document_url, params.parent_document_origin, activation_state,
++        custom_ruleset.get());
++  }
+ 
+   CHECK_NE(mojom::ActivationLevel::kDisabled,
+            activation_state.activation_level);
+   filter_.emplace(url::Origin::Create(params.document_url), activation_state,
+                   verified_ruleset->Get(), uma_tag);
++  filter_->SetCustomRuleset(std::move(custom_ruleset));
+ 
+   return activation_state;
+ }
+@@ -296,6 +306,7 @@ void AsyncDocumentSubresourceFilter::Core::InitializeWithActivation(
+     mojom::ActivationState activation_state,
+     const url::Origin& inherited_document_origin,
+     VerifiedRuleset* verified_ruleset,
++    base::ReadOnlySharedMemoryRegion custom,
+     std::string_view uma_tag) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   CHECK(verified_ruleset);
+@@ -311,6 +322,8 @@ void AsyncDocumentSubresourceFilter::Core::InitializeWithActivation(
+            activation_state.activation_level);
+   filter_.emplace(inherited_document_origin, activation_state,
+                   verified_ruleset->Get(), uma_tag);
++  filter_->SetCustomRuleset(
++      MemoryMappedRuleset::CreateFromSharedMemory(custom));
+ }
+ 
+ }  // namespace subresource_filter
+diff --git a/components/subresource_filter/core/browser/async_document_subresource_filter.h b/components/subresource_filter/core/browser/async_document_subresource_filter.h
+index c2a1787602c95bb890777e1b45dd574b1c1294a8..69e1a199765fa135419db8885ea3067774c1f100 100644
+--- a/components/subresource_filter/core/browser/async_document_subresource_filter.h
++++ b/components/subresource_filter/core/browser/async_document_subresource_filter.h
+@@ -241,6 +241,7 @@ class AsyncDocumentSubresourceFilter::Core {
+   // it. Returns the computed activation state.
+   mojom::ActivationState Initialize(InitializationParams params,
+                                     VerifiedRuleset* verified_ruleset,
++                                    base::ReadOnlySharedMemoryRegion custom,
+                                     std::string_view uma_tag);
+ 
+   // Initializes a DSF using the provided |activation_state|. Should only be
+@@ -249,6 +250,7 @@ class AsyncDocumentSubresourceFilter::Core {
+   void InitializeWithActivation(mojom::ActivationState activation_state,
+                                 const url::Origin& document_origin,
+                                 VerifiedRuleset* verified_ruleset,
++                                base::ReadOnlySharedMemoryRegion custom,
+                                 std::string_view uma_tag);
+ 
+   std::optional<DocumentSubresourceFilter> filter_;
+diff --git a/components/subresource_filter/core/browser/verified_ruleset_dealer.h b/components/subresource_filter/core/browser/verified_ruleset_dealer.h
+index 869021a1f28dad625f1f34010058148e4c6e1694..193da45e95b56d9bc22fd2ab06691b1704c6c542 100644
+--- a/components/subresource_filter/core/browser/verified_ruleset_dealer.h
++++ b/components/subresource_filter/core/browser/verified_ruleset_dealer.h
+@@ -10,6 +10,7 @@
+ #include "base/files/file_path.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/read_only_shared_memory_region.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/sequence_checker.h"
+@@ -181,6 +182,11 @@ class VerifiedRuleset::Handle {
+   // least until the callback returns.
+   void GetRulesetAsync(base::OnceCallback<void(VerifiedRuleset*)> callback);
+ 
++  // An indexed ruleset that wins over this one, or an invalid region.
++  void set_custom_ruleset(base::ReadOnlySharedMemoryRegion ruleset) {
++    custom_ruleset_ = std::move(ruleset);
++  }
++
+   base::WeakPtr<Handle> AsWeakPtr() { return weak_ptr_factory_.GetWeakPtr(); }
+ 
+  private:
+@@ -190,6 +196,7 @@ class VerifiedRuleset::Handle {
+   // Note: Raw pointer, |ruleset_| already holds a reference to |task_runner_|.
+   raw_ptr<base::SequencedTaskRunner> task_runner_;
+   std::unique_ptr<VerifiedRuleset, base::OnTaskRunnerDeleter> ruleset_;
++  base::ReadOnlySharedMemoryRegion custom_ruleset_;
+   SEQUENCE_CHECKER(sequence_checker_);
+   base::WeakPtrFactory<Handle> weak_ptr_factory_{this};
+ };
+diff --git a/components/subresource_filter/core/common/document_subresource_filter.cc b/components/subresource_filter/core/common/document_subresource_filter.cc
+index e6ce194c0032dcdb0a6c40079eb6b3d256d2e0ca..2abcceef75ec730a0c0454301c059eb92ab5a0b8 100644
+--- a/components/subresource_filter/core/common/document_subresource_filter.cc
++++ b/components/subresource_filter/core/common/document_subresource_filter.cc
+@@ -42,6 +42,14 @@ DocumentSubresourceFilter::DocumentSubresourceFilter(
+ 
+ DocumentSubresourceFilter::~DocumentSubresourceFilter() = default;
+ 
++void DocumentSubresourceFilter::SetCustomRuleset(
++    scoped_refptr<const MemoryMappedRuleset> ruleset) {
++  if (ruleset) {
++    custom_ruleset_ = std::move(ruleset);
++    custom_matcher_.emplace(custom_ruleset_->data());
++  }
++}
++
+ LoadPolicy DocumentSubresourceFilter::GetLoadPolicy(
+     const GURL& subresource_url,
+     url_pattern_index::proto::ElementType subresource_type,
+@@ -94,12 +102,15 @@ LoadPolicy DocumentSubresourceFilter::GetLoadPolicy(
+   ++statistics_.num_loads_evaluated;
+   CHECK(document_origin_);
+ 
+-  const url_pattern_index::flat::UrlRule* rule = nullptr;
+-  LoadPolicy result = ruleset_matcher_.GetLoadPolicyForResourceLoad(
+-      subresource_url, *document_origin_, subresource_type,
+-      activation_state_.generic_blocking_rules_disabled, /*out_rule=*/&rule);
+-  if (out_rule && rule) {
+-    *out_rule = ScopedRule(ruleset_, rule);
++  auto [rule, ruleset] = FindRule(subresource_url, subresource_type);
++  LoadPolicy result = LoadPolicy::ALLOW;
++  if (rule) {
++    result = rule->options() & url_pattern_index::flat::OptionFlag_IS_ALLOWLIST
++                 ? LoadPolicy::EXPLICITLY_ALLOW
++                 : LoadPolicy::DISALLOW;
++  }
++  if (out_rule && result == LoadPolicy::DISALLOW) {
++    *out_rule = ScopedRule(std::move(ruleset), rule);
+   }
+ 
+   CHECK_NE(LoadPolicy::WOULD_DISALLOW, result);
+@@ -169,13 +180,38 @@ DocumentSubresourceFilter::FindMatchingUrlRule(
+     return nullptr;
+   }
+ 
+-  return ruleset_matcher_.MatchedUrlRule(
+-      subresource_url, *document_origin_, subresource_type,
+-      activation_state_.generic_blocking_rules_disabled);
++  return FindRule(subresource_url, subresource_type).first;
+ }
+ 
+ uint64_t DocumentSubresourceFilter::GetRulesetId() const {
+-  return ruleset_matcher_.ruleset_id();
++  return custom_matcher_
++             ? ruleset_matcher_.ruleset_id() ^ custom_matcher_->ruleset_id()
++             : ruleset_matcher_.ruleset_id();
++}
++
++std::pair<const url_pattern_index::flat::UrlRule*,
++          scoped_refptr<const MemoryMappedRuleset>>
++DocumentSubresourceFilter::FindRule(
++    const GURL& url,
++    url_pattern_index::proto::ElementType element_type) const {
++  if (custom_matcher_) {
++    if (const auto* rule = custom_matcher_->MatchedUrlRule(
++            url, *document_origin_, element_type,
++            /*disable_generic_rules=*/false)) {
++      return {rule, custom_ruleset_};
++    }
++  }
++  const auto* rule = ruleset_matcher_.MatchedUrlRule(
++      url, *document_origin_, element_type,
++      activation_state_.generic_blocking_rules_disabled);
++  // A custom exception has no custom rule to except, so it was not found above.
++  if (rule && custom_matcher_) {
++    if (const auto* exception = custom_matcher_->FindAllowRule(
++            url, *document_origin_, element_type)) {
++      return {exception, custom_ruleset_};
++    }
++  }
++  return {rule, ruleset_};
+ }
+ 
+ }  // namespace subresource_filter
+diff --git a/components/subresource_filter/core/common/document_subresource_filter.h b/components/subresource_filter/core/common/document_subresource_filter.h
+index daed6a12975019ef028eb04e6b81d9a5f5ab17f9..e7949c9c7a82827c522349fc7bf1db605bcc25ab 100644
+--- a/components/subresource_filter/core/common/document_subresource_filter.h
++++ b/components/subresource_filter/core/common/document_subresource_filter.h
+@@ -9,7 +9,9 @@
+ #include <stdint.h>
+ 
+ #include <memory>
++#include <optional>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/memory/scoped_refptr.h"
+@@ -50,6 +52,9 @@ class DocumentSubresourceFilter {
+ 
+   ~DocumentSubresourceFilter();
+ 
++  // Adds rules that win over the ruleset, or does nothing for null.
++  void SetCustomRuleset(scoped_refptr<const MemoryMappedRuleset> ruleset);
++
+   const mojom::ActivationState& activation_state() const {
+     return activation_state_;
+   }
+@@ -108,9 +113,17 @@ class DocumentSubresourceFilter {
+   }
+ 
+  private:
++  // The rule that decides about a request, with the ruleset that owns it.
++  std::pair<const url_pattern_index::flat::UrlRule*,
++            scoped_refptr<const MemoryMappedRuleset>>
++  FindRule(const GURL& url,
++           url_pattern_index::proto::ElementType element_type) const;
++
+   mojom::ActivationState activation_state_;
+   const scoped_refptr<const MemoryMappedRuleset> ruleset_;
+   const IndexedRulesetMatcher ruleset_matcher_;
++  scoped_refptr<const MemoryMappedRuleset> custom_ruleset_;
++  std::optional<IndexedRulesetMatcher> custom_matcher_;
+ 
+   // Equals nullptr iff |activation_state_.filtering_disabled_for_document|.
+   std::unique_ptr<FirstPartyOrigin> document_origin_;
+diff --git a/components/subresource_filter/core/common/indexed_ruleset.cc b/components/subresource_filter/core/common/indexed_ruleset.cc
+index ede311a31b77812c05090a9b971c60e86a4f0f7b..e2688a92e8f7e253c301223fa218f2ac14dcaa3e 100644
+--- a/components/subresource_filter/core/common/indexed_ruleset.cc
++++ b/components/subresource_filter/core/common/indexed_ruleset.cc
+@@ -210,6 +210,17 @@ LoadPolicy IndexedRulesetMatcher::GetLoadPolicyForResourceLoad(
+   return policy;
+ }
+ 
++const url_pattern_index::flat::UrlRule* IndexedRulesetMatcher::FindAllowRule(
++    const GURL& url,
++    const FirstPartyOrigin& first_party,
++    url_pattern_index::proto::ElementType element_type) const {
++  return allowlist_.FindMatch(
++      url, first_party.origin(), element_type,
++      proto::ACTIVATION_TYPE_UNSPECIFIED, first_party.IsThirdParty(url),
++      /*disable_generic_rules=*/false, EmbedderConditionsMatcher(),
++      FindRuleStrategy::kAny, {} /* disabled_rule_ids */);
++}
++
+ const url_pattern_index::flat::UrlRule* IndexedRulesetMatcher::MatchedUrlRule(
+     const GURL& url,
+     const FirstPartyOrigin& first_party,
+diff --git a/components/subresource_filter/core/common/indexed_ruleset.h b/components/subresource_filter/core/common/indexed_ruleset.h
+index 8ff23bd8d809e652afdb3da160e166ddd58fc935..9a3cd9eb0960c93c7522f0f0505415ffc0b09da4 100644
+--- a/components/subresource_filter/core/common/indexed_ruleset.h
++++ b/components/subresource_filter/core/common/indexed_ruleset.h
+@@ -33,7 +33,7 @@ namespace url_pattern_index {
+ namespace proto {
+ class StyleRule;
+ class UrlRule;
+-}
++}  // namespace proto
+ }  // namespace url_pattern_index
+ 
+ namespace subresource_filter {
+@@ -170,6 +170,12 @@ class IndexedRulesetMatcher {
+       url_pattern_index::proto::ElementType element_type,
+       bool disable_generic_rules) const;
+ 
++  // The rule that allows a request, whether or not a rule here blocks it.
++  const url_pattern_index::flat::UrlRule* FindAllowRule(
++      const GURL& url,
++      const FirstPartyOrigin& first_party,
++      url_pattern_index::proto::ElementType element_type) const;
++
+   uint64_t ruleset_id() const { return root_->ruleset_id(); }
+ 
+   // Returns the selectors that apply to the `document_origin`.
+diff --git a/components/subresource_filter/core/common/memory_mapped_ruleset.cc b/components/subresource_filter/core/common/memory_mapped_ruleset.cc
+index 53afa5e737965f3098d91fa9c39b5b0d9e733501..9c017e3d6244234cec39ba647f20dbd0255adf29 100644
+--- a/components/subresource_filter/core/common/memory_mapped_ruleset.cc
++++ b/components/subresource_filter/core/common/memory_mapped_ruleset.cc
+@@ -29,6 +29,17 @@ scoped_refptr<MemoryMappedRuleset> MemoryMappedRuleset::CreateAndInitialize(
+   return ruleset;
+ }
+ 
++// static
++scoped_refptr<MemoryMappedRuleset> MemoryMappedRuleset::CreateFromSharedMemory(
++    const base::ReadOnlySharedMemoryRegion& region) {
++  if (!region.IsValid()) {
++    return nullptr;
++  }
++  auto ruleset = base::AdoptRef(new MemoryMappedRuleset());
++  ruleset->shared_ = region.Map();
++  return ruleset->shared_.IsValid() ? ruleset : nullptr;
++}
++
+ // static
+ void MemoryMappedRuleset::SetMemoryMapFailuresForTesting(bool fail) {
+   g_fail_memory_map_initialization_for_testing = fail;
+diff --git a/components/subresource_filter/core/common/memory_mapped_ruleset.h b/components/subresource_filter/core/common/memory_mapped_ruleset.h
+index a8002fd4db92a3454aaf60095042c6af70ca8575..bf89a6b8c81e7616d61ee6f6d331f35c0223c2eb 100644
+--- a/components/subresource_filter/core/common/memory_mapped_ruleset.h
++++ b/components/subresource_filter/core/common/memory_mapped_ruleset.h
+@@ -11,6 +11,7 @@
+ #include "base/compiler_specific.h"
+ #include "base/files/file.h"
+ #include "base/files/memory_mapped_file.h"
++#include "base/memory/read_only_shared_memory_region.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/numerics/safe_conversions.h"
+@@ -26,13 +27,18 @@ class MemoryMappedRuleset final : public base::RefCounted<MemoryMappedRuleset> {
+   static scoped_refptr<MemoryMappedRuleset> CreateAndInitialize(
+       base::File ruleset_file);
+ 
++  // For rulesets that are not in a file. Returns null for an invalid region.
++  static scoped_refptr<MemoryMappedRuleset> CreateFromSharedMemory(
++      const base::ReadOnlySharedMemoryRegion& region);
++
+   MemoryMappedRuleset(const MemoryMappedRuleset&) = delete;
+   MemoryMappedRuleset& operator=(const MemoryMappedRuleset&) = delete;
+ 
+   static void SetMemoryMapFailuresForTesting(bool fail);
+ 
+   base::span<const uint8_t> data() const LIFETIME_BOUND {
+-    return ruleset_.bytes();
++    return shared_.IsValid() ? shared_.GetMemoryAsSpan<const uint8_t>()
++                             : ruleset_.bytes();
+   }
+ 
+   base::WeakPtr<MemoryMappedRuleset> AsWeakPtr() {
+@@ -44,7 +50,9 @@ class MemoryMappedRuleset final : public base::RefCounted<MemoryMappedRuleset> {
+   MemoryMappedRuleset();
+   ~MemoryMappedRuleset();
+ 
++  // Only one of these is valid.
+   base::MemoryMappedFile ruleset_;
++  base::ReadOnlySharedMemoryMapping shared_;
+   base::WeakPtrFactory<MemoryMappedRuleset> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/components/subresource_filter/core/mojom/subresource_filter.mojom b/components/subresource_filter/core/mojom/subresource_filter.mojom
+index d62d0b015e4d2b7d8af7b4a51e46c5b20ff49586..340f454a31aee19f276d757e59371208466acdfc 100644
+--- a/components/subresource_filter/core/mojom/subresource_filter.mojom
++++ b/components/subresource_filter/core/mojom/subresource_filter.mojom
+@@ -5,6 +5,7 @@
+ module subresource_filter.mojom;
+ 
+ import "mojo/public/mojom/base/file.mojom";
++import "mojo/public/mojom/base/shared_memory.mojom";
+ import "mojo/public/mojom/base/time.mojom";
+ 
+ enum ActivationLevel {
+@@ -123,4 +124,11 @@ interface SubresourceFilterRulesetObserver {
+   // process, containing the subresource filtering rules to be consulted for all
+   // subsequent document loads that have subresource filtering activated.
+   SetRulesetForProcess(mojo_base.mojom.File ruleset_file);
++
++  // Replaces the rules that the user wrote, for all subsequent document loads.
++  // `ruleset` is an indexed ruleset, or null without network rules.
++  // `hiding_rules` has the format of make_hiding_rules.py.
++  SetCustomRulesForProcess(
++      mojo_base.mojom.ReadOnlySharedMemoryRegion? ruleset,
++      string hiding_rules);
+ };
