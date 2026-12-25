@@ -141,6 +141,7 @@ New since preview.16:
   downloads page shows each file's SHA-256.
 - [Your own proxy](proxy-dns.md) for each profile.
 - [Firewall rules](firewall.md) for each profile.
+- [Spaces](spaces.md): named windows that you can switch between and reopen.
 
 The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
 25 December 2026, including ad blocking with a site exception. What was not run is
@@ -157,8 +158,8 @@ Publishing it follows the [release process](releasing.md).
 Tests that open windows do not run on the maintainer's desktop. They need a separate Mac or a macOS VM.
 Open for the current source:
 
-- The native browser tests for the network rate, the update notice, the battery and site storage columns
-  and the encryption rules of each mode. They compile.
+- The native browser tests for the network rate, the update notice, the battery and site storage columns,
+  the encryption rules of each mode and the spaces. They compile.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
 - A SOCKS5 or HTTPS proxy, and a proxy that asks for a password. The smoke uses an HTTP proxy.
@@ -169,7 +170,8 @@ Open for the current source:
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
   import dialog, the update notice, the battery and site storage columns, the new tab dashboard, the
   question before an unencrypted site in private modes, the list of allowed permissions with a real device
-  in it, the warning for a held download in the toolbar, the proxy setting and the firewall rules.
+  in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
+  space prompts and menus.
 
 ## Open release gates
 

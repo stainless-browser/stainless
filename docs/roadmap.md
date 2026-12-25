@@ -194,7 +194,7 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    The current opt-in tool supplies the first Standard/fresh-root Incognito policies and
    foreground consumer. A [memory-only Guest](profile-isolation.md#memory-only-guest) source
    slice keeps a separate root on a hidden RAM disk, blocks downloads and ejects it on exit;
-   its installed-browser verification, spaces, immutable shell tabs and stronger boundaries
+   its installed-browser verification, immutable shell tabs and stronger boundaries
    remain open. The bounded #7/#8 source slice adds a native, account-free managed-profile
    chooser to the existing AppKit helper, reusing list/create/foreground Standard/Incognito paths
    through bundled runtime components. It does not import the preview, switch an active identity
@@ -254,8 +254,10 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    downloads and privacy settings.
    Chromium 159 already supplies optional vertical tabs, tab groups and split view.
    Arbitrary Chromium/platform commands, settings beyond that allowlist, macros, Vim navigation,
-   tree tabs, spaces, browser data migration beyond Chromium's importer and
+   tree tabs, browser data migration beyond Chromium's importer and
    the rest of the shell remain later slices.
+   A first slice of [spaces](spaces.md) exists in source: named windows with commands to open, switch and
+   reopen them. Icons and a visible switcher remain.
    Source/browser checks do not publish an installed feature or complete #8.
 4. Add local tab/process attribution and safe manual resource controls in #29. Do not silently
    lose unsaved state or impose ordinary-browsing hard limits by default. Later extension,
