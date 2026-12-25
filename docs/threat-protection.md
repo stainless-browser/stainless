@@ -11,6 +11,9 @@ with two features that never send the sites you visit to anyone:
 | Block known phishing and malware sites | On | Plain HTTPS downloads of two public domain lists. No visited URL, cookie or credential. |
 | Check passwords against known data breaches | Off (opt-in) | The first 5 characters of a password's SHA-1 hash, sent to Have I Been Pwned. |
 
+[Programs, installers and scripts](risky-downloads.md) also wait until you keep them, without a check of
+their contents.
+
 Neither replaces download scanning, reputation checks for new pages or a full Safe Browsing
 service. Normal HTTPS certificate validation, site isolation and the renderer sandbox stay on.
 

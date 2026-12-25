@@ -1,0 +1,491 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index d57b0700eee3b20a000d1f2f3f98809d09afe9c9..5975774d713046e65d3eb86b792ca4786e4d6519 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3534,6 +3534,15 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_EXTENSION_UPDATES_UNAVAILABLE" desc="Disabled extension update control in Stainless." translateable="false">
+         Extension updates unavailable
+       </message>
++      <message name="IDS_STAINLESS_HOLD_RISKY_DOWNLOADS" desc="Setting that makes downloaded programs wait for confirmation." translateable="false">
++        Ask before keeping programs, installers and scripts
++      </message>
++      <message name="IDS_STAINLESS_HOLD_RISKY_DOWNLOADS_DESCRIPTION" desc="Explains the setting that makes downloaded programs wait for confirmation." translateable="false">
++        The file cannot be opened until you keep it. When this is off, Stainless asks only on sites you had not visited before today.
++      </message>
++      <message name="IDS_STAINLESS_DOWNLOAD_SHA256" desc="The SHA-256 checksum of a downloaded file." translateable="false">
++        SHA-256: <ph name="CHECKSUM">$1<ex>e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</ex></ph>
++      </message>
+       <message name="IDS_STAINLESS_UPDATES_VIA_MENU" desc="Explains the native Stainless updater rather than Google updater." translateable="false">
+         Stainless preview updates are handled by the Stainless Updates menu.
+       </message>
+diff --git a/chrome/browser/download/BUILD.gn b/chrome/browser/download/BUILD.gn
+index 5a353a9e4ba6ba127d7a8163518ec17909407934..1dfa3ebb2b1ea620b7f68b90a6f7118d70c355eb 100644
+--- a/chrome/browser/download/BUILD.gn
++++ b/chrome/browser/download/BUILD.gn
+@@ -463,6 +463,53 @@ source_set("test_support") {
+   }
+ }
+ 
++# Separate, so that a Stainless test program can include it.
++source_set("target_determiner_unit_tests") {
++  testonly = true
++  sources = [ "download_target_determiner_unittest.cc" ]
++  deps = [
++    ":download",
++    ":impl",
++    ":status_text_builder_utils",
++    "//base",
++    "//base/test:test_support",
++    "//chrome/browser:browser_process",
++    "//chrome/browser/content_settings:content_settings_factory",
++    "//chrome/browser/enterprise/connectors/test:test_support",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/tab_group_sync",
++    "//chrome/browser/ui/color:color_headers",
++    "//chrome/common:non_code_constants",
++    "//chrome/test:test_support",
++    "//chrome/test/base:chrome_render_view_host_test_harness",
++    "//chrome/test/base:testing_browser_process",
++    "//components/content_settings/core/browser",
++    "//components/download/public/background_service/test:test_support",
++    "//components/download/public/common:public",
++    "//components/download/public/common:test_support",
++    "//components/drive",
++    "//components/enterprise",
++    "//components/enterprise/obfuscation/core:enterprise_obfuscation",
++    "//components/history/content/browser",
++    "//components/offline_items_collection/core/test_support",
++    "//components/policy/core/browser:test_support",
++    "//components/policy/core/common",
++    "//components/prefs",
++    "//components/safe_browsing/core/common",
++    "//components/sync_preferences",
++    "//content/public/browser",
++    "//content/test:test_support",
++    "//net",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//ui/shell_dialogs",
++    "//ui/shell_dialogs:test_support",
++    "//url",
++    "//components/safe_browsing/content/common/file_type_policies",
++    "//components/safe_browsing/content/common/file_type_policies:file_type_policies_test_support",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+ 
+@@ -479,13 +526,13 @@ source_set("unit_tests") {
+     "download_request_limiter_unittest.cc",
+     "download_stats_unittest.cc",
+     "download_status_updater_unittest.cc",
+-    "download_target_determiner_unittest.cc",
+     "download_ui_controller_unittest.cc",
+     "offline_item_utils_unittest.cc",
+   ]
+ 
+   deps = [
+     ":download",
++    ":target_determiner_unit_tests",
+     ":impl",
+     ":status_text_builder_utils",
+     "//base",
+diff --git a/chrome/browser/download/download_prefs.cc b/chrome/browser/download/download_prefs.cc
+index 757ba9c56a173c44275fe8b573002ca7db5a646b..d3891cd8f103f8dfb9e6c2d09cf5591ec46b653e 100644
+--- a/chrome/browser/download/download_prefs.cc
++++ b/chrome/browser/download/download_prefs.cc
+@@ -32,6 +32,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/common/chrome_paths.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/download/public/common/download_features.h"
+ #include "components/download/public/common/download_item.h"
+@@ -378,6 +379,7 @@ void DownloadPrefs::RegisterProfilePrefs(
+       prefs::kPromptForDownload,
+       false,
+       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
++  registry->RegisterBooleanPref(prefs::kStainlessHoldRiskyDownloads, true);
+   registry->RegisterStringPref(prefs::kDownloadExtensionsToOpen, std::string());
+   registry->RegisterListPref(prefs::kDownloadExtensionsToOpenByPolicy, {});
+   registry->RegisterListPref(prefs::kDownloadAllowedURLsForOpenByPolicy, {});
+diff --git a/chrome/browser/download/download_target_determiner.cc b/chrome/browser/download/download_target_determiner.cc
+index 795a94b57663d08b3dde1e4c1ae208d012eba1b2..75a36335c0f646b0b864c16db09cc639b1366d45 100644
+--- a/chrome/browser/download/download_target_determiner.cc
++++ b/chrome/browser/download/download_target_determiner.cc
+@@ -30,6 +30,7 @@
+ #include "chrome/browser/safe_browsing/metrics_collector/safe_browsing_metrics_collector_factory.h"
+ #include "chrome/browser/supervised_user/supervised_user_url_filtering_service_factory.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/download/public/common/download_interrupt_reasons.h"
+ #include "components/download/public/common/download_item.h"
+@@ -1412,7 +1413,12 @@ DownloadFileType::DangerLevel DownloadTargetDeterminer::GetDangerLevel(
+   //   with it AND the user the user is familiar with the referring origin. A
+   //   user is considered familiar with a referring origin if a visit for a page
+   //   from the same origin was recorded on the previous day or earlier.
++  //
++  // Stainless has no reputation service to vouch for the file, so by default it
++  // asks in these cases too.
+   if (danger_level == DownloadFileType::ALLOW_ON_USER_GESTURE &&
++      !GetProfile()->GetPrefs()->GetBoolean(
++          prefs::kStainlessHoldRiskyDownloads) &&
+       ((download_->GetTransitionType() &
+         ui::PAGE_TRANSITION_FROM_ADDRESS_BAR) != 0 ||
+        (download_->HasUserGesture() && visits == VISITED_REFERRER)))
+@@ -1488,6 +1494,10 @@ bool DownloadTargetDeterminer::ShouldSuppressDangerousFileWarning() const {
+     return false;
+   }
+   const PrefService& prefs = *GetProfile()->GetPrefs();
++  // Safe Browsing is always off in Stainless.
++  if (prefs.GetBoolean(prefs::kStainlessHoldRiskyDownloads)) {
++    return false;
++  }
+   if (safe_browsing::GetSafeBrowsingState(prefs) !=
+       safe_browsing::SafeBrowsingState::NO_SAFE_BROWSING) {
+     return false;
+diff --git a/chrome/browser/download/download_target_determiner_unittest.cc b/chrome/browser/download/download_target_determiner_unittest.cc
+index 4fcaa2872be507ea10f854d7ddc6c82bcafb1d16..bf955f88937d8d0fb2c2c4c13ba74797e50d73ba 100644
+--- a/chrome/browser/download/download_target_determiner_unittest.cc
++++ b/chrome/browser/download/download_target_determiner_unittest.cc
+@@ -41,6 +41,7 @@
+ #include "chrome/common/buildflags.h"
+ #include "chrome/common/chrome_paths.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "chrome/test/base/chrome_render_view_host_test_harness.h"
+ #include "chrome/test/base/testing_profile.h"
+ #include "components/download/public/common/download_interrupt_reasons.h"
+@@ -428,6 +429,8 @@ class DownloadTargetDeterminerTest : public ChromeRenderViewHostTestHarness {
+ void DownloadTargetDeterminerTest::SetUp() {
+   ChromeRenderViewHostTestHarness::SetUp();
+   CHECK(profile());
++  // Most tests are about Chromium's own rules.
++  profile()->GetPrefs()->SetBoolean(prefs::kStainlessHoldRiskyDownloads, false);
+ 
+   test_download_dir_ = profile()->GetPath().AppendASCII("TestDownloadDir");
+ 
+@@ -807,17 +810,18 @@ TEST_F(DownloadTargetDeterminerTest,
+   RunTestCasesWithActiveItem(kNoSBDisabledTestCases);
+ }
+ 
+-TEST_F(DownloadTargetDeterminerTest, StandardSafeBrowsing_DoesNotSuppress) {
++TEST_F(DownloadTargetDeterminerTest, HoldingRiskyDownloads_DoesNotSuppress) {
+   base::test::ScopedFeatureList feature_list;
+   feature_list.InitAndEnableFeature(
+       safe_browsing::kSafeBrowsingNoProtectionSuppressWarnings);
+ 
+   safe_browsing::SetSafeBrowsingState(
+       profile()->GetPrefs(),
+-      safe_browsing::SafeBrowsingState::STANDARD_PROTECTION);
++      safe_browsing::SafeBrowsingState::NO_SAFE_BROWSING);
++  profile()->GetPrefs()->SetBoolean(prefs::kStainlessHoldRiskyDownloads, true);
+ 
+-  const DownloadTestCase kStandardSBTestCases[] = {
+-      {// For protected profiles, dangerous file warnings are NOT suppressed.
++  const DownloadTestCase kHeldTestCases[] = {
++      {// The user's own setting wins.
+        AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+        DownloadFileType::ALLOW_ON_USER_GESTURE,
+        "http://example.com/foo.kindabad", "", FILE_PATH_LITERAL(""),
+@@ -828,7 +832,7 @@ TEST_F(DownloadTargetDeterminerTest, StandardSafeBrowsing_DoesNotSuppress) {
+        EXPECT_UNCONFIRMED},
+   };
+ 
+-  RunTestCasesWithActiveItem(kStandardSBTestCases);
++  RunTestCasesWithActiveItem(kHeldTestCases);
+ }
+ 
+ TEST_F(DownloadTargetDeterminerTest,
+@@ -1654,6 +1658,35 @@ TEST_F(DownloadTargetDeterminerTest, VisitedReferrer) {
+   history_service->AddPage(url, time_of_visit, history::SOURCE_BROWSED);
+ 
+   RunTestCasesWithActiveItem(kVisitedReferrerCases);
++
++  // By default a visit does not vouch for the file.
++  profile()->GetPrefs()->SetBoolean(prefs::kStainlessHoldRiskyDownloads, true);
++  const DownloadTestCase kHeldCases[] = {
++      {AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
++       DownloadFileType::ALLOW_ON_USER_GESTURE,
++       "http://visited.example.com/foo.kindabad", "", FILE_PATH_LITERAL(""),
++
++       FILE_PATH_LITERAL("foo.kindabad"),
++       DownloadItem::TARGET_DISPOSITION_OVERWRITE,
++
++       EXPECT_UNCONFIRMED},
++
++      {AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
++       DownloadFileType::NOT_DANGEROUS,
++       "http://not-visited.example.com/foo.txt", "", FILE_PATH_LITERAL(""),
++
++       FILE_PATH_LITERAL("foo.txt"),
++       DownloadItem::TARGET_DISPOSITION_OVERWRITE,
++
++       EXPECT_CRDOWNLOAD},
++  };
++  RunTestCasesWithActiveItem(kHeldCases);
++}
++
++TEST_F(DownloadTargetDeterminerTest, HoldsRiskyDownloadsByDefault) {
++  TestingProfile profile;
++  EXPECT_TRUE(
++      profile.GetPrefs()->GetBoolean(prefs::kStainlessHoldRiskyDownloads));
+ }
+ 
+ TEST_F(DownloadTargetDeterminerTest, TransitionType) {
+@@ -2049,7 +2082,9 @@ TEST_F(DownloadTargetDeterminerTest, BlockDownloads) {
+ // Test that a download is blocked when the supervised user URL filter does not
+ // allow the URL the content is served from, which is the URL at the end of the
+ // redirect chain.
+-TEST_F(DownloadTargetDeterminerTest, BlockDownloadsForSupervisedUser) {
++// Disabled: Stainless removes supervised profiles.
++TEST_F(DownloadTargetDeterminerTest,
++       DISABLED_BlockDownloadsForSupervisedUser) {
+   const DownloadTestCase kBlockedForSupervisedUserTestCases[] = {
+       {AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+        DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.txt", "",
+@@ -2073,7 +2108,7 @@ TEST_F(DownloadTargetDeterminerTest, BlockDownloadsForSupervisedUser) {
+ // blocked by the supervised user URL filter, even if the final destination URL
+ // is allowed.
+ TEST_F(DownloadTargetDeterminerTest,
+-       BlockDownloadsInRedirectChainForSupervisedUser) {
++       DISABLED_BlockDownloadsInRedirectChainForSupervisedUser) {
+   const DownloadTestCase kTestCase = {
+       AUTOMATIC,
+       download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index 3c701f5df4fd93a4bea1b4961ff8e3eff1e72ad2..46126ad1d774cecf0875532a84472a3cf1e47325 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -367,6 +367,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+       settings_api::PrefType::kString;
+   (*s_allowlist)[::prefs::kPromptForDownload] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kStainlessHoldRiskyDownloads] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[drive::prefs::kDisableDrive] =
+       settings_api::PrefType::kBoolean;
+ #if BUILDFLAG(IS_CHROMEOS)
+diff --git a/chrome/browser/resources/downloads/item.css b/chrome/browser/resources/downloads/item.css
+index 71ae0c1a7626d31b23bed90f8e22d4a1b6505869..ccb60e3a90608623f3d16d30b7a0a4698cebde84 100644
+--- a/chrome/browser/resources/downloads/item.css
++++ b/chrome/browser/resources/downloads/item.css
+@@ -275,6 +275,12 @@ cr-button {
+   margin-top: 6px;
+ }
+ 
++#sha256 {
++  margin-top: 6px;
++  overflow-wrap: anywhere;
++  user-select: text;
++}
++
+ :host-context([dir=rtl]) #name {
+   direction: ltr;
+ }
+diff --git a/chrome/browser/resources/downloads/item.html.ts b/chrome/browser/resources/downloads/item.html.ts
+index f06e438b416dfb9f0381fdb52372a11c726605ac..87247f072f5040271dcffb692155932c2c210f58 100644
+--- a/chrome/browser/resources/downloads/item.html.ts
++++ b/chrome/browser/resources/downloads/item.html.ts
+@@ -47,6 +47,10 @@ export function getHtml(this: DownloadsItemElement) {
+         </div>
+       </div>
+ 
++      <div id="sha256" role="gridcell" ?hidden="${!this.data?.sha256}">
++        ${this.computeSha256Text_()}
++      </div>
++
+       <div class="description" role="gridcell"
+           description-color="${this.iconAndDescriptionColor_()}"
+           ?hidden="${!this.computeDescriptionVisible_()}">
+diff --git a/chrome/browser/resources/downloads/item.ts b/chrome/browser/resources/downloads/item.ts
+index 42e0e8f76f86d0f0e950a295aa4d48a1dc0dc765..3effee1e8eefcf9787f66f5350f14e5811d08613 100644
+--- a/chrome/browser/resources/downloads/item.ts
++++ b/chrome/browser/resources/downloads/item.ts
+@@ -1057,6 +1057,12 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
+         'initiatorLine', this.data.displayInitiatorOrigin);
+   }
+ 
++  protected computeSha256Text_(): string {
++    return this.data?.sha256 ?
++        loadTimeData.getStringF('stainlessSha256', this.data.sha256) :
++        '';
++  }
++
+   private updateUiForStateChange_() {
+     const removeFileUrlLinks = () => {
+       this.$.fileLink.removeAttribute('href');
+diff --git a/chrome/browser/resources/settings/downloads_page/downloads_page.html.ts b/chrome/browser/resources/settings/downloads_page/downloads_page.html.ts
+index 5c219f009bc139a413a9a98ab1745e014a56613f..a0fa20f41097ee93d548812e1feb4d87930d9f24 100644
+--- a/chrome/browser/resources/settings/downloads_page/downloads_page.html.ts
++++ b/chrome/browser/resources/settings/downloads_page/downloads_page.html.ts
+@@ -36,6 +36,11 @@ export function getHtml(this: SettingsDownloadsPageElement) {
+   <settings-toggle-button class="hr" pref-key="download.prompt_for_download"
+       label="$i18n{promptForDownload}">
+   </settings-toggle-button>
++  <settings-toggle-button id="holdRiskyDownloads" class="hr"
++      pref-key="stainless.hold_risky_downloads"
++      label="$i18n{stainlessHoldRiskyDownloads}"
++      sub-label="$i18n{stainlessHoldRiskyDownloadsDescription}">
++  </settings-toggle-button>
+   ${this.autoOpenDownloads_ ? html`
+     <div class="cr-row">
+       <div class="flex">$i18n{openFileTypesAutomatically}</div>
+diff --git a/chrome/browser/stainless_audit/privacy_changes.cc b/chrome/browser/stainless_audit/privacy_changes.cc
+index 7e542ff363f95a0ee6d67b7690ba6d42a3bc7909..e07622a7b4e3aef05dc55ab36f3efcb351a8a416 100644
+--- a/chrome/browser/stainless_audit/privacy_changes.cc
++++ b/chrome/browser/stainless_audit/privacy_changes.cc
+@@ -13,6 +13,7 @@
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "components/content_settings/core/common/content_settings.h"
+ #include "components/prefs/pref_service.h"
+ 
+@@ -113,6 +114,11 @@ ProfilePrivacyChanges::ProfilePrivacyChanges(
+                                  base::NumberToString(count.Run())};
+                            },
+                            std::move(own_rule_count)));
++  changed_prefs_.Watch(
++      {prefs::kStainlessHoldRiskyDownloads},
++      base::BindRepeating(&DescribeSwitch, "hold-risky-downloads",
++                          base::Unretained(prefs),
++                          prefs::kStainlessHoldRiskyDownloads));
+   changed_prefs_.Watch(
+       {prefs::kHttpsOnlyModeEnabled, prefs::kHttpsFirstBalancedMode},
+       base::BindRepeating(&DescribeHttpsFirst, base::Unretained(prefs)));
+diff --git a/chrome/browser/stainless_audit/privacy_changes_unittest.cc b/chrome/browser/stainless_audit/privacy_changes_unittest.cc
+index f14b4eae703a7f3d7429701400160009d46b0521..d9a9d74a060e86da5c89a888c24c3d3312920098 100644
+--- a/chrome/browser/stainless_audit/privacy_changes_unittest.cc
++++ b/chrome/browser/stainless_audit/privacy_changes_unittest.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "components/content_settings/core/browser/host_content_settings_map.h"
+ #include "components/content_settings/core/common/content_settings.h"
+ #include "components/sync_preferences/testing_pref_service_syncable.h"
+@@ -32,6 +33,8 @@ class PrivacyChangesTest : public testing::Test {
+   PrivacyChangesTest() {
+     HostContentSettingsMap::RegisterProfilePrefs(prefs_.registry());
+     stainless_blocker::RegisterProfilePrefs(prefs_.registry());
++    prefs_.registry()->RegisterBooleanPref(prefs::kStainlessHoldRiskyDownloads,
++                                           true);
+     prefs_.registry()->RegisterBooleanPref(prefs::kHttpsOnlyModeEnabled, false);
+     prefs_.registry()->RegisterBooleanPref(prefs::kHttpsFirstBalancedMode,
+                                            false);
+@@ -154,6 +157,8 @@ TEST_F(PrivacyChangesTest, ReportsSwitches) {
+   EXPECT_THAT(Changes(), ElementsAre("threat-protection off"));
+   prefs_.SetBoolean(prefs::kCAPlatformIntegrationEnabled, false);
+   EXPECT_THAT(Changes(), ElementsAre("keychain-certificates off"));
++  prefs_.SetBoolean(prefs::kStainlessHoldRiskyDownloads, false);
++  EXPECT_THAT(Changes(), ElementsAre("hold-risky-downloads off"));
+ }
+ 
+ }  // namespace
+diff --git a/chrome/browser/ui/webui/downloads/downloads.mojom b/chrome/browser/ui/webui/downloads/downloads.mojom
+index 3ac6fde31b1d608eaf5aff83f3401f0385766d37..26e037fef7e7e6d4f27b92689ddeeeb8b24a7614 100644
+--- a/chrome/browser/ui/webui/downloads/downloads.mojom
++++ b/chrome/browser/ui/webui/downloads/downloads.mojom
+@@ -103,6 +103,9 @@ struct Data {
+   // converted to Unicode.
+   mojo_base.mojom.String16 display_initiator_origin;
+ 
++  // Lowercase hex SHA-256 of the file, or empty until all of it is received.
++  string sha256;
++
+   // The URL of the download item. Present if this field is populated with the
+   // original URL. Omitted if the URL should not be clickable on the downloads
+   // page, due to URL size limits requiring truncation.
+diff --git a/chrome/browser/ui/webui/downloads/downloads_list_tracker.cc b/chrome/browser/ui/webui/downloads/downloads_list_tracker.cc
+index 23f2c8788200aa146cc6cda48fe1a21f1f1c3fc2..e7dc6d4eb3b6eb0fe4b59ed37762dbb2fc77833f 100644
+--- a/chrome/browser/ui/webui/downloads/downloads_list_tracker.cc
++++ b/chrome/browser/ui/webui/downloads/downloads_list_tracker.cc
+@@ -19,6 +19,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/escape.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/download/download_crx_util.h"
+@@ -391,6 +392,8 @@ downloads::mojom::DataPtr DownloadsListTracker::CreateDownloadData(
+   }
+   file_value->display_initiator_origin =
+       GetFormattedInitiatorOrigin(download_item);
++  file_value->sha256 =
++      base::ToLowerASCII(base::HexEncode(download_item->GetHash()));
+   file_value->total = download_item->GetTotalBytes();
+   file_value->file_externally_removed =
+       download_item->GetFileExternallyRemoved();
+diff --git a/chrome/browser/ui/webui/downloads/downloads_ui.cc b/chrome/browser/ui/webui/downloads/downloads_ui.cc
+index 3a8177373f660f024c99db5547c7f8f80b18a7c3..ba3f127382cf38071a76b1748c2b83407e841c28 100644
+--- a/chrome/browser/ui/webui/downloads/downloads_ui.cc
++++ b/chrome/browser/ui/webui/downloads/downloads_ui.cc
+@@ -195,6 +195,7 @@ content::WebUIDataSource* CreateAndAddDownloadsUIHTMLSource(Profile* profile) {
+       // Format string for showing the "source" of the downloaded file as the
+       // initiator origin of the download request.
+       {"initiatorLine", IDS_DOWNLOADS_PAGE_INITIATOR_LINE},
++      {"stainlessSha256", IDS_STAINLESS_DOWNLOAD_SHA256},
+   };
+   source->AddLocalizedStrings(kStrings);
+ 
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index 2ac6e3ae2ff677a76abb1d4cd4dabb0c9aeb5c06..774466984d85f50c7caa65da48029ed9a7fc69b0 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -874,6 +874,9 @@ void AddDownloadsStrings(content::WebUIDataSource* html_source) {
+       {"downloadLocation", IDS_SETTINGS_DOWNLOAD_LOCATION},
+       {"changeDownloadLocation", IDS_SETTINGS_CHANGE_DOWNLOAD_LOCATION},
+       {"promptForDownload", IDS_SETTINGS_PROMPT_FOR_DOWNLOAD},
++      {"stainlessHoldRiskyDownloads", IDS_STAINLESS_HOLD_RISKY_DOWNLOADS},
++      {"stainlessHoldRiskyDownloadsDescription",
++       IDS_STAINLESS_HOLD_RISKY_DOWNLOADS_DESCRIPTION},
+       {"openFileTypesAutomatically",
+        IDS_SETTINGS_OPEN_FILE_TYPES_AUTOMATICALLY},
+       {"showDownloadsWhenFinished", IDS_SETTINGS_DOWNLOADS_SHOW_WHEN_FINISHED},
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index 2e9b87ae18edca0e46d6d7131e98387d60e96a57..b2ac26ad7463150aa568c01242e147e8cae26129 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -10,6 +10,11 @@ namespace prefs {
+ inline constexpr char kStainlessLazyTabRestoration[] =
+     "stainless.lazy_tab_restoration";
+ 
++// Profile, unsynced. When true, every downloaded program, installer or script
++// waits for the user's confirmation, also from sites visited before.
++inline constexpr char kStainlessHoldRiskyDownloads[] =
++    "stainless.hold_risky_downloads";
++
+ // Profile, unsynced. Memory footprint limit in MB for this profile's
+ // background tabs. 0, the default, means no limit.
+ inline constexpr char kStainlessBackgroundTabMemoryLimit[] =
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 9adb25ddb681872c9a7f7045449ac9f08c1c1c50..cfcc703dd9fe01f835b972dbee4949436c1509b2 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1452,6 +1452,7 @@ if (!is_android) {
+         "//chrome:packed_resources",
+         "//chrome/browser/stainless_dashboard:unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
++        "//chrome/browser/download:target_determiner_unit_tests",
+       ]
+     }
+ 
+diff --git a/chrome/test/data/webui/downloads/test_support.ts b/chrome/test/data/webui/downloads/test_support.ts
+index d016d7fbe3e4b96c308a2aca706d2fbda9c6475a..81b98cf33bb47f2f3c3ba967eb63cd392f12244c 100644
+--- a/chrome/test/data/webui/downloads/test_support.ts
++++ b/chrome/test/data/webui/downloads/test_support.ts
+@@ -130,6 +130,7 @@ export function createDownload(config?: Partial<MojomData>): MojomData {
+         total: -1,
+         url: 'http://permission.site',
+         displayInitiatorOrigin: 'http://permission.site',
++        sha256: '',
+         safeBrowsingState: SafeBrowsingState.kStandardProtection,
+         hasSafeBrowsingVerdict: true,
+       },

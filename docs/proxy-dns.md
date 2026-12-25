@@ -1,6 +1,6 @@
 # Proxy and DNS
 
-*Current source.* Installed previews can only use the proxy of this Mac.
+*From preview.17.* Older previews can only use the proxy of this Mac.
 
 ## Proxy
 

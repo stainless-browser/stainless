@@ -24,6 +24,8 @@ pub enum Change {
     },
     /// The lists of dangerous sites.
     ThreatProtection(bool),
+    /// Whether downloaded programs wait for the user's confirmation.
+    HoldRiskyDownloads(bool),
     HttpsFirst(HttpsFirst),
     SecureDns(SecureDns),
     Proxy(Proxy),
@@ -76,6 +78,7 @@ impl Change {
                 }
             }
             ["threat-protection", value] => Self::ThreatProtection(switch(value)?),
+            ["hold-risky-downloads", value] => Self::HoldRiskyDownloads(switch(value)?),
             ["https-first", "off"] => Self::HttpsFirst(HttpsFirst::Off),
             ["https-first", "balanced"] => Self::HttpsFirst(HttpsFirst::Balanced),
             ["https-first", "strict"] => Self::HttpsFirst(HttpsFirst::Strict),
@@ -99,6 +102,7 @@ impl Change {
             Self::OwnRules(_) => "own-rules",
             Self::RegionalList { .. } => "regional-list",
             Self::ThreatProtection(_) => "threat-protection",
+            Self::HoldRiskyDownloads(_) => "hold-risky-downloads",
             Self::HttpsFirst(_) => "https-first",
             Self::SecureDns(_) => "secure-dns",
             Self::Proxy(_) => "proxy",
@@ -112,6 +116,7 @@ impl Change {
             Self::Blocker(on)
             | Self::RegionalList { on, .. }
             | Self::ThreatProtection(on)
+            | Self::HoldRiskyDownloads(on)
             | Self::KeychainCertificates(on) => if *on { "on" } else { "off" }.into(),
             Self::BlockerException { added } => if *added { "added" } else { "removed" }.into(),
             Self::OwnRules(_) | Self::OwnCertificates => "changed".into(),
@@ -148,6 +153,13 @@ impl Change {
                 "Warnings about dangerous sites were turned {}.",
                 if *on { "on" } else { "off" }
             ),
+            Self::HoldRiskyDownloads(true) => {
+                "Downloaded programs, installers and scripts always wait until you keep them."
+                    .into()
+            }
+            Self::HoldRiskyDownloads(false) => {
+                "Downloaded programs, installers and scripts no longer always wait.".into()
+            }
             Self::HttpsFirst(HttpsFirst::Off) => "Unencrypted sites open without a warning.".into(),
             Self::HttpsFirst(HttpsFirst::Balanced) => {
                 "Stainless warns before most unencrypted sites.".into()
@@ -206,6 +218,8 @@ mod tests {
             ("own-rules 12", "own-rules", "changed"),
             ("regional-list it on", "regional-list", "on"),
             ("threat-protection off", "threat-protection", "off"),
+            ("hold-risky-downloads on", "hold-risky-downloads", "on"),
+            ("hold-risky-downloads off", "hold-risky-downloads", "off"),
             ("https-first off", "https-first", "off"),
             ("https-first balanced", "https-first", "balanced"),
             ("https-first strict", "https-first", "strict"),
