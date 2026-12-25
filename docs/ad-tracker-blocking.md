@@ -27,11 +27,21 @@ This first version has limits:
   400 of 25,000 rules that need a script, such as those that look for a text, or that restyle a page
   instead of hiding a part of it. If the lists name a whole site as an exception for the general
   rules, only the rules written for that site apply to it.
-- There are no scriptlets or list of blocked requests per page yet.
+- There are no scriptlets yet.
+
+## What was blocked on a page
+
+An icon in the address bar shows that something was blocked. Click it for the list: each site that
+the page tried to reach, with the number of blocked requests. The sites with the most requests come
+first. After 200 sites, the rest are counted together as **Other sites**.
+
+The list is a snapshot from when you opened it. It covers the page and its frames, exists only in
+memory, and goes away with the page. Hidden elements are not in it. For the full address and the
+matching rule of each request, open the console in the developer tools.
 
 ## When a site does not work
 
-An icon in the address bar shows that something was blocked. Click it and choose
+Click the same icon and choose
 **Allow ads and trackers on this site for 30 days**, then reload. Nothing is blocked or hidden on
 the site then. The same choice is in the
 site information panel next to the address. After 30 days the site is filtered again.

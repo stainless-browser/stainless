@@ -305,8 +305,8 @@ rejected.
    On-device [threat-list blocking](threat-protection.md) already replaces part of the removed
    Safe Browsing protection (#42). A first blocker slice exists in source:
    [ad and tracker blocking](ad-tracker-blocking.md) with bundled lists, 30-day site exceptions,
-   the matching rule in the console, hidden ad elements, custom rules and optional regional
-   lists. Scriptlets and a per-page list of blocked requests remain.
+   the matching rule in the console, hidden ad elements, custom rules, optional regional
+   lists and a list of blocked sites per page. Scriptlets remain.
 3. Implement the vault in #11, including origin-bound autofill, the existing opt-in
    [password breach checks](threat-protection.md#password-breach-checks), locking/recovery, revocable secret
    handles, and explicitly approved imports. Ordinary nonsecret browsing stays usable while locked.
