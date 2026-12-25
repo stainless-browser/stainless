@@ -1,6 +1,6 @@
 # Vault: design and threat model
 
-*Design reviewed on 25 December 2026. Steps 1 and 2 of the [order of work](#order-of-work) are in the source;
+*Design reviewed on 25 December 2026. Steps 1 to 3 of the [order of work](#order-of-work) are in the source;
 the app does not use them yet.* It covers
 [#11](https://github.com/stainless-browser/stainless/issues/11) and follows the
 [maintainer's decisions](#decisions-from-the-review). The [order of work](#order-of-work) says what is built first.
@@ -33,7 +33,7 @@ browsing works the same without it or while it is locked.
 Two facts were tested on an Apple silicon Mac on 2026-12-25 with a small ad-hoc signed program:
 
 - CryptoKit creates a Secure Enclave key, reloads it from its saved form and uses it, without entitlements. A
-  key that asks for the user can be created too. Its prompt was **not** tested, because it opens a window.
+  key that asks for the user can be created too, and refuses to work while a prompt is forbidden.
 - Inside a strict sandbox the Secure Enclave is not reachable. The worker therefore cannot unlock itself.
 
 ## Architecture
@@ -131,7 +131,9 @@ recovery key ───────┘                                         �
   25 December 2026.
 - **Items** use AES-256-GCM with a new random key for every version of an item. The vault ID, item ID, version
   and format are authenticated, so items cannot be swapped.
-- Only these standard constructions are used, all from BoringSSL and CryptoKit.
+- Only these standard constructions are used, all from BoringSSL and CryptoKit. CryptoKit exists only for Swift,
+  so one small Swift file is compiled with the Swift compiler that Chromium pins, and links the Swift library
+  that is part of macOS.
 
 Replacing the recovery key or the passphrase makes a new vault key and wraps all item keys again. An old copy of
 the vault file still opens with the old key. The page says so, and suggests changing the passwords
@@ -267,9 +269,22 @@ What exists so far runs with `stainless_privacy_unittests --gtest_filter='Stainl
 ([how to build it](build-macos.md)). It covers changed bits in every field, wrong secrets, slots added by
 someone else, failed writes, damaged and newer files, replacing the recovery key, and handles that are expired,
 used twice or used for something else. The worker runs inside the test there; its own sandboxed process
-starts for the first time in step 4. The fuzz tests run for one
-second each there. The expected values in `vault_test_vectors.h` come from a separate Python program,
+starts for the first time in step 4. Tests use this Mac's Secure Enclave with keys that do not ask for the user
+and check that a key that asks does not work without a prompt. The fuzz tests run for one second each there. The expected values in `vault_test_vectors.h` come from a separate Python program,
 `vault_test_vectors.py`, which does not share code with the vault.
+
+### Checking the prompt
+
+`stainless_vault_prompt_check` makes a new enclave key and a vault in memory, shows the real prompt and forgets
+both. Build it like the unit tests, with this name instead, and run it from a terminal in the build folder:
+
+| Do | Expect |
+| --- | --- |
+| Approve with Touch ID, or with your login password | `The test vault is unlocked.` |
+| Press **Cancel** | `Not unlocked: cancelled.` |
+
+The prompt should name the program and say that it wants to unlock a test vault. In the app it will name
+Stainless. No test starts this program, because it opens a window.
 
 ## Order of work
 
@@ -277,7 +292,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 
 1. File format, keys and slots as a library, with known answers and a fuzzer. *Done:* `components/stainless_vault`
 2. The worker, its interface and handles. *Done:* `components/stainless_vault/worker`
-3. The Secure Enclave slot with a prototype of the prompt, checked by a person
+3. The Secure Enclave slot with a prototype of the prompt. *Done:* `components/stainless_vault/enclave`, except
+   that a person still has to [check the prompt](#checking-the-prompt)
 4. Create, unlock, lock, recover and delete a vault, with secure notes
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium
 6. One-time codes, API tokens, copy and reveal

@@ -1,0 +1,701 @@
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 1335be7cffa70daf0098311d2100067584e6ea7a..ebc80c60cb9ca852ae7b8ceb6e1997611bd86a0b 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1478,6 +1478,7 @@ if (!is_android) {
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
+         "//components/stainless_vault:unit_tests",
++        "//components/stainless_vault/enclave:unit_tests",
+         "//chrome/browser/stainless_connection:unit_tests",
+         "//chrome/browser/stainless_permissions:unit_tests",
+         "//chrome/browser/stainless_proxy:unit_tests",
+diff --git a/components/stainless_vault/enclave/BUILD.gn b/components/stainless_vault/enclave/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a837ac5a4905e86f4cd882ad20a9554b258efb9
+--- /dev/null
++++ b/components/stainless_vault/enclave/BUILD.gn
+@@ -0,0 +1,78 @@
++# Copyright 2026 Synctune Open
++
++import("//build/config/mac/mac_sdk.gni")
++
++assert(is_mac && current_cpu == "arm64")
++
++action("secure_enclave") {
++  visibility = [ ":enclave" ]
++  _swiftc = "//third_party/swift-toolchain/mac-arm64/usr/bin/swiftc"
++  script = "compile_swift.py"
++  sources = [ "secure_enclave.swift" ]
++  inputs = [ _swiftc ]
++  outputs = [ "$target_gen_dir/secure_enclave.o" ]
++  args = [
++    "--swiftc",
++    rebase_path(_swiftc, root_build_dir),
++    "--sdk",
++    rebase_path(mac_sdk_path, root_build_dir),
++    "--target",
++    "arm64-apple-macosx$mac_deployment_target",
++    "--module-cache",
++    rebase_path("$target_gen_dir/swift_modules", root_build_dir),
++    "--output",
++    rebase_path(outputs[0], root_build_dir),
++    rebase_path(sources[0], root_build_dir),
++  ]
++}
++
++# The slot that Touch ID opens. For the browser process.
++source_set("enclave") {
++  sources = [
++    "$target_gen_dir/secure_enclave.o",
++    "enclave_key.h",
++    "enclave_key.mm",
++    "secure_enclave.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/stainless_vault",
++  ]
++  deps = [
++    ":secure_enclave",
++    "//crypto",
++  ]
++  frameworks = [
++    "CryptoKit.framework",
++    "Foundation.framework",
++    "LocalAuthentication.framework",
++    "Security.framework",
++  ]
++
++  # Part of macOS.
++  libs = [ "swiftCore" ]
++  lib_dirs = [ "$mac_sdk_path/usr/lib/swift" ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "enclave_key_unittest.cc" ]
++  deps = [
++    ":enclave",
++    "//base/test:test_support",
++    "//components/stainless_vault",
++    "//testing/gtest",
++  ]
++}
++
++# Shows the real prompt. Run by a person, never by a test.
++executable("stainless_vault_prompt_check") {
++  testonly = true
++  sources = [ "prompt_check.cc" ]
++  deps = [
++    ":enclave",
++    "//base",
++    "//components/stainless_vault",
++    "//crypto",
++  ]
++}
+diff --git a/components/stainless_vault/enclave/compile_swift.py b/components/stainless_vault/enclave/compile_swift.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ab375435ec0036e9ca343de29c5ce7d93695b60
+--- /dev/null
++++ b/components/stainless_vault/enclave/compile_swift.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++# Copyright 2026 Synctune Open
++"""Compiles one Swift file to an object file.
++
++Chromium's own Swift rules only exist for iOS. This uses the same pinned compiler.
++"""
++import argparse
++import pathlib
++import subprocess
++import sys
++
++
++def main():
++  parser = argparse.ArgumentParser()
++  parser.add_argument("--swiftc", required=True, type=pathlib.Path)
++  parser.add_argument("--sdk", required=True, type=pathlib.Path)
++  parser.add_argument("--target", required=True)
++  parser.add_argument("--module-cache", required=True, type=pathlib.Path)
++  parser.add_argument("--output", required=True)
++  parser.add_argument("source")
++  args = parser.parse_args()
++  return subprocess.run([
++      args.swiftc.absolute(), "-emit-object", "-parse-as-library", "-O",
++      "-whole-module-optimization", "-swift-version", "6",
++      "-warnings-as-errors",
++      # Otherwise it asks for every Swift library that a framework mentions.
++      "-Xfrontend", "-disable-force-load-symbols",
++      "-runtime-compatibility-version", "none", "-module-name", "StainlessSecureEnclave",
++      "-target", args.target, "-sdk", args.sdk.absolute(),
++      "-module-cache-path", args.module_cache.absolute(), "-o", args.output,
++      args.source
++  ], check=False).returncode
++
++
++if __name__ == "__main__":
++  sys.exit(main())
+diff --git a/components/stainless_vault/enclave/enclave_key.h b/components/stainless_vault/enclave/enclave_key.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9689d235609ed04121f85316e68083cda294e888
+--- /dev/null
++++ b/components/stainless_vault/enclave/enclave_key.h
+@@ -0,0 +1,88 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_ENCLAVE_ENCLAVE_KEY_H_
++#define COMPONENTS_STAINLESS_VAULT_ENCLAVE_ENCLAVE_KEY_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/types/expected.h"
++#include "components/stainless_vault/secret.h"
++
++namespace stainless_vault {
++
++// A key that never leaves this Mac's Secure Enclave. It is not in the Keychain:
++// `saved_key` is what the enclave needs to use it again, and is useless
++// without this enclave.
++struct EnclaveKeyPair {
++  EnclaveKeyPair();
++  EnclaveKeyPair(EnclaveKeyPair&&);
++  EnclaveKeyPair& operator=(EnclaveKeyPair&&);
++  ~EnclaveKeyPair();
++
++  // An uncompressed P-256 point.
++  std::vector<uint8_t> public_key;
++  std::vector<uint8_t> saved_key;
++};
++
++enum class EnclaveUse {
++  // Every use asks for Touch ID or the login password.
++  kAskForUser,
++  kWithoutAskingForTesting,
++};
++
++// False in most virtual machines.
++bool IsEnclaveAvailable();
++
++// Does not ask for anything. Returns nothing if there is no enclave.
++std::optional<EnclaveKeyPair> CreateEnclaveKey(
++    EnclaveUse use = EnclaveUse::kAskForUser);
++
++enum class EnclaveError {
++  // The user or the system closed the prompt.
++  kCancelled,
++  // macOS cannot ask now, or the user did not succeed.
++  kNeedsUser,
++  // The key belongs to another Mac, or its enclave was reset.
++  kOtherMac,
++  kFailed,
++};
++
++// Asks for the user once and lets the enclave combine its key with the slot's
++// peer key. Destroying this closes the prompt; the callback does not run then.
++class EnclavePrompt {
++ public:
++  using Callback =
++      base::OnceCallback<void(base::expected<SecretKey, EnclaveError>)>;
++
++  // `reason` completes the sentence "Stainless is trying to ...".
++  explicit EnclavePrompt(const std::u16string& reason);
++  EnclavePrompt(const EnclavePrompt&) = delete;
++  EnclavePrompt& operator=(const EnclavePrompt&) = delete;
++  ~EnclavePrompt();
++
++  void Agree(base::span<const uint8_t> saved_key,
++             base::span<const uint8_t> peer_key,
++             Callback callback);
++
++  // Makes macOS refuse instead of showing a prompt.
++  void ForbidInteractionForTesting();
++
++ private:
++  struct Context;
++
++  void OnAgreed(Callback callback,
++                base::expected<SecretKey, EnclaveError> result);
++
++  std::unique_ptr<Context> context_;
++  base::WeakPtrFactory<EnclavePrompt> weak_factory_{this};
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_ENCLAVE_ENCLAVE_KEY_H_
+diff --git a/components/stainless_vault/enclave/enclave_key.mm b/components/stainless_vault/enclave/enclave_key.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f2d70f5da48475c9246d7d5c8bfa4fd44303294
+--- /dev/null
++++ b/components/stainless_vault/enclave/enclave_key.mm
+@@ -0,0 +1,122 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/enclave/enclave_key.h"
++
++#import <LocalAuthentication/LocalAuthentication.h>
++
++#include <array>
++#include <utility>
++
++#include "base/check.h"
++#include "base/functional/bind.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "components/stainless_vault/enclave/secure_enclave.h"
++#include "crypto/secure_util.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr size_t kPointSize = 65;
++// About 430 bytes today.
++constexpr size_t kMaxSavedKey = 4096;
++
++EnclaveError ToError(int32_t result) {
++  switch (result) {
++    case kStainlessEnclaveCancelled:
++      return EnclaveError::kCancelled;
++    case kStainlessEnclaveNeedsUser:
++      return EnclaveError::kNeedsUser;
++    case kStainlessEnclaveOtherMac:
++      return EnclaveError::kOtherMac;
++    default:
++      return EnclaveError::kFailed;
++  }
++}
++
++base::expected<SecretKey, EnclaveError> AgreeBlocking(
++    LAContext* context,
++    const std::vector<uint8_t>& saved_key,
++    const std::vector<uint8_t>& peer_key) {
++  std::array<uint8_t, SecretKey::kSize> bytes;
++  const int32_t result = StainlessEnclaveAgree(
++      saved_key.data(), saved_key.size(), peer_key.data(), peer_key.size(),
++      (__bridge const void*)context, bytes.data(), bytes.size());
++  if (result != kStainlessEnclaveOk) {
++    return base::unexpected(ToError(result));
++  }
++  SecretKey secret(bytes);
++  crypto::SecureZeroBuffer(bytes);
++  return secret;
++}
++
++}  // namespace
++
++EnclaveKeyPair::EnclaveKeyPair() = default;
++EnclaveKeyPair::EnclaveKeyPair(EnclaveKeyPair&&) = default;
++EnclaveKeyPair& EnclaveKeyPair::operator=(EnclaveKeyPair&&) = default;
++EnclaveKeyPair::~EnclaveKeyPair() = default;
++
++bool IsEnclaveAvailable() {
++  return StainlessEnclaveIsAvailable();
++}
++
++std::optional<EnclaveKeyPair> CreateEnclaveKey(EnclaveUse use) {
++  if (!IsEnclaveAvailable()) {
++    return std::nullopt;
++  }
++  EnclaveKeyPair key;
++  key.public_key.resize(kPointSize);
++  key.saved_key.resize(kMaxSavedKey);
++  size_t size = 0;
++  if (StainlessEnclaveCreateKey(use == EnclaveUse::kAskForUser,
++                                key.public_key.data(), key.public_key.size(),
++                                key.saved_key.data(), key.saved_key.size(),
++                                &size) != kStainlessEnclaveOk) {
++    return std::nullopt;
++  }
++  key.saved_key.resize(size);
++  return key;
++}
++
++struct EnclavePrompt::Context {
++  LAContext* __strong context;
++};
++
++EnclavePrompt::EnclavePrompt(const std::u16string& reason)
++    : context_(std::make_unique<Context>()) {
++  // macOS refuses to ask without a reason.
++  CHECK(!reason.empty());
++  context_->context = [[LAContext alloc] init];
++  context_->context.localizedReason = base::SysUTF16ToNSString(reason);
++}
++
++EnclavePrompt::~EnclavePrompt() {
++  [context_->context invalidate];
++}
++
++void EnclavePrompt::Agree(base::span<const uint8_t> saved_key,
++                          base::span<const uint8_t> peer_key,
++                          Callback callback) {
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE,
++      {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
++       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
++      base::BindOnce(&AgreeBlocking, context_->context,
++                     std::vector<uint8_t>(saved_key.begin(), saved_key.end()),
++                     std::vector<uint8_t>(peer_key.begin(), peer_key.end())),
++      base::BindOnce(&EnclavePrompt::OnAgreed, weak_factory_.GetWeakPtr(),
++                     std::move(callback)));
++}
++
++void EnclavePrompt::ForbidInteractionForTesting() {
++  context_->context.interactionNotAllowed = YES;
++}
++
++void EnclavePrompt::OnAgreed(Callback callback,
++                             base::expected<SecretKey, EnclaveError> result) {
++  std::move(callback).Run(std::move(result));
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/enclave/enclave_key_unittest.cc b/components/stainless_vault/enclave/enclave_key_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d282a27ae85f3f4c74702e232a63e1054dc7e2f8
+--- /dev/null
++++ b/components/stainless_vault/enclave/enclave_key_unittest.cc
+@@ -0,0 +1,98 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/enclave/enclave_key.h"
++
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/stainless_vault/slot.h"
++#include "components/stainless_vault/vault.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr VaultId kVaultId = {1, 2, 3};
++
++// None of these tests can show a prompt: the keys either do not ask, or asking
++// is forbidden.
++class StainlessVaultEnclaveTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    if (!IsEnclaveAvailable()) {
++      GTEST_SKIP() << "This Mac has no Secure Enclave";
++    }
++  }
++
++  // A vault with a recovery slot and `key`.
++  Vault MakeVault(const EnclaveKeyPair& key) {
++    const SlotKey slots[] = {
++        MakeRecoverySlotKey(kVaultId, SecretKey::Random()),
++        *MakeEnclaveSlotKey(key.public_key, key.saved_key)};
++    return *Vault::Create(kVaultId, slots);
++  }
++
++  base::expected<SecretKey, EnclaveError> Agree(
++      base::span<const uint8_t> saved_key,
++      base::span<const uint8_t> peer_key) {
++    EnclavePrompt prompt(u"test the vault");
++    prompt.ForbidInteractionForTesting();
++    base::test::TestFuture<base::expected<SecretKey, EnclaveError>> future;
++    prompt.Agree(saved_key, peer_key, future.GetCallback());
++    return future.Take();
++  }
++
++  base::test::TaskEnvironment environment_;
++};
++
++TEST_F(StainlessVaultEnclaveTest, OpensTheVault) {
++  const auto key = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
++  ASSERT_TRUE(key);
++  const Vault vault = MakeVault(*key);
++  const auto header = ParseHeader(vault.header());
++  const Slot& slot = header->slots[1];
++  const auto secret = Agree(slot.key.enclave_key, EnclavePeerKey(slot));
++  ASSERT_TRUE(secret.has_value());
++  EXPECT_TRUE(Vault::Unlock(vault.header(), SlotType::kEnclave, *secret));
++
++  // Another key of the same enclave does not.
++  const auto other = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
++  const auto wrong = Agree(other->saved_key, EnclavePeerKey(slot));
++  ASSERT_TRUE(wrong.has_value());
++  EXPECT_FALSE(Vault::Unlock(vault.header(), SlotType::kEnclave, *wrong));
++}
++
++TEST_F(StainlessVaultEnclaveTest, DoesNothingWithoutTheUser) {
++  const auto key = CreateEnclaveKey();
++  ASSERT_TRUE(key);
++  const Vault vault = MakeVault(*key);
++  const auto header = ParseHeader(vault.header());
++  const Slot& slot = header->slots[1];
++  const auto secret = Agree(slot.key.enclave_key, EnclavePeerKey(slot));
++  ASSERT_FALSE(secret.has_value());
++  EXPECT_EQ(secret.error(), EnclaveError::kNeedsUser);
++}
++
++TEST_F(StainlessVaultEnclaveTest, RefusesKeysItDidNotMake) {
++  auto key = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
++  const std::vector<uint8_t> peer = key->public_key;
++  const std::vector<uint8_t> noise(200, 1);
++  EXPECT_EQ(Agree(noise, peer).error(), EnclaveError::kOtherMac);
++  EXPECT_EQ(Agree({}, peer).error(), EnclaveError::kOtherMac);
++  EXPECT_EQ(Agree(key->saved_key, noise).error(), EnclaveError::kFailed);
++}
++
++TEST_F(StainlessVaultEnclaveTest, ClosingThePromptDropsTheAnswer) {
++  const auto key = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
++  {
++    EnclavePrompt prompt(u"test the vault");
++    prompt.ForbidInteractionForTesting();
++    prompt.Agree(key->saved_key, key->public_key,
++                 base::BindOnce([](base::expected<SecretKey, EnclaveError>) {
++                   FAIL() << "The prompt is gone";
++                 }));
++  }
++  environment_.RunUntilIdle();
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/enclave/prompt_check.cc b/components/stainless_vault/enclave/prompt_check.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f0b253855ec62548dc490b908b6f1819293453d
+--- /dev/null
++++ b/components/stainless_vault/enclave/prompt_check.cc
+@@ -0,0 +1,81 @@
++// Copyright 2026 Synctune Open
++
++// Shows the real prompt, for a person to check. It keeps nothing: the key is
++// new and forgotten at the end.
++
++#include <iostream>
++
++#include "base/at_exit.h"
++#include "base/run_loop.h"
++#include "base/task/single_thread_task_executor.h"
++#include "base/task/thread_pool/thread_pool_instance.h"
++#include "components/stainless_vault/enclave/enclave_key.h"
++#include "components/stainless_vault/slot.h"
++#include "components/stainless_vault/vault.h"
++#include "crypto/random.h"
++
++namespace {
++
++using stainless_vault::EnclaveError;
++
++const char* Describe(EnclaveError error) {
++  switch (error) {
++    case EnclaveError::kCancelled:
++      return "cancelled";
++    case EnclaveError::kNeedsUser:
++      return "macOS could not confirm that it is you";
++    case EnclaveError::kOtherMac:
++      return "the key belongs to another Mac";
++    case EnclaveError::kFailed:
++      return "failed";
++  }
++}
++
++}  // namespace
++
++int main() {
++  base::AtExitManager at_exit;
++  base::SingleThreadTaskExecutor executor(base::MessagePumpType::UI);
++  base::ThreadPoolInstance::CreateAndStartWithDefaultParams("prompt_check");
++
++  const auto key = stainless_vault::CreateEnclaveKey();
++  if (!key) {
++    std::cerr << "This Mac has no Secure Enclave that can be used.\n";
++    return 1;
++  }
++  stainless_vault::VaultId id;
++  crypto::RandBytes(id);
++  const stainless_vault::SlotKey slots[] = {
++      MakeRecoverySlotKey(id, stainless_vault::SecretKey::Random()),
++      *stainless_vault::MakeEnclaveSlotKey(key->public_key, key->saved_key)};
++  const auto vault = stainless_vault::Vault::Create(id, slots);
++  const auto header = stainless_vault::ParseHeader(vault->header());
++  const stainless_vault::Slot& slot = header->slots[1];
++
++  std::cout << "macOS now asks for Touch ID or your password.\n";
++  bool unlocked = false;
++  base::RunLoop loop;
++  stainless_vault::EnclavePrompt prompt(u"unlock a test vault");
++  prompt.Agree(
++      slot.key.enclave_key, EnclavePeerKey(slot),
++      base::BindOnce(
++          [](const stainless_vault::Vault& vault, bool& unlocked,
++             base::OnceClosure quit,
++             base::expected<stainless_vault::SecretKey, EnclaveError> secret) {
++            if (secret.has_value()) {
++              unlocked = stainless_vault::Vault::Unlock(
++                             vault.header(),
++                             stainless_vault::SlotType::kEnclave, *secret)
++                             .has_value();
++              std::cout << (unlocked ? "The test vault is unlocked.\n"
++                                     : "The secret was wrong.\n");
++            } else {
++              std::cout << "Not unlocked: " << Describe(secret.error())
++                        << ".\n";
++            }
++            std::move(quit).Run();
++          },
++          std::cref(*vault), std::ref(unlocked), loop.QuitClosure()));
++  loop.Run();
++  return unlocked ? 0 : 1;
++}
+diff --git a/components/stainless_vault/enclave/secure_enclave.h b/components/stainless_vault/enclave/secure_enclave.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..752c0624a453975c96d5ea1aae9214b6cd3ed04b
+--- /dev/null
++++ b/components/stainless_vault/enclave/secure_enclave.h
+@@ -0,0 +1,40 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_ENCLAVE_SECURE_ENCLAVE_H_
++#define COMPONENTS_STAINLESS_VAULT_ENCLAVE_SECURE_ENCLAVE_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++// Implemented in secure_enclave.swift. EnclaveKeys is what others use.
++extern "C" {
++
++enum StainlessEnclaveResult : int32_t {
++  kStainlessEnclaveOk = 0,
++  kStainlessEnclaveCancelled = 1,
++  kStainlessEnclaveNeedsUser = 2,
++  kStainlessEnclaveOtherMac = 3,
++  kStainlessEnclaveFailed = 4,
++};
++
++bool StainlessEnclaveIsAvailable();
++
++int32_t StainlessEnclaveCreateKey(bool ask_for_user,
++                                  void* public_key,
++                                  size_t public_key_size,
++                                  void* saved_key,
++                                  size_t saved_key_capacity,
++                                  size_t* saved_key_size);
++
++// Blocks while macOS asks for the user. `context` is an LAContext.
++int32_t StainlessEnclaveAgree(const void* saved_key,
++                              size_t saved_key_size,
++                              const void* peer_key,
++                              size_t peer_key_size,
++                              const void* context,
++                              void* secret,
++                              size_t secret_size);
++
++}  // extern "C"
++
++#endif  // COMPONENTS_STAINLESS_VAULT_ENCLAVE_SECURE_ENCLAVE_H_
+diff --git a/components/stainless_vault/enclave/secure_enclave.swift b/components/stainless_vault/enclave/secure_enclave.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a5e6c07720143f36e552c17139c17f3abf7a3f3
+--- /dev/null
++++ b/components/stainless_vault/enclave/secure_enclave.swift
+@@ -0,0 +1,98 @@
++// Copyright 2026 Synctune Open
++
++// The only Swift in the app: CryptoKit is the one documented way to use a Secure
++// Enclave key without a Keychain entry, which would need an entitlement that
++// an ad-hoc signed app cannot have. secure_enclave.h declares these functions.
++
++import CryptoKit
++import Foundation
++import LocalAuthentication
++import Security
++
++private typealias EnclaveKey = SecureEnclave.P256.KeyAgreement.PrivateKey
++
++// The numbers of StainlessEnclaveResult.
++private let ok: Int32 = 0
++private let cancelled: Int32 = 1
++private let needsUser: Int32 = 2
++private let otherMac: Int32 = 3
++private let failed: Int32 = 4
++
++private func result(_ error: Error) -> Int32 {
++  let error = error as NSError
++  switch (error.domain, error.code) {
++  case (LAErrorDomain, LAError.userCancel.rawValue),
++    (LAErrorDomain, LAError.systemCancel.rawValue),
++    (LAErrorDomain, LAError.appCancel.rawValue),
++    (LAErrorDomain, LAError.invalidContext.rawValue),
++    (NSOSStatusErrorDomain, Int(errSecUserCanceled)):
++    return cancelled
++  case (LAErrorDomain, LAError.notInteractive.rawValue),
++    (LAErrorDomain, LAError.authenticationFailed.rawValue),
++    (LAErrorDomain, LAError.biometryLockout.rawValue),
++    (LAErrorDomain, LAError.passcodeNotSet.rawValue):
++    return needsUser
++  default:
++    NSLog("Stainless vault: Secure Enclave error %@ %ld", error.domain, error.code)
++    return failed
++  }
++}
++
++@_cdecl("StainlessEnclaveIsAvailable")
++public func isAvailable() -> Bool {
++  SecureEnclave.isAvailable
++}
++
++@_cdecl("StainlessEnclaveCreateKey")
++public func createKey(
++  askForUser: Bool, publicKey: UnsafeMutableRawPointer, publicKeySize: Int,
++  savedKey: UnsafeMutableRawPointer, savedKeyCapacity: Int,
++  savedKeySize: UnsafeMutablePointer<Int>
++) -> Int32 {
++  var flags: SecAccessControlCreateFlags = .privateKeyUsage
++  if askForUser {
++    flags.insert(.userPresence)
++  }
++  guard
++    let access = SecAccessControlCreateWithFlags(
++      nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, nil)
++  else { return failed }
++  do {
++    let key = try EnclaveKey(accessControl: access)
++    let point = key.publicKey.x963Representation
++    let saved = key.dataRepresentation
++    guard point.count == publicKeySize, saved.count <= savedKeyCapacity else { return failed }
++    point.copyBytes(to: UnsafeMutableRawBufferPointer(start: publicKey, count: point.count))
++    saved.copyBytes(to: UnsafeMutableRawBufferPointer(start: savedKey, count: saved.count))
++    savedKeySize.pointee = saved.count
++    return ok
++  } catch {
++    return result(error)
++  }
++}
++
++@_cdecl("StainlessEnclaveAgree")
++public func agree(
++  savedKey: UnsafeRawPointer, savedKeySize: Int, peerKey: UnsafeRawPointer, peerKeySize: Int,
++  context: UnsafeRawPointer, secret: UnsafeMutableRawPointer, secretSize: Int
++) -> Int32 {
++  let context = Unmanaged<LAContext>.fromOpaque(context).takeUnretainedValue()
++  guard
++    let key = try? EnclaveKey(
++      dataRepresentation: Data(bytes: savedKey, count: savedKeySize),
++      authenticationContext: context)
++  else { return otherMac }
++  do {
++    let peer = try P256.KeyAgreement.PublicKey(
++      x963Representation: Data(bytes: peerKey, count: peerKeySize))
++    // This is where macOS asks for the user.
++    let agreed = try key.sharedSecretFromKeyAgreement(with: peer)
++    return agreed.withUnsafeBytes { bytes in
++      guard bytes.count == secretSize else { return failed }
++      UnsafeMutableRawBufferPointer(start: secret, count: secretSize).copyMemory(from: bytes)
++      return ok
++    }
++  } catch {
++    return result(error)
++  }
++}

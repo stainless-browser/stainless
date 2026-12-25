@@ -175,6 +175,7 @@ Open for the current source:
   question before an unencrypted site in private modes, the list of allowed permissions with a real device
   in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
   space prompts and menus.
+- The vault's Touch ID prompt. It needs a person: [how to check it](vault-design.md#checking-the-prompt).
 
 ## Open release gates
 
