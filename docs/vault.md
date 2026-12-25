@@ -1,7 +1,7 @@
 # Vault
 
-*In the source, after preview.17. The first version keeps passwords and notes, but does not fill passwords on
-websites yet.*
+*In the source, after preview.17. The first version keeps passwords and notes, and saves and fills passwords on
+websites.*
 
 The vault is an encrypted store of its own in your profile. You open it with Touch ID, this Mac's password, or
 a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
@@ -32,6 +32,26 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 
 If the vault file is damaged or a newer Stainless wrote it, the page says so and leaves the file as it is.
 
+## Passwords on websites
+
+While the vault is unlocked, a login form offers its passwords in the same list as Chromium's saved ones. Nothing is
+filled until you choose one.
+
+- **Exact address only.** No subdomains, related sites or apps, unlike Chromium's own saved passwords.
+- **Not inside another site.** A login form that another site embeds gets no suggestion from the vault.
+- **Not after a certificate warning,** and not in Incognito.
+- **New passwords go only to the vault** once you have one. If it is locked, saving asks for Touch ID or your
+  password first. Without Touch ID, saving is offered only while the vault is unlocked. For plain HTTP sites and
+  server prompts it is not offered at all.
+- If the vault has the user name already, its password is changed. An old password that is still in Chromium's
+  password manager is updated there, until you import it.
+- Filling and saving count as use for the lock time. Loading a page does not.
+
+The passwords for the site of an open login form are in the browser's memory while the vault is unlocked. The page
+gets one only when you choose it. Locking the vault removes them, but not what was already filled.
+
+Chromium's password manager page, its export and **Delete browsing data** do not show or change the vault.
+
 ## Import the passwords you have
 
 **Import passwords that Stainless saved** shows what this profile's password manager has, without the passwords:
@@ -40,7 +60,8 @@ what is new, what the vault already has and what cannot be imported. **Import** 
 - Nothing in the vault is replaced. If a password changed since the last import, you get a second item.
 - Only passwords for forms on HTTPS sites and this Mac can be imported. Those for plain HTTP sites, server prompts
   and Android apps stay where they are.
-- The saved passwords are not deleted, because the vault does not fill websites yet.
+- The saved passwords are not deleted. If both have the same user name, the vault's password is offered while it is
+  unlocked.
 
 ## Change how it opens
 
@@ -71,8 +92,8 @@ never records which item you used.
 
 ## Where it is not available
 
-Incognito, managed Incognito and Guest have no vault. Your saved passwords are still in Chromium's password manager.
-The vault reads them only when you open the import.
+Incognito, managed Incognito and Guest have no vault. Passwords you saved before are still in Chromium's password
+manager. The vault reads them only when you open the import.
 
 ## Backups and other Macs
 
@@ -81,4 +102,5 @@ stays in the Secure Enclave of the Mac that made it. Use the passphrase or the r
 
 ## Not there yet
 
-Saving and filling passwords on websites come next. The [order of work](vault-design.md#order-of-work) has the rest.
+An **Unlock vault** entry in login forms, a warning about lookalike addresses and deleting the old saved passwords
+come next. The [order of work](vault-design.md#order-of-work) has the rest.

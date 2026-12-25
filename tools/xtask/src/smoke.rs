@@ -1462,14 +1462,14 @@ const VAULT_PASSPHRASE: &str = "synthetic smoke passphrase";
 
 /// Creates a vault and uses it on its own page. macOS cannot ask for the user here, so everything that
 /// needs a prompt must be refused.
-fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
+fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Result<()> {
     let run = |what: &str, script: &str| -> Result<Value> {
         let page = driver.post(
             session,
             "/execute/async",
             json!({
                 "script": format!(r#"
-                    const [title, text, passphrase, done] = arguments;
+                    const [title, text, passphrase, site, done] = arguments;
                     const $ = id => document.getElementById(id);
                     const deadline = Date.now() + 20000;
                     const state = () => document.body.dataset.state;
@@ -1482,7 +1482,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
                     const submit = form => $(form).requestSubmit();
                     (async () => {{ {script} }})().then(done, error => done({{error: String(error)}}));
                 "#),
-                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE]
+                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, site]
             }),
         )?;
         ensure!(page["error"].is_null(), "Vault, {what}: {page}");
@@ -1544,12 +1544,12 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         $('password').value = text;
         submit('password-editor');
         await until(() => status().includes('need HTTPS'));
-        $('sites').value = 'vault.example.test/login';
+        $('sites').value = 'vault.example.test/login\n' + site;
         submit('password-editor');
         await until(() => $('items').children.length === 2);
         const saved = [...$('items').children].find(item => item.textContent.includes('synthetic-user'));
         saved.querySelector('button').click();
-        const site = $('sites').value;
+        const sites = $('sites').value.split('\n');
         $('show-password').click();
         await until(() => status().includes('could not confirm'));
         $('import').open = true;
@@ -1557,13 +1557,13 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         const refused = $('editor').hidden && !$('password').value && !document.body.innerText.includes(text);
         $('lock').click();
         await until(() => state() === 'locked');
-        return {groups: key.length, refused, site, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value,
+        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value,
             remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name))};
     "#,
     )?;
     ensure!(
         created
-            == json!({"groups": 14, "refused": true, "site": "https://vault.example.test",
+            == json!({"groups": 14, "refused": true, "sites": ["https://vault.example.test", site],
                 "forgotten": true, "remote": []}),
         "The vault page is wrong: {created}"
     );
@@ -1575,7 +1575,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    let unlocked = run(
+    run(
         "unlocking",
         r#"
         if (!$('unlock-enclave').hidden) {
@@ -1590,6 +1590,31 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         await until(() => status().includes('did not open'));
         unlock(passphrase);
         await until(() => state() === 'unlocked');
+        return {};
+    "#,
+    )?;
+    // A site with a password in the open vault gets nothing by itself.
+    driver.post(session, "/url", json!({"url": format!("{site}/")}))?;
+    let form = driver.post(
+        session,
+        "/execute/async",
+        json!({"script": r#"
+            const done = arguments[0];
+            const form = document.createElement('form');
+            form.innerHTML = '<input autocomplete="username"><input type="password" autocomplete="current-password">';
+            document.body.append(form);
+            setTimeout(() => done([...form.elements].map(field => field.value || field.matches(':autofill'))), 2000);
+        "#, "args": []}),
+    )?;
+    ensure!(
+        form == json!([false, false]),
+        "The vault filled a form without the user: {form}"
+    );
+    driver.post(session, "/url", json!({"url": "chrome://vault/"}))?;
+    let unlocked = run(
+        "using it again",
+        r#"
+        await until(() => state() === 'unlocked' && $('items').children.length === 2);
         $('lock-after').value = '60';
         $('lock-after').dispatchEvent(new Event('change'));
         $('new-recovery').click();
@@ -2979,7 +3004,12 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_settings_ui(&driver, &session)?;
     check_dashboard(&driver, &session)?;
     check_permission_list(&driver, &session)?;
-    check_vault(&driver, &session, &profile)?;
+    check_vault(
+        &driver,
+        &session,
+        &profile,
+        &format!("http://{}", fixture.address),
+    )?;
     driver.post(&session, "/url", json!({"url": "chrome://settings/help"}))?;
     let about = driver.post(&session, "/execute/async", json!({
         "script": r#"

@@ -145,8 +145,8 @@ It pins Chromium **160.0.8195.45**
 
 New since preview.17:
 
-- A [vault](vault.md) that keeps notes encrypted and opens with Touch ID, a passphrase or a recovery key. The
-  [rest of it](vault-design.md#order-of-work), such as passwords, is not built yet.
+- A [vault](vault.md) that keeps passwords and notes encrypted, opens with Touch ID, a passphrase or a recovery key,
+  and saves and fills passwords for exact addresses. The [rest of it](vault-design.md#order-of-work) is not built yet.
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
 25 December 2026. What was not run is
@@ -178,7 +178,8 @@ Open for the current source:
   in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
   space prompts and menus.
 - The vault's Touch ID prompt, and with it opening a note, changing how the vault opens and deleting it in a
-  real window. It needs a person: [how to check it](vault-design.md#checking-the-prompt). The vault's menu items
+  real window. Also choosing one of its passwords in a login form, the save prompt and importing saved
+  passwords. These need a person: [how to check it](vault-design.md#checking-the-prompt). The vault's menu items
   and locking when the Mac sleeps, the screen locks or the user switches need one too; tests send those events
   themselves.
 
