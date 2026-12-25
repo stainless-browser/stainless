@@ -32,6 +32,8 @@ The 2026-10-29 direction replaces the old all-or-nothing delivery waves:
   2026-11-12 user decision; its source is licensed under Apache-2.0 with a private
   vulnerability-disclosure policy. Remaining open-source readiness work stays in #27.
 - Developer ID app/DMG signing and Apple notarization are deferred. They do not block previews.
+  Decide on them again before a stable release: the [vault](vault-design.md#decisions-from-the-review) needs
+  them to resist malware running as the user.
   Any local/ad-hoc signatures required to execute Apple Silicon binaries are a build detail, not
   publisher authentication.
 - Update payloads and feed metadata may also be unsigned initially. Use validated HTTPS and
@@ -307,7 +309,7 @@ rejected.
    [ad and tracker blocking](ad-tracker-blocking.md) with bundled lists, 30-day site exceptions,
    the matching rule in the console, hidden ad elements, custom rules, optional regional
    lists and a list of blocked sites per page. Scriptlets remain.
-3. Implement the vault in #11 after its [design](vault-design.md) is reviewed, including origin-bound autofill, the existing opt-in
+3. Implement the vault in #11 following its reviewed [design](vault-design.md), including origin-bound autofill, the existing opt-in
    [password breach checks](threat-protection.md#password-breach-checks), locking/recovery, revocable secret
    handles, and explicitly approved imports. Ordinary nonsecret browsing stays usable while locked.
 4. Add Privacy Containers and evaluate #30's coherent per-site identities against a documented

@@ -1,24 +1,25 @@
 # Vault: design and threat model
 
-*Proposal for review. Nothing here is implemented.* It covers
-[#11](https://github.com/stainless-browser/stainless/issues/11). No code starts before the
-[open questions](#questions-for-the-review) are answered.
+*Design reviewed on 25 December 2026. Nothing here is in the app yet.* It covers
+[#11](https://github.com/stainless-browser/stainless/issues/11) and follows the
+[maintainer's decisions](#decisions-from-the-review). The [order of work](#order-of-work) says what is built first.
 
 The vault keeps passwords, passkeys, one-time codes, keys, cards and notes of one profile. It is optional:
 browsing works the same without it or while it is locked.
 
-## Decisions in short
+## Design in short
 
-| Topic | Proposal |
+| Topic | Choice |
 | --- | --- |
 | Scope | One vault per profile, off until you create it |
 | Where secrets are decrypted | In a separate sandboxed process, the vault worker, without files, network or Keychain |
 | Unlocking | Touch ID or the Mac's password, through a key in the Secure Enclave. A passphrase is an optional second way |
-| Recovery | A recovery key that you keep. Nobody can reset a vault |
+| Recovery | A recovery key that you must save during setup. Nobody can reset a vault |
+| Passkeys | Portable by default. Each one can be tied to this Mac instead |
 | Storage | Each item is encrypted on its own. While locked, not even the list of sites is readable |
 | Use | The browser asks for an action, such as "fill this item here". It gets a value only when the action needs one |
 | Agents | Handles only, never values. Built when agents exist (#21) |
-| Passwords | The vault plugs into Chromium's password manager, which keeps finding forms and offering to save |
+| Passwords | While a vault exists, new passwords go only there. The vault plugs into Chromium's password manager, which keeps finding forms and offering to save |
 
 ## What exists today
 
@@ -106,7 +107,7 @@ recovery key ───────┘                                    └─>
   password. The browser agrees a secret with it and derives the wrapping key with HKDF-SHA-256, bound to the
   vault ID and both public keys. The saved form of the key works only in the enclave that made it.
 - **Recovery slot:** 256 random bits, shown once as text with a checksum. You type part of it back before the
-  vault is ready. It is never stored, logged or put on the clipboard by itself.
+  vault is ready, and setup does not finish without it. It is never stored, logged or put on the clipboard by itself.
 - **Passphrase slot,** optional: scrypt with N = 2^17, r = 8 and p = 1, about 128 MiB. The values are stored,
   and lower ones are refused. Argon2id would be the first choice, but Chromium does not contain it, and
   scrypt is accepted where it is missing. The numbers need a check against the current
@@ -140,7 +141,7 @@ index of all items and their versions.
 The vault locks when:
 
 - the Mac sleeps, the screen locks or the user switches
-- nothing was used from it for 15 minutes (1 minute to 8 hours, or never)
+- nothing was used from it for 15 minutes, which you can change (1 minute to 8 hours, or never)
 - you choose **Lock Vault**, the profile closes, the browser quits or the worker crashes
 
 While locked, a password field shows only **Unlock vault**. It does not say whether there is an item for the
@@ -153,7 +154,8 @@ card, SSH and client certificate signing, changing a slot and deleting the vault
 ## Filling
 
 - The item's origin must match exactly: scheme, host and port. Chromium also matches other subdomains and
-  affiliated sites. The vault does not; you can add an origin to an item yourself.
+  affiliated sites. The vault does not. If an item belongs to another address, **Add this site** in
+  the item's list adds the current site's origin with one click. Nothing is filled by that click alone.
 - Only over HTTPS with a valid certificate, or on this Mac (`localhost`). Never after you clicked through a
   certificate warning.
 - Only after you choose the item. Nothing is filled when a page loads.
@@ -175,7 +177,7 @@ until then, and Universal Clipboard must be turned off for the copy.
 | Password | Yes | Through Chromium's `PasswordStoreBackend` |
 | One-time code | Yes | Shown and copied; filling later |
 | Secure note, API token | Yes | Tokens can be injected once developer tools need them |
-| Passkey | Second | See [question 1](#questions-for-the-review) |
+| Passkey | Second | Portable by default: recovered and exported with the vault. When you create one you can tie it to this Mac instead; it is then lost with the Mac |
 | Card, address, persona | Third | Card security codes are never saved |
 | SSH key, client certificate | Later | Sign only. Needs an SSH agent and Chromium's client certificate store |
 
@@ -184,8 +186,8 @@ Chromium; the vault then stays off for passwords.
 
 **Import** is always started by you: this profile's saved passwords, a CSV file or a
 [CXF](https://fidoalliance.org/specifications/download-credential-exchange-specifications/) file. A preview
-shows what is added, without values. Afterwards you are asked whether to delete the passwords in
-Chromium's store. They are never deleted on their own.
+shows what is added, without values. Setup offers to import the profile's saved passwords. Afterwards you are
+asked whether to delete them from Chromium's store. They are never deleted without that question.
 
 **Export** writes CXF, FIDO's exchange format and a Proposed Standard, encrypted with a passphrase. FIDO's transfer
 protocol CXP was still a draft in December 2026, so the encryption around the file is our own and has to be
@@ -219,7 +221,7 @@ It extends the [architecture threat model](architecture-threat-model.md#threat-m
 | Compromised renderer | No access to the worker. The browser takes the origin from its own records, not from the renderer | It gets the value filled into that site |
 | Malicious extension | No vault interface for extensions | An extension with access to a site can read what is filled there |
 | Taken over browser process | Never holds the vault key; must ask again for sensitive actions | While unlocked it can request items one by one, and it draws the prompts |
-| Malware running as you | While locked, the file is useless without your presence | **Not protected.** It can change the app, imitate its prompts or read memory. The ad-hoc signature gives macOS nothing to tell the real app apart |
+| Malware running as you | While locked, the file is useless without your presence | **Not protected.** It can change the app, imitate its prompts or read memory. The ad-hoc signature gives macOS nothing to tell the real app apart. Accepted for previews; setup and the vault's settings say so |
 | Administrator, root or kernel | Nothing | Out of scope |
 | Changed vault file | Every item, the index and the header are authenticated | An older copy of the whole file; deletion |
 | Crash dumps and swap | The worker turns off crash dumps for itself and locks the memory of its keys | The browser's own dump can hold a value that was in use. Dumps stay on this Mac |
@@ -260,18 +262,17 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 9. Cards, addresses and personas
 10. SSH keys and client certificates
 
-## Questions for the review
+## Decisions from the review
 
-1. **Passkeys: portable or tied to this Mac?** Kept in the vault, a passkey can be recovered and exported. Kept in
-   the enclave, it cannot be copied by anyone, and is lost with the Mac. *Proposal: portable by default, with a
-   choice when creating one.*
-2. **Is it fine that malware running as you is not covered?** An Apple Developer ID signature with the hardened
-   runtime would make it harder, and would allow Keychain access groups. It is a paid service and the roadmap
-   defers it. *Proposal: start without it and say so in the app.*
-3. **Must everyone save a recovery key?** Without one, a broken Mac means a lost vault. *Proposal: yes, setup does
-   not finish without it.*
-4. **Should the vault replace Chromium's saved passwords in its profile?** Two places to save would confuse. *Proposal:
-   yes. While a vault exists, new passwords go only there.*
-5. **Is exact origin matching too strict?** `login.example.com` and `www.example.com` need two origins on one item.
-   *Proposal: keep it strict, with one click to add the current site.*
-6. **15 minutes until it locks?** *Proposal: yes, adjustable.*
+Made by the maintainer on 25 December 2026:
+
+1. **Passkeys are portable by default.** They live in the vault and can be recovered and exported. When you
+   create one, you can tie it to this Mac instead. The choice is per passkey.
+2. **Malware running as you is not covered, and that is accepted for previews.** The app says so clearly, during
+   setup and in the vault's settings. Signing with an Apple Developer ID, which would make such attacks harder,
+   must be decided again **before a stable release**.
+3. **Everyone saves a recovery key.** Setup does not finish without it.
+4. **New passwords go only to the vault** while a profile has one. Importing the old ones is offered, and they are
+   never deleted without asking.
+5. **Origins must match exactly.** One click adds the current site to an item.
+6. **The vault locks after 15 minutes** without use. The time can be changed.
