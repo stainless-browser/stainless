@@ -1,6 +1,7 @@
 //! Records what the updater and the profile helper did.
 
 use crate::Status;
+use crate::privacy::Change;
 use anyhow::{Context, Result};
 use stainless_audit::{Actor, Entry, Keychain, Kind, Outcome, Store};
 use stainless_profiles::native::Decision;
@@ -79,6 +80,19 @@ pub fn record_profile_change(state: &Path, decision: &Decision, result: &Result<
             detail,
         })
     });
+}
+
+/// Records a privacy setting that the user changed in the browser.
+pub fn record_privacy_change(state: &Path, change: &Change) -> Result<()> {
+    open(state)?.record(Entry {
+        actor: Actor::App,
+        kind: Kind::Action,
+        source: "privacy".into(),
+        action: change.action().into(),
+        outcome: Outcome::Completed,
+        result: change.result(),
+        detail: change.detail(),
+    })
 }
 
 fn write(state: &Path, record: impl FnOnce(&Store) -> Result<()>) {

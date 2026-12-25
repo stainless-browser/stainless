@@ -1,7 +1,7 @@
 # Audit log
 
-*Current source.* Stainless keeps an encrypted local record of update decisions and of changes to
-managed profiles, and can export it as a signed bundle. This is the audit foundation of
+*Current source.* Stainless keeps an encrypted local record of update decisions, of changes to
+managed profiles and of changed privacy settings, and can export it as a signed bundle. This is the audit foundation of
 [#10](https://github.com/stainless-browser/stainless/issues/10). Browsing is not recorded.
 
 Everything is under **Activity** in the S menu, whose first line says what is recorded:
@@ -24,11 +24,32 @@ Everything is under **Activity** in the S menu, whose first line says what is re
 | Install, update from a file, GitHub token saved or removed, mirrors changed | Every time, whether it worked or failed |
 | [Managed profile](profile-isolation.md) created, backed up or restored | Every confirmed request, whether it worked or failed |
 | Attaching, exporting, sending, erasing, changed settings | Every time. An attachment that is refused is not recorded |
+| [Privacy setting](#privacy-settings) changed | Every time |
+| Visited sites, blocked requests, warnings about a site | Never |
 | Opening a profile, Guest or Incognito | Never, because it would show when you browse |
 | Reading the status, mirrors, profiles, history or a bundle | Never |
 
 Profiles and backups appear under their random IDs, not the names you gave them. If the log cannot be
 written, the operation continues and the problem is reported on its error output.
+
+### Privacy settings
+
+| Setting | What the event says |
+| --- | --- |
+| [Ad and tracker blocking](ad-tracker-blocking.md) | On or off for all sites |
+| Blocking exception for a site | That one was added or removed, **not which site** |
+| Your own rules | How many rules apply now, not the rules |
+| Regional lists | The list's language, and on or off |
+| [Warnings about dangerous sites](threat-protection.md) | On or off |
+| Warnings before unencrypted sites | Off, balanced or strict |
+| Secure DNS | Off, automatic or secure, not the provider |
+| Certificates from Keychain Access | Trusted or not |
+| Certificates added in Stainless | That the list changed, not their names |
+
+The browser hands these to the log through a command that accepts only a fixed set of values and
+numbers, so a site cannot get in by mistake. Only the installed app's own profile is covered: Guest and
+Incognito must leave no trace, and managed profiles have no log of their own yet. A setting changed
+through a file or an extension is recorded like one changed in Settings.
 
 **Levels.** Decisions and actions are recorded at every level.
 
@@ -155,7 +176,7 @@ A damaged log is not repaired or deleted. The next recorded operation moves it w
 
 These parts of #10 wait for features that do not exist yet:
 
-- Events from agents, privacy controls and developer tools, and automatic capture of screenshots, pages,
+- Events from agents and developer tools, and automatic capture of screenshots, pages,
   network traffic, state changes and video, with masking of regions.
 - Logs for profiles and workspaces, and the steps, mocks and permissions to replay a recording. The
   placeholders are ready for values from the credential vault (#11).

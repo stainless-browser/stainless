@@ -71,7 +71,8 @@ Chromium blocks the key in its code. The **Revocation** line does not claim a ch
 
 ## Limits
 
-- Not recorded in the [audit log](audit-log.md) yet, and there is no stricter setting per mode.
+- Warnings are not recorded in the [audit log](audit-log.md), because they would name sites you visit.
+  Changed settings are. There is no stricter setting per mode yet.
 - The TLS version is compared, not every cipher change. The first visit in a session has nothing to
   compare with.
 - Only the page itself is described, not each image or script it loads.

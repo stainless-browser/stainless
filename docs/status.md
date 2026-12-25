@@ -125,8 +125,8 @@ Unreleased so far: [built-in ad and tracker blocking](ad-tracker-blocking.md) on
 default, with your own rules and optional [regional lists](ad-tracker-blocking.md#regional-lists), a list of what was
 blocked on each page, [updates from a file](offline-updates.md) for Macs without internet access, a
 [network rate per process](resource-overview.md#metrics-and-attribution) in the
-resource overview, an encrypted [audit log](audit-log.md) of update decisions and
-profile changes with signed export,
+resource overview, an encrypted [audit log](audit-log.md) of update decisions,
+profile changes and changed privacy settings with signed export,
 [certificate and connection details](connection-details.md) with warnings for weaker connections, and an
 [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after
 the update bar is closed.
@@ -146,6 +146,8 @@ Tests that open windows do not run on the maintainer's desktop. They need a sepa
 Open for the current source:
 
 - The native browser tests for the network rate and the update notice. They compile.
+- A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
+  browsers never write to the real log.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
   import dialog and the update notice.
