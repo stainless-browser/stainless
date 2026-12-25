@@ -1554,6 +1554,9 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
         await until(() => status().includes('could not confirm'));
         $('import').open = true;
         await until(() => $('import-summary').textContent.includes('no saved passwords'));
+        if (!$('import-now').hidden || !$('delete-imported').hidden) {
+          throw new Error('The import offers something without saved passwords');
+        }
         const refused = $('editor').hidden && !$('password').value && !document.body.innerText.includes(text);
         $('lock').click();
         await until(() => state() === 'locked');
