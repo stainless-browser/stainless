@@ -250,9 +250,11 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    loads restored background tabs only when selected, and
    [settings transfer](settings-transfer.md) exports and imports an allowlist of settings with
    a per-setting preview, without addresses, secrets or keys.
+   An optional, local [new tab dashboard](new-tab-dashboard.md) shows closed tabs, bookmarks,
+   downloads and privacy settings.
    Chromium 159 already supplies optional vertical tabs, tab groups and split view.
    Arbitrary Chromium/platform commands, settings beyond that allowlist, macros, Vim navigation,
-   tree tabs, spaces, the dashboard, browser data migration beyond Chromium's importer and
+   tree tabs, spaces, browser data migration beyond Chromium's importer and
    the rest of the shell remain later slices.
    Source/browser checks do not publish an installed feature or complete #8.
 4. Add local tab/process attribution and safe manual resource controls in #29. Do not silently

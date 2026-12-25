@@ -134,6 +134,7 @@ New since preview.16:
 - An [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after the
   update bar is closed.
 - Estimated battery use and site storage in the [resource overview](resource-overview.md#metrics-and-attribution).
+- An optional, local [dashboard](new-tab-dashboard.md) on new tabs.
 
 The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
 25 December 2026, including ad blocking with a site exception. What was not run is
@@ -156,7 +157,7 @@ Open for the current source:
   browsers never write to the real log.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
-  import dialog, the update notice and the battery and site storage columns.
+  import dialog, the update notice, the battery and site storage columns and the new tab dashboard.
 
 ## Open release gates
 
