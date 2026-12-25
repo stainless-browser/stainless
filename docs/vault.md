@@ -1,6 +1,6 @@
 # Vault
 
-*In the source, after preview.17. The first version keeps passwords and notes, and saves and fills passwords on
+*In the source, after preview.17. The first version keeps passwords, API tokens and notes, and saves and fills passwords on
 websites.*
 
 The vault is an encrypted store of its own in your profile. You open it with Touch ID, this Mac's password, or
@@ -23,6 +23,10 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 
 - The list shows titles and user names. Opening a note or showing a saved password asks for Touch ID or your
   password every time.
+- **Copy** puts a password or token on the clipboard, after Touch ID or your password. It leaves the clipboard after a
+  minute, or when you quit Stainless, unless you copied something else since. Universal Clipboard does not send it
+  to your other devices, and clipboard managers are asked to skip it. Until then, any program can read it.
+- An **API token** can be shown and copied. Websites you note for it are only a reminder for now.
 - A password belongs to the websites you list, one per line. Each address counts exactly: `example.com` does not
   cover `login.example.com` or another port. Only HTTPS addresses and this Mac (`localhost`) are possible.
 - Leave the password empty while editing an item to keep the saved one.

@@ -189,8 +189,8 @@ card, SSH and client certificate signing, changing a slot and deleting the vault
 ## Copying
 
 Copied values are marked as concealed and transient, so clipboard managers that respect the marks skip them.
-They are removed after 60 seconds if the clipboard still holds them. Another program can read the clipboard
-until then, and Universal Clipboard must be turned off for the copy.
+They are removed after 60 seconds, or when the browser quits, if the clipboard still holds them. Another program can
+read the clipboard until then. Universal Clipboard does not get the copy.
 
 ## Items
 
@@ -302,7 +302,7 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium. *Still open:* the question for
    frames of other sites
-6. One-time codes, API tokens, copy and reveal
+6. One-time codes, API tokens, copy and reveal. *Still open:* one-time codes
 7. CSV and CXF import, encrypted export
 8. Passkeys
 9. Cards, addresses and personas
