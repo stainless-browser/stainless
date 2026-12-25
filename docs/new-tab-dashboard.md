@@ -1,6 +1,6 @@
 # New tab dashboard
 
-*Current source.* An optional dashboard on new tabs, part of
+*From preview.17.* An optional dashboard on new tabs, part of
 [#8](https://github.com/stainless-browser/stainless/issues/8).
 
 Turn it on in **Settings > Appearance > Show a dashboard on new tabs**. It is off by default and set

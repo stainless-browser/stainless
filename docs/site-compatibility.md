@@ -1,6 +1,6 @@
 # Site compatibility and the Stainless user agent
 
-*Current source.* Installed previews do not have this yet.
+*From preview.11.*
 
 Stainless tells websites it is Stainless. If a site only works in Google Chrome, you can
 present as Google Chrome to that one site for a limited time. Every override expires on its

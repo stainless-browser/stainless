@@ -1,6 +1,6 @@
 # Settings transfer
 
-*Current source.* **View > Settings Transfer...** (also in the three-dot menu) exports a fixed
+*From preview.11.* **View > Settings Transfer...** (also in the three-dot menu) exports a fixed
 set of browser settings to a JSON file and imports one after a per-setting preview, for
 [#8](https://github.com/stainless-browser/stainless/issues/8). It is not a profile backup,
 sync or migration from another browser: use [backup and restore](profile-isolation.md#native-backup-and-clone-restore-unpublished-source)

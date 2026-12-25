@@ -1,6 +1,6 @@
 # First-run setup
 
-*Current source.* Installed previews do not have this yet.
+*From preview.11.*
 
 The first time Stainless starts with a new user-data root, it offers a short setup sheet. It
 needs no account, and **Skip** changes nothing. Every choice can be changed later in Settings.
