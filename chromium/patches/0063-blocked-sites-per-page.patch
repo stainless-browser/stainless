@@ -1,0 +1,1050 @@
+diff --git a/chrome/browser/ui/content_settings/BUILD.gn b/chrome/browser/ui/content_settings/BUILD.gn
+index b0f9e8a5a41fc358c505bc447880cfa17bfe02c7..5688d791b5615bfeec5ba5a5bb7ad8d617bbd4d9 100644
+--- a/chrome/browser/ui/content_settings/BUILD.gn
++++ b/chrome/browser/ui/content_settings/BUILD.gn
+@@ -143,7 +143,12 @@ source_set("unit_tests") {
+       "content_setting_image_model_unittest.cc",
+     ]
+ 
+-    deps += [ "//chrome/browser/history" ]
++    deps += [
++      "//chrome/browser/history",
++      "//chrome/browser/subresource_filter",
++      "//components/subresource_filter/content/browser",
++      "//components/subresource_filter/content/mojom",
++    ]
+   }
+ 
+   if (is_mac) {
+diff --git a/chrome/browser/ui/content_settings/content_setting_bubble_model.cc b/chrome/browser/ui/content_settings/content_setting_bubble_model.cc
+index 6d42ea07fb86d26434e582a4aa7a81dc6eb4dd55..c54f54a5d5939b66e3d9ced4f93f0e4e2b3b38df 100644
+--- a/chrome/browser/ui/content_settings/content_setting_bubble_model.cc
++++ b/chrome/browser/ui/content_settings/content_setting_bubble_model.cc
+@@ -19,6 +19,7 @@
+ #include "base/metrics/user_metrics.h"
+ #include "base/metrics/user_metrics_action.h"
+ #include "base/notreached.h"
++#include "base/numerics/safe_conversions.h"
+ #include "base/scoped_observation.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
+@@ -1614,6 +1615,7 @@ ContentSettingSubresourceFilterBubbleModel::
+   SetTitle();
+   SetMessage();
+   SetManageText();
++  AddBlockedHosts();
+   set_done_button_text(l10n_util::GetStringUTF16(IDS_OK));
+   subresource_filter::ContentSubresourceFilterThrottleManager::LogAction(
+       subresource_filter::SubresourceFilterAction::kDetailsShown);
+@@ -1635,6 +1637,30 @@ void ContentSettingSubresourceFilterBubbleModel::SetMessage() {
+   set_message(l10n_util::GetStringUTF16(IDS_BLOCKED_ADS_PROMPT_EXPLANATION));
+ }
+ 
++void ContentSettingSubresourceFilterBubbleModel::AddBlockedHosts() {
++  const auto* manager =
++      subresource_filter::ContentSubresourceFilterThrottleManager::FromPage(
++          GetPage());
++  if (!manager) {
++    return;
++  }
++  auto add = [this](const std::u16string& title, uint32_t count) {
++    AddListItem(ListItem(
++        /*image=*/nullptr, title,
++        l10n_util::GetPluralStringFUTF16(IDS_STAINLESS_BLOCKED_REQUESTS,
++                                         base::saturated_cast<int>(count)),
++        /*has_link=*/false, /*has_blocked_badge=*/false, /*item_id=*/0));
++  };
++  const subresource_filter::BlockedHosts& blocked = manager->blocked_hosts();
++  for (const auto& host : blocked.Sorted()) {
++    add(url_formatter::IDNToUnicode(host.host), host.count);
++  }
++  if (blocked.other_count() > 0) {
++    add(l10n_util::GetStringUTF16(IDS_STAINLESS_BLOCKED_OTHER_HOSTS),
++        blocked.other_count());
++  }
++}
++
+ void ContentSettingSubresourceFilterBubbleModel::OnManageCheckboxChecked(
+     bool is_checked) {
+   set_done_button_text(
+diff --git a/chrome/browser/ui/content_settings/content_setting_bubble_model.h b/chrome/browser/ui/content_settings/content_setting_bubble_model.h
+index 8088800c7197fd9d3eb2685edb540b3756fcdf9e..c7c7b24f616d8a43018866e36acd24d0a38a90b2 100644
+--- a/chrome/browser/ui/content_settings/content_setting_bubble_model.h
++++ b/chrome/browser/ui/content_settings/content_setting_bubble_model.h
+@@ -522,6 +522,8 @@ class ContentSettingSubresourceFilterBubbleModel
+   void SetMessage();
+   void SetTitle();
+   void SetManageText();
++  // Lists the hosts that were blocked on the page.
++  void AddBlockedHosts();
+ 
+   // ContentSettingBubbleModel:
+   void OnManageCheckboxChecked(bool is_checked) override;
+diff --git a/chrome/browser/ui/content_settings/content_setting_bubble_model_unittest.cc b/chrome/browser/ui/content_settings/content_setting_bubble_model_unittest.cc
+index 1e9b0c7e1ddc0233f3537ba71962e2eb426b6c0b..5df77604320aef57c6038543bd2d9b4f6e06199c 100644
+--- a/chrome/browser/ui/content_settings/content_setting_bubble_model_unittest.cc
++++ b/chrome/browser/ui/content_settings/content_setting_bubble_model_unittest.cc
+@@ -27,6 +27,7 @@
+ #include "chrome/browser/permissions/system/mock_platform_handle.h"
+ #include "chrome/browser/permissions/system/system_permission_settings.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/subresource_filter/subresource_filter_profile_context_factory.h"
+ #include "chrome/browser/ui/blocked_content/blocked_window_params.h"
+ #include "chrome/browser/ui/blocked_content/chrome_popup_navigation_delegate.h"
+ #include "chrome/browser/ui/content_settings/fake_owner.h"
+@@ -53,6 +54,8 @@
+ #include "components/permissions/permission_recovery_success_rate_tracker.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h"
++#include "components/subresource_filter/content/browser/content_subresource_filter_web_contents_helper.h"
++#include "components/subresource_filter/content/mojom/subresource_filter.mojom.h"
+ #include "components/sync_preferences/testing_pref_service_syncable.h"
+ #include "components/tabs/public/mock_tab_interface.h"
+ #include "components/tabs/public/tab_interface.h"
+@@ -1149,13 +1152,50 @@ TEST_F(ContentSettingBubbleModelTest, SubresourceFilter) {
+             l10n_util::GetStringUTF16(IDS_BLOCKED_ADS_PROMPT_EXPLANATION));
+   EXPECT_EQ(0U, bubble_content.radio_group.radio_items.size());
+   EXPECT_EQ(0, bubble_content.radio_group.default_item);
+-  EXPECT_TRUE(bubble_content.show_learn_more);
++  // The link would open a Google help page.
++  EXPECT_FALSE(bubble_content.show_learn_more);
+   EXPECT_TRUE(bubble_content.custom_link.empty());
+   EXPECT_FALSE(bubble_content.custom_link_enabled);
+   EXPECT_EQ(bubble_content.manage_text,
+             l10n_util::GetStringUTF16(IDS_ALWAYS_ALLOW_ADS));
+ }
+ 
++TEST_F(ContentSettingBubbleModelTest, SubresourceFilterListsBlockedHosts) {
++  WebContentsTester::For(web_contents())
++      ->NavigateAndCommit(GURL("https://www.example.com"));
++  auto* manager =
++      subresource_filter::ContentSubresourceFilterThrottleManager::FromPage(
++          page());
++  if (!manager) {
++    subresource_filter::ContentSubresourceFilterWebContentsHelper::
++        CreateForWebContents(
++            web_contents(),
++            SubresourceFilterProfileContextFactory::GetForProfile(profile()),
++            /*database_manager=*/nullptr, /*dealer_handle=*/nullptr);
++    WebContentsTester::For(web_contents())
++        ->NavigateAndCommit(GURL("https://www.example.org"));
++    manager =
++        subresource_filter::ContentSubresourceFilterThrottleManager::FromPage(
++            page());
++  }
++  ASSERT_TRUE(manager);
++  std::vector<subresource_filter::mojom::BlockedHostPtr> hosts;
++  hosts.push_back(
++      subresource_filter::mojom::BlockedHost::New("ads.example", 1));
++  hosts.push_back(
++      subresource_filter::mojom::BlockedHost::New("tracker.example", 3));
++  static_cast<subresource_filter::mojom::SubresourceFilterHost*>(manager)
++      ->DidBlockRequests(std::move(hosts));
++
++  ContentSettingSubresourceFilterBubbleModel model(nullptr, page());
++  const auto& items = model.bubble_content().list_items;
++  ASSERT_EQ(items.size(), 2u);
++  EXPECT_EQ(items[0].title, u"tracker.example");
++  EXPECT_EQ(items[0].description, u"3 requests");
++  EXPECT_EQ(items[1].title, u"ads.example");
++  EXPECT_EQ(items[1].description, u"1 request");
++}
++
+ TEST_F(ContentSettingBubbleModelTest, SubresourceFilterNavigated) {
+   base::HistogramTester histogram_tester;
+   GURL page_url("https://www.example.com");
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 7ea3ee7eb9f9a19b97633f3c1bba5a2110de1264..646998774d812a799d1e0cffe1da7ea86dad9af4 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1443,6 +1443,17 @@ if (!is_android) {
+ 
+     # Downloaded threat-list and Pwned Passwords parsing. Starts no browser
+     # or AppKit UI, so it is safe to run on a developer desktop.
++    # Chromium's own tests of code that Stainless changes and that needs a
++    # profile. They open no windows, and are much faster to build than
++    # unit_tests.
++    test("stainless_profile_unittests") {
++      deps = [
++        ":test_support_unit",
++        "//chrome:packed_resources",
++        "//chrome/browser/ui/content_settings:unit_tests",
++      ]
++    }
++
+     test("stainless_privacy_unittests") {
+       deps = [
+         "//base/test:run_all_unittests",
+diff --git a/components/subresource_filter/content/browser/BUILD.gn b/components/subresource_filter/content/browser/BUILD.gn
+index 7ae673c5ef150d504a238b87decec0ff5c308903..90683032fd500d3d405fed13e723cf37be179d08 100644
+--- a/components/subresource_filter/content/browser/BUILD.gn
++++ b/components/subresource_filter/content/browser/BUILD.gn
+@@ -12,6 +12,8 @@ static_library("browser") {
+     "ad_tagging_utils.h",
+     "ads_intervention_manager.cc",
+     "ads_intervention_manager.h",
++    "blocked_hosts.cc",
++    "blocked_hosts.h",
+     "child_frame_navigation_filtering_throttle.cc",
+     "child_frame_navigation_filtering_throttle.h",
+     "content_activation_list_utils.cc",
+@@ -163,6 +165,7 @@ source_set("unit_tests") {
+   sources = [
+     "activation_state_computing_navigation_throttle_unittest.cc",
+     "ads_intervention_manager_unittest.cc",
++    "blocked_hosts_unittest.cc",
+     "child_frame_navigation_filtering_throttle_unittest.cc",
+     "content_activation_list_utils_unittest.cc",
+     "content_subresource_filter_throttle_manager_unittest.cc",
+diff --git a/components/subresource_filter/content/browser/blocked_hosts.cc b/components/subresource_filter/content/browser/blocked_hosts.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea582184fc46abcc4b13c04e1c1d6b48bb7a9dbf
+--- /dev/null
++++ b/components/subresource_filter/content/browser/blocked_hosts.cc
+@@ -0,0 +1,53 @@
++// Copyright 2026 Synctune Open
++
++#include "components/subresource_filter/content/browser/blocked_hosts.h"
++
++#include <algorithm>
++
++#include "base/numerics/clamped_math.h"
++#include "base/strings/strcat.h"
++#include "url/gurl.h"
++
++namespace subresource_filter {
++
++namespace {
++
++// The longest host name that DNS allows.
++constexpr size_t kMaxHostLength = 253;
++
++bool IsHost(std::string_view host) {
++  return !host.empty() && host.size() <= kMaxHostLength &&
++         GURL(base::StrCat({"https://", host, "/"})).host() == host;
++}
++
++}  // namespace
++
++BlockedHosts::BlockedHosts() = default;
++BlockedHosts::~BlockedHosts() = default;
++
++void BlockedHosts::Add(std::string_view host, uint32_t count) {
++  if (count == 0 || !IsHost(host)) {
++    return;
++  }
++  auto it = counts_.find(host);
++  if (it == counts_.end()) {
++    if (counts_.size() == kMaxHosts) {
++      other_count_ = base::ClampAdd(other_count_, count);
++      return;
++    }
++    it = counts_.emplace(host, 0).first;
++  }
++  it->second = base::ClampAdd(it->second, count);
++}
++
++std::vector<BlockedHosts::Host> BlockedHosts::Sorted() const {
++  std::vector<Host> hosts;
++  for (const auto& [host, count] : counts_) {
++    hosts.emplace_back(host, count);
++  }
++  // Hosts with the same count stay in the order of the alphabet.
++  std::ranges::stable_sort(hosts, std::ranges::greater(), &Host::count);
++  return hosts;
++}
++
++}  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/browser/blocked_hosts.h b/components/subresource_filter/content/browser/blocked_hosts.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab240147e05ca3df6436851e20c4eb2be6ac8c78
+--- /dev/null
++++ b/components/subresource_filter/content/browser/blocked_hosts.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_BLOCKED_HOSTS_H_
++#define COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_BLOCKED_HOSTS_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <map>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace subresource_filter {
++
++// How many requests of one page were blocked, by host. It is only in memory and
++// goes away with the page.
++class BlockedHosts {
++ public:
++  struct Host {
++    std::string host;
++    uint32_t count;
++  };
++
++  // A page cannot make the browser remember more hosts than this.
++  static constexpr size_t kMaxHosts = 200;
++
++  BlockedHosts();
++  BlockedHosts(const BlockedHosts&) = delete;
++  BlockedHosts& operator=(const BlockedHosts&) = delete;
++  ~BlockedHosts();
++
++  // `host` comes from a page's process: anything that is not a host is ignored.
++  void Add(std::string_view host, uint32_t count);
++
++  // The hosts with the most blocked requests first.
++  std::vector<Host> Sorted() const;
++
++  // Blocked requests to hosts beyond `kMaxHosts`.
++  uint32_t other_count() const { return other_count_; }
++
++ private:
++  std::map<std::string, uint32_t, std::less<>> counts_;
++  uint32_t other_count_ = 0;
++};
++
++}  // namespace subresource_filter
++
++#endif  // COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_BLOCKED_HOSTS_H_
+diff --git a/components/subresource_filter/content/browser/blocked_hosts_unittest.cc b/components/subresource_filter/content/browser/blocked_hosts_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea4362a9c30f1c705bc80885dd18bf57a3b913a0
+--- /dev/null
++++ b/components/subresource_filter/content/browser/blocked_hosts_unittest.cc
+@@ -0,0 +1,63 @@
++// Copyright 2026 Synctune Open
++
++#include "components/subresource_filter/content/browser/blocked_hosts.h"
++
++#include <limits>
++#include <string>
++
++#include "base/strings/string_number_conversions.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace subresource_filter {
++namespace {
++
++using ::testing::ElementsAre;
++using ::testing::FieldsAre;
++using ::testing::IsEmpty;
++using ::testing::SizeIs;
++
++TEST(BlockedHostsTest, SortsByCountThenName) {
++  BlockedHosts hosts;
++  hosts.Add("b.example", 1);
++  hosts.Add("c.example", 2);
++  hosts.Add("a.example", 1);
++  hosts.Add("c.example", 3);
++  EXPECT_THAT(hosts.Sorted(),
++              ElementsAre(FieldsAre("c.example", 5), FieldsAre("a.example", 1),
++                          FieldsAre("b.example", 1)));
++  EXPECT_EQ(hosts.other_count(), 0u);
++}
++
++TEST(BlockedHostsTest, IgnoresWhatIsNotAHost) {
++  BlockedHosts hosts;
++  hosts.Add("", 1);
++  hosts.Add("a.example", 0);
++  hosts.Add("a.example/path", 1);
++  hosts.Add("user@a.example", 1);
++  hosts.Add("a.example:80", 1);
++  hosts.Add("A.example", 1);
++  hosts.Add("click here", 1);
++  hosts.Add(std::string(254, 'a'), 1);
++  EXPECT_THAT(hosts.Sorted(), IsEmpty());
++  hosts.Add("[::1]", 1);
++  hosts.Add("127.0.0.1", 1);
++  EXPECT_THAT(hosts.Sorted(), SizeIs(2));
++}
++
++TEST(BlockedHostsTest, HasLimits) {
++  BlockedHosts hosts;
++  for (size_t i = 0; i < BlockedHosts::kMaxHosts + 3; ++i) {
++    hosts.Add("h" + base::NumberToString(i) + ".example", 2);
++  }
++  EXPECT_THAT(hosts.Sorted(), SizeIs(BlockedHosts::kMaxHosts));
++  EXPECT_EQ(hosts.other_count(), 6u);
++
++  // Known hosts still count, without overflow.
++  hosts.Add("h0.example", std::numeric_limits<uint32_t>::max());
++  EXPECT_THAT(hosts.Sorted().front(),
++              FieldsAre("h0.example", std::numeric_limits<uint32_t>::max()));
++}
++
++}  // namespace
++}  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/browser/child_frame_navigation_filtering_throttle.cc b/components/subresource_filter/content/browser/child_frame_navigation_filtering_throttle.cc
+index 09fc99fa2aabaefd61ff79f2b0b45bb4860de117..f24751115905fd9c16883e38872395199acc57ed 100644
+--- a/components/subresource_filter/content/browser/child_frame_navigation_filtering_throttle.cc
++++ b/components/subresource_filter/content/browser/child_frame_navigation_filtering_throttle.cc
+@@ -140,7 +140,7 @@ void ChildFrameNavigationFilteringThrottle::HandleDisallowedLoad() {
+                              console_message);
+   }
+ 
+-  parent_frame_filter_->ReportDisallowedLoad();
++  parent_frame_filter_->ReportDisallowedLoad(navigation_handle()->GetURL());
+ }
+ 
+ content::NavigationThrottle::ThrottleCheckResult
+diff --git a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+index ad943c2e41cca102e30295a976e5f3e2a64f4605..e0017bfd42dbcbe0cf93b72bb89e8e705e34aa0b 100644
+--- a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
++++ b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+@@ -458,6 +458,9 @@ ContentSubresourceFilterThrottleManager::FilterForFinishedNavigation(
+       &ContentSubresourceFilterThrottleManager::MaybeShowNotification,
+       weak_ptr_factory_.GetWeakPtr(), frame_host));
+   filter->set_first_disallowed_load_callback(std::move(disallowed_callback));
++  filter->set_disallowed_load_callback(base::BindRepeating(
++      &ContentSubresourceFilterThrottleManager::OnChildFrameBlocked,
++      weak_ptr_factory_.GetWeakPtr()));
+ 
+   AsyncDocumentSubresourceFilter* filter_ptr = filter.get();
+   frame_host_filter_map_[frame_host] = std::move(filter);
+@@ -849,6 +852,18 @@ void ContentSubresourceFilterThrottleManager::DidDisallowFirstSubresource() {
+   MaybeShowNotification(&receiver_.CurrentTargetFrame());
+ }
+ 
++void ContentSubresourceFilterThrottleManager::DidBlockRequests(
++    std::vector<mojom::BlockedHostPtr> hosts) {
++  for (const auto& blocked : hosts) {
++    blocked_hosts_.Add(blocked->host, blocked->count);
++  }
++}
++
++void ContentSubresourceFilterThrottleManager::OnChildFrameBlocked(
++    const GURL& url) {
++  blocked_hosts_.Add(url.host(), 1);
++}
++
+ void ContentSubresourceFilterThrottleManager::FrameIsAd() {
+   // `FrameIsAd()` can only be called for an initial empty document. As it won't
+   // pass through `ReadyToCommitNavigation()` (and has not yet passed through
+diff --git a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h
+index 50c3953cdeab5e4b2698cb597ed03d8a3edd0666..b786a68fb497f1e88f7dca9c43f459c5aa092735 100644
+--- a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h
++++ b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h
+@@ -16,6 +16,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/supports_user_data.h"
+ #include "components/safe_browsing/core/browser/db/database_manager.h"
++#include "components/subresource_filter/content/browser/blocked_hosts.h"
+ #include "components/subresource_filter/content/browser/safe_browsing_child_navigation_throttle.h"
+ #include "components/subresource_filter/content/mojom/subresource_filter.mojom.h"
+ #include "components/subresource_filter/core/browser/verified_ruleset_dealer.h"
+@@ -211,6 +212,9 @@ class ContentSubresourceFilterThrottleManager
+   void OnAdsViolationTriggered(content::RenderFrameHost* rfh,
+                                mojom::AdsViolation triggered_violation);
+ 
++  // What was blocked on this page, for the user.
++  const BlockedHosts& blocked_hosts() const { return blocked_hosts_; }
++
+   static void LogAction(SubresourceFilterAction action);
+ 
+   void UpdateToAdFrameForTesting(content::RenderFrameHost* render_frame_host);
+@@ -292,6 +296,8 @@ class ContentSubresourceFilterThrottleManager
+   // specifies the frame that blocked the subresource.
+   void MaybeShowNotification(content::RenderFrameHost* frame_host);
+ 
++  void OnChildFrameBlocked(const GURL& url);
++
+   VerifiedRuleset::Handle* EnsureRulesetHandle();
+   void DestroyRulesetHandleIfNoLongerUsed();
+ 
+@@ -317,6 +323,7 @@ class ContentSubresourceFilterThrottleManager
+ 
+   // mojom::SubresourceFilterHost:
+   void DidDisallowFirstSubresource() override;
++  void DidBlockRequests(std::vector<mojom::BlockedHostPtr> hosts) override;
+   void FrameIsAd() override;
+   void FrameWasCreatedByAdScript() override;
+   void SetDocumentLoadStatistics(
+@@ -401,6 +408,8 @@ class ContentSubresourceFilterThrottleManager
+   // should only be called at most once per main frame load.
+   bool current_committed_load_has_notified_disallowed_load_ = false;
+ 
++  BlockedHosts blocked_hosts_;
++
+   // This member outlives this class.
+   raw_ptr<VerifiedRulesetDealer::Handle> dealer_handle_;
+ 
+diff --git a/components/subresource_filter/content/browser/subresource_filter_unittest.cc b/components/subresource_filter/content/browser/subresource_filter_unittest.cc
+index 9f04820c77f0bea9759f2484ced8d956e2152033..ba9585cb320a6b0c1cc61315fa2e9ec602f9e662 100644
+--- a/components/subresource_filter/content/browser/subresource_filter_unittest.cc
++++ b/components/subresource_filter/content/browser/subresource_filter_unittest.cc
+@@ -108,6 +108,27 @@ TEST_F(SubresourceFilterTest, ExplicitAllowlisting_SavesNoActivation) {
+   EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+ }
+ 
++TEST_F(SubresourceFilterTest, BlockedFramesAreListedForThePage) {
++  const GURL url("https://a.test");
++  ConfigureAsBetterAdsURL(url);
++  SimulateNavigateAndCommit(url, main_rfh());
++  auto blocked_hosts = [this] {
++    return ContentSubresourceFilterThrottleManager::FromPage(
++               web_contents()->GetPrimaryPage())
++        ->blocked_hosts()
++        .Sorted();
++  };
++  EXPECT_TRUE(blocked_hosts().empty());
++  EXPECT_FALSE(CreateAndNavigateDisallowedSubframe(main_rfh()));
++  ASSERT_EQ(1u, blocked_hosts().size());
++  EXPECT_EQ(GURL(kDefaultDisallowedUrl).host(), blocked_hosts()[0].host);
++  EXPECT_EQ(1u, blocked_hosts()[0].count);
++
++  // The next page starts with an empty list.
++  SimulateNavigateAndCommit(GURL("https://b.test"), main_rfh());
++  EXPECT_TRUE(blocked_hosts().empty());
++}
++
+ TEST_F(SubresourceFilterTest, SimpleAllowedLoad_WithObserver) {
+   GURL url("https://example.test");
+   ConfigureAsBetterAdsURL(url);
+diff --git a/components/subresource_filter/content/mojom/subresource_filter.mojom b/components/subresource_filter/content/mojom/subresource_filter.mojom
+index f0626c9c619e93893bb61050411accbbd86eb508..2455f638c90410ced285d70ea241f0b990661d26 100644
+--- a/components/subresource_filter/content/mojom/subresource_filter.mojom
++++ b/components/subresource_filter/content/mojom/subresource_filter.mojom
+@@ -26,12 +26,22 @@ interface SubresourceFilterAgent {
+ 
+ // The browser host object that manages subresource filtering for a conceptual
+ // page.
++// How many requests to one host were blocked.
++struct BlockedHost {
++  string host;
++  uint32 count;
++};
++
+ interface SubresourceFilterHost {
+   // Called the first time a subresource load is disallowed for the most
+   // recently committed document load in a frame. It is used to trigger a UI
+   // prompt to inform the user and allow them to turn off filtering.
+   DidDisallowFirstSubresource();
+ 
++  // Counts the requests that were blocked since the last call, for the list
++  // that the user sees.
++  DidBlockRequests(array<BlockedHost> hosts);
++
+   // Called when a RenderFrame is created and is tagged as an ad frame. The
+   // browser keeps track of this in case the frame later changes processes, at
+   // which point it will inform the new RenderFrame that it has been tagged as
+diff --git a/components/subresource_filter/content/renderer/subresource_filter_agent.cc b/components/subresource_filter/content/renderer/subresource_filter_agent.cc
+index 11fef75c0d822c7faf9ec5600583c5ff27d3995c..f7477199173d2ec655e79a80615054bed3f5500b 100644
+--- a/components/subresource_filter/content/renderer/subresource_filter_agent.cc
++++ b/components/subresource_filter/content/renderer/subresource_filter_agent.cc
+@@ -11,6 +11,7 @@
+ #include "base/functional/bind.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/metrics/histogram_macros.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "components/subresource_filter/content/common/utils.h"
+ #include "components/subresource_filter/content/regional/regional_rulesets.h"
+@@ -35,6 +36,9 @@
+ 
+ namespace {
+ 
++// How long blocked requests are collected before the browser hears of them.
++constexpr base::TimeDelta kBlockedHostsDelay = base::Milliseconds(250);
++
+ bool IsFencedFrameRoot(content::RenderFrame* frame) {
+   // Unit tests may have a nullptr render_frame.
+   if (!frame) {
+@@ -179,6 +183,33 @@ void SubresourceFilterAgent::
+   GetSubresourceFilterHost()->DidDisallowFirstSubresource();
+ }
+ 
++void SubresourceFilterAgent::SendBlockedHosts(
++    std::vector<mojom::BlockedHostPtr> hosts) {
++  GetSubresourceFilterHost()->DidBlockRequests(std::move(hosts));
++}
++
++void SubresourceFilterAgent::OnDisallowedLoad(const std::string& host) {
++  if (blocked_hosts_.empty()) {
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&SubresourceFilterAgent::FlushBlockedHosts,
++                       blocked_hosts_weak_factory_.GetWeakPtr()),
++        kBlockedHostsDelay);
++  }
++  ++blocked_hosts_[host];
++}
++
++void SubresourceFilterAgent::FlushBlockedHosts() {
++  std::vector<mojom::BlockedHostPtr> hosts;
++  for (const auto& [host, count] : blocked_hosts_) {
++    hosts.push_back(mojom::BlockedHost::New(host, count));
++  }
++  blocked_hosts_.clear();
++  if (!hosts.empty()) {
++    SendBlockedHosts(std::move(hosts));
++  }
++}
++
+ void SubresourceFilterAgent::SendDocumentLoadStatistics(
+     const mojom::DocumentLoadStatistics& statistics) {
+   GetSubresourceFilterHost()->SetDocumentLoadStatistics(statistics.Clone());
+@@ -323,6 +354,14 @@ void SubresourceFilterAgent::DidCreateNewDocument() {
+   // which requires changes to the unit tests.
+   const GURL& url = GetDocumentURL();
+ 
++  // The blocked requests of the previous document. In a root frame they belong
++  // to a page that is gone.
++  if (IsSubresourceFilterChild()) {
++    FlushBlockedHosts();
++  }
++  blocked_hosts_.clear();
++  blocked_hosts_weak_factory_.InvalidateWeakPtrs();
++
+   // A new browser-side host is created for each new page (i.e. new document in
+   // a subresource filter root frame) so we have to reset the remote so we
+   // re-bind on the next message.
+@@ -376,6 +415,9 @@ void SubresourceFilterAgent::ConstructFilter(
+   auto filter = std::make_unique<WebDocumentSubresourceFilterImpl>(
+       url::Origin::Create(url), activation_state, std::move(ruleset),
+       std::move(first_disallowed_load_callback));
++  filter->set_disallowed_load_callback(
++      base::BindRepeating(&SubresourceFilterAgent::OnDisallowedLoad,
++                          blocked_hosts_weak_factory_.GetWeakPtr()));
+   filter->SetCustomRuleset(ruleset_dealer_->GetCustomRuleset());
+   filter->SetRegionalRulesets(
+       GetRegionalIndexes(ruleset_dealer_->regional_lists()));
+@@ -418,6 +460,9 @@ void SubresourceFilterAgent::WillCreateWorkerFetchContext(
+           base::BindOnce(&SubresourceFilterAgent::
+                              SignalFirstSubresourceDisallowedForCurrentDocument,
+                          weak_ptr_factory_.GetWeakPtr()));
++  builder->set_disallowed_load_callback(
++      base::BindRepeating(&SubresourceFilterAgent::OnDisallowedLoad,
++                          blocked_hosts_weak_factory_.GetWeakPtr()));
+   builder->set_custom_ruleset(ruleset_dealer_->DuplicateCustomRuleset());
+   builder->set_regional_rulesets(
+       GetRegionalIndexes(ruleset_dealer_->regional_lists()));
+diff --git a/components/subresource_filter/content/renderer/subresource_filter_agent.h b/components/subresource_filter/content/renderer/subresource_filter_agent.h
+index f052aefcef53e5d28dc76ab756503f6eeba23eae..2624be038f98605a69b87cccd3705b66f503b5e6 100644
+--- a/components/subresource_filter/content/renderer/subresource_filter_agent.h
++++ b/components/subresource_filter/content/renderer/subresource_filter_agent.h
+@@ -5,6 +5,7 @@
+ #ifndef COMPONENTS_SUBRESOURCE_FILTER_CONTENT_RENDERER_SUBRESOURCE_FILTER_AGENT_H_
+ #define COMPONENTS_SUBRESOURCE_FILTER_CONTENT_RENDERER_SUBRESOURCE_FILTER_AGENT_H_
+ 
++#include <map>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -89,6 +90,10 @@ class SubresourceFilterAgent
+   // allowed.
+   virtual void SignalFirstSubresourceDisallowedForCurrentDocument();
+ 
++  // Tells the browser how many requests to each host were blocked since the
++  // last call.
++  virtual void SendBlockedHosts(std::vector<mojom::BlockedHostPtr> hosts);
++
+   // Sends statistics about the DocumentSubresourceFilter's work to the browser.
+   virtual void SendDocumentLoadStatistics(
+       const mojom::DocumentLoadStatistics& statistics);
+@@ -128,6 +133,11 @@ class SubresourceFilterAgent
+       const mojom::ActivationState& activation_state);
+   void ResetInfoForNextDocument();
+ 
++  // Counts a blocked request of the current document. A page can have many, so
++  // the counts go to the browser together.
++  void OnDisallowedLoad(const std::string& host);
++  void FlushBlockedHosts();
++
+   virtual const mojom::ActivationState
+   GetInheritedActivationStateForNewDocument();
+ 
+@@ -161,6 +171,12 @@ class SubresourceFilterAgent
+ 
+   base::WeakPtr<WebDocumentSubresourceFilterImpl>
+       filter_for_last_created_document_;
++  // Blocked requests that the browser does not know about yet, by host.
++  std::map<std::string, uint32_t> blocked_hosts_;
++
++  // For the blocked requests of the current document only.
++  base::WeakPtrFactory<SubresourceFilterAgent> blocked_hosts_weak_factory_{
++      this};
+   base::WeakPtrFactory<SubresourceFilterAgent> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/components/subresource_filter/content/renderer/subresource_filter_agent_unittest.cc b/components/subresource_filter/content/renderer/subresource_filter_agent_unittest.cc
+index f56f49b3f00cfa1d2df7c007cb1b901795952909..d1351bb0d867acf48ebab572722454e1c8978cbf 100644
+--- a/components/subresource_filter/content/renderer/subresource_filter_agent_unittest.cc
++++ b/components/subresource_filter/content/renderer/subresource_filter_agent_unittest.cc
+@@ -5,11 +5,14 @@
+ #include "components/subresource_filter/content/renderer/subresource_filter_agent.h"
+ 
+ #include <memory>
++#include <string>
+ #include <string_view>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/files/file.h"
+ #include "base/test/metrics/histogram_tester.h"
++#include "base/test/task_environment.h"
+ #include "base/time/time.h"
+ #include "components/subresource_filter/content/renderer/unverified_ruleset_dealer.h"
+ #include "components/subresource_filter/core/common/memory_mapped_ruleset.h"
+@@ -60,6 +63,14 @@ class SubresourceFilterAgentUnderTest : public SubresourceFilterAgent {
+ 
+   MOCK_METHOD0(OnSetSubresourceFilterForCurrentDocumentCalled, void());
+   MOCK_METHOD0(SignalFirstSubresourceDisallowedForCurrentDocument, void());
++  void SendBlockedHosts(std::vector<mojom::BlockedHostPtr> hosts) override {
++    for (const auto& blocked : hosts) {
++      blocked_hosts_.emplace_back(blocked->host, blocked->count);
++    }
++  }
++  const std::vector<std::pair<std::string, uint32_t>>& blocked_hosts() const {
++    return blocked_hosts_;
++  }
+   MOCK_METHOD1(SendDocumentLoadStatistics,
+                void(const mojom::DocumentLoadStatistics&));
+   MOCK_METHOD0(SendFrameIsAd, void());
+@@ -128,6 +139,7 @@ class SubresourceFilterAgentUnderTest : public SubresourceFilterAgent {
+   mojom::ActivationState inherited_activation_state_for_new_document_;
+ 
+   GURL document_url_ = GURL("about:blank");
++  std::vector<std::pair<std::string, uint32_t>> blocked_hosts_;
+ };
+ 
+ constexpr const char kTestFirstURL[] = "http://example.com/alpha";
+@@ -154,6 +166,9 @@ class SubresourceFilterAgentTest : public ::testing::Test {
+       delete;
+ 
+  protected:
++  base::test::TaskEnvironment task_environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++
+   void SetUp() override {
+     ResetAgent(/*is_subresource_filter_root=*/true,
+                /*is_provisional=*/false,
+@@ -295,7 +310,7 @@ class SubresourceFilterAgentTest : public ::testing::Test {
+     // load callback. In production, this will be called in FrameFetchContext,
+     // but we simulate the call here.
+     if (actual_policy == blink::WebDocumentSubresourceFilter::kDisallow) {
+-      agent()->filter()->ReportDisallowedLoad();
++      agent()->filter()->ReportDisallowedLoad(url);
+     }
+   }
+ 
+@@ -574,6 +589,48 @@ TEST_F(SubresourceFilterAgentTest,
+   FinishLoad();
+ }
+ 
++TEST_F(SubresourceFilterAgentTest, BlockedHostsAreSentTogether) {
++  ASSERT_NO_FATAL_FAILURE(
++      SetTestRulesetToDisallowURLsWithPathSuffix(kTestFirstURLPathSuffix));
++  ExpectSubresourceFilterGetsInjected();
++  StartLoadAndSetActivationState(mojom::ActivationLevel::kEnabled);
++  ASSERT_TRUE(::testing::Mock::VerifyAndClearExpectations(agent()));
++
++  ExpectSignalAboutFirstSubresourceDisallowed();
++  agent()->filter()->ReportDisallowedLoad(GURL("https://b.example/1"));
++  agent()->filter()->ReportDisallowedLoad(GURL("https://a.example/2"));
++  agent()->filter()->ReportDisallowedLoad(GURL("wss://b.example/3"));
++  EXPECT_THAT(agent()->blocked_hosts(), ::testing::IsEmpty());
++  task_environment_.FastForwardBy(base::Seconds(1));
++  EXPECT_THAT(agent()->blocked_hosts(),
++              ::testing::ElementsAre(::testing::Pair("a.example", 1u),
++                                     ::testing::Pair("b.example", 2u)));
++
++  // The next one is not lost, and nothing is sent twice.
++  agent()->filter()->ReportDisallowedLoad(GURL("https://a.example/4"));
++  task_environment_.FastForwardBy(base::Seconds(1));
++  ASSERT_EQ(3u, agent()->blocked_hosts().size());
++  EXPECT_THAT(agent()->blocked_hosts().back(),
++              ::testing::Pair("a.example", 1u));
++}
++
++TEST_F(SubresourceFilterAgentTest, BlockedHostsDoNotMoveToTheNextPage) {
++  ASSERT_NO_FATAL_FAILURE(
++      SetTestRulesetToDisallowURLsWithPathSuffix(kTestFirstURLPathSuffix));
++  ExpectSubresourceFilterGetsInjected();
++  StartLoadAndSetActivationState(mojom::ActivationLevel::kEnabled);
++  ASSERT_TRUE(::testing::Mock::VerifyAndClearExpectations(agent()));
++
++  ExpectSignalAboutFirstSubresourceDisallowed();
++  agent()->filter()->ReportDisallowedLoad(GURL("https://a.example/1"));
++  auto old_filter = agent()->TakeFilter();
++  ExpectSubresourceFilterGetsInjected();
++  StartLoadAndSetActivationState(mojom::ActivationLevel::kEnabled);
++  old_filter->ReportDisallowedLoad(GURL("https://a.example/2"));
++  task_environment_.FastForwardBy(base::Seconds(1));
++  EXPECT_THAT(agent()->blocked_hosts(), ::testing::IsEmpty());
++}
++
+ TEST_F(SubresourceFilterAgentTest,
+        SignalFirstSubresourceDisallowed_ComesAfterAgentDestroyed) {
+   ASSERT_NO_FATAL_FAILURE(
+@@ -592,7 +649,8 @@ TEST_F(SubresourceFilterAgentTest,
+   // to the agent, nor should it cause a crash.
+   ExpectNoSignalAboutFirstSubresourceDisallowed();
+ 
+-  filter->ReportDisallowedLoad();
++  filter->ReportDisallowedLoad(GURL(kTestFirstURL));
++  task_environment_.FastForwardBy(base::Seconds(1));
+ }
+ 
+ TEST_F(SubresourceFilterAgentTest,
+diff --git a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
+index bcdd8b74c33d58db275b08cad9f9f4ba4c0b6344..0aad04a039beae5685ef9681a8c2dad5f26f41eb 100644
+--- a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
++++ b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.cc
+@@ -5,6 +5,7 @@
+ #include "components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h"
+ 
+ #include <memory>
++#include <string>
+ #include <utility>
+ 
+ #include "base/check.h"
+@@ -133,10 +134,14 @@ uint64_t WebDocumentSubresourceFilterImpl::GetRulesetId() const {
+   return filter_.GetRulesetId();
+ }
+ 
+-void WebDocumentSubresourceFilterImpl::ReportDisallowedLoad() {
++void WebDocumentSubresourceFilterImpl::ReportDisallowedLoad(
++    const blink::WebURL& url) {
+   if (!first_disallowed_load_callback_.is_null()) {
+     std::move(first_disallowed_load_callback_).Run();
+   }
++  if (disallowed_load_callback_) {
++    disallowed_load_callback_.Run(std::string(GURL(url).host()));
++  }
+ }
+ 
+ bool WebDocumentSubresourceFilterImpl::ShouldLogToConsole() {
+@@ -184,6 +189,14 @@ WebDocumentSubresourceFilterImpl::BuilderImpl::Build() {
+       document_origin_, activation_state_, std::move(ruleset),
+       base::BindOnce(&ProxyToTaskRunner, main_task_runner_,
+                      std::move(first_disallowed_load_callback_)));
++  if (disallowed_load_callback_) {
++    filter->set_disallowed_load_callback(base::BindRepeating(
++        [](scoped_refptr<base::SingleThreadTaskRunner> task_runner,
++           const DisallowedLoadCallback& callback, const std::string& host) {
++          task_runner->PostTask(FROM_HERE, base::BindOnce(callback, host));
++        },
++        main_task_runner_, disallowed_load_callback_));
++  }
+   filter->SetCustomRuleset(
+       MemoryMappedRuleset::CreateFromSharedMemory(custom_ruleset_));
+   filter->SetRegionalRulesets(regional_rulesets_);
+diff --git a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
+index 86ea2a3166474a0748691c733f3924bd250144e8..57d688c2adcea0b93de695802dad5915bc547628 100644
+--- a/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
++++ b/components/subresource_filter/content/renderer/web_document_subresource_filter_impl.h
+@@ -27,6 +27,10 @@ class MemoryMappedRuleset;
+ class WebDocumentSubresourceFilterImpl final
+     : public blink::WebDocumentSubresourceFilter {
+  public:
++  // Receives the host of each blocked request.
++  using DisallowedLoadCallback =
++      base::RepeatingCallback<void(const std::string& host)>;
++
+   // This builder class is used for creating the subresource filter for workers
+   // and worklets. For workers and threaded worklets, this is created on the
+   // main thread and passed to a worker thread. For main thread worklets, this
+@@ -43,6 +47,10 @@ class WebDocumentSubresourceFilterImpl final
+ 
+     ~BuilderImpl() override;
+ 
++    // Called on the thread of the constructor.
++    void set_disallowed_load_callback(DisallowedLoadCallback callback) {
++      disallowed_load_callback_ = std::move(callback);
++    }
+     void set_custom_ruleset(base::ReadOnlySharedMemoryRegion ruleset) {
+       custom_ruleset_ = std::move(ruleset);
+     }
+@@ -61,6 +69,7 @@ class WebDocumentSubresourceFilterImpl final
+     // Not raw_span: this is constant data, which is never freed.
+     RAW_PTR_EXCLUSION std::vector<base::span<const uint8_t>> regional_rulesets_;
+     base::OnceClosure first_disallowed_load_callback_;
++    DisallowedLoadCallback disallowed_load_callback_;
+     scoped_refptr<base::SingleThreadTaskRunner> main_task_runner_;
+   };
+ 
+@@ -83,6 +92,9 @@ class WebDocumentSubresourceFilterImpl final
+ 
+   const DocumentSubresourceFilter& filter() const { return filter_; }
+ 
++  void set_disallowed_load_callback(DisallowedLoadCallback callback) {
++    disallowed_load_callback_ = std::move(callback);
++  }
+   void SetCustomRuleset(scoped_refptr<const MemoryMappedRuleset> ruleset);
+   // `rulesets` are in the constant data of the program.
+   void SetRegionalRulesets(
+@@ -96,7 +108,7 @@ class WebDocumentSubresourceFilterImpl final
+                                               ScopedRule* out_rule) override;
+   LoadPolicy GetLoadPolicyForWebTransportConnect(const blink::WebURL& url,
+                                                  ScopedRule* out_rule) override;
+-  void ReportDisallowedLoad() override;
++  void ReportDisallowedLoad(const blink::WebURL& url) override;
+   bool ShouldLogToConsole() override;
+   void GetDomainSelectors(
+       std::vector<std::string_view>& out_selectors) override;
+@@ -128,6 +140,7 @@ class WebDocumentSubresourceFilterImpl final
+   mojom::ActivationState activation_state_;
+   DocumentSubresourceFilter filter_;
+   base::OnceClosure first_disallowed_load_callback_;
++  DisallowedLoadCallback disallowed_load_callback_;
+   base::WeakPtrFactory<WebDocumentSubresourceFilterImpl> weak_ptr_factory_{
+       this};
+ };
+diff --git a/components/subresource_filter/core/browser/async_document_subresource_filter.cc b/components/subresource_filter/core/browser/async_document_subresource_filter.cc
+index e8b5fc6739f0a55a17f7f98f844a75f8182e4820..875fc3dfbbe539dbe3bed1f55c24decb480aed01 100644
+--- a/components/subresource_filter/core/browser/async_document_subresource_filter.cc
++++ b/components/subresource_filter/core/browser/async_document_subresource_filter.cc
+@@ -199,10 +199,13 @@ void AsyncDocumentSubresourceFilter::GetLoadPolicyForSubdocumentURLs(
+       std::move(result_callback));
+ }
+ 
+-void AsyncDocumentSubresourceFilter::ReportDisallowedLoad() {
++void AsyncDocumentSubresourceFilter::ReportDisallowedLoad(const GURL& url) {
+   if (!first_disallowed_load_callback_.is_null()) {
+     std::move(first_disallowed_load_callback_).Run();
+   }
++  if (disallowed_load_callback_) {
++    disallowed_load_callback_.Run(url);
++  }
+ }
+ 
+ void AsyncDocumentSubresourceFilter::UpdateWithMoreAccurateState(
+diff --git a/components/subresource_filter/core/browser/async_document_subresource_filter.h b/components/subresource_filter/core/browser/async_document_subresource_filter.h
+index a221acd2370ec40e3eb96d128edf6d3607ca7a5e..19800d203a10c85a0b7963899af1b739b516c8c9 100644
+--- a/components/subresource_filter/core/browser/async_document_subresource_filter.h
++++ b/components/subresource_filter/core/browser/async_document_subresource_filter.h
+@@ -163,7 +163,7 @@ class AsyncDocumentSubresourceFilter {
+   // Invokes |first_disallowed_load_callback|, if necessary, and posts a task to
+   // call DocumentSubresourceFilter::reportDisallowedCallback() on the
+   // |task_runner|.
+-  void ReportDisallowedLoad();
++  void ReportDisallowedLoad(const GURL& url);
+ 
+   // Should only be called for main frames. Updates |activation_state_| with the
+   // more accurate |updated_page_state|, but retains ruleset specific properties
+@@ -194,6 +194,12 @@ class AsyncDocumentSubresourceFilter {
+     first_disallowed_load_callback_ = std::move(callback);
+   }
+ 
++  // Receives the URL of each blocked frame.
++  void set_disallowed_load_callback(
++      base::RepeatingCallback<void(const GURL&)> callback) {
++    disallowed_load_callback_ = std::move(callback);
++  }
++
+  private:
+   void OnActivateStateCalculated(
+       base::OnceCallback<void(mojom::ActivationState)>
+@@ -204,6 +210,7 @@ class AsyncDocumentSubresourceFilter {
+   raw_ptr<base::SequencedTaskRunner> task_runner_;
+   std::unique_ptr<Core, base::OnTaskRunnerDeleter> core_;
+   base::OnceClosure first_disallowed_load_callback_;
++  base::RepeatingCallback<void(const GURL&)> disallowed_load_callback_;
+ 
+   std::optional<mojom::ActivationState> activation_state_;
+ 
+diff --git a/components/subresource_filter/core/browser/async_document_subresource_filter_unittest.cc b/components/subresource_filter/core/browser/async_document_subresource_filter_unittest.cc
+index 5581258360127b03faa270bfe344ac077b2f3de5..d9559801f335ba45507ba5ad4fdeddc35c9ac163 100644
+--- a/components/subresource_filter/core/browser/async_document_subresource_filter_unittest.cc
++++ b/components/subresource_filter/core/browser/async_document_subresource_filter_unittest.cc
+@@ -13,6 +13,7 @@
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/run_loop.h"
++#include "base/test/bind.h"
+ #include "base/test/metrics/histogram_tester.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_simple_task_runner.h"
+@@ -499,8 +500,15 @@ TEST_F(AsyncDocumentSubresourceFilterTest, FirstDisallowedLoadIsReported) {
+   load_policy_2.ExpectReceivedOnce(LoadPolicy::DISALLOW);
+   EXPECT_EQ(0, first_disallowed_load_receiver.callback_count());
+ 
+-  filter->ReportDisallowedLoad();
++  std::vector<GURL> disallowed;
++  filter->set_disallowed_load_callback(base::BindLambdaForTesting(
++      [&](const GURL& url) { disallowed.push_back(url); }));
++  const GURL url("http://example.com/disallowed.html");
++  filter->ReportDisallowedLoad(url);
+   EXPECT_EQ(1, first_disallowed_load_receiver.callback_count());
++  filter->ReportDisallowedLoad(url);
++  EXPECT_EQ(1, first_disallowed_load_receiver.callback_count());
++  EXPECT_EQ(std::vector<GURL>({url, url}), disallowed);
+   RunUntilIdle();
+ }
+ 
+diff --git a/components/subresource_filter_strings.grdp b/components/subresource_filter_strings.grdp
+index 6bbeadbe76983c3ee99b469bcbc9ea2d19790e79..b90f7191818b67be583d00456dbf9224f2f4a795 100644
+--- a/components/subresource_filter_strings.grdp
++++ b/components/subresource_filter_strings.grdp
+@@ -11,6 +11,12 @@
+     <message name="IDS_BLOCKED_ADS_PROMPT_TITLE" desc="Title of the prompt shown to users in the omnibox or infobar when Chrome has blocked ads on the site because the site tends to show intrusive ads. The title will stand alone next to an icon so there is no need for a period." formatter_data="android_java">
+       Ads and trackers blocked
+     </message>
++    <message name="IDS_STAINLESS_BLOCKED_REQUESTS" desc="Under the name of a site, in the list of what was blocked on a page: how many requests to that site were blocked.">
++      {COUNT, plural, =1 {1 request} other {# requests}}
++    </message>
++    <message name="IDS_STAINLESS_BLOCKED_OTHER_HOSTS" desc="Last entry of the list of sites that were blocked on a page, if there are too many to name.">
++      Other sites
++    </message>
+   </if>
+ 
+   <if expr="is_android">
+diff --git a/third_party/blink/public/platform/web_document_subresource_filter.h b/third_party/blink/public/platform/web_document_subresource_filter.h
+index debd1af32558a9c2945832c477ec590240a830cb..3462e817c7ec0d4d9058cc7ff114c3b368c897ce 100644
+--- a/third_party/blink/public/platform/web_document_subresource_filter.h
++++ b/third_party/blink/public/platform/web_document_subresource_filter.h
+@@ -84,7 +84,7 @@ class WebDocumentSubresourceFilter {
+ 
+   // Report that a resource loaded by the document (not a preload) was
+   // disallowed.
+-  virtual void ReportDisallowedLoad() = 0;
++  virtual void ReportDisallowedLoad(const WebURL& url) = 0;
+ 
+   // Returns true if disallowed resource loads should be logged to the devtools
+   // console.
+diff --git a/third_party/blink/renderer/core/exported/web_document_subresource_filter_test.cc b/third_party/blink/renderer/core/exported/web_document_subresource_filter_test.cc
+index 28bd04c63ab050bd165cd60721a8cd698b384802..9bb0c14c612225d58e971b36c1bdedd3a73bfe88 100644
+--- a/third_party/blink/renderer/core/exported/web_document_subresource_filter_test.cc
++++ b/third_party/blink/renderer/core/exported/web_document_subresource_filter_test.cc
+@@ -75,7 +75,7 @@ class TestDocumentSubresourceFilter : public WebDocumentSubresourceFilter {
+   bool IsDryRun() override { return false; }
+   uint64_t GetRulesetId() const override { return 0; }
+ 
+-  void ReportDisallowedLoad() override {}
++  void ReportDisallowedLoad(const WebURL&) override {}
+ 
+   bool ShouldLogToConsole() override { return false; }
+ 
+diff --git a/third_party/blink/renderer/core/loader/frame_fetch_context_test.cc b/third_party/blink/renderer/core/loader/frame_fetch_context_test.cc
+index 1ad9f7c1f3f3080c0a070d9de53c319f8c0c8a85..5cb4c2f3b106c4c475331a4279806a0d8fa6b4a2 100644
+--- a/third_party/blink/renderer/core/loader/frame_fetch_context_test.cc
++++ b/third_party/blink/renderer/core/loader/frame_fetch_context_test.cc
+@@ -197,7 +197,9 @@ class FixedPolicySubresourceFilter : public WebDocumentSubresourceFilter {
+   bool IsDryRun() override { return false; }
+   uint64_t GetRulesetId() const override { return 0; }
+ 
+-  void ReportDisallowedLoad() override { ++*filtered_load_counter_; }
++  void ReportDisallowedLoad(const WebURL&) override {
++    ++*filtered_load_counter_;
++  }
+ 
+   bool ShouldLogToConsole() override { return false; }
+ 
+diff --git a/third_party/blink/renderer/core/loader/subresource_filter.cc b/third_party/blink/renderer/core/loader/subresource_filter.cc
+index 0182e3f107e88e8261331324c2afe463324d4845..3bf88ace8b12cc8c4fd86fd52c486611d8b4a5ba 100644
+--- a/third_party/blink/renderer/core/loader/subresource_filter.cc
++++ b/third_party/blink/renderer/core/loader/subresource_filter.cc
+@@ -131,7 +131,7 @@ void SubresourceFilter::ReportLoad(
+     case WebDocumentSubresourceFilter::kAllow:
+       break;
+     case WebDocumentSubresourceFilter::kDisallow:
+-      subresource_filter_->ReportDisallowedLoad();
++      subresource_filter_->ReportDisallowedLoad(resource_url);
+ 
+       // Display console message for actually blocked resource. For a
+       // resource with |load_policy| as kWouldDisallow, we will be logging a

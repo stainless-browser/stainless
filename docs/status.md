@@ -122,23 +122,33 @@ The default branch is versioned **0.1.0-preview.16, build 16**
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 Unreleased so far: [built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by
-default, with your own rules and optional [regional lists](ad-tracker-blocking.md#regional-lists), [updates from a file](offline-updates.md) for Macs without internet access, a
+default, with your own rules and optional [regional lists](ad-tracker-blocking.md#regional-lists), a list of what was
+blocked on each page, [updates from a file](offline-updates.md) for Macs without internet access, a
 [network rate per process](resource-overview.md#metrics-and-attribution) in the
 resource overview, an encrypted [audit log](audit-log.md) of update decisions and
 profile changes with signed export,
 [certificate and connection details](connection-details.md) with warnings for weaker connections, and an
 [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after
-the update bar is closed. The native browser tests for the network rate and the update notice are
-compiled but have not been run.
+the update bar is closed.
 The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
-25 December 2026, including ad blocking with a site exception. The new menus, the certificate tab and
-the warnings have not been checked on screen.
+25 December 2026, including ad blocking with a site exception. What was not run is
+listed under [tests not run](#tests-not-run).
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the
 [managed mode policy matrix](profile-isolation.md#managed-browsing-modes). The versioned
 [architecture and threat model](architecture-threat-model.md) maps the current source.
 A newer preview needs a fresh version and the [release process](releasing.md).
+
+## Tests not run
+
+Tests that open windows do not run on the maintainer's desktop. They need a separate Mac or a macOS VM.
+Open for the current source:
+
+- The native browser tests for the network rate and the update notice. They compile.
+- On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
+  own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
+  import dialog and the update notice.
 
 ## Open release gates
 
