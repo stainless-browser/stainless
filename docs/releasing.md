@@ -54,7 +54,7 @@ Then release on the build host:
 | `--isolated-host` | Confirm a dedicated build host. This or `--this-mac` is required when a build will run |
 | `--this-mac` | Accept building and smoke-testing on the maintainer's own Mac, which is not isolated |
 | `--keep-artifacts` | Keep other Chromium revision caches and older `dist/` packages after the release |
-| `--update-key PATH` | [Update signing key](update-signing.md#sign-a-release) file, required while the source pins keys. Repeat it for several keys |
+| `--update-key PATH` | [Update signing key](update-signing.md#sign-a-release) file, required while the source pins keys. Default `~/.signing/stainless/release.key`, if it exists. Repeat it for several keys |
 | `--jobs N` | Chromium build parallelism, 1 to 64 (default 8) |
 | `--remote R`, `--base B` | Release remote and base branch (defaults `origin`, `main`) |
 
