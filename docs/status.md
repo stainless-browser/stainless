@@ -140,6 +140,10 @@ isolated VM, and browser tests enforce the
 [architecture and threat model](architecture-threat-model.md) maps the current source.
 Publishing it follows the [release process](releasing.md).
 
+In the source but not in preview.17:
+
+- One [list of what you allowed sites to do](permission-list.md).
+
 ## Tests not run
 
 Tests that open windows do not run on the maintainer's desktop. They need a separate Mac or a macOS VM.
@@ -150,7 +154,7 @@ Open for the current source:
   browsers never write to the real log.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
-  import dialog and the update notice.
+  import dialog, the list of allowed permissions with a real device in it, and the update notice.
 
 ## Open release gates
 

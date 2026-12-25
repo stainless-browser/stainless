@@ -1426,6 +1426,73 @@ fn check_settings_ui(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+/// Allows a site to use the camera, finds it in the list, and removes it there.
+fn check_permission_list(driver: &Driver, session: &str) -> Result<()> {
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "chrome://settings/content/permissionList"}),
+    )?;
+    let result = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+            const done = arguments[arguments.length - 1];
+            const deadline = Date.now() + 15000;
+            const find = (root, name) => {
+                for (const element of root.querySelectorAll('*')) {
+                    if (element.localName === name) return element;
+                    const inner = element.shadowRoot && find(element.shadowRoot, name);
+                    if (inner) return inner;
+                }
+                return null;
+            };
+            const rows = () => [...find(document, 'settings-permission-list-page')
+                ?.shadowRoot.querySelectorAll('.grant') ?? []];
+            const isEmpty = () => find(document, 'settings-permission-list-page')
+                ?.shadowRoot.querySelector('#empty')?.hidden === false;
+            async function until(condition, step) {
+                while (!condition()) {
+                    if (Date.now() > deadline) throw new Error(`Timed out: ${step}`);
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                }
+            }
+            (async () => {
+                await until(isEmpty, 'empty list');
+                chrome.send('setCategoryPermissionForPattern',
+                    ['https://camera.example.com:443', '*', 'media-stream-camera', 'allow', false]);
+                history.pushState({}, '', '/content');
+                window.dispatchEvent(new PopStateEvent('popstate'));
+                history.pushState({}, '', '/content/permissionList');
+                window.dispatchEvent(new PopStateEvent('popstate'));
+                await until(() => rows().length === 1, 'allowed camera');
+                const row = rows()[0];
+                const text = name => row.querySelector(name).textContent.trim();
+                const listed = {
+                    site: text('.site'), permission: text('.permission'), details: text('.details'),
+                };
+                row.querySelector('cr-button').click();
+                await until(isEmpty, 'removed camera');
+                done(listed);
+            })().catch(error => done({error: String(error)}));
+        "#,
+            "args": []
+        }),
+    )?;
+    ensure!(
+        result["site"] == "camera.example.com"
+            && result["permission"]
+                .as_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case("camera"))
+            && result["details"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Allowed ")),
+        "The list of allowed permissions is wrong: {result}"
+    );
+    Ok(())
+}
+
 fn check_managed_incognito(
     driver: &Driver,
     app: &Path,
@@ -2172,6 +2239,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_builtin_policies(&driver, &session)?;
     check_component_delivery(&driver, &session)?;
     check_settings_ui(&driver, &session)?;
+    check_permission_list(&driver, &session)?;
     driver.post(&session, "/url", json!({"url": "chrome://settings/help"}))?;
     let about = driver.post(&session, "/execute/async", json!({
         "script": r#"
