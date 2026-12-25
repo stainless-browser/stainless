@@ -127,7 +127,8 @@ blocked on each page, [updates from a file](offline-updates.md) for Macs without
 [network rate per process](resource-overview.md#metrics-and-attribution) in the
 resource overview, an encrypted [audit log](audit-log.md) of update decisions,
 profile changes and changed privacy settings with signed export,
-[certificate and connection details](connection-details.md) with warnings for weaker connections, and an
+[certificate and connection details](connection-details.md) with warnings for weaker connections and
+[stricter rules in private modes](connection-details.md#stricter-rules-in-private-modes), and an
 [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after
 the update bar is closed.
 The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
@@ -145,7 +146,8 @@ A newer preview needs a fresh version and the [release process](releasing.md).
 Tests that open windows do not run on the maintainer's desktop. They need a separate Mac or a macOS VM.
 Open for the current source:
 
-- The native browser tests for the network rate and the update notice. They compile.
+- The native browser tests for the network rate, the update notice and the encryption rules of each
+  mode. They compile.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the

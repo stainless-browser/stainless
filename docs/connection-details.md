@@ -69,10 +69,22 @@ Stainless [removed that download](degoogling.md) and has no replacement yet. A r
 therefore refused only when the site itself sends the authority's signed "revoked" status, or when
 Chromium blocks the key in its code. The **Revocation** line does not claim a check that did not happen.
 
+## Stricter rules in private modes
+
+Managed Incognito and Guest use stricter rules, which cannot be turned off in those windows:
+
+- **Unencrypted sites:** a warning is shown before every one, and you can continue. Pages on this Mac
+  (`localhost`) are exempt.
+- **Certificate errors:** the page is refused, with no link to continue.
+- **Unencrypted content in an encrypted page:** no site can be allowed to load it.
+
+To open a device or test site with its own certificate, such as a router, use Standard, where your
+settings decide. An Incognito window opened from a Standard window follows Standard's rules.
+
 ## Limits
 
 - Warnings are not recorded in the [audit log](audit-log.md), because they would name sites you visit.
-  Changed settings are. There is no stricter setting per mode yet.
+  Changed settings are.
 - The TLS version is compared, not every cipher change. The first visit in a session has nothing to
   compare with.
 - Only the page itself is described, not each image or script it loads.
@@ -82,4 +94,5 @@ Chromium blocks the key in its code. The **Revocation** line does not claim a ch
 `stainless_privacy_unittests --gtest_filter='ConnectionTest.*'` (built with
 `./tools/stainless build --native-tests`) covers each line and warning with synthetic certificates,
 including downgrades, added roots and cached pages. The browser smoke test checks that a public site is
-not reported as using an added root.
+not reported as using an added root, that managed Incognito and Guest warn before an unencrypted site, and
+that only Standard offers to continue past a self-signed certificate.

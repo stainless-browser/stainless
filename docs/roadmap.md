@@ -301,7 +301,7 @@ rejected.
    proxy/DNS controls, explicit boundary transfers, quarantine, panic, and expiring exceptions.
    Add passive TLS/certificate visibility in #28 without weakening Chromium validation. A first
    slice exists in source: [connection details and warnings](connection-details.md) in the site
-   information panel. A revocation list and stricter per-mode policy remain.
+   information panel, with stricter rules in managed Incognito and Guest. A revocation list remains.
    On-device [threat-list blocking](threat-protection.md) already replaces part of the removed
    Safe Browsing protection (#42). A first blocker slice exists in source:
    [ad and tracker blocking](ad-tracker-blocking.md) with bundled lists, 30-day site exceptions,
