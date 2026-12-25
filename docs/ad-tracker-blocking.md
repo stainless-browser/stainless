@@ -155,6 +155,10 @@ autoninja -C out/Stainless components_unittests
 out/Stainless/components_unittests --gtest_filter='*SubresourceFilter*:*Ruleset*:*UrlPatternIndex*'
 ```
 
+The contents of the address bar's bubble are checked by `stainless_profile_unittests`, built the same
+way. It holds the tests from Chromium's `unit_tests` that cover code Stainless changes; `unit_tests`
+itself does not compile with the patches.
+
 Patch [`0062`](../chromium/patches/0062-filter-test-expectations.patch) changes the ones that
 expected Chromium's behavior: filtering only listed sites, and saving which sites were filtered.
 
