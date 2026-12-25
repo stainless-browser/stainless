@@ -1035,6 +1035,131 @@ fn blocker_probe(driver: &Driver, session: &str, origin: &str) -> Result<Blocker
     })
 }
 
+/// Runs `body` with the ads and trackers settings `page`, `find` in it and `done`.
+fn run_in_blocker_settings(
+    driver: &Driver,
+    session: &str,
+    body: &str,
+    args: Value,
+) -> Result<Value> {
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "chrome://settings/content/ads"}),
+    )?;
+    let script = format!(
+        r#"
+            const args = Array.from(arguments);
+            const done = args.pop();
+            const deadline = Date.now() + 15000;
+            function roots(root) {{
+                return [root, ...Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot).flatMap(e => roots(e.shadowRoot))];
+            }}
+            function check() {{
+                const page = roots(document).map(r => r.querySelector('settings-ads-page')).find(Boolean);
+                const find = selector => page?.shadowRoot && roots(page.shadowRoot).map(r => r.querySelector(selector)).find(Boolean);
+                // A settings subpage is positioned absolutely, so only its contents have a height.
+                const option = find('#blockRadioOption');
+                if (option?.getBoundingClientRect().height > 0) {{
+                    {body}
+                }} else if (Date.now() > deadline) {{
+                    done({{
+                        error: 'The ads and trackers settings did not load',
+                        address: location.href,
+                        page: Boolean(page),
+                        option: Boolean(option)
+                    }});
+                }} else {{
+                    setTimeout(check, 100);
+                }}
+            }}
+            check();
+        "#
+    );
+    driver.post(
+        session,
+        "/execute/async",
+        json!({"script": script, "args": args}),
+    )
+}
+
+/// Types `rules` on the settings page, saves them and returns the messages there.
+fn save_blocker_rules(driver: &Driver, session: &str, rules: &str) -> Result<Vec<String>> {
+    let result = run_in_blocker_settings(
+        driver,
+        session,
+        r#"
+            const [rules] = args;
+            const input = find('#rulesInput');
+            const save = find('#saveRules');
+            const status = find('#rulesStatus');
+            const wait = condition => new Promise((resolve, reject) => {
+                const poll = () => condition() ? resolve() :
+                    Date.now() > deadline ? reject(new Error(`Timed out: ${condition}`)) : setTimeout(poll, 50);
+                poll();
+            });
+            (async () => {
+                // The page fills in the saved rules when it has them.
+                await new Promise(resolve => setTimeout(resolve, 500));
+                input.value = rules;
+                await wait(() => !save.disabled);
+                save.click();
+                await wait(() => save.disabled);
+                done({messages: Array.from(status.children, e => e.textContent.trim())});
+            })().catch(error => done({error: String(error)}));
+        "#,
+        json!([rules]),
+    )?;
+    serde_json::from_value(result["messages"].clone())
+        .with_context(|| format!("Cannot save blocker rules: {result}"))
+}
+
+/// The user's rules block, allow, hide and show, and a line that cannot work is named.
+fn check_custom_blocker_rules(driver: &Driver, session: &str, origin: &str) -> Result<()> {
+    let messages = save_blocker_rules(
+        driver,
+        session,
+        &format!(
+            "/plain.js$script\n@@/pagead/conversion.js$script\n/[a-z]+/\n\
+             {BLOCKER_TEST_HOST}##.story\n{BLOCKER_TEST_HOST}#@#.adLeaderboard"
+        ),
+    )?;
+    ensure!(
+        messages == ["Rules in use: 4", "Line 3 cannot be used: /[a-z]+/"],
+        "The blocker settings describe custom rules wrongly: {messages:?}"
+    );
+    let custom = blocker_probe(driver, session, origin)?;
+    ensure!(
+        custom
+            == BlockerProbe {
+                listed_script: true,
+                plain_script: false,
+                listed_element: true,
+                listed_quirks_element: true,
+                plain_elements: false,
+            },
+        "Custom blocker rules do not win over the lists: {custom:?}"
+    );
+    let messages = save_blocker_rules(driver, session, "")?;
+    ensure!(
+        messages.is_empty(),
+        "Removed blocker rules are still described: {messages:?}"
+    );
+    let removed = blocker_probe(driver, session, origin)?;
+    ensure!(
+        removed
+            == BlockerProbe {
+                listed_script: false,
+                plain_script: true,
+                listed_element: false,
+                listed_quirks_element: false,
+                plain_elements: true,
+            },
+        "Removed blocker rules still apply: {removed:?}"
+    );
+    Ok(())
+}
+
 /// Blocking is on by default, one site can be allowed, and the settings page is there.
 fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Value> {
     let origin = format!("http://{BLOCKER_TEST_HOST}:{}", fixture.address.port());
@@ -1059,40 +1184,16 @@ fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Va
         );
         std::thread::sleep(Duration::from_millis(500));
     }
-    driver.post(
+    check_custom_blocker_rules(driver, session, &origin)?;
+    let page = run_in_blocker_settings(
+        driver,
         session,
-        "/url",
-        json!({"url": "chrome://settings/content/ads"}),
-    )?;
-    let page = driver.post(session, "/execute/async", json!({
-        "script": r#"
-            const [origin, done] = arguments;
-            const deadline = Date.now() + 15000;
-            function roots(root) {
-                return [root, ...Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot).flatMap(e => roots(e.shadowRoot))];
-            }
-            function check() {
-                const page = roots(document).map(r => r.querySelector('settings-ads-page')).find(Boolean);
-                // A settings subpage is positioned absolutely, so only its contents have a height.
-                const option = page && roots(page.shadowRoot).map(r => r.querySelector('#blockRadioOption')).find(Boolean);
-                if (option?.getBoundingClientRect().height > 0) {
-                    chrome.send('setCategoryPermissionForPattern', [origin, '', 'ads', 'allow', false]);
-                    done({shown: true});
-                } else if (Date.now() > deadline) {
-                    done({
-                        error: 'The ads and trackers settings did not load',
-                        address: location.href,
-                        page: Boolean(page),
-                        option: Boolean(option)
-                    });
-                } else {
-                    setTimeout(check, 100);
-                }
-            }
-            check();
+        r#"
+            chrome.send('setCategoryPermissionForPattern', [args[0], '', 'ads', 'allow', false]);
+            done({shown: true});
         "#,
-        "args": [origin]
-    }))?;
+        json!([origin]),
+    )?;
     ensure!(
         page["shown"] == true,
         "Cannot use the blocker settings: {page}"
@@ -1112,6 +1213,7 @@ fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Va
     Ok(json!({
         "blocked_by_default": true,
         "ad_elements_hidden_by_default": true,
+        "custom_rules": true,
         "site_exception": true
     }))
 }
