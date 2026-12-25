@@ -1,0 +1,777 @@
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index 6d407a876c15a0eb8f7ac7d79db477b028cc268d..7f0a9d2a456368a7597ec5a4651a7e8a1770d14a 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -108,6 +108,7 @@ source_set("stainless_vault") {
+   ]
+   deps = [
+     "//chrome/browser/password_manager/factories",
++    "//components/stainless_vault/public/cpp",
+     "//content/public/common",
+   ]
+ }
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 4b12437541c1eb8230552fb512d1b8d1be547c87..38af8cd4a2d06aa16c30b25aa550f6a16bd5690c 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -107,6 +107,14 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <label for="password">Password</label>
+     <input id="password" type="password" autocomplete="off" spellcheck="false">
+     <p id="password-kept" hidden>Leave it empty to keep the saved password.</p>
++    <label for="code-key">Key for one-time codes, if the site has them</label>
++    <input id="code-key" type="password" autocomplete="off" spellcheck="false"
++        aria-describedby="code-key-help">
++    <p id="code-key-help">The site shows it when you set up an authenticator app,
++    often under a QR code. An address that starts with <code>otpauth://</code>
++    works too. After saving, only the codes can be seen, not the key.</p>
++    <label id="remove-codes-row" hidden><input id="remove-codes" type="checkbox">
++      Remove the saved key for one-time codes</label>
+     <button>Save</button>
+     <button id="show-password" type="button">Show password</button>
+     <button id="close-password" type="button">Close</button>
+@@ -264,6 +272,7 @@ const failures = {
+       'passphrase.',
+   damaged: 'The vault file is damaged.',
+   newer: 'A newer version of Stainless wrote this vault.',
++  bad_key: 'That is not a key for one-time codes that change with time.',
+   bad_site: 'One of the websites cannot be used. They need HTTPS.',
+   failed: 'That did not work. Nothing was changed.',
+ };
+@@ -300,10 +309,11 @@ function closeEditor() {
+   $('title').value = '';
+   $('text').value = '';
+   $('editor').hidden = true;
+-  for (const id of ['password-title', 'sites', 'username', 'password',
++  for (const id of ['password-title', 'sites', 'username', 'password', 'code-key',
+                     'token-title', 'token-sites', 'token']) {
+     $(id).value = '';
+   }
++  $('remove-codes').checked = false;
+   $('password').type = 'password';
+   $('token').type = 'password';
+   $('password-editor').hidden = true;
+@@ -316,8 +326,8 @@ function openPassword(item) {
+   $('password-title').value = item ? item.title : '';
+   $('sites').value = item ? item.sites.join('\n') : '';
+   $('username').value = item ? item.username : '';
+-  $('password').required = !item;
+-  $('password-kept').hidden = !item || item.empty;
++  $('password-kept').hidden = !item || !item.secret;
++  $('remove-codes-row').hidden = !item || !item.codes;
+   $('password-editor').hidden = false;
+   $('sites').focus();
+ }
+@@ -366,7 +376,7 @@ function openToken(item) {
+   $('token-title').value = item ? item.title : '';
+   $('token-sites').value = item ? item.sites.join('\n') : '';
+   $('token').required = !item;
+-  $('token-kept').hidden = !item || item.empty;
++  $('token-kept').hidden = !item || !item.secret;
+   $('token-editor').hidden = false;
+   $('token-title').focus();
+ }
+@@ -440,15 +450,24 @@ function renderItem(item) {
+           openToken(item);
+           return;
+         }
+-        const reply = item.empty ? {text: ''} : await ask('reveal', item.id, 'note');
++        const reply = !item.secret ? {text: ''} :
++            await ask('reveal', item.id, 'note');
+         if (reply) openEditor(item.id, item.title, reply.text);
+       }),
+-      ...(item.kind === 'note' || item.empty ? [] :
++      ...(item.kind === 'note' || !item.secret ? [] :
+           [button('Copy', item.title, async () => {
+             if (await ask('copy', item.id, item.kind)) {
+               say('Copied. It leaves the clipboard after a minute.');
+             }
+           })]),
++      ...(!item.codes ? [] :
++          [button('Copy code', item.title, async () => {
++            const reply = await ask('copyCode', item.id);
++            if (reply) {
++              say(`${reply.code} is copied. The site takes it for ` +
++                  `${reply.seconds} more seconds.`);
++            }
++          })]),
+       removeButton(item.id, item.title));
+ }
+ 
+@@ -621,7 +640,8 @@ onSubmit('token-editor', async () => {
+ });
+ onSubmit('password-editor', async () => {
+   if (await ask('savePassword', editing, $('password-title').value,
+-                $('sites').value, $('username').value, $('password').value)) {
++                $('sites').value, $('username').value, $('password').value,
++                $('code-key').value, $('remove-codes').checked)) {
+     closeEditor();
+     say('Saved.');
+   }
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 652b0bf04b7ef4eb8bbbdbc22aef57d876fc2d81..4e377ea0a3188ba14e3d5572fb784bfcf3555470 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -821,6 +821,45 @@ void VaultService::Copy(const ItemId& id,
+                       std::move(callback)));
+ }
+ 
++void VaultService::CopyCode(const ItemId& id, CodeCallback callback) {
++  if (!Begin({VaultState::kUnlocked})) {
++    std::move(callback).Run(VaultResult::kNotNow, nullptr);
++    return;
++  }
++  OnUsed();
++  platform_->AskForUser(
++      u"copy a one-time code of your vault",
++      base::BindOnce(&VaultService::OnCopyCodeAllowed,
++                     session_factory_.GetWeakPtr(), id,
++                     mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                         std::move(callback), VaultResult::kCancelled,
++                         mojom::OneTimeCodePtr())));
++}
++
++void VaultService::OnCopyCodeAllowed(
++    const ItemId& id,
++    CodeCallback callback,
++    base::expected<void, EnclaveError> allowed) {
++  busy_ = false;
++  if (!allowed.has_value()) {
++    std::move(callback).Run(ToResult(allowed.error()), nullptr);
++    return;
++  }
++  worker_->GetOneTimeCode(
++      id, base::BindOnce(&VaultService::OnCodeToCopy,
++                         session_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void VaultService::OnCodeToCopy(CodeCallback callback,
++                                mojom::OneTimeCodePtr code) {
++  if (!code || !platform_->CopyForAMinute(code->digits)) {
++    LOG(ERROR) << "Cannot copy a one-time code";
++    std::move(callback).Run(VaultResult::kFailed, nullptr);
++    return;
++  }
++  std::move(callback).Run(VaultResult::kOk, std::move(code));
++}
++
+ void VaultService::OnReadToCopy(ResultCallback callback,
+                                 VaultResult result,
+                                 const std::string& value) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 711e036f3d63b7aa252cd2b72ae2e99d03dec4fb..8ea0e933ff5d4318a9b9eef88626efcc5456d0e5 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -193,6 +193,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                     const std::string& username,
+                     const std::string& password,
+                     ResultCallback callback);
++  // Asks the user, and copies the item's current one-time code.
++  using CodeCallback =
++      base::OnceCallback<void(VaultResult, mojom::OneTimeCodePtr)>;
++  void CopyCode(const ItemId& id, CodeCallback callback);
+   // The user filled something.
+   void OnFilled();
+   // Adds passwords that the vault does not have yet. Without `write` this only
+@@ -285,6 +289,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void OnChange(ResultCallback callback, mojom::ChangePtr change);
+   void OnWritten(ResultCallback callback, bool written);
+ 
++  void OnCopyCodeAllowed(const ItemId& id,
++                         CodeCallback callback,
++                         base::expected<void, EnclaveError> allowed);
++  void OnCodeToCopy(CodeCallback callback, mojom::OneTimeCodePtr code);
+   // Asks the user, and then reads one field.
+   void Read(const ItemId& id,
+             mojom::Field field,
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index 95d8a1e134b19e1aad76258fe51eea9ec2bdb8a4..5895c61d0a241953ebe6f6e1e1b684043c13713e 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -176,6 +176,36 @@ TEST_F(StainlessVaultServiceTest, CopiesAToken) {
+   EXPECT_EQ(Copy(id, mojom::Field::kToken), VaultResult::kNotNow);
+ }
+ 
++TEST_F(StainlessVaultServiceTest, CopiesAOneTimeCode) {
++  MakeVault();
++  auto item = mojom::ItemContent::New();
++  item->kind = mojom::ItemKind::kPassword;
++  item->title = "Synthetic";
++  item->origins = {url::Origin::Create(GURL("https://example.test"))};
++  item->fields[mojom::Field::kOneTimeKey] = "GEZDGNBVGY3TQOJQ";
++  base::test::TestFuture<VaultResult> saved;
++  service_->Put(std::nullopt, std::move(item), saved.GetCallback());
++  EXPECT_EQ(saved.Get(), VaultResult::kOk);
++  const ItemId id = List()[0]->id;
++  const auto copy = [&] {
++    base::test::TestFuture<VaultResult, mojom::OneTimeCodePtr> done;
++    service_->CopyCode(id, done.GetCallback());
++    return done.Take();
++  };
++
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_EQ(std::get<0>(copy()), VaultResult::kCancelled);
++  EXPECT_EQ(platform_->copied, "");
++  platform_->answer = base::ok();
++  const auto [result, code] = copy();
++  EXPECT_EQ(result, VaultResult::kOk);
++  EXPECT_EQ(code->digits.size(), 6u);
++  EXPECT_EQ(platform_->copied, code->digits);
++  EXPECT_EQ(Copy(id, mojom::Field::kOneTimeKey), VaultResult::kFailed);
++  service_->Lock();
++  EXPECT_EQ(std::get<0>(copy()), VaultResult::kNotNow);
++}
++
+ TEST_F(StainlessVaultServiceTest, LockingEndsAnOpenPrompt) {
+   MakeVault();
+   EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 8b7d16de423dbf853402ae853fa05806b447f44b..fa808208f659186044376ae038af1578e80cc399 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "chrome/browser/stainless_vault/vault_ui.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -24,6 +25,7 @@
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_sites.h"
+ #include "components/keyed_service/core/service_access_type.h"
++#include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_data_source.h"
+@@ -130,7 +132,8 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("lock", 1, &VaultHandler::Lock);
+     Register("retry", 1, &VaultHandler::Retry);
+     Register("saveNote", 4, &VaultHandler::SaveNote);
+-    Register("savePassword", 6, &VaultHandler::SavePassword);
++    Register("copyCode", 2, &VaultHandler::CopyCode);
++    Register("savePassword", 8, &VaultHandler::SavePassword);
+     Register("deleteImported", 1, &VaultHandler::DeleteImported);
+     Register("importSaved", 2, &VaultHandler::ImportSaved);
+     Register("saveToken", 5, &VaultHandler::SaveToken);
+@@ -232,7 +235,13 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               .Set("username", item->username)
+               .Set("sites", std::move(sites))
+               .Set("title", item->title)
+-              .Set("empty", item->secrets.empty())
++              .Set("secret", std::ranges::any_of(
++                                 item->secrets,
++                                 [](mojom::Field field) {
++                                   return field != mojom::Field::kOneTimeKey;
++                                 }))
++              .Set("codes", std::ranges::contains(item->secrets,
++                                                  mojom::Field::kOneTimeKey))
+               .Set("modified", item->modified.InMillisecondsFSinceUnixEpoch()));
+     }
+     base::ListValue damaged;
+@@ -348,6 +357,16 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     if (const std::string& password = args[5].GetString(); !password.empty()) {
+       content->fields[mojom::Field::kPassword] = password;
+     }
++    if (const std::string& key = args[6].GetString(); !key.empty()) {
++      if (!MakeOneTimeCode(key, base::Time::Now())) {
++        ResolveJavascriptCallback(callback,
++                                  base::DictValue().Set("result", "bad_key"));
++        return;
++      }
++      content->fields[mojom::Field::kOneTimeKey] = key;
++    } else if (args[7].GetBool()) {
++      content->fields[mojom::Field::kOneTimeKey] = "";
++    }
+     vault.Put(ParseId(args[1].GetString()), std::move(content),
+               Reply(callback));
+   }
+@@ -430,6 +449,29 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               Reply(callback));
+   }
+ 
++  void CopyCode(VaultService& vault,
++                const base::Value& callback,
++                const base::ListValue& args) {
++    const std::optional<ItemId> id = ParseId(args[1].GetString());
++    if (!id) {
++      Resolve(callback.Clone(), VaultResult::kFailed);
++      return;
++    }
++    vault.CopyCode(*id, base::BindOnce(&VaultHandler::SendCode,
++                                       weak_.GetWeakPtr(), callback.Clone()));
++  }
++
++  void SendCode(base::Value callback,
++                VaultResult result,
++                mojom::OneTimeCodePtr code) {
++    auto reply = base::DictValue().Set("result", ResultName(result));
++    if (code) {
++      reply.Set("code", code->digits);
++      reply.Set("seconds", static_cast<int>(code->left.InSeconds()));
++    }
++    ResolveJavascriptCallback(callback, reply);
++  }
++
+   void Copy(VaultService& vault,
+             const base::Value& callback,
+             const base::ListValue& args) {
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 9bcb7182bde4c705571d5696c7f26c0fa4761c78..31052c2a1922aa74ae350e1ffc55f037e986c470 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -70,6 +70,7 @@ source_set("worker") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "public/cpp/one_time_code_unittest.cc",
+     "recovery_key_unittest.cc",
+     "slot_unittest.cc",
+     "vault_fuzz_unittest.cc",
+diff --git a/components/stainless_vault/DEPS b/components/stainless_vault/DEPS
+index e1fc4ef3432aa717f47824952270b9b6246bec1e..db8b37faa50a2fd9b2f25c724da1f3ec470c72c0 100644
+--- a/components/stainless_vault/DEPS
++++ b/components/stainless_vault/DEPS
+@@ -1,4 +1,5 @@
+ include_rules = [
++  "+components/base32",
+   "+components/cbor",
+   "+components/lookalikes/core",
+   "+crypto",
+diff --git a/components/stainless_vault/public/cpp/BUILD.gn b/components/stainless_vault/public/cpp/BUILD.gn
+index 5a845cd4f2aadbc00cca18bc3d62e07e7e412e9d..d893f6a99748e04545a37105839bc52b49c3e631 100644
+--- a/components/stainless_vault/public/cpp/BUILD.gn
++++ b/components/stainless_vault/public/cpp/BUILD.gn
+@@ -6,7 +6,16 @@ source_set("cpp") {
+   sources = [
+     "allowed_origin.cc",
+     "allowed_origin.h",
++    "one_time_code.cc",
++    "one_time_code.h",
++  ]
++  public_deps = [
++    "//base",
++    "//url",
++  ]
++  deps = [
++    "//components/base32",
++    "//crypto",
++    "//net",
+   ]
+-  public_deps = [ "//url" ]
+-  deps = [ "//net" ]
+ }
+diff --git a/components/stainless_vault/public/cpp/one_time_code.cc b/components/stainless_vault/public/cpp/one_time_code.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d76336894bf5993ca39e057978c4592b455437f0
+--- /dev/null
++++ b/components/stainless_vault/public/cpp/one_time_code.cc
+@@ -0,0 +1,116 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/public/cpp/one_time_code.h"
++
++#include <array>
++#include <cstdint>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
++#include "components/base32/base32.h"
++#include "crypto/hash.h"
++#include "crypto/hmac.h"
++#include "net/base/url_util.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr size_t kMaxKeyText = 2048;
++// Shorter ones are typing mistakes. Sites should use 16 bytes, some use fewer.
++constexpr size_t kMinKeySize = 5;
++constexpr int64_t kMaxPeriod = 300;
++
++struct Settings {
++  std::string key;
++  crypto::hash::HashKind hash = crypto::hash::HashKind::kSha1;
++  int digits = 6;
++  int64_t period = 30;
++};
++
++std::optional<Settings> ReadAddress(std::string_view text) {
++  const GURL url(text);
++  // Codes that count uses instead of time need a counter that is saved.
++  if (!url.is_valid() || url.GetHost() != "totp") {
++    return std::nullopt;
++  }
++  Settings settings;
++  for (net::QueryIterator it(url); !it.IsAtEnd(); it.Advance()) {
++    const std::string name = base::ToLowerASCII(it.GetKey());
++    const std::string& value = it.GetUnescapedValue();
++    if (name == "secret") {
++      settings.key = value;
++    } else if (name == "digits") {
++      if (!base::StringToInt(value, &settings.digits) || settings.digits < 6 ||
++          settings.digits > 8) {
++        return std::nullopt;
++      }
++    } else if (name == "period") {
++      if (!base::StringToInt64(value, &settings.period) ||
++          settings.period < 1 || settings.period > kMaxPeriod) {
++        return std::nullopt;
++      }
++    } else if (name == "algorithm") {
++      const std::string algorithm = base::ToUpperASCII(value);
++      if (algorithm == "SHA256") {
++        settings.hash = crypto::hash::HashKind::kSha256;
++      } else if (algorithm == "SHA512") {
++        settings.hash = crypto::hash::HashKind::kSha512;
++      } else if (algorithm != "SHA1") {
++        return std::nullopt;
++      }
++    }
++  }
++  return settings;
++}
++
++}  // namespace
++
++std::optional<OneTimeCode> MakeOneTimeCode(std::string_view key,
++                                           base::Time time) {
++  key = base::TrimWhitespaceASCII(key, base::TRIM_ALL);
++  if (key.size() > kMaxKeyText) {
++    return std::nullopt;
++  }
++  std::optional<Settings> settings;
++  if (base::StartsWith(key, "otpauth:", base::CompareCase::INSENSITIVE_ASCII)) {
++    settings = ReadAddress(key);
++    if (!settings) {
++      return std::nullopt;
++    }
++  } else {
++    settings.emplace().key = key;
++  }
++  std::string base32;
++  base::RemoveChars(settings->key, " -", &base32);
++  const std::vector<uint8_t> secret =
++      base32::Base32Decode(base::ToUpperASCII(base32));
++  const int64_t seconds = (time - base::Time::UnixEpoch()).InSeconds();
++  if (secret.size() < kMinKeySize || seconds < 0) {
++    return std::nullopt;
++  }
++
++  std::vector<uint8_t> mac(crypto::hash::DigestSizeForHashKind(settings->hash));
++  crypto::hmac::Sign(
++      settings->hash, secret,
++      base::U64ToBigEndian(static_cast<uint64_t>(seconds / settings->period)),
++      mac);
++  // RFC 4226, 5.3.
++  const size_t offset = mac.back() & 0xf;
++  const uint32_t number =
++      base::U32FromBigEndian(base::span(mac).subspan(offset).first<4u>()) &
++      0x7fffffff;
++  uint32_t limit = 1;
++  for (int i = 0; i < settings->digits; ++i) {
++    limit *= 10;
++  }
++  return OneTimeCode{
++      base::StringPrintf("%0*u", settings->digits, number % limit),
++      base::Seconds(settings->period - seconds % settings->period)};
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/public/cpp/one_time_code.h b/components/stainless_vault/public/cpp/one_time_code.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a59c1184c5f82809244eb18fb72942999f363e0f
+--- /dev/null
++++ b/components/stainless_vault/public/cpp/one_time_code.h
+@@ -0,0 +1,28 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_ONE_TIME_CODE_H_
++#define COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_ONE_TIME_CODE_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/time/time.h"
++
++namespace stainless_vault {
++
++struct OneTimeCode {
++  std::string digits;
++  // How long the site should still take it.
++  base::TimeDelta left;
++};
++
++// The code for that time (RFC 6238). `key` is what a site shows for setting up
++// an authenticator app: a base32 key, with or without spaces, or an
++// otpauth://totp/ address. Returns nothing if it is neither.
++std::optional<OneTimeCode> MakeOneTimeCode(std::string_view key,
++                                           base::Time time);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_ONE_TIME_CODE_H_
+diff --git a/components/stainless_vault/public/cpp/one_time_code_unittest.cc b/components/stainless_vault/public/cpp/one_time_code_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..88782fe11d0db702f9f0ef88f62e354c979d5294
+--- /dev/null
++++ b/components/stainless_vault/public/cpp/one_time_code_unittest.cc
+@@ -0,0 +1,81 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/public/cpp/one_time_code.h"
++
++#include "base/strings/strcat.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++// The keys of RFC 6238, appendix B: "1234567890" repeated to 20, 32 and 64
++// bytes.
++constexpr char kSha1Key[] = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
++constexpr char kSha256Key[] =
++    "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA";
++constexpr char kSha512Key[] =
++    "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY"
++    "3"
++    "TQOJQGEZDGNBVGY3TQOJQGEZDGNA";
++
++std::string Code(std::string_view key, int64_t seconds) {
++  const auto code =
++      MakeOneTimeCode(key, base::Time::UnixEpoch() + base::Seconds(seconds));
++  return code ? code->digits : "";
++}
++
++TEST(StainlessVaultOneTimeCodeTest, FollowsTheStandard) {
++  const struct {
++    int64_t seconds;
++    const char* sha1;
++    const char* sha256;
++    const char* sha512;
++  } kVectors[] = {
++      {59, "94287082", "46119246", "90693936"},
++      {1111111109, "07081804", "68084774", "25091201"},
++      {1111111111, "14050471", "67062674", "99943326"},
++      {1234567890, "89005924", "91819424", "93441116"},
++      {2000000000, "69279037", "90698825", "38618901"},
++      {20000000000, "65353130", "77737706", "47863826"},
++  };
++  const auto address = [](const char* key, const char* algorithm) {
++    return base::StrCat({"otpauth://totp/Example:user?digits=8&secret=", key,
++                         "&algorithm=", algorithm});
++  };
++  for (const auto& vector : kVectors) {
++    EXPECT_EQ(Code(address(kSha1Key, "SHA1"), vector.seconds), vector.sha1);
++    EXPECT_EQ(Code(address(kSha256Key, "SHA256"), vector.seconds),
++              vector.sha256);
++    EXPECT_EQ(Code(address(kSha512Key, "sha512"), vector.seconds),
++              vector.sha512);
++  }
++}
++
++TEST(StainlessVaultOneTimeCodeTest, ReadsWhatSitesShow) {
++  EXPECT_EQ(Code(kSha1Key, 59), "287082");
++  EXPECT_EQ(Code(" gezd gnbv-gy3t qojq gezd gnbv gy3t qojq\n", 59), "287082");
++  EXPECT_EQ(Code(base::StrCat({"OTPAUTH://totp/x?secret=", kSha1Key}), 59),
++            "287082");
++  const auto code = MakeOneTimeCode(
++      base::StrCat({"otpauth://totp/x?period=60&secret=", kSha1Key}),
++      base::Time::UnixEpoch() + base::Seconds(119));
++  ASSERT_TRUE(code);
++  EXPECT_EQ(code->digits, "287082");
++  EXPECT_EQ(code->left, base::Seconds(1));
++}
++
++TEST(StainlessVaultOneTimeCodeTest, RefusesTheRest) {
++  for (const char* wrong :
++       {"", "ABC", "123456", "not a key!", "otpauth://totp/x",
++        "otpauth://hotp/x?secret=GEZDGNBVGY3TQOJQ&counter=1",
++        "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ&digits=9",
++        "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ&period=0",
++        "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ&algorithm=MD5",
++        "https://example.test/?secret=GEZDGNBVGY3TQOJQ"}) {
++    EXPECT_EQ(Code(wrong, 59), "") << wrong;
++  }
++  EXPECT_EQ(Code(kSha1Key, -1), "");
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index 206ac47499daaa6ef3d994b64e248451b8a1f7c9..22a0718dab2f8f0d8c0f5c68ffd491eb761be2bd 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -41,6 +41,8 @@ enum Field {
+   kPassword = 2,
+   kNote = 3,
+   kToken = 4,
++  // Never leaves the worker, only its codes do.
++  kOneTimeKey = 5,
+ };
+ 
+ struct ItemContent {
+@@ -170,6 +172,11 @@ struct SiteHints {
+   string? lookalike;
+ };
+ 
++struct OneTimeCode {
++  string digits;
++  mojo_base.mojom.TimeDelta left;
++};
++
+ // An open vault: one per process. The process starts when a vault is unlocked
+ // and ends when it is locked, which is done by closing this connection. It has
+ // no access to files or the network.
+@@ -224,6 +231,9 @@ interface VaultWorker {
+   // is not related.
+   AddOrigin(ItemId id, url.mojom.Origin origin) => (Change? change);
+ 
++  // The current code of an item that has a key for them.
++  GetOneTimeCode(ItemId id) => (OneTimeCode? code);
++
+   // A handle for one field and kReveal or kCopy.
+   GetHandle(ItemId id, Field field, Action action)
+       => (mojo_base.mojom.UnguessableToken? token);
+diff --git a/components/stainless_vault/worker/item.cc b/components/stainless_vault/worker/item.cc
+index c9d78cbba5ac6eece7cfe9284505ac27a16fc810..1822b57c74e7bd7239a759eef20517b98abefc8f 100644
+--- a/components/stainless_vault/worker/item.cc
++++ b/components/stainless_vault/worker/item.cc
+@@ -12,6 +12,7 @@
+ #include "components/cbor/values.h"
+ #include "components/cbor/writer.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "url/gurl.h"
+ 
+ namespace stainless_vault {
+@@ -39,6 +40,7 @@ bool IsFieldAllowed(mojom::ItemKind kind, mojom::Field field) {
+     case mojom::Field::kUsername:
+       return kind != mojom::ItemKind::kNote;
+     case mojom::Field::kPassword:
++    case mojom::Field::kOneTimeKey:
+       return kind == mojom::ItemKind::kPassword;
+     case mojom::Field::kToken:
+       return kind == mojom::ItemKind::kToken;
+@@ -75,6 +77,8 @@ bool IsContentAllowed(const mojom::ItemContent& content) {
+     return IsFieldAllowed(content.kind, field.first) &&
+            (field.first != mojom::Field::kUsername ||
+             field.second.size() <= kMaxUsername) &&
++           (field.first != mojom::Field::kOneTimeKey ||
++            MakeOneTimeCode(field.second, base::Time::UnixEpoch())) &&
+            base::IsStringUTF8AllowingNoncharacters(field.second);
+   });
+ }
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 947d8b93c15251df9b8caba420f0a616e03bd02e..8e9955ea640f1a176959f9c561699d19d171a9cb 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -10,6 +10,7 @@
+ #include "base/logging.h"
+ #include "components/lookalikes/core/lookalike_url_util.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/slot.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
+@@ -631,12 +632,32 @@ void VaultWorker::AddOrigin(const ItemId& id,
+   std::move(callback).Run(DoPut(id, std::move(content)));
+ }
+ 
++void VaultWorker::GetOneTimeCode(const ItemId& id,
++                                 GetOneTimeCodeCallback callback) {
++  mojom::OneTimeCodePtr reply;
++  const auto entry = entries_.find(id);
++  const std::optional<Item> item = loaded_ && entry != entries_.end()
++                                       ? OpenItem(entry->second.sealed)
++                                       : std::nullopt;
++  if (item) {
++    const auto& fields = item->content->fields;
++    if (const auto key = fields.find(mojom::Field::kOneTimeKey);
++        key != fields.end()) {
++      if (auto code = MakeOneTimeCode(key->second, base::Time::Now())) {
++        reply = mojom::OneTimeCode::New(std::move(code->digits), code->left);
++      }
++    }
++  }
++  std::move(callback).Run(std::move(reply));
++}
++
+ void VaultWorker::GetHandle(const ItemId& id,
+                             mojom::Field field,
+                             mojom::Action action,
+                             GetHandleCallback callback) {
+   const auto entry = entries_.find(id);
+   if (!loaded_ || entry == entries_.end() || action == mojom::Action::kFill ||
++      field == mojom::Field::kOneTimeKey ||
+       !std::ranges::contains(entry->second.summary->secrets, field)) {
+     std::move(callback).Run(std::nullopt);
+     return;
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index f22a9b5ad81e384d722d84120a8aa20f600395e3..b18abea0b025eeeeb389eee4a750c9aa389f0416 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -61,6 +61,8 @@ class VaultWorker : public mojom::VaultWorker {
+   void AddOrigin(const ItemId& id,
+                  const url::Origin& origin,
+                  AddOriginCallback callback) override;
++  void GetOneTimeCode(const ItemId& id,
++                      GetOneTimeCodeCallback callback) override;
+   void GetHandle(const ItemId& id,
+                  mojom::Field field,
+                  mojom::Action action,
+diff --git a/components/stainless_vault/worker/vault_worker_unittest.cc b/components/stainless_vault/worker/vault_worker_unittest.cc
+index b1ebd68b7004d8ab88d344c530ddcebd76a4ec69..5b0253c138cd8b6d354b5845a0dae072fdb1be00 100644
+--- a/components/stainless_vault/worker/vault_worker_unittest.cc
++++ b/components/stainless_vault/worker/vault_worker_unittest.cc
+@@ -500,6 +500,44 @@ TEST_F(StainlessVaultWorkerTest, WarnsAboutLookalikes) {
+   }
+ }
+ 
++TEST_F(StainlessVaultWorkerTest, GivesCodesButNotTheirKey) {
++  const auto code = [&](const ItemId& id) {
++    base::test::TestFuture<mojom::OneTimeCodePtr> future;
++    client_.remote->GetOneTimeCode(id, future.GetCallback());
++    return future.Take();
++  };
++  auto content = Password("https://login.example.test");
++  EXPECT_FALSE(code(Add(content.Clone())));
++  content->fields[Field::kOneTimeKey] = "GEZD GNBV GY3T QOJQ";
++  const ItemId id = Add(std::move(content));
++  const auto now = code(id);
++  ASSERT_TRUE(now);
++  EXPECT_EQ(now->digits.size(), 6u);
++  EXPECT_GT(now->left, base::TimeDelta());
++  EXPECT_LE(now->left, base::Seconds(30));
++  for (const Action action : {Action::kReveal, Action::kCopy, Action::kFill}) {
++    EXPECT_FALSE(client_.GetHandle(id, Field::kOneTimeKey, action));
++  }
++  // Filling the password does not bring it along.
++  const auto matches = client_.Find(Site("https://login.example.test"));
++  for (const auto& match : matches) {
++    const auto values = client_.Use(match->token, Action::kFill,
++                                    Site("https://login.example.test"));
++    ASSERT_TRUE(values);
++    EXPECT_FALSE(values->contains(Field::kOneTimeKey));
++  }
++
++  auto wrong = Password("https://login.example.test");
++  wrong->fields[Field::kOneTimeKey] = "not a key";
++  EXPECT_FALSE(client_.Put(id, std::move(wrong)));
++  EXPECT_TRUE(code(id));
++  // An empty key removes it.
++  auto without = Password("https://login.example.test");
++  without->fields[Field::kOneTimeKey] = "";
++  EXPECT_TRUE(client_.Put(id, std::move(without)));
++  EXPECT_FALSE(code(id));
++}
++
+ TEST_F(StainlessVaultWorkerTest, HandlesDoNotLeadToOtherThings) {
+   const url::Origin site = Site("https://login.example.test");
+   const ItemId id = Add(Password("https://login.example.test"));
