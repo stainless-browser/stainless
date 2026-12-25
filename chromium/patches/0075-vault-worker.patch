@@ -1,0 +1,2129 @@
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 296b8b5048d3487ba975bc4a644a096f1d58e806..1335be7cffa70daf0098311d2100067584e6ea7a 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1461,6 +1461,7 @@ if (!is_android) {
+       fuzztests = [
+         "StainlessVaultFuzzTest.ReadsAnyHeader",
+         "StainlessVaultFuzzTest.ReadsAnyItem",
++        "StainlessVaultFuzzTest.ReadsAnyItemContent",
+         "StainlessVaultFuzzTest.ReadsAnyRecoveryKey",
+       ]
+       deps = [
+diff --git a/chrome/utility/BUILD.gn b/chrome/utility/BUILD.gn
+index a0cd49ada04e89732d73f52e756c0aec974cd762..e727bc57c105c0b9de7a62c0847ab0b95a8bcf9f 100644
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -89,6 +89,7 @@ static_library("utility") {
+     deps += [
+       "//chrome/services/mac_notifications",
+       "//chrome/services/stainless_local:worker",
++      "//components/stainless_vault:worker",
+       "//services/proxy_resolver_mac",
+     ]
+   }
+diff --git a/chrome/utility/DEPS b/chrome/utility/DEPS
+index 48417b107649d2288faf7bcd1a7162fb8a659fe5..1309a563efef91363e347b0a6a37f06df194efc6 100644
+--- a/chrome/utility/DEPS
++++ b/chrome/utility/DEPS
+@@ -21,6 +21,7 @@ include_rules = [
+   "+chrome/services/removable_storage_writer",
+   "+chrome/services/sharing",
+   "+chrome/services/speech",
++  "+chrome/services/stainless_local/local_worker.h",
+   "+chrome/services/system_signals",
+   "+chrome/services/util_win/uia_element_probe_impl.h",
+   "+chrome/services/util_win/util_read_icon.h",
+@@ -69,6 +70,7 @@ include_rules = [
+   "+components/services/print_compositor",
+   "+components/services/quarantine",
+   "+components/services/unzip",
++  "+components/stainless_vault/worker",
+   "+components/user_data_importer/mojom",
+   "+components/user_data_importer/content",
+   "+components/on_device_translation/buildflags",
+diff --git a/chrome/utility/services.cc b/chrome/utility/services.cc
+index 780a4ab683ad4fc7cb977b51e9db23cbf9c15190..269b6e87287ff4471bbb05818799634e7e014d15 100644
+--- a/chrome/utility/services.cc
++++ b/chrome/utility/services.cc
+@@ -60,6 +60,8 @@
+ #include "chrome/services/mac_notifications/mac_notification_provider_impl.h"
+ #include "chrome/services/stainless_local/local_worker.h"
+ #include "chrome/services/system_signals/mac/mac_system_signals_service.h"
++#include "components/stainless_vault/worker/process_hardening.h"
++#include "components/stainless_vault/worker/vault_worker.h"
+ #include "services/proxy_resolver/public/mojom/system_proxy_resolver.mojom.h"
+ #include "services/proxy_resolver_mac/mac_system_proxy_resolver_impl.h"
+ #endif  // BUILDFLAG(IS_MAC)
+@@ -228,6 +230,13 @@ auto RunStainlessLocalWorker(
+   return std::make_unique<stainless_local::LocalWorker>(std::move(receiver));
+ }
+ 
++auto RunStainlessVaultWorker(
++    mojo::PendingReceiver<stainless_vault::mojom::VaultWorker> receiver) {
++  // Without this, a crash could copy an open vault's memory to a file.
++  CHECK(stainless_vault::DisableCrashDumps());
++  return std::make_unique<stainless_vault::VaultWorker>(std::move(receiver));
++}
++
+ auto RunMacNotificationService(
+     mojo::PendingReceiver<mac_notifications::mojom::MacNotificationProvider>
+         receiver) {
+@@ -560,6 +569,7 @@ void RegisterMainThreadServices(mojo::ServiceFactory& services) {
+ 
+ #if BUILDFLAG(IS_MAC)
+   services.Add(RunStainlessLocalWorker);
++  services.Add(RunStainlessVaultWorker);
+   services.Add(RunMacNotificationService);
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index ac6f959ad30220ec216ab920a038532f565b9092..f7e4274ea95757d1cb6753c1c49953b8b4607858 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2026 Synctune Open
+ 
+-# Everything that handles secrets. The vault worker will use only this part.
++assert(is_mac)
++
++# Keys, slots and sealed items.
+ source_set("stainless_vault") {
+   sources = [
+     "recovery_key.cc",
+@@ -37,6 +39,32 @@ source_set("store") {
+   deps = [ "//third_party/sqlite" ]
+ }
+ 
++# Runs in the sandboxed vault process.
++source_set("worker") {
++  sources = [
++    "worker/handle_table.cc",
++    "worker/handle_table.h",
++    "worker/item.cc",
++    "worker/item.h",
++    "worker/process_hardening.h",
++    "worker/process_hardening_mac.cc",
++    "worker/vault_worker.cc",
++    "worker/vault_worker.h",
++  ]
++  public_deps = [
++    ":stainless_vault",
++    "//base",
++    "//components/stainless_vault/public/mojom",
++    "//mojo/public/cpp/bindings",
++    "//url",
++  ]
++  deps = [
++    "//components/cbor",
++    "//crypto",
++    "//net",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+@@ -45,17 +73,25 @@ source_set("unit_tests") {
+     "vault_fuzz_unittest.cc",
+     "vault_store_unittest.cc",
+     "vault_unittest.cc",
++    "worker/handle_table_unittest.cc",
++    "worker/item_unittest.cc",
++    "worker/vault_worker_unittest.cc",
+   ]
+   deps = [
+     ":stainless_vault",
+     ":store",
++    ":worker",
+     "//base",
+     "//base/test:test_support",
+     "//components/cbor",
++    "//components/stainless_vault/public/mojom",
+     "//crypto",
++    "//mojo/core/test:test_support",
++    "//mojo/public/cpp/bindings",
+     "//sql",
+     "//sql:test_support",
+     "//testing/gtest",
+     "//third_party/fuzztest",
++    "//url",
+   ]
+ }
+diff --git a/components/stainless_vault/DEPS b/components/stainless_vault/DEPS
+index 395e7a3517e1b88e85fc338aa0855316dee5a3d6..5c17562963e9076036ad58ba51ca92b50d9abadb 100644
+--- a/components/stainless_vault/DEPS
++++ b/components/stainless_vault/DEPS
+@@ -6,4 +6,8 @@ include_rules = [
+   "+third_party/fuzztest",
+   "+third_party/icu/source/common/unicode",
+   "+third_party/sqlite",
++  "+mojo/core/test",
++  "+mojo/public",
++  "+net/base/url_util.h",
++  "+url",
+ ]
+diff --git a/components/stainless_vault/public/mojom/BUILD.gn b/components/stainless_vault/public/mojom/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c470aebcc3fb0a9030007c514a6217b5a020eef
+--- /dev/null
++++ b/components/stainless_vault/public/mojom/BUILD.gn
+@@ -0,0 +1,25 @@
++# Copyright 2026 Synctune Open
++
++import("//mojo/public/tools/bindings/mojom.gni")
++
++mojom("mojom") {
++  sources = [ "vault_worker.mojom" ]
++  public_deps = [
++    "//mojo/public/mojom/base",
++    "//sandbox/policy/mojom",
++    "//url/mojom:url_mojom_origin",
++  ]
++
++  cpp_typemaps = [
++    {
++      types = [
++        {
++          mojom = "stainless_vault.mojom.ItemId"
++          cpp = "::stainless_vault::ItemId"
++        },
++      ]
++      traits_headers = [ "item_id_mojom_traits.h" ]
++      traits_public_deps = [ "//components/stainless_vault" ]
++    },
++  ]
++}
+diff --git a/components/stainless_vault/public/mojom/item_id_mojom_traits.h b/components/stainless_vault/public/mojom/item_id_mojom_traits.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c69b89fd65c6ddee10be66dc64c8a4344a9c16d5
+--- /dev/null
++++ b/components/stainless_vault/public/mojom/item_id_mojom_traits.h
+@@ -0,0 +1,28 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_PUBLIC_MOJOM_ITEM_ID_MOJOM_TRAITS_H_
++#define COMPONENTS_STAINLESS_VAULT_PUBLIC_MOJOM_ITEM_ID_MOJOM_TRAITS_H_
++
++#include "base/containers/span.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom-shared.h"
++#include "components/stainless_vault/vault.h"
++#include "mojo/public/cpp/bindings/struct_traits.h"
++
++namespace mojo {
++
++template <>
++struct StructTraits<stainless_vault::mojom::ItemIdDataView,
++                    stainless_vault::ItemId> {
++  static base::span<const uint8_t> bytes(const stainless_vault::ItemId& id) {
++    return id;
++  }
++  static bool Read(stainless_vault::mojom::ItemIdDataView data,
++                   stainless_vault::ItemId* id) {
++    base::span<uint8_t> bytes(*id);
++    return data.ReadBytes(&bytes);
++  }
++};
++
++}  // namespace mojo
++
++#endif  // COMPONENTS_STAINLESS_VAULT_PUBLIC_MOJOM_ITEM_ID_MOJOM_TRAITS_H_
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec77ab12ad9dc054f572101377ceac79afb23941
+--- /dev/null
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -0,0 +1,190 @@
++// Copyright 2026 Synctune Open
++
++module stainless_vault.mojom;
++
++import "mojo/public/mojom/base/time.mojom";
++import "mojo/public/mojom/base/unguessable_token.mojom";
++import "sandbox/policy/mojom/context.mojom";
++import "sandbox/policy/mojom/sandbox.mojom";
++import "url/mojom/origin.mojom";
++
++struct ItemId {
++  array<uint8, 16> bytes;
++};
++
++// What opens one of the vault's slots.
++union SlotSecret {
++  // What the Secure Enclave agreed on with the slot's peer key.
++  array<uint8, 32> enclave;
++  // As the user typed it.
++  string recovery_key;
++  string passphrase;
++};
++
++struct EnclaveKey {
++  // An uncompressed P-256 point.
++  array<uint8, 65> public_key;
++  // The key in the form that only the enclave that made it can read.
++  array<uint8> enclave_key;
++};
++
++// The numbers of both enums are part of the file format.
++enum ItemKind {
++  kPassword = 1,
++  kNote = 2,
++  kToken = 3,
++};
++
++enum Field {
++  // Not a secret: the lists show it.
++  kUsername = 1,
++  kPassword = 2,
++  kNote = 3,
++  kToken = 4,
++};
++
++struct ItemContent {
++  ItemKind kind;
++  string title;
++  // Where the item can be used. Only for passwords and tokens.
++  array<url.mojom.Origin> origins;
++  // For an item that exists, a field that is not here stays as it is, and an
++  // empty one is removed.
++  map<Field, string> fields;
++};
++
++// What the lists show. No secrets.
++struct ItemSummary {
++  ItemId id;
++  ItemKind kind;
++  string title;
++  string username;
++  array<url.mojom.Origin> origins;
++  // The secret fields that the item has.
++  array<Field> secrets;
++  mojo_base.mojom.Time created;
++  mojo_base.mojom.Time modified;
++};
++
++// Ciphertext.
++struct SealedItem {
++  ItemId id;
++  uint64 version;
++  array<uint8> wrapped_key;
++  array<uint8> data;
++};
++
++struct WrappedKey {
++  ItemId id;
++  array<uint8> wrapped_key;
++};
++
++// What has to be written to the vault file, in one transaction. The worker
++// already uses the new state: if writing fails, the vault must be locked.
++struct Change {
++  array<uint8>? header;
++  array<uint8> index;
++  array<SealedItem> put;
++  array<ItemId> remove;
++  array<WrappedKey> wrapped_keys;
++};
++
++struct NewVault {
++  // To show once.
++  string recovery_key;
++  array<uint8> header;
++  array<uint8> index;
++};
++
++enum UnlockResult {
++  kOk,
++  // Also if there is no such slot.
++  kWrongSecret,
++  // The recovery key has a typing mistake. It was not tried.
++  kMistypedRecoveryKey,
++  // The header or the index is damaged or does not belong to the vault.
++  kDamaged,
++  kNewerFormat,
++};
++
++struct NewPassphrase {
++  // None removes the slot.
++  string? passphrase;
++};
++
++struct NewEnclaveKey {
++  // None removes the slot.
++  EnclaveKey? key;
++};
++
++struct ReplacedSlots {
++  // If a new one was asked for. To show once.
++  string? recovery_key;
++  Change change;
++};
++
++enum Action {
++  // Into a form of one origin: the user name and the password.
++  kFill,
++  // Shown in the vault's own page.
++  kReveal,
++  kCopy,
++};
++
++struct Match {
++  // For Action.kFill on the origin that was asked for.
++  mojo_base.mojom.UnguessableToken token;
++  string title;
++  string username;
++};
++
++// An open vault: one per process. The process starts when a vault is unlocked
++// and ends when it is locked, which is done by closing this connection. It has
++// no access to files or the network.
++//
++// Only the browser process can get this interface. It is the one that checks
++// what the user agreed to: renderers, extensions and agents never talk to it.
++[ServiceSandbox=sandbox.mojom.Sandbox.kService,
++ RequireContext=sandbox.mojom.Context.kBrowser]
++interface VaultWorker {
++  // Exactly one of Create() and a successful Unlock() is possible. Create()
++  // returns nothing if the passphrase or the enclave key cannot be used.
++  Create(string? passphrase, EnclaveKey? enclave) => (NewVault? vault);
++  Unlock(SlotSecret secret, array<uint8> header, array<uint8> index)
++      => (UnlockResult result);
++
++  // After Unlock(): the stored items, in as many calls as needed. Then
++  // FinishLoading() returns the items that cannot be read because they are
++  // missing, changed or older than the index says. They stay in the file.
++  Load(array<SealedItem> items);
++  FinishLoading() => (array<ItemId> damaged);
++
++  // Everything below returns nothing before the items are loaded.
++
++  List() => (array<ItemSummary> items);
++
++  // Adds an item, or changes the one with `id`. Returns nothing if there is no
++  // such item, or the content is not allowed.
++  Put(ItemId? id, ItemContent content) => (Change? change);
++  // Also removes a damaged item.
++  Remove(ItemId id) => (Change? change);
++
++  // Every change makes a new vault key. Returns nothing if the passphrase or
++  // the enclave key cannot be used.
++  ReplaceSlots(bool new_recovery_key,
++               NewPassphrase? passphrase,
++               NewEnclaveKey? enclave) => (ReplacedSlots? slots);
++
++  // Passwords for exactly this origin.
++  FindPasswords(url.mojom.Origin origin) => (array<Match> matches);
++
++  // A handle for one field and kReveal or kCopy.
++  GetHandle(ItemId id, Field field, Action action)
++      => (mojo_base.mojom.UnguessableToken? token);
++
++  // A handle works once, for a minute, and only for the action and origin it
++  // was made for. Returns nothing otherwise.
++  Use(mojo_base.mojom.UnguessableToken token,
++      Action action,
++      url.mojom.Origin? origin) => (map<Field, string>? values);
++};
+diff --git a/components/stainless_vault/vault_fuzz_unittest.cc b/components/stainless_vault/vault_fuzz_unittest.cc
+index 411f3843fde4ff3a0db68eee9576754b3eca58e0..85ed1b8b15dd71bb7d268c0ef705c5fb3d70328a 100644
+--- a/components/stainless_vault/vault_fuzz_unittest.cc
++++ b/components/stainless_vault/vault_fuzz_unittest.cc
+@@ -7,6 +7,7 @@
+ #include "base/no_destructor.h"
+ #include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/vault.h"
++#include "components/stainless_vault/worker/item.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "third_party/fuzztest/src/fuzztest/fuzztest.h"
+ 
+@@ -62,5 +63,23 @@ void ReadsAnyRecoveryKey(const std::string& text) {
+ }
+ FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyRecoveryKey);
+ 
++// Items are authenticated, but a later step reads some from other programs.
++void ReadsAnyItemContent(const std::vector<uint8_t>& bytes) {
++  const auto item = DecodeItem(bytes);
++  if (item) {
++    EXPECT_TRUE(DecodeItem(EncodeItem(*item)));
++  }
++}
++FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyItemContent)
++    .WithSeeds([]() -> std::vector<std::tuple<std::vector<uint8_t>>> {
++      Item item;
++      item.content = mojom::ItemContent::New();
++      item.content->kind = mojom::ItemKind::kNote;
++      item.content->title = "synthetic";
++      item.content->fields = {{mojom::Field::kNote, "note"}};
++      const SecretBytes bytes = EncodeItem(item);
++      return {{std::vector<uint8_t>(bytes.begin(), bytes.end())}};
++    });
++
+ }  // namespace
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/handle_table.cc b/components/stainless_vault/worker/handle_table.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..92d6c18ead2f55676b6a9acf7b786b5efaaf05d5
+--- /dev/null
++++ b/components/stainless_vault/worker/handle_table.cc
+@@ -0,0 +1,50 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/handle_table.h"
++
++#include <algorithm>
++#include <utility>
++
++namespace stainless_vault {
++
++HandleTable::HandleTable() = default;
++HandleTable::~HandleTable() = default;
++
++base::UnguessableToken HandleTable::Add(HandleTarget target) {
++  DropExpired();
++  if (entries_.size() == kMaxHandles) {
++    entries_.erase(std::ranges::min_element(
++        entries_, {}, [](const auto& entry) { return entry.second.expires; }));
++  }
++  const auto handle = base::UnguessableToken::Create();
++  entries_.emplace(
++      handle, Entry{std::move(target), base::TimeTicks::Now() + kLifetime});
++  return handle;
++}
++
++std::optional<HandleTarget> HandleTable::Take(
++    const base::UnguessableToken& handle,
++    mojom::Action action,
++    const std::optional<url::Origin>& origin) {
++  DropExpired();
++  auto node = entries_.extract(handle);
++  if (node.empty() || node.mapped().target.action != action ||
++      node.mapped().target.origin != origin) {
++    return std::nullopt;
++  }
++  return std::move(node.mapped().target);
++}
++
++void HandleTable::Forget(const ItemId& item) {
++  std::erase_if(entries_, [&](const auto& entry) {
++    return entry.second.target.item == item;
++  });
++}
++
++void HandleTable::DropExpired() {
++  const base::TimeTicks now = base::TimeTicks::Now();
++  std::erase_if(entries_,
++                [&](const auto& entry) { return entry.second.expires <= now; });
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/handle_table.h b/components/stainless_vault/worker/handle_table.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b716a95600c7d6353de46afa7b94332c15afc5c6
+--- /dev/null
++++ b/components/stainless_vault/worker/handle_table.h
+@@ -0,0 +1,61 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_HANDLE_TABLE_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_HANDLE_TABLE_H_
++
++#include <map>
++#include <optional>
++
++#include "base/time/time.h"
++#include "base/unguessable_token.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "components/stainless_vault/vault.h"
++#include "url/origin.h"
++
++namespace stainless_vault {
++
++// What a handle stands for. Nothing about it can be read from the handle.
++struct HandleTarget {
++  ItemId item = {};
++  // None for kFill, which uses the user name and the password.
++  std::optional<mojom::Field> field;
++  mojom::Action action = mojom::Action::kReveal;
++  // Only for kFill.
++  std::optional<url::Origin> origin;
++};
++
++// The handles of one connection. They are random, work once and expire.
++class HandleTable {
++ public:
++  static constexpr base::TimeDelta kLifetime = base::Minutes(1);
++  static constexpr size_t kMaxHandles = 1000;
++
++  HandleTable();
++  HandleTable(const HandleTable&) = delete;
++  HandleTable& operator=(const HandleTable&) = delete;
++  ~HandleTable();
++
++  // Drops the oldest handle if there are too many.
++  base::UnguessableToken Add(HandleTarget target);
++
++  // The handle is gone afterwards, also if it was made for something else.
++  std::optional<HandleTarget> Take(const base::UnguessableToken& handle,
++                                   mojom::Action action,
++                                   const std::optional<url::Origin>& origin);
++
++  // Drops the handles of an item that changed.
++  void Forget(const ItemId& item);
++
++ private:
++  struct Entry {
++    HandleTarget target;
++    base::TimeTicks expires;
++  };
++  void DropExpired();
++
++  std::map<base::UnguessableToken, Entry> entries_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_HANDLE_TABLE_H_
+diff --git a/components/stainless_vault/worker/handle_table_unittest.cc b/components/stainless_vault/worker/handle_table_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..37696df029b3166eadce003dd9fcc100e7d20801
+--- /dev/null
++++ b/components/stainless_vault/worker/handle_table_unittest.cc
+@@ -0,0 +1,96 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/handle_table.h"
++
++#include "base/test/task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr ItemId kItem = {1};
++constexpr ItemId kOtherItem = {2};
++
++class StainlessVaultHandleTest : public testing::Test {
++ protected:
++  base::test::SingleThreadTaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  const url::Origin site_ =
++      url::Origin::Create(GURL("https://login.example.test"));
++  const HandleTarget reveal_ = {kItem, mojom::Field::kPassword,
++                                mojom::Action::kReveal, std::nullopt};
++  const HandleTarget fill_ = {kItem, std::nullopt, mojom::Action::kFill, site_};
++  HandleTable table_;
++};
++
++TEST_F(StainlessVaultHandleTest, WorksOnce) {
++  const auto handle = table_.Add(reveal_);
++  const auto target = table_.Take(handle, mojom::Action::kReveal, std::nullopt);
++  ASSERT_TRUE(target);
++  EXPECT_EQ(target->item, kItem);
++  EXPECT_EQ(target->field, mojom::Field::kPassword);
++  EXPECT_FALSE(table_.Take(handle, mojom::Action::kReveal, std::nullopt));
++}
++
++TEST_F(StainlessVaultHandleTest, WorksOnlyForItsActionAndOrigin) {
++  const url::Origin others[] = {
++      url::Origin::Create(GURL("https://example.test")),
++      url::Origin::Create(GURL("https://a.login.example.test")),
++      url::Origin::Create(GURL("https://login.example.test:8443")),
++      url::Origin::Create(GURL("http://login.example.test")),
++      site_.DeriveNewOpaqueOrigin()};
++  for (const url::Origin& other : others) {
++    const auto handle = table_.Add(fill_);
++    EXPECT_FALSE(table_.Take(handle, mojom::Action::kFill, other)) << other;
++    // A wrong try uses it up.
++    EXPECT_FALSE(table_.Take(handle, mojom::Action::kFill, site_)) << other;
++  }
++  EXPECT_FALSE(
++      table_.Take(table_.Add(fill_), mojom::Action::kFill, std::nullopt));
++  EXPECT_FALSE(table_.Take(table_.Add(fill_), mojom::Action::kReveal, site_));
++  EXPECT_FALSE(
++      table_.Take(table_.Add(reveal_), mojom::Action::kCopy, std::nullopt));
++  EXPECT_TRUE(table_.Take(table_.Add(fill_), mojom::Action::kFill, site_));
++}
++
++TEST_F(StainlessVaultHandleTest, Expires) {
++  const auto first = table_.Add(reveal_);
++  const auto second = table_.Add(reveal_);
++  environment_.AdvanceClock(HandleTable::kLifetime - base::Seconds(1));
++  EXPECT_TRUE(table_.Take(first, mojom::Action::kReveal, std::nullopt));
++  environment_.AdvanceClock(base::Seconds(1));
++  EXPECT_FALSE(table_.Take(second, mojom::Action::kReveal, std::nullopt));
++}
++
++TEST_F(StainlessVaultHandleTest, ForgetsAnItem) {
++  const auto handle = table_.Add(reveal_);
++  HandleTarget other = reveal_;
++  other.item = kOtherItem;
++  const auto other_handle = table_.Add(other);
++  table_.Forget(kItem);
++  EXPECT_FALSE(table_.Take(handle, mojom::Action::kReveal, std::nullopt));
++  EXPECT_TRUE(table_.Take(other_handle, mojom::Action::kReveal, std::nullopt));
++}
++
++TEST_F(StainlessVaultHandleTest, DropsTheOldestOfTooMany) {
++  const auto first = table_.Add(reveal_);
++  environment_.AdvanceClock(base::Milliseconds(1));
++  const auto second = table_.Add(reveal_);
++  for (size_t i = 0; i < HandleTable::kMaxHandles - 1; ++i) {
++    environment_.AdvanceClock(base::Microseconds(1));
++    table_.Add(reveal_);
++  }
++  EXPECT_FALSE(table_.Take(first, mojom::Action::kReveal, std::nullopt));
++  EXPECT_TRUE(table_.Take(second, mojom::Action::kReveal, std::nullopt));
++}
++
++TEST_F(StainlessVaultHandleTest, MeansNothingToAnotherConnection) {
++  HandleTable other;
++  const auto handle = table_.Add(reveal_);
++  EXPECT_FALSE(other.Take(handle, mojom::Action::kReveal, std::nullopt));
++  EXPECT_TRUE(table_.Take(handle, mojom::Action::kReveal, std::nullopt));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/item.cc b/components/stainless_vault/worker/item.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..11ffad4bf9507b3075ee23ffe25d13be4044d1b0
+--- /dev/null
++++ b/components/stainless_vault/worker/item.cc
+@@ -0,0 +1,175 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/item.h"
++
++#include <algorithm>
++#include <string>
++#include <utility>
++
++#include "base/check.h"
++#include "base/strings/string_util.h"
++#include "components/cbor/reader.h"
++#include "components/cbor/values.h"
++#include "components/cbor/writer.h"
++#include "net/base/url_util.h"
++#include "url/gurl.h"
++#include "url/url_constants.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr size_t kMaxTitle = 1024;
++constexpr size_t kMaxUsername = 1024;
++constexpr size_t kMaxOrigins = 100;
++
++// Keys of the map. They must not be reused for something else.
++enum ItemField {
++  kKindField = 1,
++  kTitleField = 2,
++  kOriginsField = 3,
++  kFieldsField = 4,
++  kCreatedField = 5,
++  kModifiedField = 6,
++};
++
++bool IsFieldAllowed(mojom::ItemKind kind, mojom::Field field) {
++  switch (field) {
++    case mojom::Field::kNote:
++      return true;
++    case mojom::Field::kUsername:
++      return kind != mojom::ItemKind::kNote;
++    case mojom::Field::kPassword:
++      return kind == mojom::ItemKind::kPassword;
++    case mojom::Field::kToken:
++      return kind == mojom::ItemKind::kToken;
++  }
++}
++
++std::optional<base::Time> ReadTime(const cbor::Value& value) {
++  if (!value.is_unsigned()) {
++    return std::nullopt;
++  }
++  return base::Time::UnixEpoch() + base::Seconds(value.GetUnsigned());
++}
++
++int64_t WriteTime(base::Time time) {
++  return std::max<int64_t>((time - base::Time::UnixEpoch()).InSeconds(), 0);
++}
++
++}  // namespace
++
++Item::Item() = default;
++Item::Item(Item&&) = default;
++Item& Item::operator=(Item&&) = default;
++Item::~Item() = default;
++
++bool IsOriginAllowed(const url::Origin& origin) {
++  return !origin.opaque() && (origin.scheme() == url::kHttpsScheme ||
++                              (origin.scheme() == url::kHttpScheme &&
++                               net::IsLocalhost(origin.GetURL())));
++}
++
++bool IsContentAllowed(const mojom::ItemContent& content) {
++  if (content.title.empty() || content.title.size() > kMaxTitle ||
++      !base::IsStringUTF8AllowingNoncharacters(content.title) ||
++      content.origins.size() > kMaxOrigins ||
++      (content.kind == mojom::ItemKind::kNote && !content.origins.empty()) ||
++      !std::ranges::all_of(content.origins, IsOriginAllowed)) {
++    return false;
++  }
++  return std::ranges::all_of(content.fields, [&](const auto& field) {
++    return IsFieldAllowed(content.kind, field.first) &&
++           (field.first != mojom::Field::kUsername ||
++            field.second.size() <= kMaxUsername) &&
++           base::IsStringUTF8AllowingNoncharacters(field.second);
++  });
++}
++
++SecretBytes EncodeItem(const Item& item) {
++  const mojom::ItemContent& content = *item.content;
++  CHECK(IsContentAllowed(content));
++  cbor::Value::ArrayValue origins;
++  for (const url::Origin& origin : content.origins) {
++    origins.emplace_back(origin.Serialize());
++  }
++  cbor::Value::MapValue fields;
++  for (const auto& [field, value] : content.fields) {
++    fields.emplace(static_cast<int64_t>(field), value);
++  }
++  cbor::Value::MapValue map;
++  map.emplace(kKindField, static_cast<int64_t>(content.kind));
++  map.emplace(kTitleField, content.title);
++  map.emplace(kOriginsField, std::move(origins));
++  map.emplace(kFieldsField, std::move(fields));
++  map.emplace(kCreatedField, WriteTime(item.created));
++  map.emplace(kModifiedField, WriteTime(item.modified));
++  auto bytes = cbor::Writer::Write(cbor::Value(std::move(map))).value();
++  return TakeSecret(bytes);
++}
++
++std::optional<Item> DecodeItem(base::span<const uint8_t> bytes) {
++  const auto root = cbor::Reader::Read(bytes);
++  if (!root || !root->is_map()) {
++    return std::nullopt;
++  }
++  const auto& map = root->GetMap();
++  const auto find = [&map](int field) {
++    const auto it = map.find(cbor::Value(field));
++    return it == map.end() ? nullptr : &it->second;
++  };
++  const cbor::Value* kind = find(kKindField);
++  const cbor::Value* title = find(kTitleField);
++  const cbor::Value* origins = find(kOriginsField);
++  const cbor::Value* fields = find(kFieldsField);
++  const cbor::Value* created = find(kCreatedField);
++  const cbor::Value* modified = find(kModifiedField);
++  if (map.size() != 6 || !kind || !kind->is_unsigned() || !title ||
++      !title->is_string() || !origins || !origins->is_array() || !fields ||
++      !fields->is_map() || !created || !modified) {
++    return std::nullopt;
++  }
++
++  Item item;
++  item.content = mojom::ItemContent::New();
++  mojom::ItemContent& content = *item.content;
++  if (kind->GetUnsigned() > static_cast<int64_t>(mojom::ItemKind::kMaxValue)) {
++    return std::nullopt;
++  }
++  content.kind = static_cast<mojom::ItemKind>(kind->GetUnsigned());
++  if (!mojom::IsKnownEnumValue(content.kind)) {
++    return std::nullopt;
++  }
++  content.title = title->GetString();
++  for (const cbor::Value& value : origins->GetArray()) {
++    if (!value.is_string()) {
++      return std::nullopt;
++    }
++    url::Origin origin = url::Origin::Create(GURL(value.GetString()));
++    if (origin.Serialize() != value.GetString()) {
++      return std::nullopt;
++    }
++    content.origins.push_back(std::move(origin));
++  }
++  for (const auto& [key, value] : fields->GetMap()) {
++    if (!key.is_unsigned() || !value.is_string() ||
++        key.GetUnsigned() > static_cast<int64_t>(mojom::Field::kMaxValue)) {
++      return std::nullopt;
++    }
++    const auto field = static_cast<mojom::Field>(key.GetUnsigned());
++    if (!mojom::IsKnownEnumValue(field)) {
++      return std::nullopt;
++    }
++    content.fields.emplace(field, value.GetString());
++  }
++  const auto created_time = ReadTime(*created);
++  const auto modified_time = ReadTime(*modified);
++  if (!created_time || !modified_time || !IsContentAllowed(content)) {
++    return std::nullopt;
++  }
++  item.created = *created_time;
++  item.modified = *modified_time;
++  return item;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/item.h b/components/stainless_vault/worker/item.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5694dc02fc7ef3259e2db21ca12b2ef80ca4a9a1
+--- /dev/null
++++ b/components/stainless_vault/worker/item.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_ITEM_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_ITEM_H_
++
++#include <optional>
++
++#include "base/containers/span.h"
++#include "base/time/time.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "components/stainless_vault/secret.h"
++#include "url/origin.h"
++
++namespace stainless_vault {
++
++struct Item {
++  Item();
++  Item(Item&&);
++  Item& operator=(Item&&);
++  ~Item();
++
++  mojom::ItemContentPtr content;
++  base::Time created;
++  base::Time modified;
++};
++
++// HTTPS, or this Mac.
++bool IsOriginAllowed(const url::Origin& origin);
++
++// Whether the kind of item can have these fields and origins, and all text is
++// UTF-8 of a reasonable size.
++bool IsContentAllowed(const mojom::ItemContent& content);
++
++// `item` must have allowed content.
++SecretBytes EncodeItem(const Item& item);
++// Returns nothing if the bytes are not what EncodeItem() returns.
++std::optional<Item> DecodeItem(base::span<const uint8_t> bytes);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_ITEM_H_
+diff --git a/components/stainless_vault/worker/item_unittest.cc b/components/stainless_vault/worker/item_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..698b7a6375a5227926c917c3f2f112a66087c7b8
+--- /dev/null
++++ b/components/stainless_vault/worker/item_unittest.cc
+@@ -0,0 +1,116 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/item.h"
++
++#include <string>
++
++#include "components/cbor/reader.h"
++#include "components/cbor/values.h"
++#include "components/cbor/writer.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++url::Origin Site(std::string_view url) {
++  return url::Origin::Create(GURL(url));
++}
++
++Item Password() {
++  Item item;
++  item.content = mojom::ItemContent::New(
++      mojom::ItemKind::kPassword, "Synthetic site",
++      std::vector<url::Origin>{Site("https://login.example.test:8443"),
++                               Site("http://localhost:3000")},
++      base::flat_map<mojom::Field, std::string>{
++          {mojom::Field::kUsername, "synthetic-user"},
++          {mojom::Field::kPassword, "synthetic \u00e9 password"},
++          {mojom::Field::kNote, "synthetic note"}});
++  item.created = base::Time::UnixEpoch() + base::Seconds(1'700'000'000);
++  item.modified = base::Time::UnixEpoch() + base::Seconds(1'800'000'000);
++  return item;
++}
++
++TEST(StainlessVaultItemTest, RoundTrip) {
++  const Item item = Password();
++  const auto decoded = DecodeItem(EncodeItem(item));
++  ASSERT_TRUE(decoded);
++  EXPECT_EQ(decoded->content, item.content);
++  EXPECT_EQ(decoded->created, item.created);
++  EXPECT_EQ(decoded->modified, item.modified);
++}
++
++TEST(StainlessVaultItemTest, AllowedOrigins) {
++  for (const char* allowed :
++       {"https://example.test", "https://example.test:444", "http://localhost",
++        "http://a.localhost:80", "http://127.0.0.1:3000", "http://[::1]"}) {
++    EXPECT_TRUE(IsOriginAllowed(Site(allowed))) << allowed;
++  }
++  for (const char* refused :
++       {"http://example.test", "http://localhost.example.test",
++        "http://192.168.0.1", "ftp://localhost", "file:///tmp",
++        "chrome://settings", "chrome-extension://abcdefghijklmnop",
++        "data:text/html,x", "about:blank", ""}) {
++    EXPECT_FALSE(IsOriginAllowed(Site(refused))) << refused;
++  }
++  EXPECT_FALSE(
++      IsOriginAllowed(Site("https://example.test").DeriveNewOpaqueOrigin()));
++}
++
++TEST(StainlessVaultItemTest, AllowedContent) {
++  const auto allowed = [](auto change) {
++    Item item = Password();
++    change(*item.content);
++    return IsContentAllowed(*item.content);
++  };
++  EXPECT_TRUE(allowed([](auto&) {}));
++  EXPECT_FALSE(allowed([](auto& item) { item.title.clear(); }));
++  EXPECT_FALSE(allowed([](auto& item) { item.title.assign(1025, 'a'); }));
++  EXPECT_FALSE(allowed([](auto& item) { item.title = "\xff"; }));
++  EXPECT_FALSE(allowed(
++      [](auto& item) { item.fields[mojom::Field::kPassword] = "\xff"; }));
++  EXPECT_FALSE(allowed([](auto& item) {
++    item.fields[mojom::Field::kUsername].assign(1025, 'a');
++  }));
++  EXPECT_FALSE(
++      allowed([](auto& item) { item.fields[mojom::Field::kToken] = "a"; }));
++  EXPECT_FALSE(allowed(
++      [](auto& item) { item.origins.push_back(Site("http://example.test")); }));
++  EXPECT_FALSE(allowed([](auto& item) {
++    item.origins.assign(101, Site("https://example.test"));
++  }));
++  EXPECT_FALSE(allowed([](auto& item) { item.kind = mojom::ItemKind::kNote; }));
++}
++
++TEST(StainlessVaultItemTest, RefusesOtherBytes) {
++  const SecretBytes bytes = EncodeItem(Password());
++  EXPECT_FALSE(DecodeItem({}));
++  EXPECT_FALSE(DecodeItem(base::span(bytes).first(bytes.size() - 1)));
++
++  // Each key of the map with a value that does not belong there.
++  const auto root = cbor::Reader::Read(bytes);
++  for (int key = 1; key <= 7; ++key) {
++    for (const cbor::Value& wrong :
++         {cbor::Value(99), cbor::Value(-1), cbor::Value("text"),
++          cbor::Value(cbor::Value::ArrayValue()),
++          cbor::Value(std::vector<uint8_t>{1})}) {
++      // These are valid there.
++      if ((key == 2 && wrong.is_string()) || (key == 3 && wrong.is_array()) ||
++          ((key == 5 || key == 6) && wrong.is_unsigned())) {
++        continue;
++      }
++      cbor::Value::MapValue map;
++      for (const auto& [name, value] : root->GetMap()) {
++        map.emplace(name.Clone(), value.Clone());
++      }
++      map.insert_or_assign(cbor::Value(key), wrong.Clone());
++      EXPECT_FALSE(
++          DecodeItem(*cbor::Writer::Write(cbor::Value(std::move(map)))))
++          << key;
++    }
++  }
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/process_hardening.h b/components/stainless_vault/worker/process_hardening.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bafc3b6b422c57d9af8960b47653e8012623bab2
+--- /dev/null
++++ b/components/stainless_vault/worker/process_hardening.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_PROCESS_HARDENING_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_PROCESS_HARDENING_H_
++
++#include <cstddef>
++
++namespace stainless_vault {
++
++// Keeps this process's memory out of the browser's crash dumps and out of core
++// files. False if that is not possible.
++[[nodiscard]] bool DisableCrashDumps();
++
++// Keeps memory out of swap until the process ends.
++[[nodiscard]] bool KeepInMemory(const void* memory, size_t size);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_PROCESS_HARDENING_H_
+diff --git a/components/stainless_vault/worker/process_hardening_mac.cc b/components/stainless_vault/worker/process_hardening_mac.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..99d47281bd550340bed00422dee4741335d153b8
+--- /dev/null
++++ b/components/stainless_vault/worker/process_hardening_mac.cc
+@@ -0,0 +1,25 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/process_hardening.h"
++
++#include <mach/mach.h>
++#include <sys/mman.h>
++#include <sys/resource.h>
++
++namespace stainless_vault {
++
++bool DisableCrashDumps() {
++  // Crashpad's handler is the exception port that every process inherits from
++  // the browser process.
++  const kern_return_t result = task_set_exception_ports(
++      mach_task_self(), EXC_MASK_CRASH | EXC_MASK_RESOURCE | EXC_MASK_GUARD,
++      MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
++  const rlimit no_core = {0, 0};
++  return result == KERN_SUCCESS && setrlimit(RLIMIT_CORE, &no_core) == 0;
++}
++
++bool KeepInMemory(const void* memory, size_t size) {
++  return mlock(memory, size) == 0;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc8e333905ee6dc5f7807c0408a3b6d7a63782b5
+--- /dev/null
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -0,0 +1,429 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/vault_worker.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/logging.h"
++#include "components/stainless_vault/recovery_key.h"
++#include "components/stainless_vault/slot.h"
++#include "components/stainless_vault/worker/process_hardening.h"
++#include "crypto/random.h"
++
++namespace stainless_vault {
++
++namespace {
++
++mojom::SealedItemPtr ToMojom(const SealedItem& item) {
++  return mojom::SealedItem::New(item.id, item.version, item.wrapped_key,
++                                item.data);
++}
++
++mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
++  auto summary = mojom::ItemSummary::New();
++  summary->id = id;
++  summary->kind = item.content->kind;
++  summary->title = item.content->title;
++  summary->origins = item.content->origins;
++  summary->created = item.created;
++  summary->modified = item.modified;
++  for (const auto& [field, value] : item.content->fields) {
++    if (field == mojom::Field::kUsername) {
++      summary->username = value;
++    } else {
++      summary->secrets.push_back(field);
++    }
++  }
++  return summary;
++}
++
++std::string ToString(const SecretText& text) {
++  return std::string(text.begin(), text.end());
++}
++
++// Returns false if the key cannot be used.
++bool AddEnclaveSlot(const mojom::EnclaveKey& key, std::vector<SlotKey>& slots) {
++  std::optional<SlotKey> slot =
++      MakeEnclaveSlotKey(key.public_key, key.enclave_key);
++  if (slot) {
++    slots.push_back(std::move(*slot));
++  }
++  return slot.has_value();
++}
++
++bool AddPassphraseSlot(const VaultId& vault_id,
++                       std::string_view passphrase,
++                       std::vector<SlotKey>& slots) {
++  std::optional<SlotKey> slot = MakePassphraseSlotKey(vault_id, passphrase);
++  if (slot) {
++    slots.push_back(std::move(*slot));
++  }
++  return slot.has_value();
++}
++
++}  // namespace
++
++VaultWorker::VaultWorker(mojo::PendingReceiver<mojom::VaultWorker> receiver)
++    : receiver_(this, std::move(receiver)) {
++  // The keys are part of this object.
++  if (!KeepInMemory(this, sizeof(*this))) {
++    PLOG(WARNING) << "The vault's keys can be written to swap";
++  }
++}
++
++VaultWorker::~VaultWorker() = default;
++
++void VaultWorker::Create(const std::optional<std::string>& passphrase,
++                         mojom::EnclaveKeyPtr enclave,
++                         CreateCallback callback) {
++  if (vault_) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  crypto::RandBytes(vault_id_);
++  const SecretKey recovery_key = SecretKey::Random();
++  std::vector<SlotKey> slots;
++  slots.push_back(MakeRecoverySlotKey(vault_id_, recovery_key));
++  if ((passphrase && !AddPassphraseSlot(vault_id_, *passphrase, slots)) ||
++      (enclave && !AddEnclaveSlot(*enclave, slots))) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  vault_ = Vault::Create(vault_id_, slots);
++  if (!vault_) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  loaded_ = true;
++  std::move(callback).Run(
++      mojom::NewVault::New(ToString(RecoveryKeyToText(recovery_key)),
++                           vault_->header(), vault_->SealIndex(index_)));
++}
++
++void VaultWorker::Unlock(mojom::SlotSecretPtr secret,
++                         const std::vector<uint8_t>& header,
++                         const std::vector<uint8_t>& index,
++                         UnlockCallback callback) {
++  std::move(callback).Run(DoUnlock(*secret, header, index));
++}
++
++mojom::UnlockResult VaultWorker::DoUnlock(const mojom::SlotSecret& secret,
++                                          base::span<const uint8_t> header,
++                                          base::span<const uint8_t> index) {
++  if (vault_) {
++    return mojom::UnlockResult::kDamaged;
++  }
++  const auto parsed = ParseHeader(header);
++  if (!parsed.has_value()) {
++    return parsed.error() == HeaderError::kNewerFormat
++               ? mojom::UnlockResult::kNewerFormat
++               : mojom::UnlockResult::kDamaged;
++  }
++
++  SlotType type;
++  std::optional<SecretKey> key;
++  switch (secret.which()) {
++    case mojom::SlotSecret::Tag::kEnclave:
++      type = SlotType::kEnclave;
++      // Mojo checked the size.
++      key.emplace(base::span(secret.get_enclave())
++                      .to_fixed_extent<SecretKey::kSize>()
++                      .value());
++      break;
++    case mojom::SlotSecret::Tag::kRecoveryKey:
++      type = SlotType::kRecovery;
++      key = RecoveryKeyFromText(secret.get_recovery_key());
++      if (!key) {
++        return mojom::UnlockResult::kMistypedRecoveryKey;
++      }
++      break;
++    case mojom::SlotSecret::Tag::kPassphrase: {
++      type = SlotType::kPassphrase;
++      const auto slot = std::ranges::find(
++          parsed->slots, type, [](const Slot& slot) { return slot.key.type; });
++      if (slot == parsed->slots.end()) {
++        return mojom::UnlockResult::kWrongSecret;
++      }
++      key = PassphraseSecret(secret.get_passphrase(), slot->key.salt,
++                             slot->key.scrypt);
++      break;
++    }
++  }
++  if (!key) {
++    return mojom::UnlockResult::kWrongSecret;
++  }
++  // A changed header looks the same as a wrong secret.
++  std::optional<Vault> vault = Vault::Unlock(header, type, *key);
++  if (!vault) {
++    return mojom::UnlockResult::kWrongSecret;
++  }
++  std::optional<Index> opened = vault->OpenIndex(index);
++  if (!opened) {
++    return mojom::UnlockResult::kDamaged;
++  }
++  vault_ = std::move(vault);
++  vault_id_ = parsed->vault_id;
++  index_ = std::move(*opened);
++  return mojom::UnlockResult::kOk;
++}
++
++void VaultWorker::Load(std::vector<mojom::SealedItemPtr> items) {
++  if (!vault_ || loaded_) {
++    return;
++  }
++  for (mojom::SealedItemPtr& row : items) {
++    // A removed item that is back in the file does not come back.
++    const auto version = index_.find(row->id);
++    if (version == index_.end()) {
++      continue;
++    }
++    Entry entry;
++    entry.sealed.id = row->id;
++    entry.sealed.version = row->version;
++    entry.sealed.wrapped_key = std::move(row->wrapped_key);
++    entry.sealed.data = std::move(row->data);
++    const std::optional<Item> item = version->second == entry.sealed.version
++                                         ? OpenItem(entry.sealed)
++                                         : std::nullopt;
++    if (!item) {
++      unreadable_rows_.insert(row->id);
++      continue;
++    }
++    entry.summary = Summarize(row->id, *item);
++    entries_.insert_or_assign(row->id, std::move(entry));
++  }
++}
++
++void VaultWorker::FinishLoading(FinishLoadingCallback callback) {
++  std::vector<ItemId> damaged;
++  if (vault_) {
++    loaded_ = true;
++    for (const auto& [id, version] : index_) {
++      if (!entries_.contains(id)) {
++        damaged.push_back(id);
++      }
++    }
++  }
++  std::move(callback).Run(std::move(damaged));
++}
++
++void VaultWorker::List(ListCallback callback) {
++  std::vector<mojom::ItemSummaryPtr> items;
++  if (loaded_) {
++    for (const auto& [id, entry] : entries_) {
++      items.push_back(entry.summary.Clone());
++    }
++  }
++  std::move(callback).Run(std::move(items));
++}
++
++void VaultWorker::Put(const std::optional<ItemId>& id,
++                      mojom::ItemContentPtr content,
++                      PutCallback callback) {
++  std::move(callback).Run(DoPut(id, std::move(content)));
++}
++
++mojom::ChangePtr VaultWorker::DoPut(const std::optional<ItemId>& id,
++                                    mojom::ItemContentPtr content) {
++  if (!loaded_) {
++    return nullptr;
++  }
++  Item item;
++  // In whole seconds, as it is stored.
++  item.modified =
++      base::Time::UnixEpoch() + (base::Time::Now() - base::Time::UnixEpoch())
++                                    .FloorToMultiple(base::Seconds(1));
++  item.created = item.modified;
++  ItemId item_id;
++  uint64_t version = 1;
++  if (id) {
++    const auto entry = entries_.find(*id);
++    if (entry == entries_.end()) {
++      return nullptr;
++    }
++    std::optional<Item> old = OpenItem(entry->second.sealed);
++    if (!old || old->content->kind != content->kind) {
++      return nullptr;
++    }
++    item.created = old->created;
++    item_id = *id;
++    version = entry->second.sealed.version + 1;
++    for (auto& [field, value] : old->content->fields) {
++      content->fields.try_emplace(field, std::move(value));
++    }
++  } else {
++    if (index_.size() >= kMaxItems) {
++      return nullptr;
++    }
++    crypto::RandBytes(item_id);
++  }
++  base::EraseIf(content->fields,
++                [](const auto& field) { return field.second.empty(); });
++  if (!IsContentAllowed(*content)) {
++    return nullptr;
++  }
++  item.content = std::move(content);
++  std::optional<SealedItem> sealed =
++      vault_->SealItem(item_id, version, EncodeItem(item));
++  if (!sealed) {
++    return nullptr;
++  }
++
++  index_[item_id] = version;
++  handles_.Forget(item_id);
++  auto change = mojom::Change::New();
++  change->index = vault_->SealIndex(index_);
++  change->put.push_back(ToMojom(*sealed));
++  Entry& entry = entries_[item_id];
++  entry.sealed = std::move(*sealed);
++  entry.summary = Summarize(item_id, item);
++  return change;
++}
++
++void VaultWorker::Remove(const ItemId& id, RemoveCallback callback) {
++  if (!loaded_ || index_.erase(id) == 0) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  handles_.Forget(id);
++  auto change = mojom::Change::New();
++  change->index = vault_->SealIndex(index_);
++  if (entries_.erase(id) != 0 || unreadable_rows_.erase(id) != 0) {
++    change->remove.push_back(id);
++  }
++  std::move(callback).Run(std::move(change));
++}
++
++void VaultWorker::ReplaceSlots(bool new_recovery_key,
++                               mojom::NewPassphrasePtr passphrase,
++                               mojom::NewEnclaveKeyPtr enclave,
++                               ReplaceSlotsCallback callback) {
++  std::move(callback).Run(DoReplaceSlots(
++      new_recovery_key, std::move(passphrase), std::move(enclave)));
++}
++
++mojom::ReplacedSlotsPtr VaultWorker::DoReplaceSlots(
++    bool new_recovery_key,
++    mojom::NewPassphrasePtr passphrase,
++    mojom::NewEnclaveKeyPtr enclave) {
++  if (!loaded_ || (!new_recovery_key && !passphrase && !enclave)) {
++    return nullptr;
++  }
++  std::vector<SlotKey> slots = vault_->slot_keys();
++  const auto remove = [&slots](SlotType type) {
++    std::erase_if(slots,
++                  [type](const SlotKey& slot) { return slot.type == type; });
++  };
++  auto result = mojom::ReplacedSlots::New();
++  if (new_recovery_key) {
++    remove(SlotType::kRecovery);
++    const SecretKey key = SecretKey::Random();
++    slots.push_back(MakeRecoverySlotKey(vault_id_, key));
++    result->recovery_key = ToString(RecoveryKeyToText(key));
++  }
++  if (passphrase) {
++    remove(SlotType::kPassphrase);
++    if (passphrase->passphrase &&
++        !AddPassphraseSlot(vault_id_, *passphrase->passphrase, slots)) {
++      return nullptr;
++    }
++  }
++  if (enclave) {
++    remove(SlotType::kEnclave);
++    if (enclave->key && !AddEnclaveSlot(*enclave->key, slots)) {
++      return nullptr;
++    }
++  }
++
++  std::vector<SealedItem> items;
++  for (const auto& [id, entry] : entries_) {
++    SealedItem item;
++    item.id = id;
++    item.version = entry.sealed.version;
++    item.wrapped_key = entry.sealed.wrapped_key;
++    items.push_back(std::move(item));
++  }
++  std::optional<Vault::Rekeyed> rekeyed = vault_->Rekey(slots, items);
++  // Every item here was readable, so none can be damaged now.
++  if (!rekeyed || !rekeyed->damaged.empty()) {
++    return nullptr;
++  }
++  vault_ = std::move(rekeyed->vault);
++  result->change = mojom::Change::New();
++  result->change->header = vault_->header();
++  result->change->index = vault_->SealIndex(index_);
++  for (auto& [id, wrapped_key] : rekeyed->wrapped_keys) {
++    entries_.at(id).sealed.wrapped_key = wrapped_key;
++    result->change->wrapped_keys.push_back(
++        mojom::WrappedKey::New(id, std::move(wrapped_key)));
++  }
++  return result;
++}
++
++void VaultWorker::FindPasswords(const url::Origin& origin,
++                                FindPasswordsCallback callback) {
++  std::vector<mojom::MatchPtr> matches;
++  if (loaded_ && IsOriginAllowed(origin)) {
++    for (const auto& [id, entry] : entries_) {
++      const mojom::ItemSummary& summary = *entry.summary;
++      if (summary.kind == mojom::ItemKind::kPassword &&
++          std::ranges::contains(summary.origins, origin)) {
++        matches.push_back(mojom::Match::New(
++            handles_.Add({id, std::nullopt, mojom::Action::kFill, origin}),
++            summary.title, summary.username));
++      }
++    }
++  }
++  std::move(callback).Run(std::move(matches));
++}
++
++void VaultWorker::GetHandle(const ItemId& id,
++                            mojom::Field field,
++                            mojom::Action action,
++                            GetHandleCallback callback) {
++  const auto entry = entries_.find(id);
++  if (!loaded_ || entry == entries_.end() || action == mojom::Action::kFill ||
++      !std::ranges::contains(entry->second.summary->secrets, field)) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  std::move(callback).Run(handles_.Add({id, field, action, std::nullopt}));
++}
++
++void VaultWorker::Use(const base::UnguessableToken& handle,
++                      mojom::Action action,
++                      const std::optional<url::Origin>& origin,
++                      UseCallback callback) {
++  const std::optional<HandleTarget> target =
++      handles_.Take(handle, action, origin);
++  std::move(callback).Run(target ? ReadFields(*target) : std::nullopt);
++}
++
++std::optional<Item> VaultWorker::OpenItem(const SealedItem& sealed) const {
++  const std::optional<SecretBytes> bytes = vault_->OpenItem(sealed);
++  return bytes ? DecodeItem(*bytes) : std::nullopt;
++}
++
++std::optional<base::flat_map<mojom::Field, std::string>>
++VaultWorker::ReadFields(const HandleTarget& target) const {
++  const auto entry = entries_.find(target.item);
++  std::optional<Item> item =
++      entry == entries_.end() ? std::nullopt : OpenItem(entry->second.sealed);
++  if (!item) {
++    return std::nullopt;
++  }
++  base::flat_map<mojom::Field, std::string> values;
++  for (auto& [field, value] : item->content->fields) {
++    const bool wanted = target.field ? field == *target.field
++                                     : field == mojom::Field::kUsername ||
++                                           field == mojom::Field::kPassword;
++    if (wanted) {
++      values.emplace(field, std::move(value));
++    }
++  }
++  return values;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a63f16343220e5d1f2660197f6ffb74f7b7a7d7
+--- /dev/null
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -0,0 +1,93 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_VAULT_WORKER_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_VAULT_WORKER_H_
++
++#include <map>
++#include <optional>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "components/stainless_vault/vault.h"
++#include "components/stainless_vault/worker/handle_table.h"
++#include "components/stainless_vault/worker/item.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++
++namespace stainless_vault {
++
++// Runs in its own sandboxed process. Items stay encrypted here too, except for
++// what lists show; a secret is only decrypted when it is used. Copies of it
++// that libraries and messages make are freed with the process.
++class VaultWorker : public mojom::VaultWorker {
++ public:
++  explicit VaultWorker(mojo::PendingReceiver<mojom::VaultWorker> receiver);
++  VaultWorker(const VaultWorker&) = delete;
++  VaultWorker& operator=(const VaultWorker&) = delete;
++  ~VaultWorker() override;
++
++  // mojom::VaultWorker:
++  void Create(const std::optional<std::string>& passphrase,
++              mojom::EnclaveKeyPtr enclave,
++              CreateCallback callback) override;
++  void Unlock(mojom::SlotSecretPtr secret,
++              const std::vector<uint8_t>& header,
++              const std::vector<uint8_t>& index,
++              UnlockCallback callback) override;
++  void Load(std::vector<mojom::SealedItemPtr> items) override;
++  void FinishLoading(FinishLoadingCallback callback) override;
++  void List(ListCallback callback) override;
++  void Put(const std::optional<ItemId>& id,
++           mojom::ItemContentPtr content,
++           PutCallback callback) override;
++  void Remove(const ItemId& id, RemoveCallback callback) override;
++  void ReplaceSlots(bool new_recovery_key,
++                    mojom::NewPassphrasePtr passphrase,
++                    mojom::NewEnclaveKeyPtr enclave,
++                    ReplaceSlotsCallback callback) override;
++  void FindPasswords(const url::Origin& origin,
++                     FindPasswordsCallback callback) override;
++  void GetHandle(const ItemId& id,
++                 mojom::Field field,
++                 mojom::Action action,
++                 GetHandleCallback callback) override;
++  void Use(const base::UnguessableToken& handle,
++           mojom::Action action,
++           const std::optional<url::Origin>& origin,
++           UseCallback callback) override;
++
++ private:
++  struct Entry {
++    SealedItem sealed;
++    mojom::ItemSummaryPtr summary;
++  };
++
++  mojom::UnlockResult DoUnlock(const mojom::SlotSecret& secret,
++                               base::span<const uint8_t> header,
++                               base::span<const uint8_t> index);
++  std::optional<Item> OpenItem(const SealedItem& sealed) const;
++  mojom::ChangePtr DoPut(const std::optional<ItemId>& id,
++                         mojom::ItemContentPtr content);
++  mojom::ReplacedSlotsPtr DoReplaceSlots(bool new_recovery_key,
++                                         mojom::NewPassphrasePtr passphrase,
++                                         mojom::NewEnclaveKeyPtr enclave);
++  std::optional<base::flat_map<mojom::Field, std::string>> ReadFields(
++      const HandleTarget& target) const;
++
++  std::optional<Vault> vault_;
++  VaultId vault_id_ = {};
++  Index index_;
++  std::map<ItemId, Entry> entries_;
++  // Items whose row is in the file but cannot be read.
++  std::set<ItemId> unreadable_rows_;
++  bool loaded_ = false;
++  HandleTable handles_;
++
++  mojo::Receiver<mojom::VaultWorker> receiver_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_VAULT_WORKER_H_
+diff --git a/components/stainless_vault/worker/vault_worker_unittest.cc b/components/stainless_vault/worker/vault_worker_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..be285a7a91f4d47d965a51adf7ddcf311fc90f09
+--- /dev/null
++++ b/components/stainless_vault/worker/vault_worker_unittest.cc
+@@ -0,0 +1,496 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/vault_worker.h"
++
++#include <mach/mach.h>
++
++#include <algorithm>
++#include <string>
++#include <string_view>
++
++#include "base/containers/to_vector.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/stainless_vault/worker/process_hardening.h"
++#include "crypto/kex.h"
++#include "crypto/keypair.h"
++#include "mojo/core/test/scoped_mojo_support.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++using mojom::Action;
++using mojom::Field;
++using mojom::ItemKind;
++using mojom::UnlockResult;
++
++constexpr char kPassphrase[] = "synthetic passphrase";
++constexpr char kSecret[] = "synthetic-marked-value";
++
++url::Origin Site(std::string_view url) {
++  return url::Origin::Create(GURL(url));
++}
++
++mojom::ItemContentPtr Note(std::string title, std::string text) {
++  return mojom::ItemContent::New(
++      ItemKind::kNote, std::move(title), std::vector<url::Origin>(),
++      base::flat_map<Field, std::string>{{Field::kNote, std::move(text)}});
++}
++
++mojom::ItemContentPtr Password(std::string_view site) {
++  return mojom::ItemContent::New(
++      ItemKind::kPassword, "Synthetic site",
++      std::vector<url::Origin>{Site(site)},
++      base::flat_map<Field, std::string>{{Field::kUsername, "synthetic-user"},
++                                         {Field::kPassword, kSecret}});
++}
++
++// What the vault file would hold. Applies changes like VaultStore.
++struct File {
++  void Apply(const mojom::Change& change) {
++    if (change.header) {
++      header = *change.header;
++    }
++    index = change.index;
++    for (const auto& key : change.wrapped_keys) {
++      items.at(key->id)->wrapped_key = key->wrapped_key;
++    }
++    for (const ItemId& id : change.remove) {
++      EXPECT_EQ(items.erase(id), 1u);
++    }
++    for (const auto& item : change.put) {
++      items[item->id] = item.Clone();
++    }
++  }
++
++  std::vector<uint8_t> header;
++  std::vector<uint8_t> index;
++  std::map<ItemId, mojom::SealedItemPtr> items;
++};
++
++// A worker as the browser process sees it.
++struct Client {
++  Client() : worker(remote.BindNewPipeAndPassReceiver()) {}
++
++  mojom::NewVaultPtr Create(std::optional<std::string> passphrase,
++                            mojom::EnclaveKeyPtr enclave = nullptr) {
++    base::test::TestFuture<mojom::NewVaultPtr> future;
++    remote->Create(std::move(passphrase), std::move(enclave),
++                   future.GetCallback());
++    return future.Take();
++  }
++
++  UnlockResult Unlock(mojom::SlotSecretPtr secret, const File& file) {
++    base::test::TestFuture<UnlockResult> future;
++    remote->Unlock(std::move(secret), file.header, file.index,
++                   future.GetCallback());
++    return future.Get();
++  }
++
++  // One call per item. Returns the damaged ones.
++  std::vector<ItemId> Load(const File& file) {
++    for (const auto& [id, item] : file.items) {
++      std::vector<mojom::SealedItemPtr> items;
++      items.push_back(item.Clone());
++      remote->Load(std::move(items));
++    }
++    base::test::TestFuture<const std::vector<ItemId>&> future;
++    remote->FinishLoading(future.GetCallback());
++    return future.Get();
++  }
++
++  std::vector<mojom::ItemSummaryPtr> List() {
++    base::test::TestFuture<std::vector<mojom::ItemSummaryPtr>> future;
++    remote->List(future.GetCallback());
++    return future.Take();
++  }
++
++  mojom::ChangePtr Put(std::optional<ItemId> id,
++                       mojom::ItemContentPtr content) {
++    base::test::TestFuture<mojom::ChangePtr> future;
++    remote->Put(id, std::move(content), future.GetCallback());
++    return future.Take();
++  }
++
++  mojom::ChangePtr Remove(const ItemId& id) {
++    base::test::TestFuture<mojom::ChangePtr> future;
++    remote->Remove(id, future.GetCallback());
++    return future.Take();
++  }
++
++  mojom::ReplacedSlotsPtr ReplaceSlots(
++      bool recovery,
++      mojom::NewPassphrasePtr passphrase = nullptr,
++      mojom::NewEnclaveKeyPtr enclave = nullptr) {
++    base::test::TestFuture<mojom::ReplacedSlotsPtr> future;
++    remote->ReplaceSlots(recovery, std::move(passphrase), std::move(enclave),
++                         future.GetCallback());
++    return future.Take();
++  }
++
++  std::vector<mojom::MatchPtr> Find(const url::Origin& origin) {
++    base::test::TestFuture<std::vector<mojom::MatchPtr>> future;
++    remote->FindPasswords(origin, future.GetCallback());
++    return future.Take();
++  }
++
++  std::optional<base::UnguessableToken> GetHandle(const ItemId& id,
++                                                  Field field,
++                                                  Action action) {
++    base::test::TestFuture<const std::optional<base::UnguessableToken>&> future;
++    remote->GetHandle(id, field, action, future.GetCallback());
++    return future.Get();
++  }
++
++  std::optional<base::flat_map<Field, std::string>> Use(
++      const base::UnguessableToken& handle,
++      Action action,
++      std::optional<url::Origin> origin = std::nullopt) {
++    base::test::TestFuture<
++        const std::optional<base::flat_map<Field, std::string>>&>
++        future;
++    remote->Use(handle, action, origin, future.GetCallback());
++    return future.Get();
++  }
++
++  // The value of a field, or nothing.
++  std::string Reveal(const ItemId& id, Field field) {
++    const auto handle = GetHandle(id, field, Action::kReveal);
++    const auto values = handle ? Use(*handle, Action::kReveal) : std::nullopt;
++    return values && values->contains(field) ? values->at(field) : "";
++  }
++
++  mojo::Remote<mojom::VaultWorker> remote;
++  VaultWorker worker;
++};
++
++class StainlessVaultWorkerTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    auto vault = client_.Create(std::nullopt);
++    ASSERT_TRUE(vault);
++    recovery_key_ = vault->recovery_key;
++    file_.header = vault->header;
++    file_.index = vault->index;
++  }
++
++  ItemId Add(mojom::ItemContentPtr content) {
++    const auto change = client_.Put(std::nullopt, std::move(content));
++    EXPECT_TRUE(change);
++    file_.Apply(*change);
++    return change->put[0]->id;
++  }
++
++  mojom::SlotSecretPtr Recovery() {
++    return mojom::SlotSecret::NewRecoveryKey(recovery_key_);
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  mojo::core::test::ScopedMojoSupport mojo_;
++  Client client_;
++  std::string recovery_key_;
++  File file_;
++};
++
++TEST_F(StainlessVaultWorkerTest, RecoversOnAnotherMac) {
++  const ItemId note = Add(Note("Synthetic title", kSecret));
++  const ItemId password = Add(Password("https://login.example.test"));
++
++  Client other;
++  ASSERT_EQ(other.Unlock(Recovery(), file_), UnlockResult::kOk);
++  EXPECT_TRUE(other.Load(file_).empty());
++  ASSERT_EQ(other.List().size(), 2u);
++  for (const auto& item : other.List()) {
++    if (item->id == note) {
++      EXPECT_EQ(item->kind, ItemKind::kNote);
++      EXPECT_EQ(item->title, "Synthetic title");
++      EXPECT_EQ(item->secrets, std::vector<Field>({Field::kNote}));
++    } else {
++      EXPECT_EQ(item->id, password);
++      EXPECT_EQ(item->username, "synthetic-user");
++      EXPECT_EQ(item->origins[0], Site("https://login.example.test"));
++    }
++  }
++  EXPECT_EQ(other.Reveal(note, Field::kNote), kSecret);
++  EXPECT_EQ(other.Reveal(password, Field::kPassword), kSecret);
++}
++
++TEST_F(StainlessVaultWorkerTest, SaysWhyItDoesNotUnlock) {
++  Client other;
++  const auto foreign = other.Create(std::nullopt);
++  Client locked;
++  EXPECT_EQ(
++      locked.Unlock(mojom::SlotSecret::NewRecoveryKey(foreign->recovery_key),
++                    file_),
++      UnlockResult::kWrongSecret);
++  std::string typo = recovery_key_;
++  typo[0] = typo[0] == '7' ? '8' : '7';
++  EXPECT_EQ(locked.Unlock(mojom::SlotSecret::NewRecoveryKey(typo), file_),
++            UnlockResult::kMistypedRecoveryKey);
++  EXPECT_EQ(locked.Unlock(mojom::SlotSecret::NewPassphrase(kPassphrase), file_),
++            UnlockResult::kWrongSecret);
++  EXPECT_EQ(
++      locked.Unlock(mojom::SlotSecret::NewEnclave(std::vector<uint8_t>(32, 1)),
++                    file_),
++      UnlockResult::kWrongSecret);
++  File damaged;
++  damaged.header = file_.header;
++  damaged.index = foreign->index;
++  EXPECT_EQ(locked.Unlock(Recovery(), damaged), UnlockResult::kDamaged);
++  damaged.header.clear();
++  EXPECT_EQ(locked.Unlock(Recovery(), damaged), UnlockResult::kDamaged);
++  // A header of format 2.
++  damaged.header.assign(32, 0);
++  damaged.header.insert(damaged.header.end(), {0xa1, 0x01, 0x02});
++  EXPECT_EQ(locked.Unlock(Recovery(), damaged), UnlockResult::kNewerFormat);
++
++  // None of these opened it, and a vault is opened only once.
++  EXPECT_EQ(locked.Unlock(Recovery(), file_), UnlockResult::kOk);
++  EXPECT_NE(locked.Unlock(Recovery(), file_), UnlockResult::kOk);
++  EXPECT_FALSE(locked.Create(std::nullopt));
++}
++
++TEST_F(StainlessVaultWorkerTest, GivesNothingBeforeItIsLoaded) {
++  const ItemId id = Add(Password("https://login.example.test"));
++  Client locked;
++  const auto refuses = [&] {
++    EXPECT_TRUE(locked.List().empty());
++    EXPECT_TRUE(locked.Find(Site("https://login.example.test")).empty());
++    EXPECT_FALSE(locked.GetHandle(id, Field::kPassword, Action::kReveal));
++    EXPECT_FALSE(locked.Put(std::nullopt, Note("a", "b")));
++    EXPECT_FALSE(locked.Remove(id));
++    EXPECT_FALSE(locked.ReplaceSlots(true));
++  };
++  EXPECT_TRUE(locked.Load(file_).empty());
++  refuses();
++  ASSERT_EQ(locked.Unlock(Recovery(), file_), UnlockResult::kOk);
++  refuses();
++}
++
++TEST_F(StainlessVaultWorkerTest, PassphraseAndEnclaveOpenTheVault) {
++  // A key in software stands in for the enclave.
++  const auto enclave = crypto::keypair::PrivateKey::GenerateEcP256();
++  auto key = mojom::EnclaveKey::New();
++  key->public_key = enclave.ToUncompressedX962Point();
++  key->enclave_key = {1, 2, 3};
++
++  Client client;
++  const auto vault = client.Create(kPassphrase, key.Clone());
++  ASSERT_TRUE(vault);
++  File file;
++  file.header = vault->header;
++  file.index = vault->index;
++  Client second;
++  EXPECT_EQ(second.Unlock(mojom::SlotSecret::NewPassphrase("other"), file),
++            UnlockResult::kWrongSecret);
++  EXPECT_EQ(second.Unlock(mojom::SlotSecret::NewPassphrase(kPassphrase), file),
++            UnlockResult::kOk);
++
++  const auto header = ParseHeader(file.header);
++  const auto slot =
++      std::ranges::find(header->slots, SlotType::kEnclave,
++                        [](const Slot& slot) { return slot.key.type; });
++  ASSERT_NE(slot, header->slots.end());
++  std::array<uint8_t, 32> agreed;
++  crypto::kex::EcdhP256(
++      *crypto::keypair::PublicKey::FromEcP256Point(EnclavePeerKey(*slot)),
++      enclave, agreed);
++  Client third;
++  EXPECT_EQ(
++      third.Unlock(mojom::SlotSecret::NewEnclave(base::ToVector(agreed)), file),
++      UnlockResult::kOk);
++
++  key->public_key[64] ^= 1;
++  Client fourth;
++  EXPECT_FALSE(fourth.Create(std::nullopt, std::move(key)));
++  EXPECT_FALSE(fourth.Create(""));
++}
++
++TEST_F(StainlessVaultWorkerTest, ChangesAnItem) {
++  const ItemId id = Add(Password("https://login.example.test"));
++  const auto old_handle =
++      client_.GetHandle(id, Field::kPassword, Action::kCopy);
++  environment_.AdvanceClock(base::Seconds(10));
++
++  // Without the password, which stays. The user name is removed.
++  auto content = Password("https://example.test");
++  content->title = "New title";
++  content->fields = {{Field::kUsername, ""}, {Field::kNote, "new note"}};
++  const auto change = client_.Put(id, std::move(content));
++  ASSERT_TRUE(change);
++  EXPECT_EQ(change->put[0]->version, 2u);
++  file_.Apply(*change);
++
++  const auto items = client_.List();
++  ASSERT_EQ(items.size(), 1u);
++  EXPECT_EQ(items[0]->title, "New title");
++  EXPECT_EQ(items[0]->username, "");
++  EXPECT_EQ(items[0]->modified - items[0]->created, base::Seconds(10));
++  EXPECT_EQ(client_.Reveal(id, Field::kPassword), kSecret);
++  EXPECT_EQ(client_.Reveal(id, Field::kNote), "new note");
++  EXPECT_FALSE(client_.Use(*old_handle, Action::kCopy));
++
++  EXPECT_FALSE(client_.Put(id, Note("Other kind", "text")));
++  EXPECT_FALSE(client_.Put(ItemId{9}, Note("Unknown", "text")));
++  EXPECT_FALSE(client_.Put(std::nullopt, Note("", "no title")));
++  EXPECT_FALSE(client_.Put(std::nullopt,
++                           Note("Too large", std::string(kMaxItemSize, 'a'))));
++  EXPECT_FALSE(client_.Put(std::nullopt, Password("http://example.test")));
++  EXPECT_EQ(client_.List().size(), 1u);
++}
++
++TEST_F(StainlessVaultWorkerTest, ReportsItemsThatCannotBeRead) {
++  const ItemId old = Add(Note("Old", "first"));
++  const auto old_row = file_.items[old].Clone();
++  file_.Apply(*client_.Put(old, Note("Old", "second")));
++  const ItemId changed = Add(Note("Changed", "text"));
++  const ItemId missing = Add(Note("Missing", "text"));
++  const ItemId good = Add(Note("Good", kSecret));
++  const ItemId removed = Add(Note("Removed", "text"));
++  const auto removed_row = file_.items[removed].Clone();
++  file_.Apply(*client_.Remove(removed));
++
++  // As someone with access to the file could do.
++  file_.items[old] = old_row.Clone();
++  file_.items[changed]->data.back() ^= 1;
++  file_.items.erase(missing);
++  file_.items[removed] = removed_row.Clone();
++
++  Client client;
++  ASSERT_EQ(client.Unlock(Recovery(), file_), UnlockResult::kOk);
++  std::vector<ItemId> expected = {old, changed, missing};
++  std::ranges::sort(expected);
++  EXPECT_EQ(client.Load(file_), expected);
++  ASSERT_EQ(client.List().size(), 1u);
++  EXPECT_EQ(client.Reveal(good, Field::kNote), kSecret);
++
++  // Only the rows that exist are removed from the file.
++  EXPECT_EQ(client.Remove(changed)->remove, std::vector<ItemId>({changed}));
++  EXPECT_TRUE(client.Remove(missing)->remove.empty());
++  EXPECT_FALSE(client.Remove(missing));
++  EXPECT_FALSE(client.Remove(removed));
++}
++
++TEST_F(StainlessVaultWorkerTest, ReplacesSlots) {
++  const ItemId id = Add(Note("Synthetic title", kSecret));
++  EXPECT_FALSE(client_.ReplaceSlots(false));
++  EXPECT_FALSE(client_.ReplaceSlots(false, mojom::NewPassphrase::New("")));
++
++  // Adding a passphrase keeps the recovery key.
++  auto added =
++      client_.ReplaceSlots(false, mojom::NewPassphrase::New(kPassphrase));
++  ASSERT_TRUE(added);
++  EXPECT_FALSE(added->recovery_key);
++  file_.Apply(*added->change);
++  EXPECT_EQ(Client().Unlock(Recovery(), file_), UnlockResult::kOk);
++
++  // A new recovery key keeps the passphrase.
++  auto replaced = client_.ReplaceSlots(true);
++  ASSERT_TRUE(replaced && replaced->recovery_key);
++  file_.Apply(*replaced->change);
++  EXPECT_EQ(Client().Unlock(Recovery(), file_), UnlockResult::kWrongSecret);
++  recovery_key_ = *replaced->recovery_key;
++  Client client;
++  ASSERT_EQ(client.Unlock(mojom::SlotSecret::NewPassphrase(kPassphrase), file_),
++            UnlockResult::kOk);
++  EXPECT_TRUE(client.Load(file_).empty());
++  EXPECT_EQ(client.Reveal(id, Field::kNote), kSecret);
++
++  // Removing the passphrase. The worker goes on with the new key.
++  file_.Apply(
++      *client.ReplaceSlots(false, mojom::NewPassphrase::New(std::nullopt))
++           ->change);
++  EXPECT_EQ(
++      Client().Unlock(mojom::SlotSecret::NewPassphrase(kPassphrase), file_),
++      UnlockResult::kWrongSecret);
++  EXPECT_EQ(client.Reveal(id, Field::kNote), kSecret);
++  file_.Apply(*client.Put(id, Note("Synthetic title", "changed")));
++  Client last;
++  ASSERT_EQ(last.Unlock(Recovery(), file_), UnlockResult::kOk);
++  EXPECT_TRUE(last.Load(file_).empty());
++  EXPECT_EQ(last.Reveal(id, Field::kNote), "changed");
++}
++
++TEST_F(StainlessVaultWorkerTest, FindsPasswordsForExactlyOneOrigin) {
++  const url::Origin site = Site("https://login.example.test");
++  Add(Password("https://login.example.test"));
++  Add(Note("https://login.example.test", kSecret));
++  for (const char* other :
++       {"https://example.test", "https://a.login.example.test",
++        "https://login.example.test:8443", "http://login.example.test",
++        "https://login.examp1e.test", "https://xn--lgin-6qa.example.test"}) {
++    EXPECT_TRUE(client_.Find(Site(other)).empty()) << other;
++  }
++  EXPECT_TRUE(client_.Find(site.DeriveNewOpaqueOrigin()).empty());
++
++  auto matches = client_.Find(site);
++  ASSERT_EQ(matches.size(), 1u);
++  EXPECT_EQ(matches[0]->username, "synthetic-user");
++  const auto values = client_.Use(matches[0]->token, Action::kFill, site);
++  ASSERT_TRUE(values);
++  EXPECT_EQ(*values, (base::flat_map<Field, std::string>{
++                         {Field::kUsername, "synthetic-user"},
++                         {Field::kPassword, kSecret}}));
++  EXPECT_FALSE(client_.Use(matches[0]->token, Action::kFill, site));
++}
++
++TEST_F(StainlessVaultWorkerTest, HandlesDoNotLeadToOtherThings) {
++  const url::Origin site = Site("https://login.example.test");
++  const ItemId id = Add(Password("https://login.example.test"));
++  EXPECT_FALSE(client_.GetHandle(id, Field::kPassword, Action::kFill));
++  EXPECT_FALSE(client_.GetHandle(id, Field::kNote, Action::kReveal));
++  EXPECT_FALSE(client_.GetHandle(ItemId{9}, Field::kPassword, Action::kReveal));
++
++  EXPECT_FALSE(client_.Use(client_.Find(site)[0]->token, Action::kReveal));
++  EXPECT_FALSE(client_.Use(client_.Find(site)[0]->token, Action::kFill,
++                           Site("https://example.test")));
++  EXPECT_FALSE(client_.Use(base::UnguessableToken::Create(), Action::kReveal));
++
++  const auto expired = client_.GetHandle(id, Field::kPassword, Action::kReveal);
++  environment_.AdvanceClock(HandleTable::kLifetime);
++  EXPECT_FALSE(client_.Use(*expired, Action::kReveal));
++
++  // The same vault, opened again.
++  const auto handle = client_.GetHandle(id, Field::kPassword, Action::kReveal);
++  Client again;
++  ASSERT_EQ(again.Unlock(Recovery(), file_), UnlockResult::kOk);
++  again.Load(file_);
++  EXPECT_FALSE(again.Use(*handle, Action::kReveal));
++  EXPECT_TRUE(client_.Use(*handle, Action::kReveal));
++}
++
++TEST_F(StainlessVaultWorkerTest, WhatIsWrittenHoldsNoPlaintext) {
++  Add(Note("Marked title", kSecret));
++  for (const auto& [id, item] : file_.items) {
++    const std::string data(item->data.begin(), item->data.end());
++    EXPECT_EQ(data.find(kSecret), std::string::npos);
++    EXPECT_EQ(data.find("Marked title"), std::string::npos);
++  }
++}
++
++TEST(StainlessVaultHardeningTest, RemovesTheCrashHandler) {
++  constexpr exception_mask_t kMask =
++      EXC_MASK_CRASH | EXC_MASK_RESOURCE | EXC_MASK_GUARD;
++  EXPECT_TRUE(DisableCrashDumps());
++  std::array<exception_mask_t, EXC_TYPES_COUNT> masks;
++  std::array<mach_port_t, EXC_TYPES_COUNT> ports;
++  std::array<exception_behavior_t, EXC_TYPES_COUNT> behaviors;
++  std::array<thread_state_flavor_t, EXC_TYPES_COUNT> flavors;
++  mach_msg_type_number_t count = EXC_TYPES_COUNT;
++  ASSERT_EQ(
++      task_get_exception_ports(mach_task_self(), kMask, masks.data(), &count,
++                               ports.data(), behaviors.data(), flavors.data()),
++      KERN_SUCCESS);
++  for (mach_port_t port : base::span(ports).first(count)) {
++    EXPECT_EQ(port, kern_return_t{MACH_PORT_NULL});
++  }
++  std::array<uint8_t, 32> key = {};
++  EXPECT_TRUE(KeepInMemory(key.data(), key.size()));
++}
++
++}  // namespace
++}  // namespace stainless_vault

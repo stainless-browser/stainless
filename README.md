@@ -172,13 +172,21 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
 
 ## Features
 
-**In published previews** (newest: 0.1.0-preview.16):
+**In published previews** (newest: 0.1.0-preview.17):
 
 - Everyday Chromium browsing: tabs and windows, bookmarks, history, find and zoom, downloads,
   print and PDF, settings, Incognito and DevTools.
 - Built-in Google services removed, with the [gaps documented](docs/degoogling.md), and
   on-device [threat-list blocking and opt-in password breach checks](docs/threat-protection.md).
 - A separate Stainless profile and Keychain identity.
+- [Ad and tracker blocking](docs/ad-tracker-blocking.md) on every site by default, with your own rules.
+- For each profile: [firewall rules](docs/firewall.md), [your own proxy](docs/proxy-dns.md), a
+  [list of what you allowed sites to do](docs/permission-list.md) and an encrypted, local
+  [audit log](docs/audit-log.md) of changes.
+- [Connection details and warnings](docs/connection-details.md), and [risky downloads](docs/risky-downloads.md)
+  that wait until you keep them.
+- [Spaces](docs/spaces.md), named windows to switch between, and an optional local
+  [dashboard](docs/new-tab-dashboard.md) on new tabs.
 - Opt-in automatic updates with hash verification and failed-launch rollback.
 - A [command palette](docs/build-macos.md#browser-command-palette) (**Command+Shift+P**), a
   [keyboard shortcut editor](docs/build-macos.md#profile-keyboard-shortcuts) and
