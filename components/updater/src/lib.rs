@@ -5,6 +5,7 @@ pub mod install;
 pub mod mirrors;
 pub mod network;
 pub mod offline;
+pub mod privacy;
 pub mod trust;
 
 use anyhow::{Context, Result, ensure};

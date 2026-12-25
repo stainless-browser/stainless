@@ -3,8 +3,8 @@ use fs2::FileExt;
 use stainless_audit::bundle::Environment;
 use stainless_profiles::native;
 use stainless_updater::{
-    Locations, Status, activity, bundle, history, install, mirrors, network, offline, state_folder,
-    trust, write_json,
+    Locations, Status, activity, bundle, history, install, mirrors, network, offline, privacy,
+    state_folder, trust, write_json,
 };
 use std::io::Read;
 use std::path::Path;
@@ -22,6 +22,16 @@ fn main() {
                 eprintln!("Cannot report native profile failure: {report_error:#}");
             }
             eprintln!("Stainless profiles: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|command| command == privacy::COMMAND)
+    {
+        if let Err(error) = record_privacy_change() {
+            eprintln!("Stainless updater: cannot record a changed setting: {error:#}");
             std::process::exit(1);
         }
         return;
@@ -65,6 +75,17 @@ fn native_profiles(operation: native::Operation) -> Result<()> {
         history::record_profile_change(&state_folder(Path::new(&home)), &decision, &result);
     }
     result
+}
+
+/// The log has its own lock, so a running update does not lose the event.
+fn record_privacy_change() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let [_, flag, app, change @ ..] = args.as_slice() else {
+        anyhow::bail!("Name the app and the changed setting");
+    };
+    ensure!(flag == "--app", "Name the app and the changed setting");
+    let locations = Locations::for_app(Path::new(app))?;
+    history::record_privacy_change(&locations.state, &privacy::Change::parse(change)?)
 }
 
 fn execute() -> Result<Status> {
