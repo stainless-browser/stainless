@@ -121,15 +121,23 @@ The default branch is versioned **0.1.0-preview.17, build 17**
 ([`chromium/manifest.json`](../chromium/manifest.json)), prepared for release but not published.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
-New since preview.16: [built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by
-default, with your own rules and optional [regional lists](ad-tracker-blocking.md#regional-lists), a list of what was
-blocked on each page, [updates from a file](offline-updates.md) for Macs without internet access, a
-[network rate per process](resource-overview.md#metrics-and-attribution) in the
-resource overview, an encrypted [audit log](audit-log.md) of update decisions,
-profile changes and changed privacy settings with signed export,
-[certificate and connection details](connection-details.md) with warnings for weaker connections, and an
-[update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after
-the update bar is closed.
+
+New since preview.16:
+
+- [Built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by default, with your own rules,
+  optional [regional lists](ad-tracker-blocking.md#regional-lists) and a list of what was blocked on each page.
+- [Certificate and connection details](connection-details.md) with warnings for weaker connections.
+- An encrypted [audit log](audit-log.md) of update decisions, profile changes and changed privacy settings,
+  with signed export.
+- [Updates from a file](offline-updates.md) for Macs without internet access.
+- The [network rate per process](resource-overview.md#metrics-and-attribution) in the resource overview.
+- An [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after the
+  update bar is closed.
+- Estimated battery use and site storage in the [resource overview](resource-overview.md#metrics-and-attribution).
+- An optional, local [dashboard](new-tab-dashboard.md) on new tabs.
+- [Stricter connection rules](connection-details.md#stricter-rules-in-private-modes) in managed Incognito and Guest.
+- One [list of what you allowed sites to do](permission-list.md).
+
 The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
 25 December 2026, including ad blocking with a site exception. What was not run is
 listed under [tests not run](#tests-not-run).
@@ -140,21 +148,20 @@ isolated VM, and browser tests enforce the
 [architecture and threat model](architecture-threat-model.md) maps the current source.
 Publishing it follows the [release process](releasing.md).
 
-In the source but not in preview.17:
-
-- One [list of what you allowed sites to do](permission-list.md).
-
 ## Tests not run
 
 Tests that open windows do not run on the maintainer's desktop. They need a separate Mac or a macOS VM.
 Open for the current source:
 
-- The native browser tests for the network rate and the update notice. They compile.
+- The native browser tests for the network rate, the update notice, the battery and site storage columns
+  and the encryption rules of each mode. They compile.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
-  import dialog, the list of allowed permissions with a real device in it, and the update notice.
+  import dialog, the update notice, the battery and site storage columns, the new tab dashboard, the
+  question before an unencrypted site in private modes and the list of allowed permissions with a real
+  device in it.
 
 ## Open release gates
 

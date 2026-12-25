@@ -1,6 +1,6 @@
 # Allowed permissions
 
-*Current source.* Installed previews do not have this yet.
+*From preview.17.*
 
 **Settings > Privacy and security > Site settings > Allowed permissions** lists what you allowed sites
 to do, on one page. Chromium shows the same settings per site or per permission only.

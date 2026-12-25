@@ -17,10 +17,11 @@ from which preview a newer feature is available.
 | [Feature availability](degoogling.md) | Removed Google services, replacement gaps and compatibility |
 | [Threat lists and breach checks](threat-protection.md) | On-device phishing/malware domain blocking and opt-in password breach checks |
 | [Ad and tracker blocking](ad-tracker-blocking.md) | Built-in EasyList and EasyPrivacy rules, regional lists, your own rules, 30-day site exceptions, and which rule blocked a request |
-| [Allowed permissions](permission-list.md) | What you allowed sites to do, with dates, in one list with a Remove button (*current source*) |
+| [Allowed permissions](permission-list.md) | What you allowed sites to do, with dates, in one list with a Remove button |
 | [Certificate and connection details](connection-details.md) | Who vouches for a site, how it is encrypted, what was not checked, and warnings when a connection gets weaker |
 | [Profiles, modes and recovery](profile-isolation.md) | Managed Standard/Incognito profiles, memory-only Guest, per-root Safe Storage keys, manual and automatic startup Safe Mode, backups and update recovery |
 | [Session restore](session-restore.md) | Loading restored tabs only when selected, and reviewing the previous session in Safe Mode |
+| [New tab dashboard](new-tab-dashboard.md) | Optional local page with recently closed tabs, bookmarks, downloads and privacy settings |
 | [First-run setup](first-run-setup.md) | Optional, account-free setup for search, privacy, default browser and import |
 | [Site compatibility](site-compatibility.md) | The Stainless user agent and expiring per-site Google Chrome identity overrides |
 | [Saved-history privacy](history-privacy.md) | How saved history stays local |
