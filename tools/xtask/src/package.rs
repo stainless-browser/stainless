@@ -9,9 +9,13 @@ use std::io::{Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 const PRODUCT_COPYRIGHT: &str = "Copyright Synctune Open. All rights reserved.";
 const STATUS_ICON: &str = "stainless-status.png";
+const DETACH_ATTEMPTS: u32 = 5;
+const DETACH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 // The updater's 18-point menu-bar item, rendered at Retina size as a one-color template.
 fn render_status_icon(workspace: &Workspace, destination: &Path) -> Result<()> {
@@ -679,9 +683,21 @@ impl MountedDiskImage {
         if !self.attached {
             return Ok(());
         }
-        let result = run(Command::new("/usr/bin/hdiutil")
-            .args(["detach", "-quiet"])
-            .arg(&self.root));
+        // Spotlight and other system services can keep a new volume busy for a moment.
+        let mut attempt = 1;
+        let result = loop {
+            let result = run(Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-quiet"])
+                .arg(&self.root));
+            match result {
+                Err(error) if attempt < DETACH_ATTEMPTS => {
+                    eprintln!("Detach attempt {attempt} of {DETACH_ATTEMPTS} failed: {error:#}");
+                    thread::sleep(DETACH_RETRY_DELAY);
+                    attempt += 1;
+                }
+                result => break result,
+            }
+        };
         self.attached = false;
         if result.is_err()
             && let Some(staging) = self.staging.take()
