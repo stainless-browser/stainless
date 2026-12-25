@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const THREAT_TEST_HOST: &str = "threat-test.example.com";
 /// EasyList turns its general hiding rules off for 127.0.0.1 and localhost.
 const BLOCKER_TEST_HOST: &str = "blocker-test.example.com";
+/// First byte of a TLS connection.
+const TLS_HANDSHAKE: u8 = 0x16;
 
 /// Stops a smoke helper and every process it started. Wrappers such as depot_tools'
 /// `python-bin/python3` run their interpreter as a child rather than exec'ing it, so killing
@@ -114,14 +116,20 @@ impl Fixture {
                 workers.push(std::thread::spawn(move || -> Result<()> {
                 stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                 let mut reader = BufReader::new(stream);
-                let mut request = String::new();
-                match reader.read_line(&mut request) {
-                    Ok(0) => return Ok(()),
+                match reader.fill_buf() {
+                    Ok([]) => return Ok(()),
+                    // The browser tries HTTPS first. Answer in plain text, as an HTTP-only site does.
+                    Ok([TLS_HANDSHAKE, ..]) => {
+                        reader.get_mut().write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                        return Ok(());
+                    }
                     Ok(_) => {}
                     Err(error) if matches!(error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(()),
                     Err(error) => return Err(error.into()),
                 }
+                let mut request = String::new();
+                reader.read_line(&mut request)?;
                 let mut header_bytes = request.len();
                 loop {
                     let mut line = String::new();
@@ -1499,24 +1507,101 @@ fn check_settings_ui(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_managed_incognito(
+/// Rules that managed Incognito and Guest share, and what they do on real pages.
+fn check_private_mode(
     driver: &Driver,
-    app: &Path,
-    profile: &Path,
-    downloads: &Path,
+    session: &str,
+    policies: &Value,
     fixture: &Fixture,
+    tls_port: u16,
 ) -> Result<()> {
-    let session = driver.start_session(app, profile, downloads, BrowserMode::ManagedIncognito)?;
-    let policies = check_builtin_policies(driver, &session)?;
     for (name, value) in [
         ("IncognitoModeAvailability", json!(2)),
         ("BrowserAddPersonEnabled", json!(false)),
         ("PasswordManagerEnabled", json!(false)),
         ("BackgroundModeEnabled", json!(false)),
         ("ExtensionInstallBlocklist", json!(["*"])),
+        ("HttpsOnlyMode", json!("force_enabled")),
+        ("SSLErrorOverrideAllowed", json!(false)),
+        ("DefaultInsecureContentSetting", json!(2)),
     ] {
         validate_builtin_policy(name, &policies[name], &value)?;
     }
+    let plain = format!(
+        "http://{BLOCKER_TEST_HOST}:{}/normal",
+        fixture.address.port()
+    );
+    // Chromium asks in a native dialog over an empty error page, which scripts cannot see.
+    let page = open_warning(driver, session, &plain)?;
+    ensure!(
+        page["address"] == "chrome-error://chromewebdata/" && page["text"] == "",
+        "A private mode opened an unencrypted site without asking: {page}"
+    );
+    check_certificate_warning(driver, session, tls_port, false)
+}
+
+/// Opens an address that may fail to load, and describes the warning page shown for it.
+fn open_warning(driver: &Driver, session: &str, url: &str) -> Result<Value> {
+    // ChromeDriver reports a certificate error for the navigation; the page is still shown.
+    let response: Value = driver
+        .client
+        .post(format!("{}/session/{session}/url", driver.endpoint))
+        .json(&json!({"url": url}))
+        .send()?
+        .json()?;
+    let mut page = driver.post(
+        session,
+        "/execute/sync",
+        json!({
+            "script": r#"
+                const link = document.querySelector('#proceed-link');
+                const button = document.querySelector('#proceed-button');
+                return {
+                    warning: !!document.querySelector('#main-message'),
+                    canProceed: [link, button].some(e =>
+                        e && e.textContent.trim() !== '' && !e.classList.contains('hidden')),
+                    errorCode: document.querySelector('#error-code')?.textContent.trim() ?? '',
+                    address: location.href,
+                    text: document.body?.innerText.slice(0, 200) ?? '',
+                };
+            "#,
+            "args": []
+        }),
+    )?;
+    page["navigation"] = response["value"]["error"].clone();
+    Ok(page)
+}
+
+/// A self-signed certificate is always refused; only Standard offers to continue.
+fn check_certificate_warning(
+    driver: &Driver,
+    session: &str,
+    tls_port: u16,
+    can_proceed: bool,
+) -> Result<()> {
+    let page = open_warning(driver, session, &format!("https://localhost:{tls_port}/"))?;
+    ensure!(
+        page["warning"] == true
+            && page["errorCode"]
+                .as_str()
+                .is_some_and(|code| code.eq_ignore_ascii_case("net::ERR_CERT_AUTHORITY_INVALID"))
+            && page["canProceed"] == can_proceed,
+        "Wrong warning for a self-signed certificate, expected canProceed {can_proceed}: {page}"
+    );
+    Ok(())
+}
+
+fn check_managed_incognito(
+    driver: &Driver,
+    app: &Path,
+    profile: &Path,
+    downloads: &Path,
+    fixture: &Fixture,
+    tls_port: u16,
+) -> Result<()> {
+    let session = driver.start_session(app, profile, downloads, BrowserMode::ManagedIncognito)?;
+    let policies = check_builtin_policies(driver, &session)?;
+    check_private_mode(driver, &session, &policies, fixture, tls_port)?;
     driver.post(&session, "/url", json!({"url": fixture.url("/normal")}))?;
     let cookies = driver.post(
         &session,
@@ -1538,17 +1623,14 @@ fn check_managed_guest(
     app: &Path,
     profile: &Path,
     fixture: &Fixture,
+    tls_port: u16,
 ) -> Result<()> {
     let downloads = profile.with_extension("downloads");
     fs::create_dir_all(&downloads)?;
     let session = driver.start_session(app, profile, &downloads, BrowserMode::ManagedGuest)?;
     let policies = check_builtin_policies(driver, &session)?;
+    check_private_mode(driver, &session, &policies, fixture, tls_port)?;
     for (name, value) in [
-        ("IncognitoModeAvailability", json!(2)),
-        ("BrowserAddPersonEnabled", json!(false)),
-        ("PasswordManagerEnabled", json!(false)),
-        ("BackgroundModeEnabled", json!(false)),
-        ("ExtensionInstallBlocklist", json!(["*"])),
         ("DownloadRestrictions", json!(3)),
         ("PrinterTypeDenyList", json!(["pdf"])),
         ("DefaultFileSystemWriteGuardSetting", json!(2)),
@@ -2484,12 +2566,14 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &temporary.path().join("managed-incognito"),
         &downloads,
         &fixture,
+        tls_port,
     )?;
     check_managed_guest(
         &driver,
         app,
         &temporary.path().join("managed-guest"),
         &fixture,
+        tls_port,
     )?;
     check_managed_safe_mode(
         &driver,
@@ -2514,29 +2598,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         synthetic_bookmarks(&driver, &session, None)? == [bookmarked.as_str()],
         "The synthetic bookmark did not survive the browser restarts"
     );
-    let response: Value = driver
-        .client
-        .post(format!("{}/session/{}/url", driver.endpoint, session.id))
-        .json(&json!({"url":format!("https://localhost:{tls_port}/")}))
-        .send()?
-        .json()?;
-    if response["value"]["error"] != "insecure certificate" {
-        let interstitial = driver.post(
-            &session,
-            "/execute/sync",
-            json!({
-                "script": "return {title: document.title, errorCode: document.querySelector('#error-code')?.textContent, fixtureLoaded: document.body.textContent.includes('synthetic Stainless HTTPS fixture')};",
-                "args": []
-            }),
-        )?;
-        ensure!(
-            interstitial["errorCode"].as_str().is_some_and(|code| code
-                .trim()
-                .eq_ignore_ascii_case("net::ERR_CERT_AUTHORITY_INVALID"))
-                && interstitial["fixtureLoaded"] == false,
-            "Self-signed TLS did not produce a certificate interstitial: {interstitial}; navigation: {response}"
-        );
-    }
+    check_certificate_warning(&driver, &session, tls_port, true)?;
     driver.post(&session, "/url", json!({"url": "https://example.com/"}))?;
     let trusted_https = driver.post(
         &session,

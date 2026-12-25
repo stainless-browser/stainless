@@ -88,6 +88,8 @@ impl Mode {
             // Guest blocks downloads, Save Page As, Save as PDF and File System Access writes.
             user_directed_downloads: matches!(self, Self::Standard | Self::Incognito),
             direct_network: unavailable_reason.is_none(),
+            // Warns before unencrypted sites, with no way past a certificate error.
+            strict_tls: matches!(self, Self::Incognito | Self::Guest),
         }
     }
 
@@ -157,6 +159,7 @@ pub struct ModePolicy {
     pub vault: bool,
     pub user_directed_downloads: bool,
     pub direct_network: bool,
+    pub strict_tls: bool,
 }
 
 pub struct LaunchRequest {

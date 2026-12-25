@@ -135,6 +135,7 @@ New since preview.16:
   update bar is closed.
 - Estimated battery use and site storage in the [resource overview](resource-overview.md#metrics-and-attribution).
 - An optional, local [dashboard](new-tab-dashboard.md) on new tabs.
+- [Stricter connection rules](connection-details.md#stricter-rules-in-private-modes) in managed Incognito and Guest.
 
 The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
 25 December 2026, including ad blocking with a site exception. What was not run is
@@ -151,13 +152,14 @@ Publishing it follows the [release process](releasing.md).
 Tests that open windows do not run on the maintainer's desktop. They need a separate Mac or a macOS VM.
 Open for the current source:
 
-- The native browser tests for the network rate, the update notice and the battery and site storage
-  columns. They compile.
+- The native browser tests for the network rate, the update notice, the battery and site storage columns
+  and the encryption rules of each mode. They compile.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
-  import dialog, the update notice, the battery and site storage columns and the new tab dashboard.
+  import dialog, the update notice, the battery and site storage columns, the new tab dashboard and the
+  question before an unencrypted site in private modes.
 
 ## Open release gates
 
