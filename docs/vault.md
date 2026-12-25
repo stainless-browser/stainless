@@ -83,7 +83,9 @@ Chromium's password manager page, its export and **Delete browsing data** do not
   Firefox, Apple Passwords, Bitwarden, LastPass, KeePassXC and Proton Pass are known; the first row must have them.
 - Items without a site are imported too. Those whose only site is plain HTTP or an app are not.
 - From CXF, API keys are read too, and custom fields go into the note. The list names what cannot be imported yet,
-  such as passkeys and cards.
+  such as cards.
+- Passkeys are read from CXF too. The vault lists them with their site, and exports them. **It cannot sign in with
+  them yet**, so keep them in the other password manager.
 - Folders, tags and files are not imported, nor custom fields and cards from CSV. Check before you delete anything
   in the other password manager.
 - Nothing in the vault is replaced.

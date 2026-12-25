@@ -1594,6 +1594,19 @@ fn check_vault(
         await until(() => $('file-summary').textContent.includes('1 new, 0 already in the vault, 1 cannot'));
         $('import-file-now').click();
         await until(() => $('items').children.length === 4 && !$('delete-file').hidden);
+        const keyPair = await crypto.subtle.generateKey({name: 'ECDSA', namedCurve: 'P-256'}, true, ['sign']);
+        const base64url = bytes => new Uint8Array(bytes).toBase64({alphabet: 'base64url', omitPadding: true});
+        choose(JSON.stringify({version: {major: 1, minor: 0}, accounts: [{items: [{title: 'Synthetic passkey', credentials: [{
+            type: 'passkey', rpId: 'passkey.example.test', username: 'passkey-user', userDisplayName: '', userHandle: 'AQ',
+            credentialId: 'AQIDBAUGBwgJCgsMDQ4PEA', key: base64url(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey))}]}]}]}));
+        await until(() => $('file-summary').textContent.includes('1 new, 0 already in the vault'));
+        $('import-file-now').click();
+        await until(() => $('items').children.length === 5);
+        const passkey = [...$('items').children].find(item => item.textContent.includes('Synthetic passkey'));
+        // Nothing can be opened or copied.
+        if (!passkey.textContent.includes('Passkey for passkey.example.test, passkey-user') || passkey.querySelectorAll('button').length !== 1) {
+          throw new Error('The passkey is shown as ' + passkey.textContent);
+        }
         const encoded = Uint8Array.fromBase64(ageFile);
         choose(encoded);
         await until(() => !$('open-file').hidden);
@@ -1677,7 +1690,7 @@ fn check_vault(
     let unlocked = run(
         "using it again",
         r#"
-        await until(() => state() === 'unlocked' && $('items').children.length === 4);
+        await until(() => state() === 'unlocked' && $('items').children.length === 5);
         $('lock-after').value = '60';
         $('lock-after').dispatchEvent(new Event('change'));
         $('new-recovery').click();
@@ -1693,7 +1706,7 @@ fn check_vault(
     )?;
     ensure!(
         unlocked
-            == json!({"titles": ["From a file", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
+            == json!({"titles": ["From a file", "Synthetic passkey", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
         "The vault lost an item or its lock time: {unlocked}"
     );
     Ok(())

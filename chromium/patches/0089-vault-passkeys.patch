@@ -1,0 +1,1507 @@
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 14167c0176c57e9c5920fa719d42efba631a00eb..673a46479be1e1a30e01d0c2eb998fcffa999750 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -534,8 +534,11 @@ function row(id, title, note, ...buttons) {
+ function renderItem(item) {
+   return row(
+       item.id, item.title,
+-      item.username || new Date(item.modified).toLocaleDateString(),
+-      button('Open', item.title, async () => {
++      [item.kind === 'passkey' ? 'Passkey for ' + item.passkeySite : '',
++       item.username || new Date(item.modified).toLocaleDateString()]
++          .filter(Boolean).join(', '),
++      ...(item.kind === 'passkey' ? [] :
++          [button('Open', item.title, async () => {
+         if (item.kind === 'password') {
+           openPassword(item);
+           return;
+@@ -547,8 +550,8 @@ function renderItem(item) {
+         const reply = !item.secret ? {text: ''} :
+             await ask('reveal', item.id, 'note');
+         if (reply) openEditor(item.id, item.title, reply.text);
+-      }),
+-      ...(item.kind === 'note' || !item.secret ? [] :
++      })]),
++      ...(!['password', 'token'].includes(item.kind) || !item.secret ? [] :
+           [button('Copy', item.title, async () => {
+             if (await ask('copy', item.id, item.kind)) {
+               say('Copied. It leaves the clipboard after a minute.');
+@@ -562,7 +565,10 @@ function renderItem(item) {
+                   `${reply.seconds} more seconds.`);
+             }
+           })]),
+-      removeButton(item.id, item.title));
++      // Two passkeys of one site must not sound the same.
++      removeButton(item.id, item.kind === 'passkey' ?
++          `the passkey ${item.username} for ${item.passkeySite}` :
++          item.title));
+ }
+ 
+ function render(state) {
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index a357f2ec94f605699d68ea250b0e7f2a98de00d3..21453c34aeac6cde56f97f188d6f26a2c06b2cd7 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -801,19 +801,19 @@ void VaultService::ImportFile(const std::vector<uint8_t>& file,
+     return;
+   }
+   OnUsed();
+-  worker_->ReadImportFile(
+-      file, passphrase,
+-      base::BindOnce(&VaultService::OnImportFileRead,
+-                     session_factory_.GetWeakPtr(), write,
++  worker_->ImportFile(
++      file, passphrase, write,
++      base::BindOnce(&VaultService::OnFileImported,
++                     session_factory_.GetWeakPtr(),
+                      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+                          std::move(callback), VaultResult::kCancelled,
+-                         std::vector<FileEntry>())));
++                         std::vector<mojom::FileEntryPtr>())));
+ }
+ 
+-void VaultService::OnImportFileRead(bool write,
+-                                    ImportFileCallback callback,
+-                                    mojom::ReadFileResult result,
+-                                    std::vector<mojom::ItemContentPtr> items) {
++void VaultService::OnFileImported(ImportFileCallback callback,
++                                  mojom::ReadFileResult result,
++                                  std::vector<mojom::FileEntryPtr> entries,
++                                  mojom::ChangePtr change) {
+   if (result != mojom::ReadFileResult::kOk) {
+     std::move(callback).Run(result == mojom::ReadFileResult::kWrongPassphrase
+                                 ? VaultResult::kWrongSecret
+@@ -821,30 +821,18 @@ void VaultService::OnImportFileRead(bool write,
+                             {});
+     return;
+   }
+-  std::vector<FileEntry> entries;
+-  for (const mojom::ItemContentPtr& item : items) {
+-    const auto username = item->fields.find(mojom::Field::kUsername);
+-    entries.push_back(
+-        {item->title,
+-         username == item->fields.end() ? std::string() : username->second,
+-         mojom::ImportResult::kRefused});
+-  }
+-  Import(std::move(items), write,
+-         base::BindOnce(
+-             [](std::vector<FileEntry> entries, ImportFileCallback callback,
+-                VaultResult result,
+-                const std::vector<mojom::ImportResult>& results) {
+-               if (result != VaultResult::kOk) {
+-                 std::move(callback).Run(result, {});
+-                 return;
+-               }
+-               CHECK_EQ(entries.size(), results.size());
+-               for (size_t i = 0; i < entries.size(); ++i) {
+-                 entries[i].result = results[i];
+-               }
+-               std::move(callback).Run(result, std::move(entries));
+-             },
+-             std::move(entries), std::move(callback)));
++  auto reply = base::BindOnce(
++      [](ImportFileCallback callback, std::vector<mojom::FileEntryPtr> entries,
++         VaultResult result) {
++        std::move(callback).Run(result, std::move(entries));
++      },
++      std::move(callback), std::move(entries));
++  if (change) {
++    platform_->Record(VaultEvent::kImported);
++    OnChange(std::move(reply), std::move(change));
++  } else {
++    std::move(reply).Run(VaultResult::kOk);
++  }
+ }
+ 
+ void VaultService::Import(std::vector<mojom::ItemContentPtr> items,
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 96527c0f1ce487e5ee03f2674d9a0f5a156f4bcf..27e993452defc42da5814e8fa218af7dd985737f 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -210,14 +210,8 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   using ExportCallback =
+       base::OnceCallback<void(VaultResult, const std::vector<uint8_t>&)>;
+   void Export(const std::string& passphrase, ExportCallback callback);
+-  // One item of a file, without its secrets.
+-  struct FileEntry {
+-    std::string title;
+-    std::string username;
+-    mojom::ImportResult result;
+-  };
+   using ImportFileCallback =
+-      base::OnceCallback<void(VaultResult, std::vector<FileEntry>)>;
++      base::OnceCallback<void(VaultResult, std::vector<mojom::FileEntryPtr>)>;
+   // `file` is a CSV or CXF file of another password manager, or an export. Only
+   // an export needs the passphrase: kWrongSecret if it is missing or wrong.
+   void ImportFile(const std::vector<uint8_t>& file,
+@@ -306,10 +300,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                        bool saved,
+                        mojom::ChangePtr change);
+   void OnImported(ImportCallback callback, mojom::ImportReportPtr report);
+-  void OnImportFileRead(bool write,
+-                        ImportFileCallback callback,
+-                        mojom::ReadFileResult result,
+-                        std::vector<mojom::ItemContentPtr> items);
++  void OnFileImported(ImportFileCallback callback,
++                      mojom::ReadFileResult result,
++                      std::vector<mojom::FileEntryPtr> entries,
++                      mojom::ChangePtr change);
+   void OnExportAllowed(const std::string& passphrase,
+                        ExportCallback callback,
+                        base::expected<void, EnclaveError> allowed);
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index c63bf607bd48f72c40200e2abcb333f90c32eaae..c23c0e728e1d7fd645389013254d1ac611d8e2a9 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -179,15 +179,14 @@ TEST_F(StainlessVaultServiceTest, CopiesAToken) {
+ 
+ TEST_F(StainlessVaultServiceTest, ImportsAFile) {
+   const auto import = [&](const std::string& text, bool write) {
+-    base::test::TestFuture<VaultResult, std::vector<VaultService::FileEntry>>
+-        done;
++    base::test::TestFuture<VaultResult, std::vector<mojom::FileEntryPtr>> done;
+     service_->ImportFile(base::ToVector(base::as_byte_span(text)), "", write,
+                          done.GetCallback());
+     auto [result, entries] = done.Take();
+     std::vector<mojom::ImportResult> results;
+     for (const auto& entry : entries) {
+-      EXPECT_NE(entry.title, "");
+-      results.push_back(entry.result);
++      EXPECT_NE(entry->title, "");
++      results.push_back(entry->result);
+     }
+     return std::pair(result, results);
+   };
+@@ -229,13 +228,12 @@ TEST_F(StainlessVaultServiceTest, ExportsAFileThatItCanImport) {
+   };
+   const auto import = [&](const std::vector<uint8_t>& file,
+                           const std::string& passphrase) {
+-    base::test::TestFuture<VaultResult, std::vector<VaultService::FileEntry>>
+-        done;
++    base::test::TestFuture<VaultResult, std::vector<mojom::FileEntryPtr>> done;
+     service_->ImportFile(file, passphrase, true, done.GetCallback());
+     auto [result, entries] = done.Take();
+     std::vector<mojom::ImportResult> results;
+     for (const auto& entry : entries) {
+-      results.push_back(entry.result);
++      results.push_back(entry->result);
+     }
+     return std::pair(result, results);
+   };
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 98badce90f95d122119d7157fba988fef1b1143a..f56898cbf5663c4538394cccfc09cd405cc30da0 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -97,6 +97,8 @@ const char* KindName(mojom::ItemKind kind) {
+       return "note";
+     case mojom::ItemKind::kToken:
+       return "token";
++    case mojom::ItemKind::kPasskey:
++      return "passkey";
+   }
+ }
+ 
+@@ -249,6 +251,8 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               .Set("id", base::HexEncode(item->id))
+               .Set("kind", KindName(item->kind))
+               .Set("username", item->username)
++              .Set("passkeySite",
++                   item->passkey ? item->passkey->rp_id : std::string())
+               .Set("sites", std::move(sites))
+               .Set("title", item->title)
+               .Set("secret", std::ranges::any_of(
+@@ -421,13 +425,13 @@ class VaultHandler final : public content::WebUIMessageHandler,
+ 
+   void SendFile(base::Value callback,
+                 VaultResult result,
+-                std::vector<VaultService::FileEntry> entries) {
++                std::vector<mojom::FileEntryPtr> entries) {
+     base::ListValue items;
+-    for (const VaultService::FileEntry& entry : entries) {
++    for (const mojom::FileEntryPtr& entry : entries) {
+       items.Append(base::DictValue()
+-                       .Set("site", entry.title)
+-                       .Set("username", entry.username)
+-                       .Set("result", ImportResultName(entry.result)));
++                       .Set("site", entry->title)
++                       .Set("username", entry->username)
++                       .Set("result", ImportResultName(entry->result)));
+     }
+     ResolveJavascriptCallback(callback, base::DictValue()
+                                             .Set("result", ResultName(result))
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 1fe5b842c40e62eca3fecc7c6b6b5362c03f4b84..316387bc79d09bc76e157e7bf4bb75c58d1c166c 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -54,6 +54,8 @@ source_set("worker") {
+     "worker/import_helpers.h",
+     "worker/item.cc",
+     "worker/item.h",
++    "worker/passkey.cc",
++    "worker/passkey.h",
+     "worker/process_hardening.h",
+     "worker/process_hardening_mac.cc",
+     "worker/vault_worker.cc",
+@@ -90,6 +92,7 @@ source_set("unit_tests") {
+     "worker/cxf_unittest.cc",
+     "worker/import_file_unittest.cc",
+     "worker/item_unittest.cc",
++    "worker/passkey_unittest.cc",
+     "worker/vault_worker_unittest.cc",
+   ]
+   deps = [
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index c522454bcd8bcc52fd9c72067f1aeeb88f021662..e65a9a737c335eb5477f6649f2d08b8379ca81ee 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -33,6 +33,8 @@ enum ItemKind {
+   kPassword = 1,
+   kNote = 2,
+   kToken = 3,
++  // Only the worker makes one, or reads it from a file.
++  kPasskey = 4,
+ };
+ 
+ enum Field {
+@@ -43,6 +45,16 @@ enum Field {
+   kToken = 4,
+   // Never leaves the worker, only its codes do.
+   kOneTimeKey = 5,
++
++  // Of a passkey. Bytes are base64url without padding.
++  // The site, such as "example.com".
++  kRpId = 6,
++  kDisplayName = 7,
++  kUserHandle = 8,
++  kCredentialId = 9,
++  // PKCS#8. These two never leave the worker, except in an encrypted export.
++  kPasskeyKey = 10,
++  kPrfSecret = 11,
+ };
+ 
+ struct ItemContent {
+@@ -55,6 +67,14 @@ struct ItemContent {
+   map<Field, string> fields;
+ };
+ 
++// What a site knows about a passkey.
++struct PasskeyInfo {
++  string rp_id;
++  array<uint8> credential_id;
++  array<uint8> user_handle;
++  string display_name;
++};
++
+ // What the lists show. No secrets.
+ struct ItemSummary {
+   ItemId id;
+@@ -64,6 +84,8 @@ struct ItemSummary {
+   array<url.mojom.Origin> origins;
+   // The secret fields that the item has.
+   array<Field> secrets;
++  // Only for kPasskey.
++  PasskeyInfo? passkey;
+   mojo_base.mojom.Time created;
+   mojo_base.mojom.Time modified;
+ };
+@@ -114,8 +136,16 @@ struct ImportReport {
+   Change? change;
+ };
+ 
++// One item of a file, without its secrets.
++struct FileEntry {
++  string title;
++  string username;
++  ImportResult result;
++};
++
+ enum ReadFileResult {
+   kOk,
++  // Also if the items do not fit.
+   kWrongFile,
+   // Also if none was given.
+   kWrongPassphrase,
+@@ -179,6 +209,26 @@ struct SiteHints {
+   string? lookalike;
+ };
+ 
++// The salts or the results of the PRF extension.
++struct PrfValues {
++  array<uint8, 32> first;
++  array<uint8, 32>? second;
++};
++
++struct NewPasskey {
++  array<uint8> credential_id;
++  // A SubjectPublicKeyInfo of a P-256 key.
++  array<uint8> public_key;
++  PrfValues? prf;
++  Change change;
++};
++
++struct PasskeySignature {
++  array<uint8> signature;
++  // Nothing if the passkey has no secret for it.
++  PrfValues? prf;
++};
++
+ struct OneTimeCode {
+   string digits;
+   mojo_base.mojom.TimeDelta left;
+@@ -217,10 +267,11 @@ interface VaultWorker {
+   // vault already has it.
+   SavePassword(url.mojom.Origin origin, string username, string password)
+       => (bool saved, Change? change);
+-  // Reads a file for Import(): CSV or CXF of another password manager, or an
+-  // export of a vault.
+-  ReadImportFile(array<uint8> file, string passphrase)
+-      => (ReadFileResult result, array<ItemContent> items);
++  // Imports a file: CSV or CXF of another password manager, or an export of a
++  // vault. What is in it stays in the worker. Without `write` it only says what
++  // would happen.
++  ImportFile(array<uint8> file, string passphrase, bool write)
++      => (ReadFileResult result, array<FileEntry> entries, Change? change);
+   // All items as an encrypted file: CXF in an age file. Returns nothing if they
+   // do not fit.
+   Export(string passphrase) => (array<uint8>? file);
+@@ -245,6 +296,25 @@ interface VaultWorker {
+   // is not related.
+   AddOrigin(ItemId id, url.mojom.Origin origin) => (Change? change);
+ 
++  // Makes and keeps a passkey. Returns nothing if the values cannot be used. An
++  // older one for the same user stays, because the site may not take the new one.
++  CreatePasskey(string rp_id,
++                array<uint8> user_handle,
++                string username,
++                string display_name,
++                PrfValues? prf_salts) => (NewPasskey? passkey);
++  // The passkeys for exactly this site, the newest first. With `allowed`, only
++  // those with one of these credential IDs. Without, only the newest one of each
++  // user.
++  FindPasskeys(string rp_id, array<array<uint8>> allowed)
++      => (array<ItemSummary> passkeys);
++  // Signs in, after the user agreed. Returns nothing if the item is not for the
++  // site that the authenticator data is for.
++  SignWithPasskey(ItemId id,
++                  array<uint8> authenticator_data,
++                  array<uint8, 32> client_data_hash,
++                  PrfValues? prf_salts) => (PasskeySignature? signature);
++
+   // The current code of an item that has a key for them.
+   GetOneTimeCode(ItemId id) => (OneTimeCode? code);
+ 
+diff --git a/components/stainless_vault/worker/cxf.cc b/components/stainless_vault/worker/cxf.cc
+index 266d7d42d6602bc6d128792b6480159ee98c5b32..399b313c6f3e08a641e8c5982d652fc46605788e 100644
+--- a/components/stainless_vault/worker/cxf.cc
++++ b/components/stainless_vault/worker/cxf.cc
+@@ -16,6 +16,7 @@
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/vault.h"
+ #include "components/stainless_vault/worker/import_helpers.h"
++#include "components/stainless_vault/worker/passkey.h"
+ 
+ namespace stainless_vault {
+ namespace {
+@@ -25,6 +26,10 @@ using base::ListValue;
+ using mojom::Field;
+ using mojom::ItemKind;
+ 
++std::string EncodeId(base::span<const uint8_t> id) {
++  return base::Base64UrlEncode(id, base::Base64UrlEncodePolicy::OMIT_PADDING);
++}
++
+ std::string Text(const DictValue& dict, std::string_view name) {
+   const std::string* text = dict.FindString(name);
+   return text ? *text : std::string();
+@@ -48,6 +53,36 @@ std::string OneTimeKeyAddress(const DictValue& totp) {
+                                    /*use_plus=*/false)});
+ }
+ 
++// Not checked: the import refuses what cannot be used.
++Fields PasskeyFields(const DictValue& passkey) {
++  Fields fields = {
++      {Field::kRpId, Text(passkey, "rpId")},
++      {Field::kUsername, Text(passkey, "username")},
++      {Field::kDisplayName, Text(passkey, "userDisplayName")},
++      {Field::kUserHandle, Text(passkey, "userHandle")},
++      {Field::kCredentialId, Text(passkey, "credentialId")},
++      {Field::kPasskeyKey, Text(passkey, "key")},
++  };
++  const DictValue* prf =
++      passkey.FindDictByDottedPath("fido2Extensions.hmacCredentials");
++  if (prf && Text(*prf, "algorithm") == "hmac-sha256") {
++    std::string secret;
++    for (const char* name : {"credWithUV", "credWithoutUV"}) {
++      std::string part;
++      if (base::Base64UrlDecode(Text(*prf, name),
++                                base::Base64UrlDecodePolicy::IGNORE_PADDING,
++                                &part) &&
++          part.size() == 32) {
++        secret += part;
++      }
++    }
++    if (secret.size() == 64) {
++      fields[Field::kPrfSecret] = EncodeId(base::as_byte_span(secret));
++    }
++  }
++  return fields;
++}
++
+ // One item can have several credentials. The first password, the first key for
+ // codes and the notes belong together; everything else is an item of its own.
+ class ItemReader {
+@@ -99,6 +134,10 @@ class ItemReader {
+         token->origins = sites_;
+       }
+       Finish(std::move(token));
++    } else if (type == "passkey") {
++      auto passkey = New(ItemKind::kPasskey);
++      passkey->fields = PasskeyFields(credential);
++      Finish(std::move(passkey));
+     } else {
+       auto unknown = New(ItemKind::kNote);
+       unknown->title = base::StrCat({title_, " (", type, ")"});
+@@ -107,14 +146,15 @@ class ItemReader {
+   }
+ 
+   std::vector<mojom::ItemContentPtr> TakeItems() {
+-    const bool only_token = !main_ && items_.size() == 1 &&
+-                            items_.front()->kind == ItemKind::kToken;
+-    if (!main_ && !only_token && !notes_.empty()) {
++    const bool only_other = !main_ && items_.size() == 1 &&
++                            (items_.front()->kind == ItemKind::kToken ||
++                             items_.front()->kind == ItemKind::kPasskey);
++    if (!main_ && !only_other && !notes_.empty()) {
+       main_ = New(ItemKind::kNote);
+     }
+     for (const std::string& note : notes_) {
+       if (!note.empty()) {
+-        AddToNote(only_token ? *items_.front() : *main_, note);
++        AddToNote(only_other ? *items_.front() : *main_, note);
+       }
+     }
+     if (main_) {
+@@ -169,10 +209,6 @@ class ItemReader {
+   std::vector<mojom::ItemContentPtr> items_;
+ };
+ 
+-std::string EncodeId(base::span<const uint8_t> id) {
+-  return base::Base64UrlEncode(id, base::Base64UrlEncodePolicy::OMIT_PADDING);
+-}
+-
+ // Written without a fraction, see WriteCxf().
+ double Seconds(base::Time time) {
+   return static_cast<double>((time - base::Time::UnixEpoch()).InSeconds());
+@@ -221,6 +257,29 @@ DictValue WriteItem(const ExportItem& source) {
+     }
+     credentials.Append(std::move(key));
+   }
++  if (const auto passkey = Passkey::FromFields(content.fields)) {
++    auto credential =
++        DictValue()
++            .Set("type", "passkey")
++            .Set("credentialId", EncodeId(passkey->credential_id))
++            .Set("rpId", passkey->rp_id)
++            .Set("username", passkey->username)
++            .Set("userDisplayName", passkey->display_name)
++            .Set("userHandle", EncodeId(passkey->user_handle))
++            .Set("key", EncodeId(passkey->key.ToPrivateKeyInfo()));
++    if (passkey->prf_secret) {
++      const auto [with_uv, without_uv] =
++          base::span(*passkey->prf_secret).split_at<32u>();
++      credential.Set(
++          "fido2Extensions",
++          DictValue().Set("hmacCredentials",
++                          DictValue()
++                              .Set("algorithm", "hmac-sha256")
++                              .Set("credWithUV", EncodeId(with_uv))
++                              .Set("credWithoutUV", EncodeId(without_uv))));
++    }
++    credentials.Append(std::move(credential));
++  }
+   if (const std::string* text = field(Field::kOneTimeKey)) {
+     if (const std::optional<OneTimeKey> key = ReadOneTimeKey(*text)) {
+       credentials.Append(DictValue()
+diff --git a/components/stainless_vault/worker/cxf_unittest.cc b/components/stainless_vault/worker/cxf_unittest.cc
+index 934c1a1aa8e976e3f81133f24e387a9c8480a23e..afe481f013bfc73cb5f8bf3b2652ddb9b9a65b87 100644
+--- a/components/stainless_vault/worker/cxf_unittest.cc
++++ b/components/stainless_vault/worker/cxf_unittest.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/strings/strcat.h"
+ #include "components/stainless_vault/worker/import_file.h"
++#include "components/stainless_vault/worker/passkey.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "url/gurl.h"
+ 
+@@ -93,8 +94,7 @@ TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
+   const std::vector<url::Origin> sites = {
+       url::Origin::Create(GURL("https://example.test")),
+       url::Origin::Create(GURL("https://login.example.test:444"))};
+-  std::vector<ExportItem> items(3);
+-  using Fields = base::flat_map<Field, std::string>;
++  std::vector<ExportItem> items(4);
+   items[0].item.content = mojom::ItemContent::New(
+       ItemKind::kPassword, "Synthetic \u00e9", sites,
+       Fields{{Field::kUsername, "user"},
+@@ -109,6 +109,12 @@ TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
+   items[2].item.content = mojom::ItemContent::New(
+       ItemKind::kNote, "Note", std::vector<url::Origin>(),
+       Fields{{Field::kNote, "text"}});
++  Passkey passkey("example.test", {1, 2, 3});
++  passkey.username = "user";
++  passkey.display_name = "Synthetic User";
++  items[3].item.content =
++      mojom::ItemContent::New(ItemKind::kPasskey, "example.test",
++                              std::vector<url::Origin>(), passkey.ToFields());
+   const base::Time time = base::Time::UnixEpoch() + base::Seconds(1700000000);
+   for (ExportItem& item : items) {
+     item.item.created = time;
+diff --git a/components/stainless_vault/worker/import_file_unittest.cc b/components/stainless_vault/worker/import_file_unittest.cc
+index 297e418217b36897a705ff295e6be1ef73e9697d..1b51dfa566848cc119c84ee05015af14169ac278 100644
+--- a/components/stainless_vault/worker/import_file_unittest.cc
++++ b/components/stainless_vault/worker/import_file_unittest.cc
+@@ -4,13 +4,13 @@
+ 
+ #include <string>
+ 
++#include "components/stainless_vault/worker/passkey.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "url/gurl.h"
+ 
+ namespace stainless_vault {
+ namespace {
+ 
+-using Fields = base::flat_map<mojom::Field, std::string>;
+ using mojom::Field;
+ using mojom::ItemKind;
+ 
+diff --git a/components/stainless_vault/worker/item.cc b/components/stainless_vault/worker/item.cc
+index f07e0e6789a9b9433ab36839f3b15db926e3e239..c867e8022830c0abc71f3fd709b33a424541974c 100644
+--- a/components/stainless_vault/worker/item.cc
++++ b/components/stainless_vault/worker/item.cc
+@@ -13,6 +13,7 @@
+ #include "components/cbor/writer.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
++#include "components/stainless_vault/worker/passkey.h"
+ #include "url/gurl.h"
+ 
+ namespace stainless_vault {
+@@ -43,6 +44,13 @@ bool IsFieldAllowed(mojom::ItemKind kind, mojom::Field field) {
+       return kind == mojom::ItemKind::kPassword;
+     case mojom::Field::kToken:
+       return kind == mojom::ItemKind::kToken;
++    case mojom::Field::kRpId:
++    case mojom::Field::kDisplayName:
++    case mojom::Field::kUserHandle:
++    case mojom::Field::kCredentialId:
++    case mojom::Field::kPasskeyKey:
++    case mojom::Field::kPrfSecret:
++      return kind == mojom::ItemKind::kPasskey;
+   }
+ }
+ 
+@@ -68,7 +76,11 @@ bool IsContentAllowed(const mojom::ItemContent& content) {
+   if (content.title.empty() || content.title.size() > kMaxTitle ||
+       !base::IsStringUTF8AllowingNoncharacters(content.title) ||
+       content.origins.size() > kMaxOrigins ||
+-      (content.kind == mojom::ItemKind::kNote && !content.origins.empty()) ||
++      ((content.kind == mojom::ItemKind::kNote ||
++        content.kind == mojom::ItemKind::kPasskey) &&
++       !content.origins.empty()) ||
++      (content.kind == mojom::ItemKind::kPasskey &&
++       !Passkey::FromFields(content.fields)) ||
+       !std::ranges::all_of(content.origins, IsOriginAllowed)) {
+     return false;
+   }
+diff --git a/components/stainless_vault/worker/passkey.cc b/components/stainless_vault/worker/passkey.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fa9f886a453f284fcccc17f0da640ac458ae6b0
+--- /dev/null
++++ b/components/stainless_vault/worker/passkey.cc
+@@ -0,0 +1,172 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/passkey.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/base64url.h"
++#include "base/containers/extend.h"
++#include "base/containers/to_vector.h"
++#include "base/strings/strcat.h"
++#include "crypto/hash.h"
++#include "crypto/hmac.h"
++#include "crypto/random.h"
++#include "crypto/secure_util.h"
++#include "crypto/sign.h"
++#include "url/gurl.h"
++#include "url/url_constants.h"
++
++namespace stainless_vault {
++namespace {
++
++using crypto::keypair::PrivateKey;
++
++// From WebAuthn.
++constexpr size_t kMaxUserHandle = 64;
++constexpr size_t kMaxCredentialId = 1023;
++constexpr size_t kMaxDisplayName = 1024;
++constexpr size_t kNewCredentialId = 16;
++// The hash of the site, the flags and the counter.
++constexpr size_t kMinAuthenticatorData = 37;
++
++std::string Encode(base::span<const uint8_t> bytes) {
++  return base::Base64UrlEncode(bytes,
++                               base::Base64UrlEncodePolicy::OMIT_PADDING);
++}
++
++std::optional<std::vector<uint8_t>> Decode(const Fields& fields,
++                                           mojom::Field field) {
++  const auto it = fields.find(field);
++  return it == fields.end()
++             ? std::nullopt
++             : base::Base64UrlDecode(
++                   it->second, base::Base64UrlDecodePolicy::IGNORE_PADDING);
++}
++
++std::string Text(const Fields& fields, mojom::Field field) {
++  const auto it = fields.find(field);
++  return it == fields.end() ? std::string() : it->second;
++}
++
++bool IsRpIdAllowed(const std::string& rp_id) {
++  const GURL url(
++      base::StrCat({url::kHttpsScheme, url::kStandardSchemeSeparator, rp_id}));
++  return !rp_id.empty() && url.is_valid() && url.host() == rp_id;
++}
++
++std::optional<crypto::sign::SignatureKind> SignatureKindOf(
++    const PrivateKey& key) {
++  if (key.IsEcP256()) {
++    return crypto::sign::ECDSA_SHA256;
++  }
++  if (key.IsEd25519()) {
++    return crypto::sign::ED25519;
++  }
++  if (key.IsRsa()) {
++    return crypto::sign::RSA_PKCS1_SHA256;
++  }
++  return std::nullopt;
++}
++
++}  // namespace
++
++Passkey::Passkey(PrivateKey key) : key(std::move(key)) {}
++
++Passkey::Passkey(std::string rp_id, std::vector<uint8_t> user_handle)
++    : rp_id(std::move(rp_id)),
++      user_handle(std::move(user_handle)),
++      credential_id(kNewCredentialId),
++      key(PrivateKey::GenerateEcP256()) {
++  crypto::RandBytes(credential_id);
++  crypto::RandBytes(prf_secret.emplace());
++}
++
++Passkey::Passkey(Passkey&&) = default;
++Passkey& Passkey::operator=(Passkey&&) = default;
++
++Passkey::~Passkey() {
++  if (prf_secret) {
++    crypto::SecureZeroBuffer(*prf_secret);
++  }
++}
++
++std::optional<Passkey> Passkey::FromFields(const Fields& fields) {
++  const auto key_info = Decode(fields, mojom::Field::kPasskeyKey);
++  auto key =
++      key_info ? PrivateKey::FromPrivateKeyInfo(*key_info) : std::nullopt;
++  auto user_handle = Decode(fields, mojom::Field::kUserHandle);
++  auto credential_id = Decode(fields, mojom::Field::kCredentialId);
++  if (!key || !SignatureKindOf(*key) || !user_handle || user_handle->empty() ||
++      user_handle->size() > kMaxUserHandle || !credential_id ||
++      credential_id->empty() || credential_id->size() > kMaxCredentialId) {
++    return std::nullopt;
++  }
++  Passkey passkey(*std::move(key));
++  passkey.rp_id = Text(fields, mojom::Field::kRpId);
++  passkey.username = Text(fields, mojom::Field::kUsername);
++  passkey.display_name = Text(fields, mojom::Field::kDisplayName);
++  passkey.user_handle = *std::move(user_handle);
++  passkey.credential_id = *std::move(credential_id);
++  if (!IsRpIdAllowed(passkey.rp_id) ||
++      passkey.display_name.size() > kMaxDisplayName) {
++    return std::nullopt;
++  }
++  if (fields.contains(mojom::Field::kPrfSecret)) {
++    const auto secret = Decode(fields, mojom::Field::kPrfSecret);
++    if (!secret || secret->size() != 64) {
++      return std::nullopt;
++    }
++    std::ranges::copy(*secret, passkey.prf_secret.emplace().begin());
++  }
++  return passkey;
++}
++
++Fields Passkey::ToFields() const {
++  Fields fields = {
++      {mojom::Field::kRpId, rp_id},
++      {mojom::Field::kUserHandle, Encode(user_handle)},
++      {mojom::Field::kCredentialId, Encode(credential_id)},
++      {mojom::Field::kPasskeyKey, Encode(key.ToPrivateKeyInfo())},
++  };
++  if (!username.empty()) {
++    fields[mojom::Field::kUsername] = username;
++  }
++  if (!display_name.empty()) {
++    fields[mojom::Field::kDisplayName] = display_name;
++  }
++  if (prf_secret) {
++    fields[mojom::Field::kPrfSecret] = Encode(*prf_secret);
++  }
++  return fields;
++}
++
++std::optional<std::vector<uint8_t>> Passkey::Sign(
++    base::span<const uint8_t> authenticator_data,
++    base::span<const uint8_t> client_data_hash) const {
++  const auto site = crypto::hash::Sha256(rp_id);
++  if (client_data_hash.size() != crypto::hash::kSha256Size ||
++      authenticator_data.size() < kMinAuthenticatorData ||
++      authenticator_data.first(site.size()) != base::span(site)) {
++    return std::nullopt;
++  }
++  std::vector<uint8_t> data = base::ToVector(authenticator_data);
++  base::Extend(data, client_data_hash);
++  return crypto::sign::Sign(*SignatureKindOf(key), key, data);
++}
++
++mojom::PrfValuesPtr Passkey::EvaluatePrf(const mojom::PrfValues& salts) const {
++  if (!prf_secret) {
++    return nullptr;
++  }
++  const auto secret = base::span(*prf_secret).first<32u>();
++  auto values = mojom::PrfValues::New();
++  values->first = base::ToVector(crypto::hmac::SignSha256(secret, salts.first));
++  if (salts.second) {
++    values->second =
++        base::ToVector(crypto::hmac::SignSha256(secret, *salts.second));
++  }
++  return values;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/passkey.h b/components/stainless_vault/worker/passkey.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1871c2d0ca2086fc74ead5e4afcad98a890803f9
+--- /dev/null
++++ b/components/stainless_vault/worker/passkey.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_PASSKEY_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_PASSKEY_H_
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/containers/flat_map.h"
++#include "base/containers/span.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "crypto/keypair.h"
++
++namespace stainless_vault {
++
++using Fields = base::flat_map<mojom::Field, std::string>;
++
++// The fields of an item of the kind kPasskey.
++struct Passkey {
++  // A new key for this site and user.
++  Passkey(std::string rp_id, std::vector<uint8_t> user_handle);
++  Passkey(Passkey&&);
++  Passkey& operator=(Passkey&&);
++  ~Passkey();
++
++  // Returns nothing if one is missing or cannot be used.
++  static std::optional<Passkey> FromFields(const Fields& fields);
++  Fields ToFields() const;
++
++  // Signs what an authenticator signs. Returns nothing if the data is for
++  // another site or has the wrong size.
++  std::optional<std::vector<uint8_t>> Sign(
++      base::span<const uint8_t> authenticator_data,
++      base::span<const uint8_t> client_data_hash) const;
++
++  // The values of the PRF extension, for a verified user. Returns nothing if
++  // the passkey came from elsewhere without a secret for them.
++  mojom::PrfValuesPtr EvaluatePrf(const mojom::PrfValues& salts) const;
++
++  std::string rp_id;
++  std::string username;
++  std::string display_name;
++  std::vector<uint8_t> user_handle;
++  std::vector<uint8_t> credential_id;
++  crypto::keypair::PrivateKey key;
++  // CTAP's CredRandom with and without a verified user.
++  std::optional<std::array<uint8_t, 64>> prf_secret;
++
++ private:
++  explicit Passkey(crypto::keypair::PrivateKey key);
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_PASSKEY_H_
+diff --git a/components/stainless_vault/worker/passkey_unittest.cc b/components/stainless_vault/worker/passkey_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..398caf799c73856b68b01f39bf8915b8abd91752
+--- /dev/null
++++ b/components/stainless_vault/worker/passkey_unittest.cc
+@@ -0,0 +1,128 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/passkey.h"
++
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/base64url.h"
++#include "base/containers/extend.h"
++#include "base/containers/to_vector.h"
++#include "crypto/hash.h"
++#include "crypto/hmac.h"
++#include "crypto/sign.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++using crypto::keypair::PrivateKey;
++using crypto::keypair::PublicKey;
++using mojom::Field;
++
++std::string Encode(base::span<const uint8_t> bytes) {
++  return base::Base64UrlEncode(bytes,
++                               base::Base64UrlEncodePolicy::OMIT_PADDING);
++}
++
++std::vector<uint8_t> AuthenticatorData(std::string_view rp_id) {
++  std::vector<uint8_t> data = base::ToVector(crypto::hash::Sha256(rp_id));
++  base::Extend(data, std::vector<uint8_t>{0x1d, 0, 0, 0, 0});
++  return data;
++}
++
++TEST(StainlessVaultPasskeyTest, SignsForItsSiteOnly) {
++  const auto hash = crypto::hash::Sha256("synthetic client data");
++  const std::pair<PrivateKey, crypto::sign::SignatureKind> keys[] = {
++      {PrivateKey::GenerateEcP256(), crypto::sign::ECDSA_SHA256},
++      {PrivateKey::GenerateEd25519(), crypto::sign::ED25519},
++      {PrivateKey::GenerateRsa2048(), crypto::sign::RSA_PKCS1_SHA256}};
++  for (const auto& [key, kind] : keys) {
++    Passkey passkey("example.test", {1, 2, 3});
++    passkey.key = key;
++    const std::vector<uint8_t> data = AuthenticatorData("example.test");
++    const auto signature = passkey.Sign(data, hash);
++    ASSERT_TRUE(signature);
++    std::vector<uint8_t> signed_data = data;
++    base::Extend(signed_data, hash);
++    EXPECT_TRUE(crypto::sign::Verify(kind, PublicKey::FromPrivateKey(key),
++                                     signed_data, *signature));
++
++    EXPECT_FALSE(passkey.Sign(AuthenticatorData("login.example.test"), hash));
++    EXPECT_FALSE(passkey.Sign(base::span(data).first(36u), hash));
++    EXPECT_FALSE(passkey.Sign(data, base::span(hash).first(31u)));
++  }
++}
++
++TEST(StainlessVaultPasskeyTest, KeepsEverything) {
++  Passkey passkey("example.test", {1, 2, 3});
++  passkey.username = "user";
++  passkey.display_name = "Synthetic User";
++  const Fields fields = passkey.ToFields();
++  const auto read = Passkey::FromFields(fields);
++  ASSERT_TRUE(read);
++  EXPECT_EQ(read->ToFields(), fields);
++  EXPECT_EQ(read->credential_id, passkey.credential_id);
++  EXPECT_EQ(read->credential_id.size(), 16u);
++  EXPECT_NE(Passkey("example.test", {1}).credential_id, passkey.credential_id);
++}
++
++TEST(StainlessVaultPasskeyTest, RefusesWhatCannotBeUsed) {
++  const Fields good = Passkey("example.test", {1, 2, 3}).ToFields();
++  ASSERT_TRUE(Passkey::FromFields(good));
++  const std::pair<Field, std::string> bad[] = {
++      {Field::kRpId, ""},
++      {Field::kRpId, "https://example.test"},
++      {Field::kRpId, "example.test/path"},
++      {Field::kRpId, "Example.test"},
++      {Field::kUserHandle, ""},
++      {Field::kUserHandle, "*"},
++      {Field::kUserHandle, Encode(std::vector<uint8_t>(65))},
++      {Field::kCredentialId, ""},
++      {Field::kCredentialId, Encode(std::vector<uint8_t>(1024))},
++      {Field::kDisplayName, std::string(1025, 'a')},
++      {Field::kPasskeyKey, "AAAA"},
++      {Field::kPasskeyKey,
++       Encode(PrivateKey::GenerateX25519().ToPrivateKeyInfo())},
++      {Field::kPrfSecret, Encode(std::vector<uint8_t>(32))},
++  };
++  for (const auto& [field, value] : bad) {
++    Fields fields = good;
++    fields[field] = value;
++    EXPECT_FALSE(Passkey::FromFields(fields))
++        << static_cast<int>(field) << " " << value;
++  }
++  for (Field field : {Field::kRpId, Field::kUserHandle, Field::kCredentialId,
++                      Field::kPasskeyKey}) {
++    Fields fields = good;
++    fields.erase(field);
++    EXPECT_FALSE(Passkey::FromFields(fields)) << static_cast<int>(field);
++  }
++}
++
++TEST(StainlessVaultPasskeyTest, EvaluatesPrf) {
++  Passkey passkey("example.test", {1});
++  mojom::PrfValues salts;
++  salts.first.assign(32, 1);
++  ASSERT_TRUE(passkey.prf_secret);
++  passkey.prf_secret->fill(7);
++  std::array<uint8_t, 32> secret;
++  secret.fill(7);
++  mojom::PrfValuesPtr values = passkey.EvaluatePrf(salts);
++  ASSERT_TRUE(values);
++  EXPECT_EQ(values->first,
++            base::ToVector(crypto::hmac::SignSha256(secret, salts.first)));
++  EXPECT_FALSE(values->second);
++
++  salts.second.emplace(32, 2);
++  values = passkey.EvaluatePrf(salts);
++  EXPECT_EQ(values->second,
++            base::ToVector(crypto::hmac::SignSha256(secret, *salts.second)));
++
++  passkey.prf_secret.reset();
++  EXPECT_FALSE(passkey.EvaluatePrf(salts));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 43f09634af222a685c645656220b49bc93ad7979..bc5a99f770e112c5e4f24f5b34b458b4c859560e 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -3,12 +3,14 @@
+ #include "components/stainless_vault/worker/vault_worker.h"
+ 
+ #include <algorithm>
++#include <functional>
+ #include <string_view>
+ #include <tuple>
+ #include <utility>
+ 
+ #include "base/containers/span.h"
+ #include "base/logging.h"
++#include "base/strings/string_number_conversions.h"
+ #include "components/lookalikes/core/lookalike_url_util.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+@@ -34,6 +36,12 @@ mojom::SealedItemPtr ToMojom(const SealedItem& item) {
+                                 item.data);
+ }
+ 
++// Secrets that the user can see and copy.
++bool IsReadable(mojom::Field field) {
++  return field == mojom::Field::kPassword || field == mojom::Field::kNote ||
++         field == mojom::Field::kToken;
++}
++
+ mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+   auto summary = mojom::ItemSummary::New();
+   summary->id = id;
+@@ -45,10 +53,17 @@ mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+   for (const auto& [field, value] : item.content->fields) {
+     if (field == mojom::Field::kUsername) {
+       summary->username = value;
+-    } else {
++    } else if (IsReadable(field) || field == mojom::Field::kOneTimeKey) {
+       summary->secrets.push_back(field);
+     }
+   }
++  if (item.content->kind == mojom::ItemKind::kPasskey) {
++    // Content that is allowed has one.
++    Passkey passkey = Passkey::FromFields(item.content->fields).value();
++    summary->passkey = mojom::PasskeyInfo::New(
++        std::move(passkey.rp_id), std::move(passkey.credential_id),
++        std::move(passkey.user_handle), std::move(passkey.display_name));
++  }
+   return summary;
+ }
+ 
+@@ -287,7 +302,8 @@ void VaultWorker::Put(const std::optional<ItemId>& id,
+ 
+ mojom::ChangePtr VaultWorker::DoPut(const std::optional<ItemId>& id,
+                                     mojom::ItemContentPtr content) {
+-  if (!loaded_) {
++  // Sites get passkeys from the worker only.
++  if (!loaded_ || content->kind == mojom::ItemKind::kPasskey) {
+     return nullptr;
+   }
+   Item item;
+@@ -393,11 +409,12 @@ void VaultWorker::SavePassword(const url::Origin& origin,
+   std::move(callback).Run(saved, std::move(change));
+ }
+ 
+-void VaultWorker::ReadImportFile(const std::vector<uint8_t>& file,
+-                                 const std::string& passphrase,
+-                                 ReadImportFileCallback callback) {
++void VaultWorker::ImportFile(const std::vector<uint8_t>& file,
++                             const std::string& passphrase,
++                             bool write,
++                             ImportFileCallback callback) {
+   const auto refuse = [&](mojom::ReadFileResult result) {
+-    std::move(callback).Run(result, {});
++    std::move(callback).Run(result, {}, nullptr);
+   };
+   base::span<const uint8_t> data = file;
+   std::optional<SecretBytes> opened;
+@@ -419,13 +436,30 @@ void VaultWorker::ReadImportFile(const std::vector<uint8_t>& file,
+   // Another encoding would change passwords without a sign.
+   std::optional<std::vector<mojom::ItemContentPtr>> items;
+   if (loaded_ && base::IsStringUTF8AllowingNoncharacters(text)) {
+-    items = stainless_vault::ReadImportFile(text);
++    items = ReadImportFile(text);
+   }
+   if (!items) {
+     refuse(mojom::ReadFileResult::kWrongFile);
+     return;
+   }
+-  std::move(callback).Run(mojom::ReadFileResult::kOk, *std::move(items));
++  std::vector<mojom::FileEntryPtr> entries;
++  for (const mojom::ItemContentPtr& item : *items) {
++    const auto username = item->fields.find(mojom::Field::kUsername);
++    entries.push_back(mojom::FileEntry::New(
++        item->title,
++        username == item->fields.end() ? std::string() : username->second,
++        mojom::ImportResult::kRefused));
++  }
++  mojom::ImportReportPtr report = DoImport(*std::move(items), write);
++  if (!report) {
++    refuse(mojom::ReadFileResult::kWrongFile);
++    return;
++  }
++  for (size_t i = 0; i < entries.size(); ++i) {
++    entries[i]->result = report->results[i];
++  }
++  std::move(callback).Run(mojom::ReadFileResult::kOk, std::move(entries),
++                          std::move(report->change));
+ }
+ 
+ void VaultWorker::Export(const std::string& passphrase,
+@@ -461,20 +495,28 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+   if (!loaded_) {
+     return nullptr;
+   }
+-  using Fields = base::flat_map<mojom::Field, std::string>;
+   const auto value = [](const Fields& fields, mojom::Field field) {
+     const auto it = fields.find(field);
+     return it == fields.end() ? std::string_view()
+                               : std::string_view(it->second);
+   };
+-  // The kind, the site, and the user name, or the title without a site.
++  // The kind, the site, and the user name, or the title without a site. For a
++  // passkey its site and credential ID.
+   using Name = std::tuple<mojom::ItemKind, std::string, std::string>;
+   const auto name = [](mojom::ItemKind kind, const url::Origin* origin,
+                        std::string_view username, const std::string& title) {
+     return origin ? Name(kind, origin->Serialize(), username)
+                   : Name(kind, "", title);
+   };
++  const auto passkey_name = [](const std::string& rp_id,
++                               base::span<const uint8_t> credential_id) {
++    return Name(mojom::ItemKind::kPasskey, rp_id,
++                base::HexEncode(credential_id));
++  };
+   const auto name_of = [&](const mojom::ItemContent& content) {
++    if (const auto passkey = Passkey::FromFields(content.fields)) {
++      return passkey_name(passkey->rp_id, passkey->credential_id);
++    }
+     return name(content.kind,
+                 content.origins.empty() ? nullptr : &content.origins.front(),
+                 value(content.fields, mojom::Field::kUsername), content.title);
+@@ -502,7 +544,10 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+       names.push_back(
+           name(summary.kind, &origin, summary.username, summary.title));
+     }
+-    if (names.empty()) {
++    if (summary.passkey) {
++      names.push_back(
++          passkey_name(summary.passkey->rp_id, summary.passkey->credential_id));
++    } else if (names.empty()) {
+       names.push_back(name(summary.kind, nullptr, "", summary.title));
+     }
+     for (const Name& other : names) {
+@@ -529,6 +574,10 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+     const Fields& fields = items[i]->fields;
+     std::vector<Fields>& same = known.at(name_of(*items[i]));
+     if (std::ranges::any_of(same, [&](const Fields& other) {
++          // It was compared by its credential ID.
++          if (fields.contains(mojom::Field::kPasskeyKey)) {
++            return true;
++          }
+           const auto equal = [&](mojom::Field field) {
+             return value(other, field) == value(fields, field);
+           };
+@@ -715,13 +764,96 @@ void VaultWorker::AddOrigin(const ItemId& id,
+   std::move(callback).Run(DoPut(id, std::move(content)));
+ }
+ 
++void VaultWorker::CreatePasskey(const std::string& rp_id,
++                                const std::vector<uint8_t>& user_handle,
++                                const std::string& username,
++                                const std::string& display_name,
++                                mojom::PrfValuesPtr prf_salts,
++                                CreatePasskeyCallback callback) {
++  Passkey passkey(rp_id, user_handle);
++  passkey.username = username;
++  passkey.display_name = display_name;
++  std::move(callback).Run(
++      loaded_ ? DoCreatePasskey(std::move(passkey), prf_salts.get()) : nullptr);
++}
++
++mojom::NewPasskeyPtr VaultWorker::DoCreatePasskey(
++    Passkey passkey,
++    const mojom::PrfValues* prf_salts) {
++  Item item;
++  item.created = StoredNow();
++  item.modified = item.created;
++  item.content = mojom::ItemContent::New();
++  item.content->kind = mojom::ItemKind::kPasskey;
++  item.content->title = passkey.rp_id;
++  item.content->fields = passkey.ToFields();
++  if (!IsContentAllowed(*item.content) || index_.size() >= kMaxItems) {
++    return nullptr;
++  }
++  ItemId id;
++  crypto::RandBytes(id);
++  auto result = mojom::NewPasskey::New();
++  result->change = mojom::Change::New();
++  result->change->put.push_back(Store(id, 1, std::move(item)));
++  CHECK(result->change->put.front());
++  result->change->index = vault_->SealIndex(index_);
++  result->public_key = passkey.key.ToSubjectPublicKeyInfo();
++  if (prf_salts) {
++    result->prf = passkey.EvaluatePrf(*prf_salts);
++  }
++  result->credential_id = std::move(passkey.credential_id);
++  return result;
++}
++
++void VaultWorker::FindPasskeys(const std::string& rp_id,
++                               const std::vector<std::vector<uint8_t>>& allowed,
++                               FindPasskeysCallback callback) {
++  std::vector<mojom::ItemSummaryPtr> found;
++  if (loaded_) {
++    for (const auto& [id, entry] : entries_) {
++      const mojom::PasskeyInfoPtr& passkey = entry.summary->passkey;
++      if (passkey && passkey->rp_id == rp_id &&
++          (allowed.empty() ||
++           std::ranges::contains(allowed, passkey->credential_id))) {
++        found.push_back(entry.summary.Clone());
++      }
++    }
++  }
++  std::ranges::stable_sort(found, std::ranges::greater(),
++                           &mojom::ItemSummary::created);
++  if (allowed.empty()) {
++    std::set<std::vector<uint8_t>> users;
++    std::erase_if(found, [&](const mojom::ItemSummaryPtr& passkey) {
++      return !users.insert(passkey->passkey->user_handle).second;
++    });
++  }
++  std::move(callback).Run(std::move(found));
++}
++
++void VaultWorker::SignWithPasskey(
++    const ItemId& id,
++    const std::vector<uint8_t>& authenticator_data,
++    const std::vector<uint8_t>& client_data_hash,
++    mojom::PrfValuesPtr prf_salts,
++    SignWithPasskeyCallback callback) {
++  mojom::PasskeySignaturePtr result;
++  const std::optional<Item> item = OpenItem(id);
++  const std::optional<Passkey> passkey =
++      item ? Passkey::FromFields(item->content->fields) : std::nullopt;
++  if (passkey) {
++    if (auto signature = passkey->Sign(authenticator_data, client_data_hash)) {
++      result = mojom::PasskeySignature::New(
++          *std::move(signature),
++          prf_salts ? passkey->EvaluatePrf(*prf_salts) : nullptr);
++    }
++  }
++  std::move(callback).Run(std::move(result));
++}
++
+ void VaultWorker::GetOneTimeCode(const ItemId& id,
+                                  GetOneTimeCodeCallback callback) {
+   mojom::OneTimeCodePtr reply;
+-  const auto entry = entries_.find(id);
+-  const std::optional<Item> item = loaded_ && entry != entries_.end()
+-                                       ? OpenItem(entry->second.sealed)
+-                                       : std::nullopt;
++  const std::optional<Item> item = OpenItem(id);
+   if (item) {
+     const auto& fields = item->content->fields;
+     if (const auto key = fields.find(mojom::Field::kOneTimeKey);
+@@ -740,7 +872,7 @@ void VaultWorker::GetHandle(const ItemId& id,
+                             GetHandleCallback callback) {
+   const auto entry = entries_.find(id);
+   if (!loaded_ || entry == entries_.end() || action == mojom::Action::kFill ||
+-      field == mojom::Field::kOneTimeKey ||
++      !IsReadable(field) ||
+       !std::ranges::contains(entry->second.summary->secrets, field)) {
+     std::move(callback).Run(std::nullopt);
+     return;
+@@ -757,6 +889,12 @@ void VaultWorker::Use(const base::UnguessableToken& handle,
+   std::move(callback).Run(target ? ReadFields(*target) : std::nullopt);
+ }
+ 
++std::optional<Item> VaultWorker::OpenItem(const ItemId& id) const {
++  const auto entry = entries_.find(id);
++  return loaded_ && entry != entries_.end() ? OpenItem(entry->second.sealed)
++                                            : std::nullopt;
++}
++
+ std::optional<Item> VaultWorker::OpenItem(const SealedItem& sealed) const {
+   const std::optional<SecretBytes> bytes = vault_->OpenItem(sealed);
+   return bytes ? DecodeItem(*bytes) : std::nullopt;
+@@ -764,9 +902,7 @@ std::optional<Item> VaultWorker::OpenItem(const SealedItem& sealed) const {
+ 
+ std::optional<base::flat_map<mojom::Field, std::string>>
+ VaultWorker::ReadFields(const HandleTarget& target) const {
+-  const auto entry = entries_.find(target.item);
+-  std::optional<Item> item =
+-      entry == entries_.end() ? std::nullopt : OpenItem(entry->second.sealed);
++  std::optional<Item> item = OpenItem(target.item);
+   if (!item) {
+     return std::nullopt;
+   }
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 595a333d0bed448d043d71004adb27dccab409a3..fa2995b719338c7048569afd730805bb130e56dc 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -13,6 +13,7 @@
+ #include "components/stainless_vault/vault.h"
+ #include "components/stainless_vault/worker/handle_table.h"
+ #include "components/stainless_vault/worker/item.h"
++#include "components/stainless_vault/worker/passkey.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+ 
+@@ -47,9 +48,10 @@ class VaultWorker : public mojom::VaultWorker {
+                     const std::string& password,
+                     SavePasswordCallback callback) override;
+   void Export(const std::string& passphrase, ExportCallback callback) override;
+-  void ReadImportFile(const std::vector<uint8_t>& file,
+-                      const std::string& passphrase,
+-                      ReadImportFileCallback callback) override;
++  void ImportFile(const std::vector<uint8_t>& file,
++                  const std::string& passphrase,
++                  bool write,
++                  ImportFileCallback callback) override;
+   void Import(std::vector<mojom::ItemContentPtr> items,
+               bool write,
+               ImportCallback callback) override;
+@@ -65,6 +67,20 @@ class VaultWorker : public mojom::VaultWorker {
+   void AddOrigin(const ItemId& id,
+                  const url::Origin& origin,
+                  AddOriginCallback callback) override;
++  void CreatePasskey(const std::string& rp_id,
++                     const std::vector<uint8_t>& user_handle,
++                     const std::string& username,
++                     const std::string& display_name,
++                     mojom::PrfValuesPtr prf_salts,
++                     CreatePasskeyCallback callback) override;
++  void FindPasskeys(const std::string& rp_id,
++                    const std::vector<std::vector<uint8_t>>& allowed,
++                    FindPasskeysCallback callback) override;
++  void SignWithPasskey(const ItemId& id,
++                       const std::vector<uint8_t>& authenticator_data,
++                       const std::vector<uint8_t>& client_data_hash,
++                       mojom::PrfValuesPtr prf_salts,
++                       SignWithPasskeyCallback callback) override;
+   void GetOneTimeCode(const ItemId& id,
+                       GetOneTimeCodeCallback callback) override;
+   void GetHandle(const ItemId& id,
+@@ -86,6 +102,10 @@ class VaultWorker : public mojom::VaultWorker {
+                                base::span<const uint8_t> header,
+                                base::span<const uint8_t> index);
+   std::optional<Item> OpenItem(const SealedItem& sealed) const;
++  // Returns nothing if there is no such item.
++  std::optional<Item> OpenItem(const ItemId& id) const;
++  mojom::NewPasskeyPtr DoCreatePasskey(Passkey passkey,
++                                       const mojom::PrfValues* prf_salts);
+   mojom::ChangePtr DoPut(const std::optional<ItemId>& id,
+                          mojom::ItemContentPtr content);
+   mojom::ImportReportPtr DoImport(std::vector<mojom::ItemContentPtr> items,
+diff --git a/components/stainless_vault/worker/vault_worker_unittest.cc b/components/stainless_vault/worker/vault_worker_unittest.cc
+index 5b0253c138cd8b6d354b5845a0dae072fdb1be00..90146cd4935cb94344563726716270467c7b7285 100644
+--- a/components/stainless_vault/worker/vault_worker_unittest.cc
++++ b/components/stainless_vault/worker/vault_worker_unittest.cc
+@@ -8,12 +8,15 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "base/containers/extend.h"
+ #include "base/containers/to_vector.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
++#include "crypto/hash.h"
+ #include "crypto/kex.h"
+ #include "crypto/keypair.h"
++#include "crypto/sign.h"
+ #include "mojo/core/test/scoped_mojo_support.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -48,6 +51,10 @@ mojom::ItemContentPtr Password(std::string_view site) {
+                                          {Field::kPassword, kSecret}});
+ }
+ 
++mojom::PrfValuesPtr Salts() {
++  return mojom::PrfValues::New(std::vector<uint8_t>(32, 1), std::nullopt);
++}
++
+ // What the vault file would hold. Applies changes like VaultStore.
+ struct File {
+   void Apply(const mojom::Change& change) {
+@@ -538,6 +545,124 @@ TEST_F(StainlessVaultWorkerTest, GivesCodesButNotTheirKey) {
+   EXPECT_FALSE(code(id));
+ }
+ 
++TEST_F(StainlessVaultWorkerTest, SignsInWithPasskeys) {
++  const auto create = [&](std::string rp_id, std::vector<uint8_t> user) {
++    base::test::TestFuture<mojom::NewPasskeyPtr> future;
++    client_.remote->CreatePasskey(rp_id, user, "synthetic-user",
++                                  "Synthetic User", Salts(),
++                                  future.GetCallback());
++    mojom::NewPasskeyPtr passkey = future.Take();
++    if (passkey) {
++      file_.Apply(*passkey->change);
++    }
++    // Times are kept in seconds.
++    environment_.AdvanceClock(base::Seconds(2));
++    return passkey;
++  };
++  const auto find = [](Client& client, std::string rp_id,
++                       std::vector<std::vector<uint8_t>> allowed = {}) {
++    base::test::TestFuture<std::vector<mojom::ItemSummaryPtr>> future;
++    client.remote->FindPasskeys(rp_id, allowed, future.GetCallback());
++    return future.Take();
++  };
++  const auto sign = [](Client& client, const ItemId& id, std::string rp_id) {
++    std::vector<uint8_t> data = base::ToVector(crypto::hash::Sha256(rp_id));
++    base::Extend(data, std::vector<uint8_t>{0x1d, 0, 0, 0, 0});
++    base::test::TestFuture<mojom::PasskeySignaturePtr> future;
++    client.remote->SignWithPasskey(
++        id, data, base::ToVector(crypto::hash::Sha256("client")), Salts(),
++        future.GetCallback());
++    return std::pair(std::move(data), future.Take());
++  };
++
++  EXPECT_FALSE(create("https://example.test", {1}));
++  EXPECT_FALSE(create("example.test", {}));
++  EXPECT_TRUE(file_.items.empty());
++  const auto old = create("example.test", {1});
++  const auto other_user = create("example.test", {2});
++  const auto latest = create("example.test", {1});
++  ASSERT_TRUE(old && other_user && latest);
++  Add(Password("https://example.test"));
++
++  Client other;
++  ASSERT_EQ(other.Unlock(Recovery(), file_), UnlockResult::kOk);
++  EXPECT_TRUE(find(other, "example.test").empty());
++  EXPECT_TRUE(other.Load(file_).empty());
++
++  // One per user, the newest first. A site can still name an older one.
++  auto found = find(other, "example.test");
++  ASSERT_EQ(found.size(), 2u);
++  EXPECT_EQ(found[0]->passkey->credential_id, latest->credential_id);
++  EXPECT_EQ(found[1]->passkey->credential_id, other_user->credential_id);
++  EXPECT_EQ(found[0]->username, "synthetic-user");
++  EXPECT_EQ(found[0]->passkey->display_name, "Synthetic User");
++  EXPECT_TRUE(found[0]->secrets.empty());
++  EXPECT_TRUE(find(other, "login.example.test").empty());
++  EXPECT_TRUE(find(other, "example.test", {{9}}).empty());
++  found = find(other, "example.test", {old->credential_id, {9}});
++  ASSERT_EQ(found.size(), 1u);
++
++  const ItemId id = found[0]->id;
++  auto [data, signature] = sign(other, id, "example.test");
++  ASSERT_TRUE(signature);
++  base::Extend(data, crypto::hash::Sha256("client"));
++  const auto key =
++      crypto::keypair::PublicKey::FromSubjectPublicKeyInfo(old->public_key);
++  ASSERT_TRUE(key);
++  EXPECT_TRUE(crypto::sign::Verify(crypto::sign::ECDSA_SHA256, *key, data,
++                                   signature->signature));
++  ASSERT_TRUE(old->prf && signature->prf);
++  EXPECT_EQ(old->prf->first, signature->prf->first);
++  EXPECT_NE(old->prf->first, latest->prf->first);
++  EXPECT_FALSE(sign(other, id, "login.example.test").second);
++  EXPECT_FALSE(sign(other, ItemId{9}, "example.test").second);
++
++  // No way to the key, and a page cannot write one.
++  for (Field field : {Field::kPasskeyKey, Field::kPrfSecret}) {
++    for (Action action : {Action::kReveal, Action::kCopy}) {
++      EXPECT_FALSE(other.GetHandle(id, field, action));
++    }
++  }
++  EXPECT_FALSE(other.Put(id, Note("Synthetic title", "")));
++  for (auto existing : {std::optional<ItemId>(), std::optional<ItemId>(id)}) {
++    EXPECT_FALSE(other.Put(
++        existing,
++        mojom::ItemContent::New(ItemKind::kPasskey, "example.test",
++                                std::vector<url::Origin>(),
++                                Passkey("example.test", {1}).ToFields())));
++  }
++}
++
++TEST_F(StainlessVaultWorkerTest, MovesPasskeysInAFile) {
++  base::test::TestFuture<mojom::NewPasskeyPtr> created;
++  client_.remote->CreatePasskey("example.test", {1}, "synthetic-user", "",
++                                nullptr, created.GetCallback());
++  ASSERT_TRUE(created.Get());
++  base::test::TestFuture<const std::optional<std::vector<uint8_t>>&> exported;
++  client_.remote->Export(kPassphrase, exported.GetCallback());
++  ASSERT_TRUE(exported.Get());
++
++  Client other;
++  ASSERT_TRUE(other.Create(std::nullopt));
++  for (const auto expected :
++       {mojom::ImportResult::kNew, mojom::ImportResult::kExisting}) {
++    base::test::TestFuture<mojom::ReadFileResult,
++                           std::vector<mojom::FileEntryPtr>, mojom::ChangePtr>
++        imported;
++    other.remote->ImportFile(*exported.Get(), kPassphrase, true,
++                             imported.GetCallback());
++    auto [result, entries, change] = imported.Take();
++    ASSERT_EQ(result, mojom::ReadFileResult::kOk);
++    ASSERT_EQ(entries.size(), 1u);
++    EXPECT_EQ(entries[0]->username, "synthetic-user");
++    EXPECT_EQ(entries[0]->result, expected);
++    EXPECT_EQ(!!change, expected == mojom::ImportResult::kNew);
++  }
++  const auto items = other.List();
++  ASSERT_EQ(items.size(), 1u);
++  EXPECT_EQ(items[0]->passkey->credential_id, created.Get()->credential_id);
++}
++
+ TEST_F(StainlessVaultWorkerTest, HandlesDoNotLeadToOtherThings) {
+   const url::Origin site = Site("https://login.example.test");
+   const ItemId id = Add(Password("https://login.example.test"));
