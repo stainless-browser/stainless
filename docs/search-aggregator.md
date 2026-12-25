@@ -1,6 +1,6 @@
 # Stainless Search
 
-*Current source, experimental.* Installed previews do not have this page.
+*From preview.12, experimental.*
 
 Stainless Search is an optional search page built into the browser. It sends the query you
 submit to the sources you turned on, straight from your Mac, and shows one merged list with

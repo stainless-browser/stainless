@@ -1,10 +1,10 @@
 # Local resource overview
 
-Current source adds **View > Resource Overview...** and the same entry in the
+Stainless adds **View > Resource Overview...** and the same entry in the
 browser's three-dot menu on macOS. It is a browser-owned native view with
 [safe manual controls](#manual-controls), not a replacement shell or the complete
 [#29 resource manager](https://github.com/stainless-browser/stainless/issues/29).
-This source slice does not update the installed preview or publish a browser.
+The network, battery and site storage columns are new in preview.17.
 
 ## Metrics and attribution
 

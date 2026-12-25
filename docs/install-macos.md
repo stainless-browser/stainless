@@ -21,9 +21,9 @@ enabled.
 ## Local development candidate
 
 Preview.16 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
-see [project status](status.md) for what it adds. The default branch is still versioned
-0.1.0-preview.16, so a local package from it is a development build, not an update to an
-installed copy. A newer preview needs a fresh version through the [release process](releasing.md).
+see [project status](status.md) for what it adds. The default branch is versioned
+0.1.0-preview.17, which is prepared but not published. A local package from it is a development
+build, not a release; publishing follows the [release process](releasing.md).
 
 Local preview.5 to preview.7 candidates were built and checked locally but never published.
 Their retained local evidence follows.
@@ -196,7 +196,7 @@ so install preview.9 or later from Releases by hand.
 To add a token (required for preview.8 and earlier, optional afterwards):
 
 1. Open the **S icon** in the menu bar, headed **Stainless Updates** when opened.
-   Current source shows a one-color S, without adjacent text, that follows the light or dark
+   Preview.9 and later show a one-color S, without adjacent text, that follows the light or dark
    menu bar like other macOS menu-bar icons, including during checks, errors and recovery.
    Its tooltip and accessible name still identify
    **Stainless Updates** and expose status/error details. Missing or invalid bundled artwork
@@ -273,7 +273,7 @@ later. Closing the bar hides it for that version until the next launch; the upda
 installs after a normal quit. The bar does not appear in managed profiles, which have no
 updater of their own.
 
-*Current source.* The app menu button (⋮) also shows **Update** in every window, and its menu starts
+*From preview.17.* The app menu button (⋮) also shows **Update** in every window, and its menu starts
 with **Restart to update**. Both stay after you close the bar, until the update is installed.
 
 The browser passes the request as a file, `restart-request`, in

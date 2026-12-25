@@ -1,6 +1,6 @@
 # Audit log
 
-*Current source.* Stainless keeps an encrypted local record of update decisions, of changes to
+*From preview.17.* Stainless keeps an encrypted local record of update decisions, of changes to
 managed profiles and of changed privacy settings, and can export it as a signed bundle. This is the audit foundation of
 [#10](https://github.com/stainless-browser/stainless/issues/10). Browsing is not recorded.
 
