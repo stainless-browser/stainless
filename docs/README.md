@@ -23,6 +23,7 @@ from which preview a newer feature is available.
 | [Firewall](firewall.md) | Your own rules for what a profile may connect to, by name, address, port and site |
 | [Certificate and connection details](connection-details.md) | Who vouches for a site, how it is encrypted, what was not checked, and warnings when a connection gets weaker |
 | [Profiles, modes and recovery](profile-isolation.md) | Managed Standard/Incognito profiles, memory-only Guest, per-root Safe Storage keys, manual and automatic startup Safe Mode, backups and update recovery |
+| [Spaces](spaces.md) | Named windows of a profile that you can switch between and reopen |
 | [Session restore](session-restore.md) | Loading restored tabs only when selected, and reviewing the previous session in Safe Mode |
 | [New tab dashboard](new-tab-dashboard.md) | Optional local page with recently closed tabs, bookmarks, downloads and privacy settings |
 | [First-run setup](first-run-setup.md) | Optional, account-free setup for search, privacy, default browser and import |

@@ -453,6 +453,7 @@ and enabled**:
 | --- | --- |
 | Tabs/windows | New tab, new window, new Incognito window, close tab, duplicate tab, reopen closed tab |
 | Page/navigation | Find, back, forward, reload, zoom in/out/reset, focus the address bar |
+| Spaces | New, switch and next [space](spaces.md) |
 | Local browser UI | Bookmark this tab, bookmark manager, history, downloads, settings |
 
 Labels, existing shortcut hints and dispatch come from the owning browser's ActionItems and command
@@ -567,7 +568,7 @@ customizable binding and remain available if palette invocation is removed or ch
 This is unpublished source functionality, not a feature added to an installed preview.
 
 The browser-owned, modeless Views editor shows the current and default primary shortcut for the
-**19 browser actions listed above plus command-palette invocation**. It does not remap
+**22 browser actions listed above plus command-palette invocation**. It does not remap
 every Chromium command, website shortcut, extension command, DevTools/app/popup window,
 platform shortcut or global OS binding. Existing Chromium aliases, including download and
 navigation alternatives, stay intact until their action is customized; customizing or
