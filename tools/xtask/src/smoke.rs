@@ -1538,15 +1538,31 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         await until(() => $('items').children.length === 1);
         $('items').querySelector('button').click();
         await until(() => status().includes('could not confirm'));
-        const refused = $('editor').hidden && !document.body.innerText.includes(text);
+        $('new-password').click();
+        $('sites').value = 'http://vault.example.test';
+        $('username').value = 'synthetic-user';
+        $('password').value = text;
+        submit('password-editor');
+        await until(() => status().includes('need HTTPS'));
+        $('sites').value = 'vault.example.test/login';
+        submit('password-editor');
+        await until(() => $('items').children.length === 2);
+        const saved = [...$('items').children].find(item => item.textContent.includes('synthetic-user'));
+        saved.querySelector('button').click();
+        const site = $('sites').value;
+        $('show-password').click();
+        await until(() => status().includes('could not confirm'));
+        const refused = $('editor').hidden && !$('password').value && !document.body.innerText.includes(text);
         $('lock').click();
         await until(() => state() === 'locked');
-        return {groups: key.length, refused, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent,
+        return {groups: key.length, refused, site, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value,
             remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name))};
     "#,
     )?;
     ensure!(
-        created == json!({"groups": 14, "refused": true, "forgotten": true, "remote": []}),
+        created
+            == json!({"groups": 14, "refused": true, "site": "https://vault.example.test",
+                "forgotten": true, "remote": []}),
         "The vault page is wrong: {created}"
     );
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1586,8 +1602,8 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
     "#,
     )?;
     ensure!(
-        unlocked == json!({"titles": [VAULT_TITLE], "lockAfter": "60"}),
-        "The vault lost its note or its lock time: {unlocked}"
+        unlocked == json!({"titles": [VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
+        "The vault lost an item or its lock time: {unlocked}"
     );
     Ok(())
 }

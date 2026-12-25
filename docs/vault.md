@@ -1,6 +1,7 @@
 # Vault
 
-*In the source, after preview.17. The first version keeps notes. Passwords come next.*
+*In the source, after preview.17. The first version keeps passwords and notes, but does not fill passwords on
+websites yet.*
 
 The vault is an encrypted store of its own in your profile. You open it with Touch ID, this Mac's password, or
 a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
@@ -20,7 +21,11 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 
 ## Use it
 
-- The list shows the titles of your notes. Opening a note asks for Touch ID or your password every time.
+- The list shows titles and user names. Opening a note or showing a saved password asks for Touch ID or your
+  password every time.
+- A password belongs to the websites you list, one per line. Each address counts exactly: `example.com` does not
+  cover `login.example.com` or another port. Only HTTPS addresses and this Mac (`localhost`) are possible.
+- Leave the password empty while editing an item to keep the saved one.
 - The vault locks after 15 minutes without use (you can choose 1 minute to 8 hours, or never), and when the Mac
   sleeps, the screen locks, another user takes over, the profile closes or the vault's own process stops.
 - **Delete this vault** also asks, and works while the vault is locked. It cannot be undone.
@@ -66,4 +71,4 @@ stays in the Secure Enclave of the Mac that made it. Use the passphrase or the r
 
 ## Not there yet
 
-Passwords come next. The [order of work](vault-design.md#order-of-work) has the rest.
+Saving and filling passwords on websites and importing the ones you already have come next. The [order of work](vault-design.md#order-of-work) has the rest.
