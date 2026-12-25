@@ -1057,7 +1057,7 @@ fn run_in_blocker_settings(
             }}
             function check() {{
                 const page = roots(document).map(r => r.querySelector('settings-ads-page')).find(Boolean);
-                const find = selector => page && roots(page.shadowRoot).map(r => r.querySelector(selector)).find(Boolean);
+                const find = selector => page?.shadowRoot && roots(page.shadowRoot).map(r => r.querySelector(selector)).find(Boolean);
                 // A settings subpage is positioned absolutely, so only its contents have a height.
                 const option = find('#blockRadioOption');
                 if (option?.getBoundingClientRect().height > 0) {{
