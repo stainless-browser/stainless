@@ -19,6 +19,7 @@ from which preview a newer feature is available.
 | [Ad and tracker blocking](ad-tracker-blocking.md) | Built-in EasyList and EasyPrivacy rules, regional lists, your own rules, 30-day site exceptions, and which rule blocked a request |
 | [Certificate and connection details](connection-details.md) | Who vouches for a site, how it is encrypted, what was not checked, and warnings when a connection gets weaker |
 | [Profiles, modes and recovery](profile-isolation.md) | Managed Standard/Incognito profiles, memory-only Guest, per-root Safe Storage keys, manual and automatic startup Safe Mode, backups and update recovery |
+| [Spaces](spaces.md) | Named windows of a profile that you can switch between and reopen (*current source*) |
 | [Session restore](session-restore.md) | Loading restored tabs only when selected, and reviewing the previous session in Safe Mode |
 | [First-run setup](first-run-setup.md) | Optional, account-free setup for search, privacy, default browser and import |
 | [Site compatibility](site-compatibility.md) | The Stainless user agent and expiring per-site Google Chrome identity overrides |

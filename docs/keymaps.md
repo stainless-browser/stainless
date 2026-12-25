@@ -14,7 +14,7 @@ write reports an error, not success; an existing destination is not deliberately
 truncated before a complete replacement is ready. This is not a guarantee against
 filesystem/hardware failure or a system crash.
 
-The file contains all 20 supported actions' **effective shortcut states**:
+The file contains all 23 supported actions' **effective shortcut states**:
 default, explicitly unbound, or custom. It does not serialize the profile's raw
 preferences, ignored values, native alias inventory or macOS App Shortcuts.
 No profile ID, label, directory, account, browsing record, secret, device key,
@@ -52,7 +52,7 @@ another transfer are unavailable while a file operation or preview is pending.
 Invalid input leaves the editor usable and preferences unchanged.
 
 A partial file changes only its listed actions. A full exported file lists every
-supported action, so applying it can replace all 20 states; all those changes are
+supported action, so applying it can replace all 23 states; all those changes are
 previewed. Two listed actions can exchange bindings in one approved transaction.
 There is no silent removal, swap or overwrite of an omitted action.
 
@@ -86,7 +86,7 @@ A [JSON Schema](schemas/README.md) describes this format. UTF-8 JSON, at most **
 ```
 
 The root has exactly three elements: the format tag, integer version `1`, and
-1 to 20 action records. An action may occur only once. Records have exactly one
+1 to 23 action records. An action may occur only once. Records have exactly one
 of these shapes:
 
 | Record | Meaning |
@@ -123,7 +123,8 @@ find                back                forward
 reload              zoom_in             zoom_out
 zoom_reset          focus_location      bookmark_tab
 bookmark_manager    history             downloads
-settings            command_palette
+settings            command_palette     new_space
+switch_space        next_space
 ```
 
 These are a bounded allowlist, not arbitrary Chromium command IDs. Defaults are

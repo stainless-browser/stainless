@@ -140,12 +140,16 @@ isolated VM, and browser tests enforce the
 [architecture and threat model](architecture-threat-model.md) maps the current source.
 Publishing it follows the [release process](releasing.md).
 
+In the source but not in preview.17:
+
+- [Spaces](spaces.md): named windows that you can switch between and reopen.
+
 ## Tests not run
 
 Tests that open windows do not run on the maintainer's desktop. They need a separate Mac or a macOS VM.
 Open for the current source:
 
-- The native browser tests for the network rate and the update notice. They compile.
+- The native browser tests for the network rate, the update notice and spaces. They compile.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
