@@ -26,6 +26,7 @@ pub enum Change {
     ThreatProtection(bool),
     HttpsFirst(HttpsFirst),
     SecureDns(SecureDns),
+    Proxy(Proxy),
     /// Whether certificates that were added in Keychain Access are trusted.
     KeychainCertificates(bool),
     /// The certificates that were added in the browser itself.
@@ -44,6 +45,13 @@ pub enum SecureDns {
     Off,
     Automatic,
     Secure,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Proxy {
+    System,
+    Direct,
+    Own,
 }
 
 impl Change {
@@ -74,6 +82,9 @@ impl Change {
             ["secure-dns", "off"] => Self::SecureDns(SecureDns::Off),
             ["secure-dns", "automatic"] => Self::SecureDns(SecureDns::Automatic),
             ["secure-dns", "secure"] => Self::SecureDns(SecureDns::Secure),
+            ["proxy", "system"] => Self::Proxy(Proxy::System),
+            ["proxy", "direct"] => Self::Proxy(Proxy::Direct),
+            ["proxy", "own"] => Self::Proxy(Proxy::Own),
             ["keychain-certificates", value] => Self::KeychainCertificates(switch(value)?),
             ["own-certificates", "changed"] => Self::OwnCertificates,
             // The arguments are not repeated: they could hold what must not be recorded.
@@ -90,6 +101,7 @@ impl Change {
             Self::ThreatProtection(_) => "threat-protection",
             Self::HttpsFirst(_) => "https-first",
             Self::SecureDns(_) => "secure-dns",
+            Self::Proxy(_) => "proxy",
             Self::KeychainCertificates(_) => "keychain-certificates",
             Self::OwnCertificates => "own-certificates",
         }
@@ -108,6 +120,9 @@ impl Change {
             Self::HttpsFirst(HttpsFirst::Strict) => "strict".into(),
             Self::SecureDns(SecureDns::Automatic) => "automatic".into(),
             Self::SecureDns(SecureDns::Secure) => "secure".into(),
+            Self::Proxy(Proxy::System) => "system".into(),
+            Self::Proxy(Proxy::Direct) => "direct".into(),
+            Self::Proxy(Proxy::Own) => "own".into(),
         }
     }
 
@@ -146,6 +161,11 @@ impl Change {
             }
             Self::SecureDns(SecureDns::Secure) => {
                 "Only secure DNS is used. The provider is not recorded.".into()
+            }
+            Self::Proxy(Proxy::System) => "This Mac's proxy settings are used.".into(),
+            Self::Proxy(Proxy::Direct) => "No proxy is used.".into(),
+            Self::Proxy(Proxy::Own) => {
+                "Your own proxy is used. Its address is not recorded.".into()
             }
             Self::KeychainCertificates(true) => {
                 "Certificates added in Keychain Access are trusted.".into()
@@ -192,6 +212,9 @@ mod tests {
             ("secure-dns off", "secure-dns", "off"),
             ("secure-dns automatic", "secure-dns", "automatic"),
             ("secure-dns secure", "secure-dns", "secure"),
+            ("proxy system", "proxy", "system"),
+            ("proxy direct", "proxy", "direct"),
+            ("proxy own", "proxy", "own"),
             ("keychain-certificates on", "keychain-certificates", "on"),
             ("own-certificates changed", "own-certificates", "changed"),
         ] {

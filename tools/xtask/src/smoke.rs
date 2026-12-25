@@ -20,6 +20,9 @@ const THREAT_TEST_HOST: &str = "threat-test.example.com";
 /// EasyList turns its general hiding rules off for 127.0.0.1 and localhost.
 const BLOCKER_TEST_HOST: &str = "blocker-test.example.com";
 
+/// A name that nothing on this Mac can look up.
+const PROXY_ONLY_HOST: &str = "proxy-only.example.com";
+
 /// Stops a smoke helper and every process it started. Wrappers such as depot_tools'
 /// `python-bin/python3` run their interpreter as a child rather than exec'ing it, so killing
 /// only the direct child would leave the real helper running.
@@ -1426,6 +1429,89 @@ fn check_settings_ui(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+/// Chooses a proxy in Settings > System. `own` is the port of an HTTP proxy on this Mac.
+fn choose_proxy(driver: &Driver, session: &str, own: Option<u16>) -> Result<()> {
+    driver.post(session, "/url", json!({"url": "chrome://settings/system"}))?;
+    let result = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+                const [port, done] = arguments;
+                const deadline = Date.now() + 15000;
+                let chosen = false;
+                let saved = false;
+                function roots(root) {
+                    return [root, ...Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot).flatMap(e => roots(e.shadowRoot))];
+                }
+                function check() {
+                    const page = roots(document).map(r => r.querySelector('stainless-proxy-settings')).find(Boolean);
+                    const find = selector => page?.shadowRoot?.querySelector(selector);
+                    const kind = find('#kind');
+                    if (!chosen && kind && !kind.disabled) {
+                        kind.value = port ? 'http' : 'system';
+                        kind.dispatchEvent(new Event('change'));
+                        chosen = true;
+                    } else if (chosen && port && !saved && !find('#own').hidden) {
+                        find('#host').value = '127.0.0.1';
+                        find('#port').value = String(port);
+                        find('#save').click();
+                        saved = true;
+                    } else if (chosen && !find('#status').hidden) {
+                        done(find('#status').textContent.trim());
+                        return;
+                    }
+                    if (Date.now() > deadline) {
+                        done({error: 'The proxy setting did not respond', page: Boolean(page), chosen, saved});
+                    } else {
+                        setTimeout(check, 100);
+                    }
+                }
+                check();
+            "#,
+            "args": [own]
+        }),
+    )?;
+    ensure!(
+        result == "Saved. New connections use this setting.",
+        "Choosing a proxy: {result}"
+    );
+    Ok(())
+}
+
+/// The fixture doubles as an HTTP proxy: it answers any address it is asked for.
+fn check_proxy_choice(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()> {
+    let port = fixture.address.port();
+    let open = |host: &str| {
+        driver.post(
+            session,
+            "/url",
+            json!({"url": format!("http://{host}:{port}/proxy")}),
+        )
+    };
+
+    choose_proxy(driver, session, Some(port))?;
+    open(PROXY_ONLY_HOST).context("The proxy did not look up the name of the site")?;
+    ensure!(
+        current_title(driver, session) == "Stainless synthetic fixture",
+        "The page did not come through the proxy"
+    );
+
+    let unused = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    choose_proxy(driver, session, Some(unused))?;
+    let result = open(BLOCKER_TEST_HOST);
+    ensure!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("ERR_PROXY_CONNECTION_FAILED")),
+        "A page loaded although the proxy is down: {result:?}"
+    );
+
+    choose_proxy(driver, session, None)?;
+    open(BLOCKER_TEST_HOST).context("Pages do not load again without the proxy")?;
+    Ok(())
+}
+
 fn check_managed_incognito(
     driver: &Driver,
     app: &Path,
@@ -2304,6 +2390,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     );
     let threat_protection = check_threat_protection(&driver, &session, &fixture)?;
     let blocker = check_blocker(&driver, &session, &fixture)?;
+    check_proxy_choice(&driver, &session, &fixture)?;
     check_second_window(&driver, &session, &fixture.url("/normal"))?;
     let engine = default_search_engine(&driver, &session)?;
     ensure!(
