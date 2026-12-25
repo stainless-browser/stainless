@@ -1,0 +1,437 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index b65d37b28c7aa86c53d2d85b2ab4ea8e9f747d0b..0ce8ac56fd661d67b1f533a0ad6007205b2255f8 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4372,7 +4372,7 @@ If this page isn’t working as expected, try allowing optimization.
+         Only this Incognito window's tab details are shown. Normal windows, other Chromium profiles and other private windows are hidden.
+       </message>
+       <message name="IDS_STAINLESS_RESOURCES_EXPLANATION" desc="Honest local process-level units, shared attribution and measurement boundaries." translateable="false">
+-        One row per process. CPU, memory and network are Chromium process measurements, not per-tab allocations. 100% CPU is one core and can exceed 100%; memory is footprint in MiB (1 MiB = 1,048,576 bytes); network is data sent and received in the last sample, in KiB per second (1 KiB = 1,024 bytes). Traffic that Chromium cannot link to a tab counts toward the browser process. Site storage is what the sites of the row's tabs keep on this Mac, in MiB; it belongs to the site, not to the tab, and stays when the tab closes. Cookies and the cache of loaded files are not in it. Renderer totals include shared tabs, frames, cached pages and workers. Browser, GPU and utility totals may include this browser instance's other normal or private profiles; their details stay hidden. This is not a complete profile total.
++        One row per process. CPU, memory and network are Chromium process measurements, not per-tab allocations. 100% CPU is one core and can exceed 100%; memory is footprint in MiB (1 MiB = 1,048,576 bytes); network is data sent and received in the last sample, in KiB per second (1 KiB = 1,024 bytes). Traffic that Chromium cannot link to a tab counts toward the browser process. Battery use is an estimate in watts from the energy macOS counts for the process, averaged over about 5 seconds; it leaves out the screen, and is shown on mains power too. Site storage is what the sites of the row's tabs keep on this Mac, in MiB; it belongs to the site, not to the tab, and stays when the tab closes. Cookies and the cache of loaded files are not in it. Renderer totals include shared tabs, frames, cached pages and workers. Browser, GPU and utility totals may include this browser instance's other normal or private profiles; their details stay hidden. This is not a complete profile total.
+       </message>
+       <message name="IDS_STAINLESS_RESOURCES_TASK" desc="Owned tab titles or generic shared process type column." translateable="false">
+         Process / this window's tabs
+@@ -4392,6 +4392,9 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_RESOURCES_NETWORK" desc="Bytes sent and received per second by a whole process, displayed in kibibytes." translateable="false">
+         Network (KiB/s)
+       </message>
++      <message name="IDS_STAINLESS_RESOURCES_ENERGY" desc="Estimated average power that a whole process uses, displayed in watts." translateable="false">
++        Battery use, estimate (W)
++      </message>
+       <message name="IDS_STAINLESS_RESOURCES_STORAGE" desc="Disk space used by the sites of the tabs in a row, displayed in mebibytes." translateable="false">
+         Site storage (MiB)
+       </message>
+diff --git a/chrome/browser/stainless_resources/BUILD.gn b/chrome/browser/stainless_resources/BUILD.gn
+index 2327ac100fa709fb5debf216b2e38f39c9ec41d0..e03215ec8bbf10ab55505fa7672a0bfa032d3113 100644
+--- a/chrome/browser/stainless_resources/BUILD.gn
++++ b/chrome/browser/stainless_resources/BUILD.gn
+@@ -1,5 +1,13 @@
+ # Copyright 2026 Synctune Open
+ 
++source_set("energy_meter") {
++  sources = [
++    "energy_meter.cc",
++    "energy_meter.h",
++  ]
++  public_deps = [ "//base" ]
++}
++
+ source_set("site_storage") {
+   sources = [
+     "site_storage.cc",
+@@ -13,8 +21,12 @@ source_set("site_storage") {
+ 
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "site_storage_unittest.cc" ]
++  sources = [
++    "energy_meter_unittest.cc",
++    "site_storage_unittest.cc",
++  ]
+   deps = [
++    ":energy_meter",
+     ":site_storage",
+     "//base",
+     "//base/test:test_support",
+diff --git a/chrome/browser/stainless_resources/energy_meter.cc b/chrome/browser/stainless_resources/energy_meter.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba2b7663aa208e38bf4a197b6c4d6b7c8dfb6cf3
+--- /dev/null
++++ b/chrome/browser/stainless_resources/energy_meter.cc
+@@ -0,0 +1,58 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_resources/energy_meter.h"
++
++#include <libproc.h>
++#include <sys/resource.h>
++
++#include <utility>
++
++namespace stainless {
++
++EnergyMeter::EnergyMeter(Read read) : read_(std::move(read)) {}
++EnergyMeter::~EnergyMeter() = default;
++
++EnergyMeter::Reading EnergyMeter::Get(base::ProcessId pid) {
++  const base::TimeTicks now = base::TimeTicks::Now();
++  auto known = processes_.find(pid);
++  if (known == processes_.end() || now - known->second.read_at >= kInterval) {
++    const std::optional<Counter> counter = read_.Run(pid);
++    if (!counter) {
++      processes_.erase(pid);
++      return {Reading::State::kUnavailable};
++    }
++    Process next{*counter, now};
++    if (known != processes_.end() &&
++        known->second.counter.started == counter->started &&
++        known->second.counter.nanojoules <= counter->nanojoules) {
++      next.watts =
++          (counter->nanojoules - known->second.counter.nanojoules) /
++          static_cast<double>((now - known->second.read_at).InNanoseconds());
++    }
++    known = processes_.insert_or_assign(pid, next).first;
++  }
++  if (!known->second.watts) {
++    return {Reading::State::kCollecting};
++  }
++  return {Reading::State::kReady, *known->second.watts};
++}
++
++void EnergyMeter::Keep(const std::set<base::ProcessId>& pids) {
++  std::erase_if(processes_,
++                [&](const auto& entry) { return !pids.contains(entry.first); });
++}
++
++// static
++std::optional<EnergyMeter::Counter> EnergyMeter::ReadCounter(
++    base::ProcessId pid) {
++  rusage_info_v6 usage = {};
++  if (proc_pid_rusage(pid, RUSAGE_INFO_V6,
++                      reinterpret_cast<rusage_info_t*>(&usage)) != 0 ||
++      // Macs that do not count energy report zero.
++      usage.ri_energy_nj == 0) {
++    return std::nullopt;
++  }
++  return Counter{usage.ri_proc_start_abstime, usage.ri_energy_nj};
++}
++
++}  // namespace stainless
+diff --git a/chrome/browser/stainless_resources/energy_meter.h b/chrome/browser/stainless_resources/energy_meter.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..28524ca8b2f710a00a9134cadc96c838218417ba
+--- /dev/null
++++ b/chrome/browser/stainless_resources/energy_meter.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RESOURCES_ENERGY_METER_H_
++#define CHROME_BROWSER_STAINLESS_RESOURCES_ENERGY_METER_H_
++
++#include <stdint.h>
++
++#include <map>
++#include <optional>
++#include <set>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/process/process_handle.h"
++#include "base/time/time.h"
++
++namespace stainless {
++
++// Estimates how much power processes use from the energy that macOS counts for
++// each of them.
++class EnergyMeter {
++ public:
++  struct Counter {
++    // Tells a process from a later one with the same identifier.
++    uint64_t started = 0;
++    uint64_t nanojoules = 0;
++  };
++  using Read = base::RepeatingCallback<std::optional<Counter>(base::ProcessId)>;
++
++  struct Reading {
++    enum class State { kCollecting, kUnavailable, kReady };
++    State state;
++    // Average over the last interval. Only for kReady.
++    double watts = 0;
++  };
++
++  // Shorter intervals make the value jump too much to read.
++  static constexpr base::TimeDelta kInterval = base::Seconds(5);
++
++  explicit EnergyMeter(Read read = base::BindRepeating(&ReadCounter));
++  EnergyMeter(const EnergyMeter&) = delete;
++  EnergyMeter& operator=(const EnergyMeter&) = delete;
++  ~EnergyMeter();
++
++  Reading Get(base::ProcessId pid);
++  // Forgets every process that is not in `pids`.
++  void Keep(const std::set<base::ProcessId>& pids);
++
++  // Nothing if macOS does not count energy for this process.
++  static std::optional<Counter> ReadCounter(base::ProcessId pid);
++
++ private:
++  struct Process {
++    Counter counter;
++    base::TimeTicks read_at;
++    std::optional<double> watts;
++  };
++
++  const Read read_;
++  std::map<base::ProcessId, Process> processes_;
++};
++
++}  // namespace stainless
++
++#endif  // CHROME_BROWSER_STAINLESS_RESOURCES_ENERGY_METER_H_
+diff --git a/chrome/browser/stainless_resources/energy_meter_unittest.cc b/chrome/browser/stainless_resources/energy_meter_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..133e19d2859abf8d90b32e19c655624d386f6b95
+--- /dev/null
++++ b/chrome/browser/stainless_resources/energy_meter_unittest.cc
+@@ -0,0 +1,98 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_resources/energy_meter.h"
++
++#include <map>
++#include <optional>
++
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless {
++namespace {
++
++using State = EnergyMeter::Reading::State;
++
++constexpr uint64_t kNanojoulesPerJoule = 1'000'000'000;
++
++class EnergyMeterTest : public testing::Test {
++ protected:
++  void Wait(base::TimeDelta time = EnergyMeter::kInterval) {
++    task_environment_.FastForwardBy(time);
++  }
++
++  base::test::TaskEnvironment task_environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  std::map<base::ProcessId, EnergyMeter::Counter> counters_;
++  int reads_ = 0;
++  EnergyMeter meter_{base::BindLambdaForTesting(
++      [this](base::ProcessId pid) -> std::optional<EnergyMeter::Counter> {
++        ++reads_;
++        auto counter = counters_.find(pid);
++        return counter == counters_.end() ? std::nullopt
++                                          : std::optional(counter->second);
++      })};
++};
++
++TEST_F(EnergyMeterTest, AveragesOverTheInterval) {
++  counters_[1] = {7, 100 * kNanojoulesPerJoule};
++  EXPECT_EQ(meter_.Get(1).state, State::kCollecting);
++  Wait();
++  counters_[1].nanojoules += 10 * kNanojoulesPerJoule;
++  EXPECT_EQ(meter_.Get(1).state, State::kReady);
++  EXPECT_DOUBLE_EQ(meter_.Get(1).watts, 2);
++  // The value holds until the next interval is complete.
++  Wait(EnergyMeter::kInterval / 2);
++  counters_[1].nanojoules += 50 * kNanojoulesPerJoule;
++  EXPECT_DOUBLE_EQ(meter_.Get(1).watts, 2);
++  EXPECT_EQ(reads_, 2);
++  Wait(EnergyMeter::kInterval / 2);
++  EXPECT_DOUBLE_EQ(meter_.Get(1).watts, 10);
++  // An idle process uses nothing, which is not the same as unavailable.
++  Wait();
++  EXPECT_EQ(meter_.Get(1).state, State::kReady);
++  EXPECT_DOUBLE_EQ(meter_.Get(1).watts, 0);
++}
++
++TEST_F(EnergyMeterTest, UnknownProcessIsUnavailable) {
++  EXPECT_EQ(meter_.Get(1).state, State::kUnavailable);
++  counters_[1] = {7, 1};
++  EXPECT_EQ(meter_.Get(1).state, State::kCollecting);
++  Wait();
++  counters_.clear();
++  EXPECT_EQ(meter_.Get(1).state, State::kUnavailable);
++}
++
++TEST_F(EnergyMeterTest, ReusedIdentifierStartsOver) {
++  counters_[1] = {7, 1};
++  meter_.Get(1);
++  Wait();
++  counters_[1] = {8, 50 * kNanojoulesPerJoule};
++  EXPECT_EQ(meter_.Get(1).state, State::kCollecting);
++}
++
++TEST_F(EnergyMeterTest, ForgetsProcessesThatAreGone) {
++  counters_[1] = {7, 1};
++  counters_[2] = {7, 1};
++  meter_.Get(1);
++  meter_.Get(2);
++  Wait();
++  meter_.Keep({2});
++  EXPECT_EQ(meter_.Get(1).state, State::kCollecting);
++  EXPECT_EQ(meter_.Get(2).state, State::kReady);
++}
++
++TEST(EnergyMeterSystemTest, ReadsThisProcess) {
++  const auto first = EnergyMeter::ReadCounter(base::GetCurrentProcId());
++  if (!first) {
++    GTEST_SKIP() << "This Mac does not count energy per process";
++  }
++  const auto second = EnergyMeter::ReadCounter(base::GetCurrentProcId());
++  ASSERT_TRUE(second);
++  EXPECT_EQ(first->started, second->started);
++  EXPECT_LE(first->nanojoules, second->nanojoules);
++}
++
++}  // namespace
++}  // namespace stainless
+diff --git a/chrome/browser/ui/views/BUILD.gn b/chrome/browser/ui/views/BUILD.gn
+index 5ffc992f2d178e03a68ae2689bb1a9c818c74a4a..728eb55ccff5c1bf63bb959cab0cb5d691d62c1a 100644
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -186,6 +186,7 @@ source_set("browser_commands_views") {
+       "//chrome/browser/search_engines",
+       "//chrome/browser/stainless_local",
+       "//chrome/browser/stainless_resources",
++      "//chrome/browser/stainless_resources:energy_meter",
+       "//chrome/browser/stainless_resources:site_storage",
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_threats:prefs",
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm b/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm
+index c23c7dc083fe7a55b214a385b32ec25ce3cf8258..7301ade0ac7df43254740b606fcf4ad4e822b36a 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm
++++ b/chrome/browser/ui/views/stainless_resource_overview_browsertest.mm
+@@ -241,6 +241,8 @@ class StainlessResourceOverviewBrowserTest : public InProcessBrowserTest {
+                     manager->GetProcessTotalNetworkUsage(row.task_id));
+           EXPECT_EQ(base::FormatDouble(row.network->InKiBF(), 1),
+                     view->GetText(index, IDS_STAINLESS_RESOURCES_NETWORK));
++          EXPECT_FALSE(
++              view->GetText(index, IDS_STAINLESS_RESOURCES_ENERGY).empty());
+           EXPECT_FALSE(
+               view->GetText(index, IDS_STAINLESS_RESOURCES_STORAGE).empty());
+         }
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_view.cc b/chrome/browser/ui/views/stainless_resource_overview_view.cc
+index f845b71ce49f723b15abee0e612eeca42067acc7..57aa50667ace1a51f2e05ba96de21318453405b3 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_view.cc
++++ b/chrome/browser/ui/views/stainless_resource_overview_view.cc
+@@ -219,6 +219,7 @@ StainlessResourceOverviewView::StainlessResourceOverviewView(
+       {IDS_STAINLESS_RESOURCES_CPU, ui::TableColumn::RIGHT, 100, 0},
+       {IDS_STAINLESS_RESOURCES_MEMORY, ui::TableColumn::RIGHT, 180, 0},
+       {IDS_STAINLESS_RESOURCES_NETWORK, ui::TableColumn::RIGHT, 130, 0},
++      {IDS_STAINLESS_RESOURCES_ENERGY, ui::TableColumn::RIGHT, 170, 0},
+       {IDS_STAINLESS_RESOURCES_STORAGE, ui::TableColumn::RIGHT, 140, 0},
+   };
+   auto table = std::make_unique<views::TableView>(
+@@ -322,7 +323,7 @@ StainlessResourceOverviewView::StainlessResourceOverviewView(
+         views::ViewAccessibility::LiveRegionStatus::kPolite);
+   }
+   table_->SetObserver(this);
+-  SetPreferredSize(gfx::Size(1240, 760));
++  SetPreferredSize(gfx::Size(1400, 760));
+ }
+ 
+ StainlessResourceOverviewView::~StainlessResourceOverviewView() {
+@@ -366,6 +367,20 @@ std::u16string StainlessResourceOverviewView::FormatNetwork(
+                : Text(IDS_STAINLESS_RESOURCES_UNAVAILABLE);
+ }
+ 
++std::u16string StainlessResourceOverviewView::FormatEnergy(
++    const stainless::EnergyMeter::Reading& reading) {
++  using State = stainless::EnergyMeter::Reading::State;
++  switch (reading.state) {
++    case State::kCollecting:
++      return Text(IDS_STAINLESS_RESOURCES_COLLECTING);
++    case State::kUnavailable:
++      return Text(IDS_STAINLESS_RESOURCES_UNAVAILABLE);
++    case State::kReady:
++      return base::FormatDouble(reading.watts, 2);
++  }
++  NOTREACHED();
++}
++
+ std::u16string StainlessResourceOverviewView::FormatStorage(
+     const stainless::SiteStorage::Reading& reading) {
+   using State = stainless::SiteStorage::Reading::State;
+@@ -428,6 +443,8 @@ std::u16string StainlessResourceOverviewView::GetText(size_t row,
+     case IDS_STAINLESS_RESOURCES_NETWORK:
+       return FormatNetwork(item.network,
+                            item.network_sampled || item.task_id == -1);
++    case IDS_STAINLESS_RESOURCES_ENERGY:
++      return FormatEnergy(item.energy);
+     case IDS_STAINLESS_RESOURCES_STORAGE:
+       return FormatStorage(item.storage);
+     default:
+@@ -444,6 +461,8 @@ std::u16string StainlessResourceOverviewView::GetTooltip(size_t row) const {
+          GetText(row, IDS_STAINLESS_RESOURCES_MEMORY) + u"\n" +
+          Text(IDS_STAINLESS_RESOURCES_NETWORK) + u": " +
+          GetText(row, IDS_STAINLESS_RESOURCES_NETWORK) + u"\n" +
++         Text(IDS_STAINLESS_RESOURCES_ENERGY) + u": " +
++         GetText(row, IDS_STAINLESS_RESOURCES_ENERGY) + u"\n" +
+          Text(IDS_STAINLESS_RESOURCES_STORAGE) + u": " +
+          GetText(row, IDS_STAINLESS_RESOURCES_STORAGE);
+ }
+@@ -566,13 +585,19 @@ void StainlessResourceOverviewView::RefreshRows(
+       rows.push_back(std::move(row));
+     }
+   }
++  std::set<base::ProcessId> pids;
+   for (auto& row : rows) {
++    if (row.process_id) {
++      pids.insert(*row.process_id);
++      row.energy = energy_meter_.Get(*row.process_id);
++    }
+     std::vector<GURL> urls;
+     for (auto tab : row.tabs) {
+       urls.push_back(pages.at(tab));
+     }
+     row.storage = site_storage_.Get(urls);
+   }
++  energy_meter_.Keep(pids);
+   const bool same_rows =
+       std::ranges::equal(rows, rows_, [](const Row& left, const Row& right) {
+         return left.task_id == right.task_id && left.tab_id == right.tab_id;
+diff --git a/chrome/browser/ui/views/stainless_resource_overview_view.h b/chrome/browser/ui/views/stainless_resource_overview_view.h
+index 463319ff0b7c412f1af3f3697e40f7ad15978770..65aae949b40022eb84092d949fa2be728d246b74 100644
+--- a/chrome/browser/ui/views/stainless_resource_overview_view.h
++++ b/chrome/browser/ui/views/stainless_resource_overview_view.h
+@@ -16,6 +16,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/process/process_handle.h"
+ #include "base/scoped_observation.h"
++#include "chrome/browser/stainless_resources/energy_meter.h"
+ #include "chrome/browser/stainless_resources/site_storage.h"
+ #include "chrome/browser/task_manager/task_manager_observer.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+@@ -97,6 +98,8 @@ class StainlessResourceOverviewView : public views::View,
+     std::optional<base::ByteSize> memory;
+     bool network_sampled = false;
+     std::optional<base::ByteSize> network;
++    stainless::EnergyMeter::Reading energy{
++        stainless::EnergyMeter::Reading::State::kUnavailable};
+     stainless::SiteStorage::Reading storage;
+   };
+ 
+@@ -105,6 +108,8 @@ class StainlessResourceOverviewView : public views::View,
+                                      bool sampled);
+   static std::u16string FormatNetwork(std::optional<base::ByteSize> value,
+                                       bool sampled);
++  static std::u16string FormatEnergy(
++      const stainless::EnergyMeter::Reading& reading);
+   static std::u16string FormatStorage(
+       const stainless::SiteStorage::Reading& reading);
+   // Asks Chromium how much `origin` stores in this window's profile.
+@@ -157,6 +162,7 @@ class StainlessResourceOverviewView : public views::View,
+   // The first network sample can hold bytes counted before this view asked for
+   // rates, so a rate is shown only from the second one.
+   std::map<task_manager::TaskId, int> network_samples_;
++  stainless::EnergyMeter energy_meter_;
+   stainless::SiteStorage site_storage_;
+   std::unique_ptr<views::ViewTracker> return_focus_;
+   std::optional<ui::ScopedUnownedUserData<StainlessResourceOverviewView>>

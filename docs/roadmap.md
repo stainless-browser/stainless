@@ -250,9 +250,11 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    loads restored background tabs only when selected, and
    [settings transfer](settings-transfer.md) exports and imports an allowlist of settings with
    a per-setting preview, without addresses, secrets or keys.
+   An optional, local [new tab dashboard](new-tab-dashboard.md) shows closed tabs, bookmarks,
+   downloads and privacy settings.
    Chromium 159 already supplies optional vertical tabs, tab groups and split view.
    Arbitrary Chromium/platform commands, settings beyond that allowlist, macros, Vim navigation,
-   tree tabs, spaces, the dashboard, browser data migration beyond Chromium's importer and
+   tree tabs, spaces, browser data migration beyond Chromium's importer and
    the rest of the shell remain later slices.
    Source/browser checks do not publish an installed feature or complete #8.
 4. Add local tab/process attribution and safe manual resource controls in #29. Do not silently
@@ -270,8 +272,8 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    freezing votes, and an opt-in, per-profile
    [background tab memory limit](resource-overview.md#background-tab-memory-limit), off by
    default, hibernates only background tabs that lose nothing. A
-   [network rate](resource-overview.md#metrics-and-attribution) is shown per process. Storage and battery
-   metrics, other resource domains and adapters remain unimplemented. This
+   [network rate](resource-overview.md#metrics-and-attribution) and estimated battery use are shown per process,
+   and site storage for the sites of the tabs. Other resource domains and adapters remain unimplemented. This
    source slice is not an installed-preview update or completion of #29.
 
 **Exit gate:** Separate profiles cannot read each other's protected data; migration/restart/safe-mode

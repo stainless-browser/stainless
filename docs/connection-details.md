@@ -1,6 +1,6 @@
 # Certificate and connection details
 
-*Current source.* Installed previews do not have this yet.
+*From preview.17.*
 
 Stainless shows how a site's encrypted connection was judged, and says so when a site connects in a
 weaker way than before. Chromium still decides which certificates are accepted; Stainless only reports

@@ -1,8 +1,7 @@
 # Session restore
 
-*Current source.* Two additions to Chromium's session restore, part of
-[#8](https://github.com/stainless-browser/stainless/issues/8). They do not change installed
-previews.
+*From preview.11.* Two additions to Chromium's session restore, part of
+[#8](https://github.com/stainless-browser/stainless/issues/8).
 
 ## Load restored tabs only when you select them
 

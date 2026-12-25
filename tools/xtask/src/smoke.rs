@@ -1371,6 +1371,79 @@ fn check_component_delivery(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+/// Turns the new tab dashboard on in Settings, opens a new tab, and turns it off there.
+fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
+    let change_setting = r#"
+        const [on, done] = arguments;
+        const key = 'stainless.new_tab_dashboard';
+        chrome.settingsPrivate.getPref(key).then(async before => {
+            const saved = on === null || await chrome.settingsPrivate.setPref(key, on);
+            done({before: before.value, saved});
+        }, error => done({error: String(error)}));
+    "#;
+    let setting = |on: Value| -> Result<Value> {
+        driver.post(
+            session,
+            "/url",
+            json!({"url": "chrome://settings/appearance"}),
+        )?;
+        driver.post(
+            session,
+            "/execute/async",
+            json!({"script": change_setting, "args": [on]}),
+        )
+    };
+    let enabled = setting(json!(true))?;
+    ensure!(
+        enabled == json!({"before": false, "saved": true}),
+        "The dashboard is not off by default or cannot be turned on: {enabled}"
+    );
+    driver.post(session, "/url", json!({"url": "chrome://newtab/"}))?;
+    let page = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+            const done = arguments[arguments.length - 1];
+            const deadline = Date.now() + 15000;
+            const shown = () => document.querySelector('#dashboard')?.getBoundingClientRect().height > 0;
+            const rows = section => Array.from(document.querySelectorAll(`#${section} li`)).map(row => row.textContent);
+            function check(ready, finish) {
+                if (ready()) finish();
+                else if (Date.now() > deadline) done({error: 'The dashboard did not change', address: location.href, shown: shown()});
+                else setTimeout(() => check(ready, finish), 100);
+            }
+            check(shown, () => {
+                const result = {
+                    address: location.href,
+                    privacy: rows('privacy'),
+                    tabs: rows('tabs'),
+                    remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name)),
+                };
+                document.querySelector('#turn-off').click();
+                check(() => !shown(), () => done(result));
+            });
+        "#,
+            "args": []
+        }),
+    )?;
+    ensure!(
+        page["address"]
+            .as_str()
+            .is_some_and(|address| !address.starts_with("http"))
+            && page["privacy"][0] == "Ad and tracker blocking: on"
+            && page["tabs"][0] == "Open tabs: 1"
+            && page["remote"] == json!([]),
+        "The new tab dashboard is incomplete or not local: {page}"
+    );
+    let disabled = setting(Value::Null)?;
+    ensure!(
+        disabled["before"] == false,
+        "The dashboard's own button did not turn it off: {disabled}"
+    );
+    Ok(())
+}
+
 fn check_settings_ui(driver: &Driver, session: &str) -> Result<()> {
     driver.post(
         session,
@@ -2254,6 +2327,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_builtin_policies(&driver, &session)?;
     check_component_delivery(&driver, &session)?;
     check_settings_ui(&driver, &session)?;
+    check_dashboard(&driver, &session)?;
     driver.post(&session, "/url", json!({"url": "chrome://settings/help"}))?;
     let about = driver.post(&session, "/execute/async", json!({
         "script": r#"

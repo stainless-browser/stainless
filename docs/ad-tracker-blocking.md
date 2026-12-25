@@ -1,6 +1,6 @@
 # Ad and tracker blocking
 
-*Current source.* Installed previews up to preview.16 do not have this feature.
+*From preview.17.*
 
 Stainless blocks requests to advertising and tracking services inside the browser engine, in
 every profile, from the first page load. There is no extension to install, no list to
