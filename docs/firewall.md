@@ -1,6 +1,6 @@
 # Firewall
 
-*Current source.* Not in an installed preview yet.
+*From preview.17.*
 
 **Settings > System > Firewall** decides what a profile may connect to. You write one rule per line. The
 first rule that matches decides, and without a match the connection is allowed.

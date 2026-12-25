@@ -42,8 +42,10 @@ written, the operation continues and the problem is reported on its error output
 | [Firewall](firewall.md) rules | How many rules apply now, not the rules |
 | Regional lists | The list's language, and on or off |
 | [Warnings about dangerous sites](threat-protection.md) | On or off |
+| [Asking before keeping programs](risky-downloads.md) | On or off |
 | Warnings before unencrypted sites | Off, balanced or strict |
 | Secure DNS | Off, automatic or secure, not the provider |
+| [Proxy](proxy-dns.md) | This Mac's, none or your own, not its address |
 | Certificates from Keychain Access | Trusted or not |
 | Certificates added in Stainless | That the list changed, not their names |
 
