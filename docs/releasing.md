@@ -73,6 +73,10 @@ make those changes. Builds leave out entries newer than `product.version` and fa
 current version has none. The release script stops before the version bump when the requested
 version has no entry.
 
+The release's page on GitHub starts with the pull requests and commits merged since the previous
+preview, oldest first. `./tools/stainless publish` takes them from the Git history of `main`, so use
+clear pull request titles.
+
 ### Versions
 
 Stainless only implements the preview channel, so versions have the form
