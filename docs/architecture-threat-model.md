@@ -226,7 +226,7 @@ These actors have no runtime surface in current source. Nothing below is a mitig
 | Sync servers | Not implemented; gated by #12 after the vault (#11) and the encrypted audit store (#10; an encrypted [audit log](audit-log.md) of update, profile and privacy setting changes exists, without per-profile logs). No sync traffic exists. |
 | Cloud AI providers and AI context sharing | Not implemented; gated by #23 and #24. Only the consented local models above exist. |
 | Extension capability runtime and package verification | Not implemented; gated by #16, with MV3 review in #15. |
-| Credential vault and scoped secret handles | Not implemented; gated by #11 on #4. The [design](vault-design.md) is reviewed. |
+| Credential vault and scoped secret handles | Not implemented; gated by #11 on #4. The [design](vault-design.md) is reviewed and its file format is in the source, unused by the app. |
 | Tor Proxy and Hardened Onion | Not implemented; gated by #14. |
 
 ## Out of scope

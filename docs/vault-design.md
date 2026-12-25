@@ -1,6 +1,7 @@
 # Vault: design and threat model
 
-*Design reviewed on 25 December 2026. Nothing here is in the app yet.* It covers
+*Design reviewed on 25 December 2026. Step 1 of the [order of work](#order-of-work) is in the source; the app
+does not use it yet.* It covers
 [#11](https://github.com/stainless-browser/stainless/issues/11) and follows the
 [maintainer's decisions](#decisions-from-the-review). The [order of work](#order-of-work) says what is built first.
 
@@ -49,7 +50,7 @@ flowchart LR
   subgraph Worker["Vault worker: sandboxed, no files or network"]
     Keys["Keys, items and handles"]
   end
-  Unlock -- "wrapping key, once per unlock" --> Keys
+  Unlock -- "slot secret, once per unlock" --> Keys
   File <-- "ciphertext" --> Keys
   Policy -- "action and handle" --> Keys
   Keys -- "result of the action" --> Policy
@@ -62,7 +63,7 @@ which the browser already contains. It also reads import files, because parsing 
 belongs in a sandbox.
 
 **The browser process** stays trusted. It shows the prompts, does the Secure Enclave step, writes the file and
-passes a value to the page that is filled. It holds a wrapping key only while unlocking and a
+passes a value to the page that is filled. It holds a slot secret only while unlocking and a
 value only while it is used, then overwrites both. It never holds the vault key.
 
 What the worker adds: a memory error in the browser process does not expose all items at once, a bug in an
@@ -77,7 +78,7 @@ network service cannot get it.
 
 | Request | Returns |
 | --- | --- |
-| `Unlock(slot, wrapping key, header, items)` | Success or a reason |
+| `Unlock(slot, slot secret, header, items)` | Success or a reason |
 | `Lock()` | Nothing. The process ends even if it does not answer |
 | `Find(origin, kind)` | Handles with title and user name |
 | `Put(item)`, `Remove(item)` | Ciphertext to write |
@@ -98,23 +99,29 @@ at once, without a list to clean up.
 
 ```text
 Secure Enclave key ─┐
-passphrase (scrypt) ┼─ each unwraps ─> vault key ─ HKDF ─┬─> wraps one random key per item
-recovery key ───────┘                                    └─> seals the index and the header
+passphrase (scrypt) ┼─ each opens a slot ─> vault key ─ HKDF ─┬─> wraps one random key per item
+recovery key ───────┘                                         └─> seals the index and the header
 ```
 
 - The **vault key** is 32 random bytes made in the worker. It is stored only wrapped, once per slot.
+- **Slots** have a public key, which is stored, and a secret, which is not. The public key is enough to wrap a
+  new vault key, so changing the passphrase does not need the recovery key. The header is authenticated with a
+  key from the vault key and is checked at every unlock, so nobody can add a slot of their own.
 - **Enclave slot:** a P-256 key that needs the user's presence, which macOS checks with Touch ID or the login
-  password. The browser agrees a secret with it and derives the wrapping key with HKDF-SHA-256, bound to the
-  vault ID and both public keys. The saved form of the key works only in the enclave that made it.
-- **Recovery slot:** 256 random bits, shown once as text with a checksum. You type part of it back before the
-  vault is ready, and setup does not finish without it. It is never stored, logged or put on the clipboard by itself.
-- **Passphrase slot,** optional: scrypt with N = 2^17, r = 8 and p = 1, about 128 MiB. The values are stored,
-  and lower ones are refused. Argon2id would be the first choice, but Chromium does not contain it, and
-  scrypt is accepted where it is missing. The numbers need a check against the current
-  [OWASP page](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) when this is
-  built.
-- **Items** use AES-256-GCM with a new random key for every version of an item. The vault ID, item ID,
-  version and format are authenticated, so items cannot be swapped.
+  password. Wrapping agrees a secret between it and a new key that is used once, and derives the wrapping key
+  with HKDF-SHA-256, bound to the vault ID and both public keys. The saved form of the key works only in the
+  enclave that made it.
+- **Recovery slot:** 256 random bits, shown once as 14 groups of 4 letters and digits with a checksum. An
+  X25519 key is derived from it, and the vault key is wrapped with HPKE (RFC 9180). You type part of it back
+  before the vault is ready, and setup does not finish without it. It is never stored, logged or put on the
+  clipboard by itself.
+- **Passphrase slot,** optional: scrypt with N = 2^17, r = 8 and p = 1, about 128 MiB, then the same as for
+  the recovery key. The values are stored, and lower ones are refused. Argon2id would be the first choice, but
+  Chromium does not contain it, and scrypt is accepted where it is missing. The numbers are the minimum of the
+  [OWASP page](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), checked on
+  25 December 2026.
+- **Items** use AES-256-GCM with a new random key for every version of an item. The vault ID, item ID, version
+  and format are authenticated, so items cannot be swapped.
 - Only these standard constructions are used, all from BoringSSL and CryptoKit.
 
 Replacing the recovery key or the passphrase makes a new vault key and wraps all item keys again. An old copy of
@@ -247,11 +254,17 @@ Also: known answers for every key step, a changed bit in every field, an interru
 for the file and the importers, and a search for marked values in files, logs, preferences and crash
 dumps. The Touch ID prompt needs a person at an isolated Mac and stays on the list of tests not run until then.
 
+What exists so far runs with `stainless_privacy_unittests --gtest_filter='StainlessVault*'`
+([how to build it](build-macos.md)). It covers changed bits in every field, wrong secrets, slots added by
+someone else, failed writes, damaged and newer files, and replacing the recovery key. The fuzz tests run for one
+second each there. The expected values in `vault_test_vectors.h` come from a separate Python program,
+`vault_test_vectors.py`, which does not share code with the vault.
+
 ## Order of work
 
 Each step is one pull request that is useful or harmless on its own. Nothing shows in the app before step 4.
 
-1. File format, keys and slots as a library, with known answers and a fuzzer
+1. File format, keys and slots as a library, with known answers and a fuzzer. *Done:* `components/stainless_vault`
 2. The worker, its interface and handles
 3. The Secure Enclave slot with a prototype of the prompt, checked by a person
 4. Create, unlock, lock, recover and delete a vault, with secure notes
