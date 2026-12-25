@@ -53,6 +53,7 @@ from which preview a newer feature is available.
 | [SBOMs](sbom.md) | The SPDX and CycloneDX files in each package: contents, checks and limits |
 | [Phase 1 contract](phase-one.md) | Baseline architecture, process and storage boundaries, release evidence |
 | [Architecture and threat model](architecture-threat-model.md) | Versioned map of processes, IPC, keys and data stores; threats with mitigations, tests and residual risks |
+| [Vault design](vault-design.md) | Reviewed design and threat model of the credential vault. Not in the app yet |
 | [Update verification](update-verification.md) | Clean-user procedure for installed automatic updates |
 | [Local services](local-services.md) | Local runtime integration, including page and search-result summaries, model status and build-only probes (*experimental*) |
 
