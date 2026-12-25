@@ -85,7 +85,8 @@ network service cannot get it.
 | `Put(item)`, `Remove(item)`, `ReplaceSlots(…)` | Ciphertext to write |
 | `FindPasswords(origin)`, `GetHandle(item, field, action)` | Handles |
 | `Use(handle, action, origin)` | Only what the action needs |
-| *Later:* reading CSV and CXF files, `Export(passphrase)` | Items to import; an encrypted file |
+| `ReadImportFile(text)` | The items of a CSV file |
+| *Later:* reading CXF files, `Export(passphrase)` | Items to import; an encrypted file |
 
 There is no request for locking: the browser process closes the connection and the process ends, also when it
 does not answer. If the file cannot be written, the vault locks, because the worker already uses the new state.
@@ -303,7 +304,7 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium. *Still open:* the question for
    frames of other sites
 6. One-time codes, API tokens, copy and reveal.
-7. CSV and CXF import, encrypted export
+7. CSV and CXF import, encrypted export. *Still open:* CXF and the export
 8. Passkeys
 9. Cards, addresses and personas
 10. SSH keys and client certificates

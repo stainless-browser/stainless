@@ -1,0 +1,1132 @@
+diff --git a/chrome/browser/stainless_vault/chromium_passwords.cc b/chrome/browser/stainless_vault/chromium_passwords.cc
+index 29b4340778f4899010daa6d8c0e774da66eab46a..00d16d97478a57b0b72c40fc7ae62e805a968c17 100644
+--- a/chrome/browser/stainless_vault/chromium_passwords.cc
++++ b/chrome/browser/stainless_vault/chromium_passwords.cc
+@@ -37,7 +37,6 @@ std::string Notes(const StoredCredential& credential) {
+   return text;
+ }
+ 
+-// The vault refuses what has no site.
+ mojom::ItemContentPtr ToItem(const StoredCredential& credential) {
+   auto item = mojom::ItemContent::New();
+   item->kind = mojom::ItemKind::kPassword;
+@@ -48,6 +47,9 @@ mojom::ItemContentPtr ToItem(const StoredCredential& credential) {
+       !credential.federation_origin.IsValid() &&
+       !credential.password_value.empty()) {
+     item->origins.push_back(url::Origin::Create(credential.url));
++  } else {
++    // The vault refuses it.
++    item->origins.push_back(url::Origin());
+   }
+   item->fields[mojom::Field::kUsername] =
+       base::UTF16ToUTF8(credential.username_value);
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 38af8cd4a2d06aa16c30b25aa550f6a16bd5690c..003f7d78bee36f91dc7f411f7909772faf67ab3d 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -173,6 +173,19 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+       <button id="keep-imported" type="button">Keep them</button>
+     </div>
+   </details>
++  <details id="import-file">
++    <summary>Import a file from another password manager</summary>
++    <p>Export your passwords there as CSV and choose the file here. You see what
++    is in it before anything is added.</p>
++    <label for="file">CSV file</label>
++    <input id="file" type="file" accept=".csv,text/csv">
++    <p id="file-summary"></p>
++    <ul id="file-list" aria-label="Items in the file"></ul>
++    <button id="import-file-now" type="button" hidden>Import</button>
++    <p id="delete-file" hidden><strong>Delete the file now, and empty the
++    Trash.</strong> Everything in it can be read by anyone who gets the
++    file.</p>
++  </details>
+   <details id="slots">
+     <summary>Ways to unlock</summary>
+     <p>Each change asks for Touch ID or your password and makes a new key for the
+@@ -274,6 +287,7 @@ const failures = {
+   newer: 'A newer version of Stainless wrote this vault.',
+   bad_key: 'That is not a key for one-time codes that change with time.',
+   bad_site: 'One of the websites cannot be used. They need HTTPS.',
++  wrong_file: 'That is not a CSV file with passwords that Stainless can read.',
+   failed: 'That did not work. Nothing was changed.',
+ };
+ 
+@@ -300,6 +314,8 @@ function clearFields() {
+   $('recovery-key').textContent = '';
+   $('groups').replaceChildren();
+   $('import').open = false;
++  $('import-file').open = false;
++  clearFile();
+   showImport([]);
+   closeEditor();
+ }
+@@ -338,6 +354,65 @@ const importResults = {
+   refused: 'Cannot be imported',
+ };
+ 
++function importRows(entries) {
++  return entries.map(entry => {
++    const item = document.createElement('li');
++    const name = document.createElement('span');
++    name.textContent =
++        entry.username ? entry.site + ', ' + entry.username : entry.site;
++    const small = document.createElement('small');
++    small.textContent = importResults[entry.result];
++    item.append(name, small);
++    return item;
++  });
++}
++
++// Reads the chosen file again each time, so that no copy stays in the page.
++async function importFile(write) {
++  const file = $('file').files[0];
++  if (!file) return null;
++  if (file.size > 20 * 1024 * 1024) {
++    say(failures.wrong_file);
++    return null;
++  }
++  let text;
++  try {
++    // Other encodings would change passwords without a sign.
++    text = new TextDecoder('utf-8', {fatal: true}).decode(
++        await file.arrayBuffer());
++  } catch (error) {
++    say(failures.wrong_file);
++    return null;
++  }
++  return ask('importFile', text, write);
++}
++
++function clearFile() {
++  $('file').value = '';
++  $('file-summary').textContent = '';
++  $('file-list').replaceChildren();
++  $('import-file-now').hidden = true;
++  $('delete-file').hidden = true;
++}
++
++async function previewFile() {
++  const file = $('file').files[0];
++  const reply = await importFile(false);
++  if ($('file').files[0] !== file) return;
++  if (!reply) {
++    clearFile();
++    return;
++  }
++  const count = result =>
++      reply.items.filter(item => item.result === result).length;
++  $('file-summary').textContent =
++      `${count('new')} new, ${count('existing')} already in the vault, ` +
++      `${count('refused')} cannot be imported. Sites need HTTPS.`;
++  $('file-list').replaceChildren(...importRows(reply.items));
++  $('import-file-now').hidden = count('new') === 0;
++  $('import-file-now').textContent = `Import ${count('new')}`;
++}
++
+ // What can be added and what cannot, without any password.
+ function showImport(passwords) {
+   const count = result =>
+@@ -347,16 +422,7 @@ function showImport(passwords) {
+       `${count('new')} new, ${count('existing')} already in the vault, ` +
+           `${count('refused')} cannot be imported. Only passwords for forms ` +
+           'on HTTPS sites and this Mac can.';
+-  $('import-list').replaceChildren(...passwords.map(password => {
+-    const item = document.createElement('li');
+-    const name = document.createElement('span');
+-    name.textContent = password.username ?
+-        password.site + ', ' + password.username : password.site;
+-    const small = document.createElement('small');
+-    small.textContent = importResults[password.result];
+-    item.append(name, small);
+-    return item;
+-  }));
++  $('import-list').replaceChildren(...importRows(passwords));
+   $('import-now').hidden = count('new') === 0;
+   $('import-now').textContent = `Import ${count('new')}`;
+   $('delete-imported').hidden = count('existing') === 0;
+@@ -611,6 +677,18 @@ $('import-now').addEventListener('click', async () => {
+   say(added === 1 ? '1 password was imported.' :
+                     `${added} passwords were imported.`);
+ });
++$('file').addEventListener('change', () => {
++  $('delete-file').hidden = true;
++  previewFile();
++});
++$('import-file-now').addEventListener('click', async () => {
++  const reply = await importFile(true);
++  if (!reply) return;
++  const added = reply.items.filter(item => item.result === 'new').length;
++  await previewFile();
++  $('delete-file').hidden = false;
++  say(added === 1 ? '1 item was imported.' : `${added} items were imported.`);
++});
+ $('delete-imported').addEventListener('click', () => {
+   $('delete-imported').hidden = true;
+   $('delete-imported-question').hidden = false;
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 4e377ea0a3188ba14e3d5572fb784bfcf3555470..240211402847edd42f6ed7fbdfd420e42090b1a0 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -749,6 +749,56 @@ void VaultService::OnFilled() {
+   }
+ }
+ 
++void VaultService::ImportFile(const std::string& text,
++                              bool write,
++                              ImportFileCallback callback) {
++  if (busy_ || state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(VaultResult::kNotNow, {});
++    return;
++  }
++  OnUsed();
++  worker_->ReadImportFile(
++      text, base::BindOnce(&VaultService::OnImportFileRead,
++                           session_factory_.GetWeakPtr(), write,
++                           mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                               std::move(callback), VaultResult::kCancelled,
++                               std::vector<FileEntry>())));
++}
++
++void VaultService::OnImportFileRead(
++    bool write,
++    ImportFileCallback callback,
++    std::optional<std::vector<mojom::ItemContentPtr>> items) {
++  if (!items) {
++    std::move(callback).Run(VaultResult::kWrongFile, {});
++    return;
++  }
++  std::vector<FileEntry> entries;
++  for (const mojom::ItemContentPtr& item : *items) {
++    const auto username = item->fields.find(mojom::Field::kUsername);
++    entries.push_back(
++        {item->title,
++         username == item->fields.end() ? std::string() : username->second,
++         mojom::ImportResult::kRefused});
++  }
++  Import(std::move(*items), write,
++         base::BindOnce(
++             [](std::vector<FileEntry> entries, ImportFileCallback callback,
++                VaultResult result,
++                const std::vector<mojom::ImportResult>& results) {
++               if (result != VaultResult::kOk) {
++                 std::move(callback).Run(result, {});
++                 return;
++               }
++               CHECK_EQ(entries.size(), results.size());
++               for (size_t i = 0; i < entries.size(); ++i) {
++                 entries[i].result = results[i];
++               }
++               std::move(callback).Run(result, std::move(entries));
++             },
++             std::move(entries), std::move(callback)));
++}
++
+ void VaultService::Import(std::vector<mojom::ItemContentPtr> items,
+                           bool write,
+                           ImportCallback callback) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 8ea0e933ff5d4318a9b9eef88626efcc5456d0e5..a232432c047909bcad79e1bd81ab4e4d81945683 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -66,6 +66,8 @@ enum class VaultResult {
+   kNeedsUnlockMethod,
+   kDamaged,
+   kNewerFormat,
++  // Not a file that can be imported.
++  kWrongFile,
+   kFailed,
+ };
+ 
+@@ -204,6 +206,18 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   using ImportCallback =
+       base::OnceCallback<void(VaultResult,
+                               const std::vector<mojom::ImportResult>&)>;
++  // One item of a file, without its secrets.
++  struct FileEntry {
++    std::string title;
++    std::string username;
++    mojom::ImportResult result;
++  };
++  using ImportFileCallback =
++      base::OnceCallback<void(VaultResult, std::vector<FileEntry>)>;
++  // `text` is a CSV file of another password manager.
++  void ImportFile(const std::string& text,
++                  bool write,
++                  ImportFileCallback callback);
+   void Import(std::vector<mojom::ItemContentPtr> items,
+               bool write,
+               ImportCallback callback);
+@@ -286,6 +300,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                        bool saved,
+                        mojom::ChangePtr change);
+   void OnImported(ImportCallback callback, mojom::ImportReportPtr report);
++  void OnImportFileRead(
++      bool write,
++      ImportFileCallback callback,
++      std::optional<std::vector<mojom::ItemContentPtr>> items);
+   void OnChange(ResultCallback callback, mojom::ChangePtr change);
+   void OnWritten(ResultCallback callback, bool written);
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index 5895c61d0a241953ebe6f6e1e1b684043c13713e..e37fb4fe66570f7b4fa12fd4128e4dd70ad18492 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -176,6 +176,48 @@ TEST_F(StainlessVaultServiceTest, CopiesAToken) {
+   EXPECT_EQ(Copy(id, mojom::Field::kToken), VaultResult::kNotNow);
+ }
+ 
++TEST_F(StainlessVaultServiceTest, ImportsAFile) {
++  const auto import = [&](const std::string& text, bool write) {
++    base::test::TestFuture<VaultResult, std::vector<VaultService::FileEntry>>
++        done;
++    service_->ImportFile(text, write, done.GetCallback());
++    auto [result, entries] = done.Take();
++    std::vector<mojom::ImportResult> results;
++    for (const auto& entry : entries) {
++      EXPECT_NE(entry.title, "");
++      results.push_back(entry.result);
++    }
++    return std::pair(result, results);
++  };
++  using enum mojom::ImportResult;
++  using Results = std::vector<mojom::ImportResult>;
++  constexpr char kFile[] =
++      "name,url,username,password,note\n"
++      "Site,https://example.test,user,secret,\n"
++      "Same,https://example.test/login,user,secret,\n"
++      "Other,https://example.test,user,changed,\n"
++      "Plain,http://example.test,user,secret,\n"
++      "Wi-Fi,,,secret,\n"
++      "Alarm,,,secret,\n"
++      "Note,,,,text\n"
++      "Nothing,,,,\n";
++  EXPECT_EQ(import(kFile, true), std::pair(VaultResult::kNotNow, Results()));
++
++  MakeVault();
++  EXPECT_EQ(import("not a list", true),
++            std::pair(VaultResult::kWrongFile, Results()));
++  const Results first = {kNew, kExisting, kNew, kRefused,
++                         kNew, kNew,      kNew, kRefused};
++  EXPECT_EQ(import(kFile, false), std::pair(VaultResult::kOk, first));
++  EXPECT_TRUE(List().empty());
++  EXPECT_EQ(import(kFile, true), std::pair(VaultResult::kOk, first));
++  EXPECT_EQ(List().size(), 5u);
++  const Results again = {kExisting, kExisting, kExisting, kRefused,
++                         kExisting, kExisting, kExisting, kRefused};
++  EXPECT_EQ(import(kFile, true), std::pair(VaultResult::kOk, again));
++  EXPECT_EQ(List().size(), 5u);
++}
++
+ TEST_F(StainlessVaultServiceTest, CopiesAOneTimeCode) {
+   MakeVault();
+   auto item = mojom::ItemContent::New();
+diff --git a/chrome/browser/stainless_vault/vault_sites.cc b/chrome/browser/stainless_vault/vault_sites.cc
+index c33d23945d01f9b7da64ce7f5e38f2411fa2b7f0..dac968b5e68742587ba8bede1260bb2253cbef02 100644
+--- a/chrome/browser/stainless_vault/vault_sites.cc
++++ b/chrome/browser/stainless_vault/vault_sites.cc
+@@ -3,13 +3,9 @@
+ #include "chrome/browser/stainless_vault/vault_sites.h"
+ 
+ #include <algorithm>
+-#include <string>
+ 
+-#include "base/strings/strcat.h"
+ #include "base/strings/string_split.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
+-#include "url/gurl.h"
+-#include "url/url_constants.h"
+ 
+ namespace stainless_vault {
+ 
+@@ -17,14 +13,8 @@ std::optional<std::vector<url::Origin>> ParseSites(std::string_view text) {
+   std::vector<url::Origin> sites;
+   for (std::string_view line : base::SplitStringPiece(
+            text, "\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+-    const GURL url(line.contains(url::kStandardSchemeSeparator)
+-                       ? std::string(line)
+-                       : base::StrCat({url::kHttpsScheme,
+-                                       url::kStandardSchemeSeparator, line}));
+-    const url::Origin origin = url::Origin::Create(url);
+-    // GURL escapes what a host cannot have, such as a space.
+-    if (!url.is_valid() || url.host().contains('%') ||
+-        !IsOriginAllowed(origin)) {
++    const url::Origin origin = OriginFromText(line);
++    if (!IsOriginAllowed(origin)) {
+       return std::nullopt;
+     }
+     if (!std::ranges::contains(sites, origin)) {
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index fa808208f659186044376ae038af1578e80cc399..278a8849bbc8dc5c8440eb8c5432d7c9f1dcd563 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -81,6 +81,8 @@ const char* ResultName(VaultResult result) {
+       return "damaged";
+     case VaultResult::kNewerFormat:
+       return "newer";
++    case VaultResult::kWrongFile:
++      return "wrong_file";
+     case VaultResult::kFailed:
+       return "failed";
+   }
+@@ -97,6 +99,17 @@ const char* KindName(mojom::ItemKind kind) {
+   }
+ }
+ 
++const char* ImportResultName(mojom::ImportResult result) {
++  switch (result) {
++    case mojom::ImportResult::kNew:
++      return "new";
++    case mojom::ImportResult::kExisting:
++      return "existing";
++    case mojom::ImportResult::kRefused:
++      return "refused";
++  }
++}
++
+ std::optional<mojom::Field> ParseField(std::string_view name) {
+   if (name == "password") {
+     return mojom::Field::kPassword;
+@@ -135,6 +148,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("copyCode", 2, &VaultHandler::CopyCode);
+     Register("savePassword", 8, &VaultHandler::SavePassword);
+     Register("deleteImported", 1, &VaultHandler::DeleteImported);
++    Register("importFile", 3, &VaultHandler::ImportFile);
+     Register("importSaved", 2, &VaultHandler::ImportSaved);
+     Register("saveToken", 5, &VaultHandler::SaveToken);
+     Register("copy", 3, &VaultHandler::Copy);
+@@ -371,6 +385,30 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               Reply(callback));
+   }
+ 
++  // Copies what is in a file, or only says what is there.
++  void ImportFile(VaultService& vault,
++                  const base::Value& callback,
++                  const base::ListValue& args) {
++    vault.ImportFile(args[1].GetString(), args[2].GetBool(),
++                     base::BindOnce(&VaultHandler::SendFile, weak_.GetWeakPtr(),
++                                    callback.Clone()));
++  }
++
++  void SendFile(base::Value callback,
++                VaultResult result,
++                std::vector<VaultService::FileEntry> entries) {
++    base::ListValue items;
++    for (const VaultService::FileEntry& entry : entries) {
++      items.Append(base::DictValue()
++                       .Set("site", entry.title)
++                       .Set("username", entry.username)
++                       .Set("result", ImportResultName(entry.result)));
++    }
++    ResolveJavascriptCallback(callback, base::DictValue()
++                                            .Set("result", ResultName(result))
++                                            .Set("items", std::move(items)));
++  }
++
+   // Copies what Chromium's password manager has, or only says what is there.
+   void ImportSaved(VaultService& vault,
+                    const base::Value& callback,
+@@ -410,15 +448,11 @@ class VaultHandler final : public content::WebUIMessageHandler,
+                   std::vector<ChromiumPasswords::Entry> entries) {
+     base::ListValue passwords;
+     for (const ChromiumPasswords::Entry& entry : entries) {
+-      passwords.Append(
+-          base::DictValue()
+-              .Set("site", entry.site)
+-              .Set("username", entry.username)
+-              .Set("deleted", entry.deleted)
+-              .Set("result", entry.result == mojom::ImportResult::kNew ? "new"
+-                             : entry.result == mojom::ImportResult::kExisting
+-                                 ? "existing"
+-                                 : "refused"));
++      passwords.Append(base::DictValue()
++                           .Set("site", entry.site)
++                           .Set("username", entry.username)
++                           .Set("deleted", entry.deleted)
++                           .Set("result", ImportResultName(entry.result)));
+     }
+     ResolveJavascriptCallback(callback,
+                               base::DictValue()
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 31052c2a1922aa74ae350e1ffc55f037e986c470..8c3879626574dd3f41982c3c0f9d227373cb48ce 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -44,6 +44,8 @@ source_set("worker") {
+   sources = [
+     "worker/handle_table.cc",
+     "worker/handle_table.h",
++    "worker/import_file.cc",
++    "worker/import_file.h",
+     "worker/item.cc",
+     "worker/item.h",
+     "worker/process_hardening.h",
+@@ -77,6 +79,7 @@ source_set("unit_tests") {
+     "vault_store_unittest.cc",
+     "vault_unittest.cc",
+     "worker/handle_table_unittest.cc",
++    "worker/import_file_unittest.cc",
+     "worker/item_unittest.cc",
+     "worker/vault_worker_unittest.cc",
+   ]
+diff --git a/components/stainless_vault/public/cpp/allowed_origin.cc b/components/stainless_vault/public/cpp/allowed_origin.cc
+index aaeb2d7ade7e42999252be9c15527c88f456dc17..6cd523796c0edcf8f5237f5a6f6b3ba7df17927f 100644
+--- a/components/stainless_vault/public/cpp/allowed_origin.cc
++++ b/components/stainless_vault/public/cpp/allowed_origin.cc
+@@ -2,6 +2,9 @@
+ 
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
+ 
++#include <string>
++
++#include "base/strings/strcat.h"
+ #include "net/base/url_util.h"
+ #include "url/gurl.h"
+ #include "url/url_constants.h"
+@@ -14,4 +17,14 @@ bool IsOriginAllowed(const url::Origin& origin) {
+                                net::IsLocalhost(origin.GetURL())));
+ }
+ 
++url::Origin OriginFromText(std::string_view text) {
++  const GURL url(text.contains(url::kStandardSchemeSeparator)
++                     ? std::string(text)
++                     : base::StrCat({url::kHttpsScheme,
++                                     url::kStandardSchemeSeparator, text}));
++  // GURL escapes what a host cannot have, such as a space.
++  return url.is_valid() && !url.host().contains('%') ? url::Origin::Create(url)
++                                                     : url::Origin();
++}
++
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/public/cpp/allowed_origin.h b/components/stainless_vault/public/cpp/allowed_origin.h
+index e276f24908d12c1799ff467956fd1516527c0e2e..dff80e76ead4a3a84a3e78f47a8dcdf28cc385b0 100644
+--- a/components/stainless_vault/public/cpp/allowed_origin.h
++++ b/components/stainless_vault/public/cpp/allowed_origin.h
+@@ -3,6 +3,8 @@
+ #ifndef COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_ALLOWED_ORIGIN_H_
+ #define COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_ALLOWED_ORIGIN_H_
+ 
++#include <string_view>
++
+ #include "url/origin.h"
+ 
+ namespace stainless_vault {
+@@ -10,6 +12,11 @@ namespace stainless_vault {
+ // Whether the vault can fill this site: HTTPS, or this Mac.
+ bool IsOriginAllowed(const url::Origin& origin);
+ 
++// Reads an address that a person typed or another program wrote. HTTPS is
++// assumed, and anything after the host and port is ignored. The result is
++// opaque if it is not an address.
++url::Origin OriginFromText(std::string_view text);
++
+ }  // namespace stainless_vault
+ 
+ #endif  // COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_ALLOWED_ORIGIN_H_
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index 22a0718dab2f8f0d8c0f5c68ffd491eb761be2bd..f1db20814d7278aadf212b60b48b8cd0d1a449b5 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -100,10 +100,10 @@ struct NewVault {
+ 
+ enum ImportResult {
+   kNew,
+-  // An item has the same site, user name, password and note, or an earlier one
+-  // of the same import.
++  // An item has the same site, user name and secrets, or an earlier one of the
++  // same import. Without a site the titles have to be the same too.
+   kExisting,
+-  // Not a password for a site that the vault can fill.
++  // The site is not one that the vault can fill, or it is too large.
+   kRefused,
+ };
+ 
+@@ -210,7 +210,10 @@ interface VaultWorker {
+   // vault already has it.
+   SavePassword(url.mojom.Origin origin, string username, string password)
+       => (bool saved, Change? change);
+-  // Adds passwords from somewhere else. Without `write` it only says what would
++  // Reads a CSV file of another password manager, for Import(). Returns nothing
++  // if it is something else.
++  ReadImportFile(string text) => (array<ItemContent>? items);
++  // Adds items from somewhere else. Without `write` it only says what would
+   // happen. Returns nothing if they do not fit.
+   Import(array<ItemContent> items, bool write) => (ImportReport? report);
+   // Also removes a damaged item.
+diff --git a/components/stainless_vault/vault_fuzz_unittest.cc b/components/stainless_vault/vault_fuzz_unittest.cc
+index 85ed1b8b15dd71bb7d268c0ef705c5fb3d70328a..1bdedf9d28ffd5556aa7e3a35d937c80ca711b8f 100644
+--- a/components/stainless_vault/vault_fuzz_unittest.cc
++++ b/components/stainless_vault/vault_fuzz_unittest.cc
+@@ -7,6 +7,7 @@
+ #include "base/no_destructor.h"
+ #include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/vault.h"
++#include "components/stainless_vault/worker/import_file.h"
+ #include "components/stainless_vault/worker/item.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "third_party/fuzztest/src/fuzztest/fuzztest.h"
+@@ -81,5 +82,17 @@ FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyItemContent)
+       return {{std::vector<uint8_t>(bytes.begin(), bytes.end())}};
+     });
+ 
++void ReadsAnyImportFile(const std::string& text) {
++  if (const auto items = ReadImportFile(text)) {
++    for (const auto& item : *items) {
++      EXPECT_FALSE(item->title.empty());
++      EXPECT_LE(item->title.size(), kMaxTitle);
++    }
++  }
++}
++FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyImportFile)
++    .WithSeeds({{"name,url,username,password,note,totp\n"
++                 "a,https://a.test,\"b\",\"c\"\"\",d,e\n"}});
++
+ }  // namespace
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/import_file.cc b/components/stainless_vault/worker/import_file.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e7483b9a6ce5fc8c607127eed16be05b12d29dd
+--- /dev/null
++++ b/components/stainless_vault/worker/import_file.cc
+@@ -0,0 +1,239 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/import_file.h"
++
++#include <array>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/containers/fixed_flat_map.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/time/time.h"
++#include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/public/cpp/one_time_code.h"
++#include "components/stainless_vault/vault.h"
++#include "components/stainless_vault/worker/item.h"
++
++namespace stainless_vault {
++namespace {
++
++using Row = std::vector<std::string>;
++
++constexpr size_t kMaxColumns = 100;
++
++// RFC 4180, with any line ending. Returns nothing if a quote is not closed or
++// there is too much of something.
++std::optional<std::vector<Row>> ReadCsv(std::string_view text) {
++  std::vector<Row> rows;
++  Row row;
++  std::string field;
++  bool quoted = false;
++  const auto end_field = [&] {
++    row.push_back(std::exchange(field, {}));
++    return row.size() <= kMaxColumns;
++  };
++  // Skips empty lines.
++  const auto end_row = [&] {
++    if (row.empty() && field.empty()) {
++      return true;
++    }
++    if (!end_field()) {
++      return false;
++    }
++    rows.push_back(std::exchange(row, {}));
++    return rows.size() <= kMaxItems + 1;
++  };
++  for (size_t i = 0; i < text.size(); ++i) {
++    const char c = text[i];
++    if (quoted) {
++      if (c != '"') {
++        field += c;
++      } else if (i + 1 < text.size() && text[i + 1] == '"') {
++        field += c;
++        ++i;
++      } else {
++        quoted = false;
++      }
++    } else if (c == '"' && field.empty()) {
++      quoted = true;
++    } else if (c == ',') {
++      if (!end_field()) {
++        return std::nullopt;
++      }
++    } else if (c == '\n' || c == '\r') {
++      if (!end_row()) {
++        return std::nullopt;
++      }
++    } else {
++      field += c;
++    }
++  }
++  if (quoted || !end_row()) {
++    return std::nullopt;
++  }
++  return rows;
++}
++
++enum class Column {
++  kTitle,
++  kSite,
++  kMoreSites,
++  kUsername,
++  kEmail,
++  kPassword,
++  kNote,
++  kOneTimeKey,
++  kMaxValue = kOneTimeKey,
++};
++
++// The names that browsers and password managers use, in lower case.
++constexpr auto kColumns = base::MakeFixedFlatMap<std::string_view, Column>({
++    {"name", Column::kTitle},
++    {"title", Column::kTitle},
++    {"hostname", Column::kSite},
++    {"login_uri", Column::kSite},
++    {"origin", Column::kSite},
++    {"url", Column::kSite},
++    {"website", Column::kSite},
++    {"additional_urls", Column::kMoreSites},
++    {"account", Column::kUsername},
++    {"login", Column::kUsername},
++    {"login_username", Column::kUsername},
++    {"user", Column::kUsername},
++    {"username", Column::kUsername},
++    {"email", Column::kEmail},
++    {"login_password", Column::kPassword},
++    {"password", Column::kPassword},
++    {"comment", Column::kNote},
++    {"comments", Column::kNote},
++    {"extra", Column::kNote},
++    {"note", Column::kNote},
++    {"notes", Column::kNote},
++    {"login_totp", Column::kOneTimeKey},
++    {"otpauth", Column::kOneTimeKey},
++    {"otpsecret", Column::kOneTimeKey},
++    {"otpurl", Column::kOneTimeKey},
++    {"totp", Column::kOneTimeKey},
++});
++
++class Reader {
++ public:
++  // Returns false if there is no column for passwords.
++  bool ReadHeader(const Row& header) {
++    for (size_t i = 0; i < header.size(); ++i) {
++      const auto column = kColumns.find(base::ToLowerASCII(
++          base::TrimWhitespaceASCII(header[i], base::TRIM_ALL)));
++      if (column == kColumns.end()) {
++        continue;
++      }
++      // The first one wins, like in "url,...,url".
++      auto& index = columns_[static_cast<size_t>(column->second)];
++      if (!index) {
++        index = i;
++      }
++    }
++    return columns_[static_cast<size_t>(Column::kPassword)].has_value();
++  }
++
++  mojom::ItemContentPtr ReadItem(const Row& row) const {
++    auto item = mojom::ItemContent::New();
++    const std::string password = Get(row, Column::kPassword);
++    const std::string key = Get(row, Column::kOneTimeKey);
++    std::string username = Get(row, Column::kUsername);
++    if (username.empty()) {
++      username = Get(row, Column::kEmail);
++    }
++    std::string note = Get(row, Column::kNote);
++    std::string sites = Get(row, Column::kSite);
++    // How LastPass marks a note.
++    if (sites == "http://sn") {
++      sites.clear();
++    }
++
++    item->kind = !note.empty() && password.empty() && key.empty() &&
++                         username.empty() && sites.empty()
++                     ? mojom::ItemKind::kNote
++                     : mojom::ItemKind::kPassword;
++    if (item->kind == mojom::ItemKind::kPassword) {
++      item->origins =
++          ReadSites(base::StrCat({sites, ",", Get(row, Column::kMoreSites)}));
++      item->fields[mojom::Field::kUsername] = username;
++      item->fields[mojom::Field::kPassword] = password;
++      if (MakeOneTimeCode(key, base::Time::UnixEpoch())) {
++        item->fields[mojom::Field::kOneTimeKey] = key;
++      } else if (!key.empty()) {
++        // It must not get lost.
++        base::StrAppend(&note, {note.empty() ? "" : "\n\n",
++                                "Key for one-time codes: ", key});
++      }
++    }
++    item->fields[mojom::Field::kNote] = note;
++
++    item->title =
++        base::TrimWhitespaceASCII(Get(row, Column::kTitle), base::TRIM_ALL);
++    if (item->title.empty() && !item->origins.empty()) {
++      item->title = item->origins.front().host();
++    }
++    // Also for addresses that cannot be read.
++    for (const std::string& other : {sites, username}) {
++      if (item->title.empty()) {
++        item->title = other;
++      }
++    }
++    if (item->title.empty()) {
++      item->title = "Imported";
++    }
++    item->title = base::TruncateUTF8ToByteSize(item->title, kMaxTitle);
++    return item;
++  }
++
++ private:
++  std::string Get(const Row& row, Column column) const {
++    const std::optional<size_t> index = columns_[static_cast<size_t>(column)];
++    return index && *index < row.size() ? row[*index] : std::string();
++  }
++
++  // Bitwarden writes several with commas. If none can be used, this returns one
++  // that cannot, so that the item is refused and does not lose its site.
++  static std::vector<url::Origin> ReadSites(std::string_view text) {
++    std::vector<url::Origin> sites;
++    std::optional<url::Origin> refused;
++    for (std::string_view part : base::SplitStringPiece(
++             text, ",\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      url::Origin site = OriginFromText(part);
++      if (!IsOriginAllowed(site)) {
++        refused = std::move(site);
++      } else if (!std::ranges::contains(sites, site)) {
++        sites.push_back(std::move(site));
++      }
++    }
++    if (sites.empty() && refused) {
++      sites.push_back(*std::move(refused));
++    }
++    return sites;
++  }
++
++  std::array<std::optional<size_t>, static_cast<size_t>(Column::kMaxValue) + 1>
++      columns_;
++};
++
++}  // namespace
++
++std::optional<std::vector<mojom::ItemContentPtr>> ReadImportFile(
++    std::string_view text) {
++  const std::optional<std::vector<Row>> rows = ReadCsv(text);
++  Reader reader;
++  if (!rows || rows->empty() || !reader.ReadHeader(rows->front())) {
++    return std::nullopt;
++  }
++  std::vector<mojom::ItemContentPtr> items;
++  for (const Row& row : base::span(*rows).subspan<1u>()) {
++    items.push_back(reader.ReadItem(row));
++  }
++  return items;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/import_file.h b/components/stainless_vault/worker/import_file.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b19bd8fa7af27dcf4e6005e8146b7031f47e3b0
+--- /dev/null
++++ b/components/stainless_vault/worker/import_file.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_IMPORT_FILE_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_IMPORT_FILE_H_
++
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++
++namespace stainless_vault {
++
++// Reads a CSV file that another password manager wrote: passwords and notes.
++// What the vault cannot keep is in the result too, for the import to refuse.
++// Returns nothing if it is not such a file.
++std::optional<std::vector<mojom::ItemContentPtr>> ReadImportFile(
++    std::string_view text);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_IMPORT_FILE_H_
+diff --git a/components/stainless_vault/worker/import_file_unittest.cc b/components/stainless_vault/worker/import_file_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..297e418217b36897a705ff295e6be1ef73e9697d
+--- /dev/null
++++ b/components/stainless_vault/worker/import_file_unittest.cc
+@@ -0,0 +1,114 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/import_file.h"
++
++#include <string>
++
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++using Fields = base::flat_map<mojom::Field, std::string>;
++using mojom::Field;
++using mojom::ItemKind;
++
++mojom::ItemContentPtr ReadOne(std::string_view text) {
++  auto items = ReadImportFile(text);
++  return items && items->size() == 1 ? std::move(items->front()) : nullptr;
++}
++
++std::string Value(const mojom::ItemContent& item, Field field) {
++  const auto it = item.fields.find(field);
++  return it == item.fields.end() ? "" : it->second;
++}
++
++url::Origin Site(std::string_view url) {
++  return url::Origin::Create(GURL(url));
++}
++
++TEST(StainlessVaultImportFileTest, ReadsWhatOthersWrite) {
++  for (const char* text :
++       {// Chromium
++        "name,url,username,password,note\n"
++        "Example,https://example.test/login,user,secret,text\n",
++        // Apple Passwords
++        "Title,URL,Username,Password,Notes,OTPAuth\r\n"
++        "Example,https://example.test/,user,secret,text,\r\n",
++        // LastPass
++        "url,username,password,totp,extra,name,grouping,fav\n"
++        "https://example.test,user,secret,,text,Example,,0",
++        // KeePassXC
++        "\"Group\",\"Title\",\"Username\",\"Password\",\"URL\",\"Notes\","
++        "\"TOTP\"\n\"Root\",\"Example\",\"user\",\"secret\",\"example.test\","
++        "\"text\",\"\"\n",
++        // Proton Pass
++        "type,name,url,email,username,password,note,totp\n"
++        "login,Example,https://example.test,user,,secret,text,\n"}) {
++    const auto item = ReadOne(text);
++    ASSERT_TRUE(item) << text;
++    EXPECT_EQ(item->kind, ItemKind::kPassword);
++    EXPECT_EQ(item->title, "Example");
++    EXPECT_EQ(item->origins, std::vector{Site("https://example.test")});
++    EXPECT_EQ(Value(*item, Field::kUsername), "user");
++    EXPECT_EQ(Value(*item, Field::kPassword), "secret");
++    EXPECT_EQ(Value(*item, Field::kNote), "text");
++  }
++}
++
++TEST(StainlessVaultImportFileTest, ReadsSitesNotesAndCodes) {
++  const auto items = ReadImportFile(
++      "folder,type,name,notes,login_uri,login_username,login_password,"
++      "login_totp\n"
++      ",login,Two,,\"https://a.test/x,http://b.test,https://c.test:444\",u,p,"
++      "GEZDGNBVGY3TQOJQ\n"
++      ",login,Odd code,kept,https://a.test,u,p,steam://ABC\n"
++      ",note,A note,\"line 1\nline \"\"2\"\"\",,,,\n"
++      ",login,No site,,,u,p,\n"
++      ",login,Old,,http://b.test,u,p,\n"
++      ",login,App,,android://key@app.test/,u,p,\n");
++  ASSERT_TRUE(items);
++  ASSERT_EQ(items->size(), 6u);
++  EXPECT_EQ((*items)[0]->origins,
++            (std::vector{Site("https://a.test"), Site("https://c.test:444")}));
++  EXPECT_EQ(Value(*(*items)[0], Field::kOneTimeKey), "GEZDGNBVGY3TQOJQ");
++  EXPECT_EQ(Value(*(*items)[1], Field::kOneTimeKey), "");
++  EXPECT_EQ(Value(*(*items)[1], Field::kNote),
++            "kept\n\nKey for one-time codes: steam://ABC");
++  EXPECT_EQ((*items)[2]->kind, ItemKind::kNote);
++  EXPECT_EQ(Value(*(*items)[2], Field::kNote), "line 1\nline \"2\"");
++  EXPECT_TRUE((*items)[3]->origins.empty());
++  // These two keep a site that the import refuses.
++  EXPECT_EQ((*items)[4]->origins, std::vector{Site("http://b.test")});
++  EXPECT_EQ((*items)[5]->origins.size(), 1u);
++}
++
++TEST(StainlessVaultImportFileTest, FindsATitle) {
++  constexpr char kHeader[] = "title,url,username,password\n";
++  const auto title = [&](const std::string& row) {
++    const auto item = ReadOne(kHeader + row);
++    return item ? item->title : "nothing";
++  };
++  EXPECT_EQ(title(",https://example.test/login,u,p"), "example.test");
++  EXPECT_EQ(title(",,u,p"), "u");
++  EXPECT_EQ(title(",,,p"), "Imported");
++  EXPECT_EQ(title(std::string(1023, 'a') + "\u00e9,,,p"),
++            std::string(1023, 'a'));
++}
++
++TEST(StainlessVaultImportFileTest, RefusesOtherFiles) {
++  for (const char* text :
++       {"", "\n\n", "just text", "a,b,c\n1,2,3", "url,username\nx,y",
++        "url,password\n\"open,secret"}) {
++    EXPECT_FALSE(ReadImportFile(text)) << text;
++  }
++  EXPECT_FALSE(ReadImportFile("password\n" + std::string(200, ',')));
++  // Nothing in it is not an error.
++  EXPECT_TRUE(ReadImportFile("url,username,password\n")->empty());
++  // Missing columns are empty.
++  EXPECT_TRUE(ReadOne("password,url,username\nsecret"));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/item.cc b/components/stainless_vault/worker/item.cc
+index 1822b57c74e7bd7239a759eef20517b98abefc8f..f07e0e6789a9b9433ab36839f3b15db926e3e239 100644
+--- a/components/stainless_vault/worker/item.cc
++++ b/components/stainless_vault/worker/item.cc
+@@ -19,7 +19,6 @@ namespace stainless_vault {
+ 
+ namespace {
+ 
+-constexpr size_t kMaxTitle = 1024;
+ constexpr size_t kMaxUsername = 1024;
+ constexpr size_t kMaxOrigins = 100;
+ 
+diff --git a/components/stainless_vault/worker/item.h b/components/stainless_vault/worker/item.h
+index 897adb1f9660ade589e0ad4b494f849033040585..72a4afcf5242a83795a934b314998bdc38346cfc 100644
+--- a/components/stainless_vault/worker/item.h
++++ b/components/stainless_vault/worker/item.h
+@@ -12,6 +12,8 @@
+ 
+ namespace stainless_vault {
+ 
++inline constexpr size_t kMaxTitle = 1024;
++
+ struct Item {
+   Item();
+   Item(Item&&);
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 8e9955ea640f1a176959f9c561699d19d171a9cb..2ac927286728bfbe7ca4aaa486848ab54cc4a269 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <string_view>
++#include <tuple>
+ #include <utility>
+ 
+ #include "base/containers/span.h"
+@@ -13,6 +14,7 @@
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/slot.h"
++#include "components/stainless_vault/worker/import_file.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
+ #include "crypto/random.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+@@ -385,6 +387,12 @@ void VaultWorker::SavePassword(const url::Origin& origin,
+   std::move(callback).Run(saved, std::move(change));
+ }
+ 
++void VaultWorker::ReadImportFile(const std::string& text,
++                                 ReadImportFileCallback callback) {
++  std::move(callback).Run(loaded_ ? stainless_vault::ReadImportFile(text)
++                                  : std::nullopt);
++}
++
+ void VaultWorker::Import(std::vector<mojom::ItemContentPtr> items,
+                          bool write,
+                          ImportCallback callback) {
+@@ -403,35 +411,46 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+     return it == fields.end() ? std::string_view()
+                               : std::string_view(it->second);
+   };
+-  // What is known for the sites and user names of the import. Only items that
+-  // could be the same are decrypted.
+-  using Login = std::pair<url::Origin, std::string>;
+-  std::map<Login, std::vector<Fields>> known;
+-  const auto login = [&](const mojom::ItemContent& content) {
+-    return Login(content.origins.front(),
+-                 value(content.fields, mojom::Field::kUsername));
++  // The kind, the site, and the user name, or the title without a site.
++  using Name = std::tuple<mojom::ItemKind, std::string, std::string>;
++  const auto name = [](mojom::ItemKind kind, const url::Origin* origin,
++                       std::string_view username, const std::string& title) {
++    return origin ? Name(kind, origin->Serialize(), username)
++                  : Name(kind, "", title);
+   };
++  const auto name_of = [&](const mojom::ItemContent& content) {
++    return name(content.kind,
++                content.origins.empty() ? nullptr : &content.origins.front(),
++                value(content.fields, mojom::Field::kUsername), content.title);
++  };
++  // What is known for the names in the import. Only items that could be the
++  // same are decrypted.
++  std::map<Name, std::vector<Fields>> known;
+ 
+   auto result = mojom::ImportReport::New();
+   std::vector<bool> allowed;
+   for (const mojom::ItemContentPtr& content : items) {
+     base::EraseIf(content->fields,
+                   [](const auto& field) { return field.second.empty(); });
+-    const bool usable = content->kind == mojom::ItemKind::kPassword &&
+-                        !content->origins.empty() && IsContentAllowed(*content);
++    const bool usable = !content->fields.empty() && IsContentAllowed(*content);
+     allowed.push_back(usable);
+     if (usable) {
+-      known.try_emplace(login(*content));
++      known.try_emplace(name_of(*content));
+     }
+   }
+   for (const auto& [id, entry] : entries_) {
+     const mojom::ItemSummary& summary = *entry.summary;
+-    if (summary.kind != mojom::ItemKind::kPassword) {
+-      continue;
+-    }
+     std::optional<Item> item;
++    std::vector<Name> names;
+     for (const url::Origin& origin : summary.origins) {
+-      const auto same = known.find(Login(origin, summary.username));
++      names.push_back(
++          name(summary.kind, &origin, summary.username, summary.title));
++    }
++    if (names.empty()) {
++      names.push_back(name(summary.kind, nullptr, "", summary.title));
++    }
++    for (const Name& other : names) {
++      const auto same = known.find(other);
+       if (same == known.end()) {
+         continue;
+       }
+@@ -452,12 +471,17 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+       continue;
+     }
+     const Fields& fields = items[i]->fields;
+-    std::vector<Fields>& same = known.at(login(*items[i]));
++    std::vector<Fields>& same = known.at(name_of(*items[i]));
+     if (std::ranges::any_of(same, [&](const Fields& other) {
+-          return value(other, mojom::Field::kPassword) ==
+-                     value(fields, mojom::Field::kPassword) &&
+-                 value(other, mojom::Field::kNote) ==
+-                     value(fields, mojom::Field::kNote);
++          const auto equal = [&](mojom::Field field) {
++            return value(other, field) == value(fields, field);
++          };
++          // A key for one-time codes may have been added in the vault.
++          return equal(mojom::Field::kUsername) &&
++                 equal(mojom::Field::kPassword) && equal(mojom::Field::kNote) &&
++                 equal(mojom::Field::kToken) &&
++                 (value(fields, mojom::Field::kOneTimeKey).empty() ||
++                  equal(mojom::Field::kOneTimeKey));
+         })) {
+       result->results.push_back(mojom::ImportResult::kExisting);
+       continue;
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index b18abea0b025eeeeb389eee4a750c9aa389f0416..52853565ff794e81ac229d4b6a27903ff10f897d 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -46,6 +46,8 @@ class VaultWorker : public mojom::VaultWorker {
+                     const std::string& username,
+                     const std::string& password,
+                     SavePasswordCallback callback) override;
++  void ReadImportFile(const std::string& text,
++                      ReadImportFileCallback callback) override;
+   void Import(std::vector<mojom::ItemContentPtr> items,
+               bool write,
+               ImportCallback callback) override;
