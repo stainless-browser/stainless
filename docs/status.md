@@ -136,6 +136,7 @@ New since preview.16:
 - Estimated battery use and site storage in the [resource overview](resource-overview.md#metrics-and-attribution).
 - An optional, local [dashboard](new-tab-dashboard.md) on new tabs.
 - [Stricter connection rules](connection-details.md#stricter-rules-in-private-modes) in managed Incognito and Guest.
+- One [list of what you allowed sites to do](permission-list.md).
 
 The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
 25 December 2026, including ad blocking with a site exception. What was not run is
@@ -158,8 +159,9 @@ Open for the current source:
   browsers never write to the real log.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
-  import dialog, the update notice, the battery and site storage columns, the new tab dashboard and the
-  question before an unencrypted site in private modes.
+  import dialog, the update notice, the battery and site storage columns, the new tab dashboard, the
+  question before an unencrypted site in private modes and the list of allowed permissions with a real
+  device in it.
 
 ## Open release gates
 

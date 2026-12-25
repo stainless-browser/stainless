@@ -308,7 +308,8 @@ rejected.
    Safe Browsing protection (#42). A first blocker slice exists in source:
    [ad and tracker blocking](ad-tracker-blocking.md) with bundled lists, 30-day site exceptions,
    the matching rule in the console, hidden ad elements, custom rules, optional regional
-   lists and a list of blocked sites per page. Scriptlets remain.
+   lists and a list of blocked sites per page. Scriptlets remain. One
+   [list of allowed permissions](permission-list.md) exists too; one-visit grants by default remain.
 3. Implement the vault in #11, including origin-bound autofill, the existing opt-in
    [password breach checks](threat-protection.md#password-breach-checks), locking/recovery, revocable secret
    handles, and explicitly approved imports. Ordinary nonsecret browsing stays usable while locked.
