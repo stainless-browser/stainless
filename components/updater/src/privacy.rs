@@ -46,6 +46,8 @@ pub enum Vault {
     RecoveryKey,
     Passphrase,
     TouchId,
+    Imported,
+    Exported,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,6 +116,8 @@ impl Change {
             ["vault", "recovery-key"] => Self::Vault(Vault::RecoveryKey),
             ["vault", "passphrase"] => Self::Vault(Vault::Passphrase),
             ["vault", "touch-id"] => Self::Vault(Vault::TouchId),
+            ["vault", "imported"] => Self::Vault(Vault::Imported),
+            ["vault", "exported"] => Self::Vault(Vault::Exported),
             // The arguments are not repeated: they could hold what must not be recorded.
             _ => bail!("Unknown privacy setting or value"),
         })
@@ -133,7 +137,9 @@ impl Change {
             Self::Proxy(_) => "proxy",
             Self::KeychainCertificates(_) => "keychain-certificates",
             Self::OwnCertificates => "own-certificates",
-            Self::Vault(Vault::Created | Vault::Deleted) => "vault",
+            Self::Vault(Vault::Created | Vault::Deleted | Vault::Imported | Vault::Exported) => {
+                "vault"
+            }
             Self::Vault(Vault::RecoveryKey) => "vault-recovery-key",
             Self::Vault(Vault::Passphrase) => "vault-passphrase",
             Self::Vault(Vault::TouchId) => "vault-touch-id",
@@ -156,6 +162,8 @@ impl Change {
             }
             Self::Vault(Vault::Created) => "created".into(),
             Self::Vault(Vault::Deleted) => "deleted".into(),
+            Self::Vault(Vault::Imported) => "imported".into(),
+            Self::Vault(Vault::Exported) => "exported".into(),
             Self::HttpsFirst(HttpsFirst::Off) | Self::SecureDns(SecureDns::Off) => "off".into(),
             Self::HttpsFirst(HttpsFirst::Balanced) => "balanced".into(),
             Self::HttpsFirst(HttpsFirst::Strict) => "strict".into(),
@@ -230,6 +238,10 @@ impl Change {
             }
             Self::Vault(Vault::Created) => "A vault was created.".into(),
             Self::Vault(Vault::Deleted) => "The vault was deleted with everything in it.".into(),
+            Self::Vault(Vault::Imported) => "Items were imported into the vault.".into(),
+            Self::Vault(Vault::Exported) => {
+                "Everything in the vault was exported to an encrypted file.".into()
+            }
             Self::Vault(Vault::RecoveryKey) => "The vault has a new recovery key.".into(),
             Self::Vault(Vault::Passphrase) => {
                 "The vault's passphrase was set, changed or removed.".into()
@@ -286,6 +298,8 @@ mod tests {
             ("vault recovery-key", "vault-recovery-key", "changed"),
             ("vault passphrase", "vault-passphrase", "changed"),
             ("vault touch-id", "vault-touch-id", "changed"),
+            ("vault imported", "vault", "imported"),
+            ("vault exported", "vault", "exported"),
         ] {
             let change = parse(arguments).unwrap();
             assert_eq!(change.action(), action, "{arguments}");

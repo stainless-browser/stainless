@@ -88,6 +88,19 @@ Chromium's password manager page, its export and **Delete browsing data** do not
   in the other password manager.
 - Nothing in the vault is replaced.
 
+## Export and back up
+
+**Export** saves everything in the vault to one encrypted file in your downloads. It asks for Touch ID or your
+password, and for a new passphrase of at least 12 characters.
+
+- Only that passphrase opens the file. Touch ID and the recovery key do not. **If you lose it, nobody can open the
+  file.**
+- **Import a file** reads it back, on any Mac with Stainless. What the vault already has is not added twice. The
+  dates of the items are not kept.
+- The file does not need Stainless. It is an [age](https://age-encryption.org) file with a CXF file inside, FIDO's
+  exchange format as JSON. With the `age` program: `age --decrypt --output vault.json "Stainless vault 2026-01-31.age"`.
+  The decrypted file has every password in plain text.
+
 ## Import the passwords you have
 
 **Import passwords that Stainless saved** shows what this profile's password manager has, without the passwords:
@@ -125,8 +138,8 @@ It does **not** protect from a program that runs under your macOS account: it co
 memory while the vault is open. Previews are not signed with an Apple Developer ID, so macOS cannot tell a changed
 copy apart. The [threat model](vault-design.md#threat-model) lists every case.
 
-The [audit log](audit-log.md) of the installed app records that a vault was created, deleted or opens in another way. It
-never records which item you used.
+The [audit log](audit-log.md) of the installed app records that a vault was created, deleted or opens in another way,
+and each import and export. It never records which item you used.
 
 ## Where it is not available
 

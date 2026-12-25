@@ -86,7 +86,7 @@ network service cannot get it.
 | `FindPasswords(origin)`, `GetHandle(item, field, action)` | Handles |
 | `Use(handle, action, origin)` | Only what the action needs |
 | `ReadImportFile(text)` | The items of a CSV or CXF file |
-| *Later:* `Export(passphrase)` | An encrypted file |
+| `Export(passphrase)` | An encrypted file |
 
 There is no request for locking: the browser process closes the connection and the process ends, also when it
 does not answer. If the file cannot be written, the vault locks, because the worker already uses the new state.
@@ -213,8 +213,9 @@ shows what is added, without values. Setup offers to import the profile's saved 
 asked whether to delete them from Chromium's store. They are never deleted without that question.
 
 **Export** writes CXF, FIDO's exchange format and a Proposed Standard, encrypted with a passphrase. FIDO's transfer
-protocol CXP was still a draft in December 2026, so the encryption around the file is our own and has to be
-documented so that other tools can open it.
+protocol CXP was still a draft in December 2026, so the file around it is an [age](https://c2sp.org/age) file with
+scrypt (N = 2^18, r = 8, p = 1). That format is documented and other programs open it. Files that ask for more than
+N = 2^20 are refused.
 
 ## Other parts of Stainless
 
@@ -304,7 +305,7 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium. *Still open:* the question for
    frames of other sites
 6. One-time codes, API tokens, copy and reveal.
-7. CSV and CXF import, encrypted export. *Still open:* the export
+7. CSV and CXF import, encrypted export
 8. Passkeys
 9. Cards, addresses and personas
 10. SSH keys and client certificates
