@@ -20,6 +20,9 @@ const THREAT_TEST_HOST: &str = "threat-test.example.com";
 /// EasyList turns its general hiding rules off for 127.0.0.1 and localhost.
 const BLOCKER_TEST_HOST: &str = "blocker-test.example.com";
 
+/// A harmless script that the smoke downloads but never runs.
+const HELD_DOWNLOAD: &str = "#!/bin/sh\nexit 0\n";
+
 /// Stops a smoke helper and every process it started. Wrappers such as depot_tools'
 /// `python-bin/python3` run their interpreter as a child rather than exec'ing it, so killing
 /// only the direct child would leave the real helper running.
@@ -139,6 +142,12 @@ impl Fixture {
                         "synthetic Stainless download\n",
                         "application/octet-stream",
                         "Content-Disposition: attachment; filename=\"fixture.txt\"\r\n",
+                    )
+                } else if path == "/script" {
+                    (
+                        HELD_DOWNLOAD,
+                        "application/octet-stream",
+                        "Content-Disposition: attachment; filename=\"fixture.command\"\r\n",
                     )
                 } else {
                     (
@@ -1426,6 +1435,166 @@ fn check_settings_ui(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+/// Opens the downloads page and returns the newest entry once `ready`, a script condition on
+/// `item`, holds.
+fn newest_download(driver: &Driver, session: &str, ready: &str) -> Result<Value> {
+    driver.post(session, "/url", json!({"url": "chrome://downloads/"}))?;
+    let script = format!(
+        r#"
+            const done = arguments[arguments.length - 1];
+            const deadline = Date.now() + 15000;
+            function check() {{
+                const item = document.querySelector('downloads-manager')
+                    ?.shadowRoot?.querySelector('downloads-item')?.shadowRoot;
+                const shown = selector => {{
+                    const element = item?.querySelector(selector);
+                    return Boolean(element && !element.hidden);
+                }};
+                if (item && ({ready})) {{
+                    done({{
+                        held: shown('#save-dangerous'),
+                        checksum: item.querySelector('#sha256').textContent.trim(),
+                        menu: item.querySelector('#more-actions'),
+                        keep: item.querySelector('#save-dangerous')
+                    }});
+                }} else if (Date.now() > deadline) {{
+                    done({{error: 'The downloads page did not show the download', page: item?.textContent.replace(/\s+/g, ' ').slice(0, 1000) ?? null}});
+                }} else {{
+                    setTimeout(check, 100);
+                }}
+            }}
+            check();
+        "#
+    );
+    let item = driver.post(
+        session,
+        "/execute/async",
+        json!({"script": script, "args": []}),
+    )?;
+    ensure!(item["error"].is_null(), "{item}");
+    Ok(item)
+}
+
+/// Clicks an element that a script returned, as a user would.
+fn click(driver: &Driver, session: &str, element: &Value) -> Result<()> {
+    let id = element
+        .as_object()
+        .and_then(|reference| reference.values().next())
+        .and_then(Value::as_str)
+        .with_context(|| format!("Not an element: {element}"))?;
+    driver.post(session, &format!("/element/{id}/click"), json!({}))?;
+    Ok(())
+}
+
+fn wait_for_file(path: &Path) -> bool {
+    let start = Instant::now();
+    while !path.exists() && start.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    path.exists()
+}
+
+/// A script opened from the address bar is the case that Chromium lets through unasked.
+fn check_held_download(
+    driver: &Driver,
+    session: &str,
+    fixture: &Fixture,
+    downloads: &Path,
+) -> Result<()> {
+    // Under any other behavior the driver itself vouches for every download.
+    driver.post(
+        session,
+        "/goog/cdp/execute",
+        json!({"cmd": "Browser.setDownloadBehavior", "params": {"behavior": "default"}}),
+    )?;
+    let download = || {
+        driver.post(
+            session,
+            "/goog/cdp/execute",
+            json!({"cmd": "Page.navigate", "params": {
+                "url": fixture.url("/script"), "transitionType": "address_bar"
+            }}),
+        )
+    };
+    let checksum = stainless_release::sha256_reader(HELD_DOWNLOAD.as_bytes())?;
+    let kept = downloads.join("fixture.command");
+
+    download()?;
+    let item = newest_download(
+        driver,
+        session,
+        "shown('#save-dangerous') && shown('#sha256')",
+    )?;
+    ensure!(
+        !kept.exists(),
+        "A script was saved under its own name before the user kept it"
+    );
+    ensure!(
+        item["checksum"]
+            .as_str()
+            .is_some_and(|text| text.ends_with(&checksum)),
+        "The downloads page shows the wrong checksum: {item}"
+    );
+    click(driver, session, &item["menu"])?;
+    click(driver, session, &item["keep"])?;
+    ensure!(
+        wait_for_file(&kept),
+        "Keeping a held download did not save it"
+    );
+    ensure!(
+        fs::read(&kept)? == HELD_DOWNLOAD.as_bytes(),
+        "The kept download has other contents"
+    );
+
+    set_hold_risky_downloads(driver, session, false)?;
+    download()?;
+    ensure!(
+        wait_for_file(&downloads.join("fixture (1).command")),
+        "A script was held although the setting is off"
+    );
+    set_hold_risky_downloads(driver, session, true)
+}
+
+/// Flips the switch in Settings > Downloads.
+fn set_hold_risky_downloads(driver: &Driver, session: &str, on: bool) -> Result<()> {
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "chrome://settings/downloads"}),
+    )?;
+    let result = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+                const [on, done] = arguments;
+                const deadline = Date.now() + 15000;
+                function roots(root) {
+                    return [root, ...Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot).flatMap(e => roots(e.shadowRoot))];
+                }
+                async function check() {
+                    const toggle = roots(document).map(r => r.querySelector('#holdRiskyDownloads')).find(Boolean);
+                    if (toggle?.pref && toggle.checked !== on) {
+                        toggle.click();
+                    }
+                    const pref = await chrome.settingsPrivate.getPref('stainless.hold_risky_downloads');
+                    if (toggle && pref.value === on) {
+                        done(true);
+                    } else if (Date.now() > deadline) {
+                        done({error: 'The setting did not change', toggle: Boolean(toggle), value: pref.value});
+                    } else {
+                        setTimeout(check, 100);
+                    }
+                }
+                check();
+            "#,
+            "args": [on]
+        }),
+    )?;
+    ensure!(result == true, "Setting for risky downloads: {result}");
+    Ok(())
+}
+
 fn check_managed_incognito(
     driver: &Driver,
     app: &Path,
@@ -2273,6 +2442,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
             .ends_with(workspace.manifest.chromium.version.as_deref().unwrap_or(""))),
         "Browser/Chromium version does not match the manifest"
     );
+    let page = driver.post(
+        &session,
+        "/execute/sync",
+        json!({"script": "return location.href;", "args": []}),
+    )?;
+    check_held_download(&driver, &session, &fixture, &downloads)?;
+    driver.post(&session, "/url", json!({"url": page}))?;
     driver.post(&session, "/goog/cdp/execute", json!({
         "cmd":"Browser.setDownloadBehavior", "params":{"behavior":"allow","downloadPath": downloads}
     }))?;
