@@ -296,7 +296,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 3. The Secure Enclave slot with a prototype of the prompt. *Done:* `components/stainless_vault/enclave`, except
    that a person still has to [check the prompt](#checking-the-prompt)
 4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`
-5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium
+5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium. So far they can be kept on the
+   vault's page
 6. One-time codes, API tokens, copy and reveal
 7. CSV and CXF import, encrypted export
 8. Passkeys
