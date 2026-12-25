@@ -47,6 +47,18 @@ filled until you choose one.
   password manager is updated there, until you import it.
 - Filling and saving count as use for the lock time. Loading a page does not.
 
+When there is nothing to choose, the list can show a row of the vault instead. No row fills anything:
+
+- **Unlock vault** while it is locked. It asks for Touch ID or your password. If the vault only opens with a
+  passphrase, it opens the vault's page. It cannot tell you whether there is a password for the site.
+- **Add this site to ...** if you have a password for another address of the same domain, for example
+  `login.example.com` on `www.example.com`. Sites that only share a hosting provider do not count. After that, you
+  can choose the password there too.
+- **Check the address** if the site's name looks like one in your vault, such as `examp1e.com` for `example.com`. The
+  check runs on this Mac and also catches a known name inside a longer one. It cannot catch every fake.
+
+In a user name field there is room for only one of them.
+
 The passwords for the site of an open login form are in the browser's memory while the vault is unlocked. The page
 gets one only when you choose it. Locking the vault removes them, but not what was already filled.
 
@@ -102,5 +114,4 @@ stays in the Secure Enclave of the Mac that made it. Use the passphrase or the r
 
 ## Not there yet
 
-An **Unlock vault** entry in login forms, a warning about lookalike addresses and deleting the old saved passwords
-come next. The [order of work](vault-design.md#order-of-work) has the rest.
+Deleting the old saved passwords after an import comes next. The [order of work](vault-design.md#order-of-work) has the rest.
