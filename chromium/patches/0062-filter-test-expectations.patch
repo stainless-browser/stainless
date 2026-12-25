@@ -1,0 +1,207 @@
+diff --git a/components/blocked_content/subresource_filter_abusive_unittest.cc b/components/blocked_content/subresource_filter_abusive_unittest.cc
+index 3cee45b1ee6f55d2e0997de3ef41e8cada0f1785..ce638a012d47787459b33a7f858f415b79a64178 100644
+--- a/components/blocked_content/subresource_filter_abusive_unittest.cc
++++ b/components/blocked_content/subresource_filter_abusive_unittest.cc
+@@ -150,8 +150,8 @@ TEST_P(SubresourceFilterAbusiveTest, ConfigCombination) {
+ 
+   // Enforcement.
+   EXPECT_EQ(any_activation_enforce, disallow_requests);
+-  EXPECT_EQ(any_activation_enforce,
+-            !!GetSettingsManager()->GetSiteActivationFromMetadata(url));
++  // Stainless does not save which sites were filtered.
++  EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+   EXPECT_EQ(abusive_level_ == METADATA_ENFORCE, disallow_popups);
+ 
+   // Activation / enforce messages.
+diff --git a/components/subresource_filter/content/browser/subresource_filter_unittest.cc b/components/subresource_filter/content/browser/subresource_filter_unittest.cc
+index 274a454a887fe4286e91a741597923f0e434b3bf..9f04820c77f0bea9759f2484ced8d956e2152033 100644
+--- a/components/subresource_filter/content/browser/subresource_filter_unittest.cc
++++ b/components/subresource_filter/content/browser/subresource_filter_unittest.cc
+@@ -57,50 +57,44 @@ TEST_F(SubresourceFilterTest, SimpleDisallowedLoad) {
+                                      SubresourceFilterAction::kUIShown, 1);
+ }
+ 
+-TEST_F(SubresourceFilterTest, DeactivateUrl_ChangeSiteActivationToFalse) {
++// Stainless filters every site, so it does not save which sites were filtered.
++TEST_F(SubresourceFilterTest, DeactivateUrl_SavesNoSite) {
+   GURL url("https://a.test");
+   ConfigureAsBetterAdsURL(url);
+   SimulateNavigateAndCommit(url, main_rfh());
+   EXPECT_FALSE(CreateAndNavigateDisallowedSubframe(main_rfh()));
+ 
+-  EXPECT_TRUE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
++  EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+ 
+   RemoveURLFromBlocklist(url);
+ 
+-  // Navigate to |url| again and expect the site's activation to be set
+-  // to false.
++  // Navigate to |url| again, which is no longer filtered.
+   SimulateNavigateAndCommit(url, main_rfh());
+   EXPECT_TRUE(CreateAndNavigateDisallowedSubframe(main_rfh()));
+ 
+   EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+ }
+ 
+-// If the underlying configuration changes and a site only activates to DRYRUN,
+-// we should clear the metadata.
+-TEST_F(SubresourceFilterTest, ActivationToDryRun_ChangeSiteActivationToFalse) {
++TEST_F(SubresourceFilterTest, ActivationToDryRun_SavesNoSite) {
+   GURL url("https://a.test");
+   ConfigureAsBetterAdsURL(url);
+   SimulateNavigateAndCommit(url, main_rfh());
+   EXPECT_FALSE(CreateAndNavigateDisallowedSubframe(main_rfh()));
+ 
+-  EXPECT_TRUE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
++  EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+ 
+-  // If the site later activates as DRYRUN due to e.g. a configuration change,
+-  // it should also be removed from the metadata.
+   scoped_configuration().ResetConfiguration(Configuration(
+       mojom::ActivationLevel::kDryRun, ActivationScope::ACTIVATION_LIST,
+       ActivationList::BETTER_ADS));
+ 
+-  // Navigate to |url| again and expect the site's activation to be set to
+-  // false.
++  // Navigate to |url| again, which is no longer filtered.
+   SimulateNavigateAndCommit(url, main_rfh());
+   EXPECT_TRUE(CreateAndNavigateDisallowedSubframe(main_rfh()));
+ 
+   EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+ }
+ 
+-TEST_F(SubresourceFilterTest,
+-       ExplicitAllowlisting_ShouldNotChangeSiteActivation) {
++TEST_F(SubresourceFilterTest, ExplicitAllowlisting_SavesNoActivation) {
+   GURL url("https://a.test");
+   ConfigureAsBetterAdsURL(url);
+   SimulateNavigateAndCommit(url, main_rfh());
+@@ -111,8 +105,7 @@ TEST_F(SubresourceFilterTest,
+   SimulateNavigateAndCommit(url, main_rfh());
+   EXPECT_TRUE(CreateAndNavigateDisallowedSubframe(main_rfh()));
+ 
+-  // Site is still on SB blocklist, activation should stay true.
+-  EXPECT_TRUE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
++  EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+ }
+ 
+ TEST_F(SubresourceFilterTest, SimpleAllowedLoad_WithObserver) {
+@@ -162,31 +155,30 @@ TEST_F(SubresourceFilterTest, SimpleDisallowedLoad_WithObserver) {
+   EXPECT_TRUE(observer.GetIsAdFrame(subframe_id));
+ }
+ 
+-TEST_F(SubresourceFilterTest, RefreshMetadataOnActivation) {
++TEST_F(SubresourceFilterTest, ActivationSavesNoSite) {
+   const GURL url("https://a.test");
+   ConfigureAsBetterAdsURL(url);
+   SimulateNavigateAndCommit(url, main_rfh());
+   EXPECT_FALSE(CreateAndNavigateDisallowedSubframe(main_rfh()));
+ 
+-  EXPECT_TRUE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
++  EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+ 
+   // Allowlist via content settings.
+   GetSettingsManager()->AllowlistSite(url);
+ 
+-  // Remove from blocklist, will set metadata activation to false.
++  // Remove from blocklist.
+   // Note that there is still an exception in content settings.
+   RemoveURLFromBlocklist(url);
+   SimulateNavigateAndCommit(url, main_rfh());
+   EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+ 
+-  // Site re-added to the blocklist. Should not activate due to allowlist, but
+-  // there should be page info / site details.
++  // Site re-added to the blocklist. Should not activate due to allowlist.
+   ConfigureAsBetterAdsURL(url);
+   SimulateNavigateAndCommit(url, main_rfh());
+ 
+   EXPECT_EQ(CONTENT_SETTING_ALLOW,
+             GetSettingsManager()->GetSitePermission(url));
+-  EXPECT_TRUE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
++  EXPECT_FALSE(GetSettingsManager()->GetSiteActivationFromMetadata(url));
+ }
+ 
+ enum class AdBlockOnAbusiveSitesTest { kEnabled, kDisabled };
+diff --git a/components/subresource_filter/core/browser/subresource_filter_features_unittest.cc b/components/subresource_filter/core/browser/subresource_filter_features_unittest.cc
+index bc0e348cc8c0ab935d29ae2dde8aa7e4e9fc14ce..f2a920c5567f82f70997fbe35e07703577a463a6 100644
+--- a/components/subresource_filter/core/browser/subresource_filter_features_unittest.cc
++++ b/components/subresource_filter/core/browser/subresource_filter_features_unittest.cc
+@@ -82,7 +82,7 @@ void ExpectAndRetrieveExactlyOneExtraEnabledConfig(
+     Configuration* actual_config) {
+   CHECK(actual_config);
+   const auto config_list = GetEnabledConfigurations();
+-  ASSERT_EQ(4u, config_list->configs_by_decreasing_priority().size());
++  ASSERT_EQ(5u, config_list->configs_by_decreasing_priority().size());
+   *actual_config = config_list->configs_by_decreasing_priority().back();
+ }
+ 
+@@ -94,6 +94,7 @@ void ExpectPresetCanBeEnabledByName(Configuration preset, const char* name) {
+   const auto config_list = GetEnabledConfigurations();
+   EXPECT_THAT(config_list->configs_by_decreasing_priority(),
+               ::testing::ElementsAre(
++                  Configuration::MakePresetForStainless(),
+                   Configuration::MakePresetForLiveRunOnPhishingSites(),
+                   Configuration::MakePresetForLiveRunForBetterAds(), preset,
+                   Configuration()));
+@@ -521,6 +522,7 @@ TEST_F(SubresourceFilterFeaturesTest,
+   EXPECT_THAT(
+       config_list->configs_by_decreasing_priority(),
+       ::testing::ElementsAre(
++          Configuration::MakePresetForStainless(),
+           Configuration::MakePresetForLiveRunOnPhishingSites(),
+           Configuration::MakePresetForLiveRunForBetterAds(),
+           Configuration::MakePresetForPerformanceTestingDryRunOnAllSites(),
+@@ -555,6 +557,15 @@ TEST_F(SubresourceFilterFeaturesTest, PresetForLiveRunOnBetterAdsSites) {
+   EXPECT_EQ(0.0, config.activation_options.performance_measurement_rate);
+ }
+ 
++TEST_F(SubresourceFilterFeaturesTest, PresetForStainless) {
++  const Configuration config = Configuration::MakePresetForStainless();
++  EXPECT_EQ(ActivationScope::ALL_SITES,
++            config.activation_conditions.activation_scope);
++  EXPECT_EQ(2000, config.activation_conditions.priority);
++  EXPECT_EQ(mojom::ActivationLevel::kEnabled,
++            config.activation_options.activation_level);
++}
++
+ TEST_F(SubresourceFilterFeaturesTest, ConfigurationPriorities) {
+   const std::vector<Configuration> expected_order_by_decreasing_priority = {
+       Configuration::MakePresetForLiveRunOnPhishingSites(),
+@@ -579,13 +590,18 @@ TEST_F(SubresourceFilterFeaturesTest, EnableDisableMultiplePresets) {
+   const std::string kPhishing(kPresetLiveRunOnPhishingSites);
+   const std::string kPerfTest(kPresetPerformanceTestingDryRunOnAllSites);
+   const std::string kBAS(kPresetLiveRunForBetterAds);
++  const std::string kStainless(kPresetStainless);
+ 
+   // The default config comes from the empty experimental configuration.
+-  const std::vector<Configuration> kEmptyConfig = {Configuration()};
++  const std::vector<Configuration> kEmptyConfig = {
++      Configuration::MakePresetForStainless(), Configuration()};
++  const std::vector<Configuration> kNoPresets = {Configuration()};
+   const std::vector<Configuration> kSmallConfig = {
++      Configuration::MakePresetForStainless(),
+       Configuration::MakePresetForLiveRunOnPhishingSites(),
+       Configuration::MakePresetForLiveRunForBetterAds(), Configuration()};
+   const std::vector<Configuration> kDefaultConfig = {
++      Configuration::MakePresetForStainless(),
+       Configuration::MakePresetForLiveRunOnPhishingSites(),
+       Configuration::MakePresetForLiveRunForBetterAds(),
+       Configuration::MakePresetForPerformanceTestingDryRunOnAllSites(),
+@@ -599,6 +615,8 @@ TEST_F(SubresourceFilterFeaturesTest, EnableDisableMultiplePresets) {
+       {"", "", kDefaultConfig},
+       {"garbage1", "garbage2", kDefaultConfig},
+       {"", kPhishing + "," + kPerfTest + "," + kBAS, kEmptyConfig},
++      {"", kPhishing + "," + kPerfTest + "," + kBAS + "," + kStainless,
++       kNoPresets},
+       {kPhishing, kPerfTest, kSmallConfig},
+       {kPerfTest, "garbage", kDefaultConfig},
+       {kPerfTest, base::ToUpperASCII(kPerfTest), kSmallConfig},
+@@ -654,6 +672,7 @@ TEST_F(SubresourceFilterFeaturesTest,
+   EXPECT_THAT(
+       config_list->configs_by_decreasing_priority(),
+       ::testing::ElementsAre(
++          Configuration::MakePresetForStainless(),
+           Configuration::MakePresetForLiveRunOnPhishingSites(),
+           Configuration::MakePresetForLiveRunForBetterAds(),
+           experimental_config,
