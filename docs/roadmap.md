@@ -294,14 +294,14 @@ rejected.
 1. Build the encrypted audit/event/redaction foundation in #10 on #4. It does not depend on
    completion of every privacy feature in #9; privacy adapters can follow the core store.
    The foundation exists in source: an encrypted, signed and redacted [audit log](audit-log.md) of
-   updater decisions and managed profile changes, with evidence files, retention, signed bundles and
-   OTLP export. Per-profile and per-workspace logs, automatic capture and replay remain, and need
+   updater decisions, managed profile changes and changed privacy settings, with evidence files,
+   retention, signed bundles and OTLP export. Per-profile and per-workspace logs, automatic capture and replay remain, and need
    the agents, developer tools and workspaces of later phases.
 2. Build #9 on the profile/mode and audit foundations: blocking, permission ledger, firewall,
    proxy/DNS controls, explicit boundary transfers, quarantine, panic, and expiring exceptions.
    Add passive TLS/certificate visibility in #28 without weakening Chromium validation. A first
    slice exists in source: [connection details and warnings](connection-details.md) in the site
-   information panel. A revocation list, audit events and stricter per-mode policy remain.
+   information panel. A revocation list and stricter per-mode policy remain.
    On-device [threat-list blocking](threat-protection.md) already replaces part of the removed
    Safe Browsing protection (#42). A first blocker slice exists in source:
    [ad and tracker blocking](ad-tracker-blocking.md) with bundled lists, 30-day site exceptions,

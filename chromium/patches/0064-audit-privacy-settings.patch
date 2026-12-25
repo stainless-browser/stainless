@@ -1,0 +1,861 @@
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 00b9ca0ab45df6ae0f95b9d4a2792ff189fe69c7..da90b06f8f36ef68afbd7351f436e7c17dfc024c 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1857,6 +1857,7 @@ source_set("core") {
+       "//chrome/browser/stainless_search:engine",
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_startup",
++      "//chrome/browser/stainless_audit",
+       "//chrome/browser/stainless_blocker",
+       "//chrome/browser/stainless_threats",
+       "//chrome/browser/stainless_updates",
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+index 4f16950bc758c6c2d959e053922c96d92c85f979..77b8d538f93f06b64c62c65f7fd19d3a6cc1c2c2 100644
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -232,6 +232,7 @@
+ #include "chrome/browser/infobars/infobar_features.h"
+ #include "chrome/browser/mac/chrome_browser_main_extra_parts_mac.h"
+ #include "chrome/browser/shutdown_watchdog_mac.h"
++#include "chrome/browser/stainless_audit/privacy_change_recorder.h"
+ #include "chrome/browser/stainless_threats/threat_protection_main_parts.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+@@ -872,6 +873,8 @@ std::unique_ptr<content::BrowserMainParts> ChromeBrowserMainParts::Create(
+   main_parts->AddParts(std::make_unique<ChromeBrowserMainExtraPartsMac>());
+   main_parts->AddParts(
+       std::make_unique<stainless_threats::ThreatProtectionMainParts>());
++  main_parts->AddParts(
++      std::make_unique<stainless_audit::PrivacyAuditMainParts>());
+ #endif
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+diff --git a/chrome/browser/profiles/BUILD.gn b/chrome/browser/profiles/BUILD.gn
+index 69f1db53d6f3969ef8542390315d040f89ec7371..e00c27b5ef6634af35e7a3d2982fe86f600f543f 100644
+--- a/chrome/browser/profiles/BUILD.gn
++++ b/chrome/browser/profiles/BUILD.gn
+@@ -874,6 +874,7 @@ source_set("profiles_extra_parts_impl") {
+     "//chrome/browser/skills",
+     "//chrome/browser/speech",
+     "//chrome/browser/ssl",
++    "//chrome/browser/stainless_audit",
+     "//chrome/browser/stainless_blocker:custom_rules",
+     "//chrome/browser/stainless_resources",
+     "//chrome/browser/storage",
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index 1b7c1e476ae0432c13fe51ff745b308cfb2e5ff1..c421009bd89a7b577e94c72167f7c2da096615dd 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -214,6 +214,7 @@
+ #include "chrome/browser/push_messaging/push_messaging_service_factory.h"
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/push_messaging/stainless_push_messaging_service.h"
++#include "chrome/browser/stainless_audit/privacy_change_recorder.h"
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_local/local_models.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+@@ -1383,7 +1384,8 @@ void ChromeBrowserMainExtraPartsProfiles::
+   PushMessagingServiceFactory::GetInstance();
+ #if BUILDFLAG(IS_MAC)
+   stainless::EnsurePushMessagingServiceFactory();
+-  stainless_blocker::EnsureCustomRulesFactory();
++  stainless_blocker::GetCustomRulesFactory();
++  stainless_audit::EnsureProfilePrivacyAuditFactory();
+   stainless_local::EnsureLocalModelsFactory();
+   stainless::EnsureResourceLimiterFactory();
+ #endif
+diff --git a/chrome/browser/stainless_audit/BUILD.gn b/chrome/browser/stainless_audit/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..48baac03f4103cc7e73db147e27aacac8f2de222
+--- /dev/null
++++ b/chrome/browser/stainless_audit/BUILD.gn
+@@ -0,0 +1,60 @@
++# Copyright 2026 Synctune Open
++
++assert(is_mac)
++
++source_set("privacy_changes") {
++  sources = [
++    "privacy_changes.cc",
++    "privacy_changes.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/content_settings/core/browser",
++    "//components/prefs",
++  ]
++  deps = [
++    "//chrome/browser/stainless_blocker:custom_rules",
++    "//chrome/browser/stainless_threats:prefs",
++    "//chrome/common:constants",
++    "//components/content_settings/core/common",
++  ]
++}
++
++source_set("stainless_audit") {
++  sources = [
++    "privacy_change_recorder.cc",
++    "privacy_change_recorder.h",
++  ]
++  public_deps = [ "//chrome/browser:main_extra_parts" ]
++  deps = [
++    ":privacy_changes",
++    "//base",
++    "//chrome/browser:browser_process",
++    "//chrome/browser/content_settings:content_settings_factory",
++    "//chrome/browser/net",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/stainless_blocker:custom_rules",
++    "//chrome/common:constants",
++    "//components/keyed_service/core",
++    "//components/server_certificate_database",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "privacy_changes_unittest.cc" ]
++  deps = [
++    ":privacy_changes",
++    "//base",
++    "//base/test:test_support",
++    "//chrome/browser/stainless_blocker:custom_rules",
++    "//chrome/browser/stainless_threats:prefs",
++    "//chrome/common:constants",
++    "//components/content_settings/core/browser",
++    "//components/content_settings/core/common",
++    "//components/sync_preferences:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+diff --git a/chrome/browser/stainless_audit/privacy_change_recorder.cc b/chrome/browser/stainless_audit/privacy_change_recorder.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e82f01096e58f56d1c59b62a09709188e3219b7
+--- /dev/null
++++ b/chrome/browser/stainless_audit/privacy_change_recorder.cc
+@@ -0,0 +1,159 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_audit/privacy_change_recorder.h"
++
++#include <utility>
++
++#include "base/apple/bundle_locations.h"
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/process/kill.h"
++#include "base/process/launch.h"
++#include "base/process/process.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
++#include "chrome/browser/net/server_certificate_database_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++#include "chrome/browser/stainless_audit/privacy_changes.h"
++#include "chrome/browser/stainless_blocker/custom_rules.h"
++#include "chrome/common/chrome_switches.h"
++#include "components/keyed_service/core/keyed_service.h"
++#include "components/server_certificate_database/server_certificate_database_service.h"
++
++namespace stainless_audit {
++
++namespace {
++
++constexpr char kHelper[] =
++    "Contents/Helpers/Stainless Updater.app/Contents/Resources/"
++    "stainless-update";
++// The helper answers within a second. Quitting waits for it at most this long.
++constexpr base::TimeDelta kHelperTimeout = base::Seconds(5);
++
++// Only the installed app has the audit log, and only its own profile folder
++// belongs to it. Managed profiles and tests use another folder.
++bool HasAuditLog() {
++  const auto& command_line = *base::CommandLine::ForCurrentProcess();
++  return !command_line.HasSwitch(switches::kUserDataDir) &&
++         !command_line.HasSwitch("headless");
++}
++
++void RunHelper(PrivacyChange change) {
++  const base::FilePath app = base::apple::OuterBundlePath();
++  const base::FilePath helper = app.Append(kHelper);
++  if (!base::PathExists(helper)) {
++    return;
++  }
++  std::vector<std::string> arguments = {helper.value(), "record-privacy-change",
++                                        "--app", app.value()};
++  arguments.insert(arguments.end(), change.begin(), change.end());
++  base::Process process = base::LaunchProcess(arguments, base::LaunchOptions());
++  int exit_code = 0;
++  if (!process.IsValid()) {
++    LOG(ERROR) << "Cannot start the helper that records changed settings";
++  } else if (!process.WaitForExitWithTimeout(kHelperTimeout, &exit_code)) {
++    LOG(ERROR) << "Recording a changed setting takes too long";
++    base::EnsureProcessTerminated(std::move(process));
++  } else if (exit_code != 0) {
++    // The helper says why on its error output.
++    LOG(ERROR) << "A changed setting was not recorded";
++  }
++}
++
++void Record(PrivacyChange change) {
++  // One at a time, so that the log has the order of the changes.
++  static base::NoDestructor<scoped_refptr<base::SequencedTaskRunner>> runner(
++      base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::WithBaseSyncPrimitives(),
++           base::TaskPriority::USER_VISIBLE,
++           base::TaskShutdownBehavior::BLOCK_SHUTDOWN}));
++  (*runner)->PostTask(FROM_HERE, base::BindOnce(&RunHelper, std::move(change)));
++}
++
++class ProfilePrivacyAudit : public KeyedService {
++ public:
++  explicit ProfilePrivacyAudit(Profile* profile)
++      : changes_(std::make_unique<ProfilePrivacyChanges>(
++            profile->GetPrefs(),
++            HostContentSettingsMapFactory::GetForProfile(profile),
++            base::BindRepeating(
++                [](stainless_blocker::CustomRules* rules) {
++                  return rules->rule_count();
++                },
++                // This service depends on it, so it is shut down first.
++                base::Unretained(stainless_blocker::CustomRules::Get(profile))),
++            base::BindRepeating(&Record))) {
++    if (auto* certificates =
++            net::ServerCertificateDatabaseServiceFactory::GetForBrowserContext(
++                profile)) {
++      certificates_ = certificates->AddObserver(
++          base::BindRepeating([] { Record({"own-certificates", "changed"}); }));
++    }
++  }
++
++  // KeyedService:
++  void Shutdown() override {
++    certificates_ = {};
++    changes_.reset();
++  }
++
++ private:
++  std::unique_ptr<ProfilePrivacyChanges> changes_;
++  base::CallbackListSubscription certificates_;
++};
++
++class ProfilePrivacyAuditFactory final : public ProfileKeyedServiceFactory {
++ public:
++  ProfilePrivacyAuditFactory()
++      : ProfileKeyedServiceFactory(
++            "StainlessPrivacyAudit",
++            ProfileSelections::BuildForRegularProfile()) {
++    DependsOn(HostContentSettingsMapFactory::GetInstance());
++    DependsOn(net::ServerCertificateDatabaseServiceFactory::GetInstance());
++    DependsOn(stainless_blocker::GetCustomRulesFactory());
++  }
++
++ private:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override {
++    if (!HasAuditLog()) {
++      return nullptr;
++    }
++    return std::make_unique<ProfilePrivacyAudit>(
++        Profile::FromBrowserContext(context));
++  }
++
++  bool ServiceIsCreatedWithBrowserContext() const override { return true; }
++  bool ServiceIsNULLWhileTesting() const override { return true; }
++};
++
++}  // namespace
++
++PrivacyAuditMainParts::PrivacyAuditMainParts() = default;
++PrivacyAuditMainParts::~PrivacyAuditMainParts() = default;
++
++void PrivacyAuditMainParts::PreProfileInit() {
++  if (HasAuditLog()) {
++    changes_ = std::make_unique<BrowserPrivacyChanges>(
++        g_browser_process->local_state(), base::BindRepeating(&Record));
++  }
++}
++
++void PrivacyAuditMainParts::PostMainMessageLoopRun() {
++  changes_.reset();
++}
++
++void EnsureProfilePrivacyAuditFactory() {
++  static base::NoDestructor<ProfilePrivacyAuditFactory> factory;
++}
++
++}  // namespace stainless_audit
+diff --git a/chrome/browser/stainless_audit/privacy_change_recorder.h b/chrome/browser/stainless_audit/privacy_change_recorder.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..591ef67128933d04ccbccf00d801448c7809d7f5
+--- /dev/null
++++ b/chrome/browser/stainless_audit/privacy_change_recorder.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_AUDIT_PRIVACY_CHANGE_RECORDER_H_
++#define CHROME_BROWSER_STAINLESS_AUDIT_PRIVACY_CHANGE_RECORDER_H_
++
++#include <memory>
++
++#include "chrome/browser/chrome_browser_main_extra_parts.h"
++
++namespace stainless_audit {
++
++class BrowserPrivacyChanges;
++
++// Records changed browser-wide privacy settings for the lifetime of the
++// browser process.
++class PrivacyAuditMainParts : public ChromeBrowserMainExtraParts {
++ public:
++  PrivacyAuditMainParts();
++  PrivacyAuditMainParts(const PrivacyAuditMainParts&) = delete;
++  PrivacyAuditMainParts& operator=(const PrivacyAuditMainParts&) = delete;
++  ~PrivacyAuditMainParts() override;
++
++  // ChromeBrowserMainExtraParts:
++  void PreProfileInit() override;
++  void PostMainMessageLoopRun() override;
++
++ private:
++  std::unique_ptr<BrowserPrivacyChanges> changes_;
++};
++
++// Records changed privacy settings of each profile, except Guest and Incognito,
++// which must leave no trace.
++void EnsureProfilePrivacyAuditFactory();
++
++}  // namespace stainless_audit
++
++#endif  // CHROME_BROWSER_STAINLESS_AUDIT_PRIVACY_CHANGE_RECORDER_H_
+diff --git a/chrome/browser/stainless_audit/privacy_changes.cc b/chrome/browser/stainless_audit/privacy_changes.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e542ff363f95a0ee6d67b7690ba6d42a3bc7909
+--- /dev/null
++++ b/chrome/browser/stainless_audit/privacy_changes.cc
+@@ -0,0 +1,194 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_audit/privacy_changes.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_blocker/custom_rules.h"
++#include "chrome/browser/stainless_threats/threat_protection_prefs.h"
++#include "chrome/common/pref_names.h"
++#include "components/content_settings/core/common/content_settings.h"
++#include "components/prefs/pref_service.h"
++
++namespace stainless_audit {
++
++namespace {
++
++const char* OnOff(bool on) {
++  return on ? "on" : "off";
++}
++
++PrivacyChange DescribeSwitch(const char* setting,
++                             PrefService* prefs,
++                             const char* pref) {
++  return {setting, OnOff(prefs->GetBoolean(pref))};
++}
++
++PrivacyChange DescribeSecureDns(PrefService* local_state) {
++  const std::string mode = local_state->GetString(prefs::kDnsOverHttpsMode);
++  // Chromium treats every other value as off.
++  return {"secure-dns",
++          mode == "secure" || mode == "automatic" ? mode : std::string("off")};
++}
++
++PrivacyChange DescribeHttpsFirst(PrefService* prefs) {
++  if (prefs->GetBoolean(prefs::kHttpsOnlyModeEnabled)) {
++    return {"https-first", "strict"};
++  }
++  return {"https-first", prefs->GetBoolean(prefs::kHttpsFirstBalancedMode)
++                             ? "balanced"
++                             : "off"};
++}
++
++}  // namespace
++
++ChangedPrefs::ChangedPrefs(PrefService* prefs, ReportPrivacyChange report)
++    : report_(std::move(report)) {
++  registrar_.Init(prefs);
++}
++
++ChangedPrefs::~ChangedPrefs() = default;
++
++void ChangedPrefs::Watch(const std::vector<std::string>& names,
++                         Describe describe) {
++  const size_t watch = watches_.size();
++  watches_.push_back(std::move(describe));
++  for (const std::string& name : names) {
++    registrar_.Add(name, base::BindRepeating(&ChangedPrefs::OnChanged,
++                                             base::Unretained(this), watch));
++  }
++}
++
++void ChangedPrefs::OnChanged(size_t watch) {
++  if (pending_.insert(watch).second) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&ChangedPrefs::Report,
++                                  weak_factory_.GetWeakPtr(), watch));
++  }
++}
++
++void ChangedPrefs::Report(size_t watch) {
++  pending_.erase(watch);
++  report_.Run(watches_[watch].Run());
++}
++
++BrowserPrivacyChanges::BrowserPrivacyChanges(PrefService* local_state,
++                                             ReportPrivacyChange report)
++    : prefs_(local_state, std::move(report)) {
++  prefs_.Watch(
++      {stainless_threats::kThreatProtectionEnabled},
++      base::BindRepeating(&DescribeSwitch, "threat-protection",
++                          base::Unretained(local_state),
++                          stainless_threats::kThreatProtectionEnabled));
++  prefs_.Watch(
++      {prefs::kDnsOverHttpsMode, prefs::kDnsOverHttpsTemplates},
++      base::BindRepeating(&DescribeSecureDns, base::Unretained(local_state)));
++}
++
++BrowserPrivacyChanges::~BrowserPrivacyChanges() = default;
++
++ProfilePrivacyChanges::ProfilePrivacyChanges(
++    PrefService* prefs,
++    HostContentSettingsMap* content_settings,
++    base::RepeatingCallback<size_t()> own_rule_count,
++    ReportPrivacyChange report)
++    : prefs_(prefs),
++      content_settings_(content_settings),
++      report_(report),
++      regional_lists_(RegionalLists()),
++      blocker_on_(BlockerOn()),
++      blocker_exceptions_(BlockerExceptions()),
++      changed_prefs_(prefs, report) {
++  changed_prefs_.Watch({stainless_blocker::kCustomRulesPref},
++                       base::BindRepeating(
++                           [](const base::RepeatingCallback<size_t()>& count) {
++                             return PrivacyChange{
++                                 "own-rules",
++                                 base::NumberToString(count.Run())};
++                           },
++                           std::move(own_rule_count)));
++  changed_prefs_.Watch(
++      {prefs::kHttpsOnlyModeEnabled, prefs::kHttpsFirstBalancedMode},
++      base::BindRepeating(&DescribeHttpsFirst, base::Unretained(prefs)));
++  changed_prefs_.Watch(
++      {prefs::kCAPlatformIntegrationEnabled},
++      base::BindRepeating(&DescribeSwitch, "keychain-certificates",
++                          base::Unretained(prefs),
++                          prefs::kCAPlatformIntegrationEnabled));
++  regional_lists_registrar_.Init(prefs);
++  regional_lists_registrar_.Add(
++      stainless_blocker::kRegionalListsPref,
++      base::BindRepeating(&ProfilePrivacyChanges::OnRegionalListsChanged,
++                          base::Unretained(this)));
++  observation_.Observe(content_settings);
++}
++
++ProfilePrivacyChanges::~ProfilePrivacyChanges() = default;
++
++void ProfilePrivacyChanges::OnContentSettingChanged(
++    const ContentSettingsPattern& primary_pattern,
++    const ContentSettingsPattern& secondary_pattern,
++    ContentSettingsTypeSet content_type_set) {
++  if (!content_type_set.Contains(ContentSettingsType::ADS)) {
++    return;
++  }
++  if (const bool on = BlockerOn(); on != blocker_on_) {
++    blocker_on_ = on;
++    report_.Run({"blocker", OnOff(on)});
++  }
++  // Only that there is one more or one less. The site stays out of the log.
++  const size_t exceptions = BlockerExceptions();
++  if (exceptions != blocker_exceptions_) {
++    report_.Run({"blocker-exception",
++                 exceptions > blocker_exceptions_ ? "added" : "removed"});
++    blocker_exceptions_ = exceptions;
++  }
++}
++
++void ProfilePrivacyChanges::OnRegionalListsChanged() {
++  std::set<std::string> lists = RegionalLists();
++  for (const std::string& language : lists) {
++    if (!regional_lists_.contains(language)) {
++      report_.Run({"regional-list", language, "on"});
++    }
++  }
++  for (const std::string& language : regional_lists_) {
++    if (!lists.contains(language)) {
++      report_.Run({"regional-list", language, "off"});
++    }
++  }
++  regional_lists_ = std::move(lists);
++}
++
++std::set<std::string> ProfilePrivacyChanges::RegionalLists() const {
++  std::set<std::string> languages;
++  for (const base::Value& language :
++       prefs_->GetList(stainless_blocker::kRegionalListsPref)) {
++    if (language.is_string()) {
++      languages.insert(language.GetString());
++    }
++  }
++  return languages;
++}
++
++bool ProfilePrivacyChanges::BlockerOn() const {
++  return content_settings_->GetDefaultContentSetting(
++             ContentSettingsType::ADS) != CONTENT_SETTING_ALLOW;
++}
++
++size_t ProfilePrivacyChanges::BlockerExceptions() const {
++  return std::ranges::count_if(
++      content_settings_->GetSettingsForOneType(ContentSettingsType::ADS),
++      [](const ContentSettingPatternSource& setting) {
++        return setting.primary_pattern != ContentSettingsPattern::Wildcard() &&
++               setting.GetContentSetting() == CONTENT_SETTING_ALLOW;
++      });
++}
++
++}  // namespace stainless_audit
+diff --git a/chrome/browser/stainless_audit/privacy_changes.h b/chrome/browser/stainless_audit/privacy_changes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8127755e73cc26d4090f560d1e4be582fb40ba18
+--- /dev/null
++++ b/chrome/browser/stainless_audit/privacy_changes.h
+@@ -0,0 +1,100 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_AUDIT_PRIVACY_CHANGES_H_
++#define CHROME_BROWSER_STAINLESS_AUDIT_PRIVACY_CHANGES_H_
++
++#include <stddef.h>
++
++#include <set>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "components/content_settings/core/browser/content_settings_observer.h"
++#include "components/content_settings/core/browser/host_content_settings_map.h"
++#include "components/prefs/pref_change_registrar.h"
++
++class PrefService;
++
++namespace stainless_audit {
++
++// A changed setting and its new value, as the updater's
++// `record-privacy-change` command expects them. Sites, rules and server names
++// must not be in it.
++using PrivacyChange = std::vector<std::string>;
++using ReportPrivacyChange = base::RepeatingCallback<void(PrivacyChange)>;
++
++// Reports changed preferences. Preferences that change together are reported
++// once, with their final value.
++class ChangedPrefs {
++ public:
++  using Describe = base::RepeatingCallback<PrivacyChange()>;
++
++  ChangedPrefs(PrefService* prefs, ReportPrivacyChange report);
++  ChangedPrefs(const ChangedPrefs&) = delete;
++  ChangedPrefs& operator=(const ChangedPrefs&) = delete;
++  ~ChangedPrefs();
++
++  void Watch(const std::vector<std::string>& names, Describe describe);
++
++ private:
++  void OnChanged(size_t watch);
++  void Report(size_t watch);
++
++  const ReportPrivacyChange report_;
++  std::vector<Describe> watches_;
++  // The watches that will be reported soon.
++  std::set<size_t> pending_;
++  PrefChangeRegistrar registrar_;
++  base::WeakPtrFactory<ChangedPrefs> weak_factory_{this};
++};
++
++// The settings that all profiles share.
++class BrowserPrivacyChanges {
++ public:
++  BrowserPrivacyChanges(PrefService* local_state, ReportPrivacyChange report);
++  ~BrowserPrivacyChanges();
++
++ private:
++  ChangedPrefs prefs_;
++};
++
++// The settings of one profile.
++class ProfilePrivacyChanges : public content_settings::Observer {
++ public:
++  ProfilePrivacyChanges(PrefService* prefs,
++                        HostContentSettingsMap* content_settings,
++                        base::RepeatingCallback<size_t()> own_rule_count,
++                        ReportPrivacyChange report);
++  ~ProfilePrivacyChanges() override;
++
++  // content_settings::Observer:
++  void OnContentSettingChanged(
++      const ContentSettingsPattern& primary_pattern,
++      const ContentSettingsPattern& secondary_pattern,
++      ContentSettingsTypeSet content_type_set) override;
++
++ private:
++  void OnRegionalListsChanged();
++  std::set<std::string> RegionalLists() const;
++  bool BlockerOn() const;
++  size_t BlockerExceptions() const;
++
++  const raw_ptr<PrefService> prefs_;
++  const raw_ptr<HostContentSettingsMap> content_settings_;
++  const ReportPrivacyChange report_;
++  std::set<std::string> regional_lists_;
++  bool blocker_on_;
++  size_t blocker_exceptions_;
++  ChangedPrefs changed_prefs_;
++  PrefChangeRegistrar regional_lists_registrar_;
++  base::ScopedObservation<HostContentSettingsMap, content_settings::Observer>
++      observation_{this};
++};
++
++}  // namespace stainless_audit
++
++#endif  // CHROME_BROWSER_STAINLESS_AUDIT_PRIVACY_CHANGES_H_
+diff --git a/chrome/browser/stainless_audit/privacy_changes_unittest.cc b/chrome/browser/stainless_audit/privacy_changes_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f14b4eae703a7f3d7429701400160009d46b0521
+--- /dev/null
++++ b/chrome/browser/stainless_audit/privacy_changes_unittest.cc
+@@ -0,0 +1,160 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_audit/privacy_changes.h"
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/run_loop.h"
++#include "base/strings/string_util.h"
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_blocker/custom_rules.h"
++#include "chrome/browser/stainless_threats/threat_protection_prefs.h"
++#include "chrome/common/pref_names.h"
++#include "components/content_settings/core/browser/host_content_settings_map.h"
++#include "components/content_settings/core/common/content_settings.h"
++#include "components/sync_preferences/testing_pref_service_syncable.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_audit {
++namespace {
++
++using ::testing::ElementsAre;
++using ::testing::IsEmpty;
++
++class PrivacyChangesTest : public testing::Test {
++ protected:
++  PrivacyChangesTest() {
++    HostContentSettingsMap::RegisterProfilePrefs(prefs_.registry());
++    stainless_blocker::RegisterProfilePrefs(prefs_.registry());
++    prefs_.registry()->RegisterBooleanPref(prefs::kHttpsOnlyModeEnabled, false);
++    prefs_.registry()->RegisterBooleanPref(prefs::kHttpsFirstBalancedMode,
++                                           false);
++    prefs_.registry()->RegisterBooleanPref(prefs::kCAPlatformIntegrationEnabled,
++                                           true);
++    prefs_.registry()->RegisterBooleanPref(
++        stainless_threats::kThreatProtectionEnabled, true);
++    prefs_.registry()->RegisterStringPref(prefs::kDnsOverHttpsMode, "");
++    prefs_.registry()->RegisterStringPref(prefs::kDnsOverHttpsTemplates, "");
++    settings_ = base::MakeRefCounted<HostContentSettingsMap>(
++        &prefs_, /*is_off_the_record=*/false, /*store_last_modified=*/false,
++        /*restore_session=*/false, /*should_record_metrics=*/false);
++    settings_->SetDefaultContentSetting(ContentSettingsType::ADS,
++                                        CONTENT_SETTING_BLOCK);
++    auto report = base::BindLambdaForTesting([this](PrivacyChange change) {
++      changes_.push_back(base::JoinString(change, " "));
++    });
++    profile_changes_ = std::make_unique<ProfilePrivacyChanges>(
++        &prefs_, settings_.get(),
++        base::BindLambdaForTesting([this] { return rule_count_; }), report);
++    browser_changes_ = std::make_unique<BrowserPrivacyChanges>(&prefs_, report);
++  }
++
++  ~PrivacyChangesTest() override {
++    profile_changes_.reset();
++    browser_changes_.reset();
++    settings_->ShutdownOnUIThread();
++  }
++
++  void SetBlocker(const std::string& site, ContentSetting setting) {
++    settings_->SetContentSettingDefaultScope(GURL(site), GURL(),
++                                             ContentSettingsType::ADS, setting);
++  }
++
++  // The changes since the last call.
++  std::vector<std::string> Changes() {
++    base::RunLoop().RunUntilIdle();
++    return std::exchange(changes_, {});
++  }
++
++  base::test::TaskEnvironment task_environment_;
++  sync_preferences::TestingPrefServiceSyncable prefs_;
++  scoped_refptr<HostContentSettingsMap> settings_;
++  size_t rule_count_ = 0;
++  std::vector<std::string> changes_;
++  std::unique_ptr<ProfilePrivacyChanges> profile_changes_;
++  std::unique_ptr<BrowserPrivacyChanges> browser_changes_;
++};
++
++TEST_F(PrivacyChangesTest, ReportsNothingAtStart) {
++  EXPECT_THAT(Changes(), IsEmpty());
++}
++
++TEST_F(PrivacyChangesTest, ExceptionsNeverNameTheSite) {
++  SetBlocker("https://news.example", CONTENT_SETTING_ALLOW);
++  EXPECT_THAT(Changes(), ElementsAre("blocker-exception added"));
++  // The same again is no change.
++  SetBlocker("https://news.example", CONTENT_SETTING_ALLOW);
++  EXPECT_THAT(Changes(), IsEmpty());
++  SetBlocker("https://news.example", CONTENT_SETTING_DEFAULT);
++  EXPECT_THAT(Changes(), ElementsAre("blocker-exception removed"));
++
++  settings_->SetDefaultContentSetting(ContentSettingsType::ADS,
++                                      CONTENT_SETTING_ALLOW);
++  EXPECT_THAT(Changes(), ElementsAre("blocker off"));
++}
++
++TEST_F(PrivacyChangesTest, OtherSiteSettingsAreNotReported) {
++  settings_->SetContentSettingDefaultScope(GURL("https://news.example"), GURL(),
++                                           ContentSettingsType::NOTIFICATIONS,
++                                           CONTENT_SETTING_ALLOW);
++  settings_->SetContentSettingDefaultScope(GURL("https://news.example"), GURL(),
++                                           ContentSettingsType::JAVASCRIPT,
++                                           CONTENT_SETTING_BLOCK);
++  EXPECT_THAT(Changes(), IsEmpty());
++}
++
++TEST_F(PrivacyChangesTest, RulesAreReportedByNumber) {
++  rule_count_ = 2;
++  prefs_.SetString(stainless_blocker::kCustomRulesPref,
++                   "||ads.example^\n||tracker.example^");
++  EXPECT_THAT(Changes(), ElementsAre("own-rules 2"));
++}
++
++TEST_F(PrivacyChangesTest, ReportsEachChangedList) {
++  prefs_.SetList(stainless_blocker::kRegionalListsPref,
++                 base::ListValue().Append("de").Append("it"));
++  EXPECT_THAT(Changes(),
++              ElementsAre("regional-list de on", "regional-list it on"));
++  prefs_.SetList(stainless_blocker::kRegionalListsPref,
++                 base::ListValue().Append("it").Append("fr"));
++  EXPECT_THAT(Changes(),
++              ElementsAre("regional-list fr on", "regional-list de off"));
++}
++
++TEST_F(PrivacyChangesTest, SettingsWithTwoPreferencesAreReportedOnce) {
++  prefs_.SetBoolean(prefs::kHttpsOnlyModeEnabled, true);
++  EXPECT_THAT(Changes(), ElementsAre("https-first strict"));
++  // Chromium writes one after the other.
++  prefs_.SetBoolean(prefs::kHttpsOnlyModeEnabled, false);
++  prefs_.SetBoolean(prefs::kHttpsFirstBalancedMode, true);
++  EXPECT_THAT(Changes(), ElementsAre("https-first balanced"));
++  prefs_.SetBoolean(prefs::kHttpsFirstBalancedMode, false);
++  EXPECT_THAT(Changes(), ElementsAre("https-first off"));
++}
++
++TEST_F(PrivacyChangesTest, SecureDnsNeverNamesTheServer) {
++  prefs_.SetString(prefs::kDnsOverHttpsMode, "secure");
++  prefs_.SetString(prefs::kDnsOverHttpsTemplates,
++                   "https://user-id.dns.example/query");
++  EXPECT_THAT(Changes(), ElementsAre("secure-dns secure"));
++  prefs_.SetString(prefs::kDnsOverHttpsMode, "automatic");
++  EXPECT_THAT(Changes(), ElementsAre("secure-dns automatic"));
++  prefs_.SetString(prefs::kDnsOverHttpsMode, "off");
++  EXPECT_THAT(Changes(), ElementsAre("secure-dns off"));
++}
++
++TEST_F(PrivacyChangesTest, ReportsSwitches) {
++  prefs_.SetBoolean(stainless_threats::kThreatProtectionEnabled, false);
++  EXPECT_THAT(Changes(), ElementsAre("threat-protection off"));
++  prefs_.SetBoolean(prefs::kCAPlatformIntegrationEnabled, false);
++  EXPECT_THAT(Changes(), ElementsAre("keychain-certificates off"));
++}
++
++}  // namespace
++}  // namespace stainless_audit
+diff --git a/chrome/browser/stainless_blocker/custom_rules.cc b/chrome/browser/stainless_blocker/custom_rules.cc
+index cd52f5e7fe8184e1383576e6a4ef8df72e3ddc26..b397213e5fe840bc3681b6c2641d285f348798e9 100644
+--- a/chrome/browser/stainless_blocker/custom_rules.cc
++++ b/chrome/browser/stainless_blocker/custom_rules.cc
+@@ -135,8 +135,8 @@ void CustomRules::Apply() {
+                                        std::move(rules.hiding_rules));
+ }
+ 
+-void EnsureCustomRulesFactory() {
+-  CustomRulesFactory::Get();
++ProfileKeyedServiceFactory* GetCustomRulesFactory() {
++  return CustomRulesFactory::Get();
+ }
+ 
+ }  // namespace stainless_blocker
+diff --git a/chrome/browser/stainless_blocker/custom_rules.h b/chrome/browser/stainless_blocker/custom_rules.h
+index 963ed20a5ea5098305fa3a65f474801bff82cde5..3c99a2ae49c3a7e1ca25b23e733a7512f75ff1f4 100644
+--- a/chrome/browser/stainless_blocker/custom_rules.h
++++ b/chrome/browser/stainless_blocker/custom_rules.h
+@@ -15,6 +15,7 @@
+ 
+ class PrefRegistrySimple;
+ class Profile;
++class ProfileKeyedServiceFactory;
+ 
+ namespace stainless_blocker {
+ 
+@@ -63,7 +64,7 @@ class CustomRules : public KeyedService {
+   std::vector<RejectedRule> rejected_;
+ };
+ 
+-void EnsureCustomRulesFactory();
++ProfileKeyedServiceFactory* GetCustomRulesFactory();
+ 
+ }  // namespace stainless_blocker
+ 
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 646998774d812a799d1e0cffe1da7ea86dad9af4..c5dec95ab3fa8b871e3932322df66836f2e4c769 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1457,6 +1457,7 @@ if (!is_android) {
+     test("stainless_privacy_unittests") {
+       deps = [
+         "//base/test:run_all_unittests",
++        "//chrome/browser/stainless_audit:unit_tests",
+         "//chrome/browser/stainless_blocker:unit_tests",
+         "//chrome/browser/stainless_search:unit_tests",
+         "//chrome/browser/stainless_startup:unit_tests",
