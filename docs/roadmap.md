@@ -307,6 +307,8 @@ rejected.
    information panel. A revocation list and stricter per-mode policy remain.
    [Risky downloads](risky-downloads.md) wait until the user keeps them; scanning and a sandboxed
    preview remain.
+   A profile can use its [own proxy](proxy-dns.md); proxy chains, VPN and more kinds of encrypted DNS
+   remain.
    On-device [threat-list blocking](threat-protection.md) already replaces part of the removed
    Safe Browsing protection (#42). A first blocker slice exists in source:
    [ad and tracker blocking](ad-tracker-blocking.md) with bundled lists, 30-day site exceptions,

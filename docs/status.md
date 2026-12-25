@@ -139,6 +139,7 @@ New since preview.16:
 - One [list of what you allowed sites to do](permission-list.md).
 - Downloaded [programs, installers and scripts](risky-downloads.md) wait until you keep them, and the
   downloads page shows each file's SHA-256.
+- [Your own proxy](proxy-dns.md) for each profile.
 
 The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
 25 December 2026, including ad blocking with a site exception. What was not run is
@@ -159,11 +160,13 @@ Open for the current source:
   and the encryption rules of each mode. They compile.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
+- A SOCKS5 or HTTPS proxy, and a proxy that asks for a password. The smoke uses an HTTP proxy.
+- That WebRTC calls stay inside the proxy. A test covers the setting, not a call.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
   import dialog, the update notice, the battery and site storage columns, the new tab dashboard, the
   question before an unencrypted site in private modes, the list of allowed permissions with a real device
-  in it and the warning for a held download in the toolbar.
+  in it, the warning for a held download in the toolbar and the proxy setting.
 
 ## Open release gates
 
