@@ -1,0 +1,2731 @@
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 8c3799fe75eb34e640f8bd272d331099cb612e66..296b8b5048d3487ba975bc4a644a096f1d58e806 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1458,6 +1458,11 @@ if (!is_android) {
+     }
+ 
+     test("stainless_privacy_unittests") {
++      fuzztests = [
++        "StainlessVaultFuzzTest.ReadsAnyHeader",
++        "StainlessVaultFuzzTest.ReadsAnyItem",
++        "StainlessVaultFuzzTest.ReadsAnyRecoveryKey",
++      ]
+       deps = [
+         "//base/test:run_all_unittests",
+         "//chrome/browser/stainless_audit:unit_tests",
+@@ -1471,6 +1476,7 @@ if (!is_android) {
+         "//chrome/renderer/stainless_hiding:unit_tests",
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
++        "//components/stainless_vault:unit_tests",
+         "//chrome/browser/stainless_connection:unit_tests",
+         "//chrome/browser/stainless_permissions:unit_tests",
+         "//chrome/browser/stainless_proxy:unit_tests",
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac6f959ad30220ec216ab920a038532f565b9092
+--- /dev/null
++++ b/components/stainless_vault/BUILD.gn
+@@ -0,0 +1,61 @@
++# Copyright 2026 Synctune Open
++
++# Everything that handles secrets. The vault worker will use only this part.
++source_set("stainless_vault") {
++  sources = [
++    "recovery_key.cc",
++    "recovery_key.h",
++    "secret.cc",
++    "secret.h",
++    "slot.cc",
++    "slot.h",
++    "vault.cc",
++    "vault.h",
++  ]
++  public_deps = [
++    "//base",
++    "//crypto",
++  ]
++  deps = [
++    "//components/cbor",
++    "//third_party/boringssl",
++    "//third_party/icu:icuuc",
++  ]
++}
++
++# The vault file. It only ever sees ciphertext.
++source_set("store") {
++  sources = [
++    "vault_store.cc",
++    "vault_store.h",
++  ]
++  public_deps = [
++    ":stainless_vault",
++    "//base",
++    "//sql",
++  ]
++  deps = [ "//third_party/sqlite" ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [
++    "recovery_key_unittest.cc",
++    "slot_unittest.cc",
++    "vault_fuzz_unittest.cc",
++    "vault_store_unittest.cc",
++    "vault_unittest.cc",
++  ]
++  deps = [
++    ":stainless_vault",
++    ":store",
++    "//base",
++    "//base/test:test_support",
++    "//components/cbor",
++    "//crypto",
++    "//sql",
++    "//sql:test_support",
++    "//testing/gtest",
++    "//third_party/fuzztest",
++  ]
++}
+diff --git a/components/stainless_vault/DEPS b/components/stainless_vault/DEPS
+new file mode 100644
+index 0000000000000000000000000000000000000000..395e7a3517e1b88e85fc338aa0855316dee5a3d6
+--- /dev/null
++++ b/components/stainless_vault/DEPS
+@@ -0,0 +1,9 @@
++include_rules = [
++  "+components/cbor",
++  "+crypto",
++  "+sql",
++  "+third_party/boringssl/src/include",
++  "+third_party/fuzztest",
++  "+third_party/icu/source/common/unicode",
++  "+third_party/sqlite",
++]
+diff --git a/components/stainless_vault/recovery_key.cc b/components/stainless_vault/recovery_key.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..27bc767cd80134f9c654c91e8beed92bce8571c6
+--- /dev/null
++++ b/components/stainless_vault/recovery_key.cc
+@@ -0,0 +1,97 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/recovery_key.h"
++
++#include "base/strings/string_util.h"
++#include "crypto/hash.h"
++#include "crypto/secure_util.h"
++
++namespace stainless_vault {
++
++namespace {
++
++// Crockford's Base32.
++constexpr std::string_view kAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
++constexpr std::string_view kChecksumLabel = "Stainless Vault recovery key 1";
++constexpr size_t kChecksumSize = 3;
++constexpr size_t kDataSize = SecretKey::kSize + kChecksumSize;
++constexpr size_t kTextSize = kDataSize * 8 / 5;
++static_assert(kDataSize * 8 % 5 == 0);
++
++std::array<uint8_t, kChecksumSize> Checksum(const SecretKey& key) {
++  crypto::hash::Hasher hasher(crypto::hash::kSha256);
++  hasher.Update(base::as_byte_span(kChecksumLabel));
++  hasher.Update(key.bytes());
++  std::array<uint8_t, crypto::hash::kSha256Size> digest;
++  hasher.Finish(digest);
++  std::array<uint8_t, kChecksumSize> checksum;
++  base::span(checksum).copy_from(base::span(digest).first<kChecksumSize>());
++  return checksum;
++}
++
++}  // namespace
++
++SecretText RecoveryKeyToText(const SecretKey& key) {
++  SecretBytes data(key.bytes().begin(), key.bytes().end());
++  const auto checksum = Checksum(key);
++  data.insert(data.end(), checksum.begin(), checksum.end());
++
++  SecretText text;
++  text.reserve(kTextSize + kTextSize / 4);
++  uint32_t buffer = 0;
++  int bits = 0;
++  size_t written = 0;
++  for (uint8_t byte : data) {
++    buffer = (buffer << 8) | byte;
++    bits += 8;
++    while (bits >= 5) {
++      bits -= 5;
++      if (written != 0 && written % 4 == 0) {
++        text.push_back('-');
++      }
++      text.push_back(kAlphabet[(buffer >> bits) & 31]);
++      ++written;
++    }
++  }
++  return text;
++}
++
++std::optional<SecretKey> RecoveryKeyFromText(std::string_view text) {
++  SecretBytes data;
++  data.reserve(kDataSize);
++  uint32_t buffer = 0;
++  int bits = 0;
++  size_t read = 0;
++  for (char c : text) {
++    if (c == '-' || base::IsAsciiWhitespace(c)) {
++      continue;
++    }
++    c = base::ToUpperASCII(c);
++    if (c == 'O') {
++      c = '0';
++    } else if (c == 'I' || c == 'L') {
++      c = '1';
++    }
++    const size_t value = kAlphabet.find(c);
++    if (value == std::string_view::npos || ++read > kTextSize) {
++      return std::nullopt;
++    }
++    buffer = (buffer << 5) | static_cast<uint32_t>(value);
++    bits += 5;
++    if (bits >= 8) {
++      bits -= 8;
++      data.push_back(static_cast<uint8_t>(buffer >> bits));
++    }
++  }
++  if (read != kTextSize) {
++    return std::nullopt;
++  }
++  const auto bytes = base::span(data).to_fixed_extent<kDataSize>().value();
++  SecretKey key(bytes.first<SecretKey::kSize>());
++  if (!crypto::SecureMemEqual(bytes.last<kChecksumSize>(), Checksum(key))) {
++    return std::nullopt;
++  }
++  return key;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/recovery_key.h b/components/stainless_vault/recovery_key.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a78052b3093bd58c24fa49040b529c2eb772024f
+--- /dev/null
++++ b/components/stainless_vault/recovery_key.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_RECOVERY_KEY_H_
++#define COMPONENTS_STAINLESS_VAULT_RECOVERY_KEY_H_
++
++#include <optional>
++#include <string_view>
++
++#include "components/stainless_vault/secret.h"
++#include "crypto/process_bound_string.h"
++
++namespace stainless_vault {
++
++using SecretText = std::
++    basic_string<char, std::char_traits<char>, crypto::SecureAllocator<char>>;
++
++// The recovery key as text to write down: 14 groups of 4 letters and digits,
++// without I, L, O and U. The last 24 bits are a checksum.
++SecretText RecoveryKeyToText(const SecretKey& key);
++
++// Reads the text back. Accepts lower case, any spaces or dashes, and the
++// letters people confuse with digits. Returns nothing if a character is wrong.
++std::optional<SecretKey> RecoveryKeyFromText(std::string_view text);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_RECOVERY_KEY_H_
+diff --git a/components/stainless_vault/recovery_key_unittest.cc b/components/stainless_vault/recovery_key_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7233aeedf7de03eda111e9c83edf78e76f04213
+--- /dev/null
++++ b/components/stainless_vault/recovery_key_unittest.cc
+@@ -0,0 +1,56 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/recovery_key.h"
++
++#include <string>
++
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "components/stainless_vault/vault_test_vectors.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++std::string Hex(const std::optional<SecretKey>& key) {
++  return key ? base::ToLowerASCII(base::HexEncode(key->bytes())) : "none";
++}
++
++TEST(StainlessVaultRecoveryKeyTest, KnownAnswer) {
++  const auto key = RecoveryKeyFromText(vectors::kRecoveryText);
++  ASSERT_TRUE(key);
++  EXPECT_EQ(Hex(key), vectors::kRecoveryKey);
++  EXPECT_EQ(RecoveryKeyToText(*key), vectors::kRecoveryText);
++}
++
++TEST(StainlessVaultRecoveryKeyTest, ForgivesHowItIsTyped) {
++  std::string text = base::ToLowerASCII(vectors::kRecoveryText);
++  base::ReplaceChars(text, "-", " \n", &text);
++  base::ReplaceChars(text, "0", "o", &text);
++  base::ReplaceChars(text, "1", "l", &text);
++  EXPECT_EQ(Hex(RecoveryKeyFromText(text)), vectors::kRecoveryKey);
++}
++
++TEST(StainlessVaultRecoveryKeyTest, FindsEveryWrongCharacter) {
++  const std::string text(vectors::kRecoveryText);
++  for (size_t i = 0; i < text.size(); ++i) {
++    if (text[i] == '-') {
++      continue;
++    }
++    std::string wrong = text;
++    wrong[i] = text[i] == '7' ? '8' : '7';
++    EXPECT_FALSE(RecoveryKeyFromText(wrong)) << i;
++  }
++}
++
++TEST(StainlessVaultRecoveryKeyTest, RefusesOtherText) {
++  const std::string text(vectors::kRecoveryText);
++  EXPECT_FALSE(RecoveryKeyFromText(""));
++  EXPECT_FALSE(RecoveryKeyFromText(text.substr(0, text.size() - 1)));
++  EXPECT_FALSE(RecoveryKeyFromText(text + "0"));
++  EXPECT_FALSE(RecoveryKeyFromText(text + "U"));
++  EXPECT_FALSE(RecoveryKeyFromText("\xff" + text));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/secret.cc b/components/stainless_vault/secret.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..19a117c45ead458c372434a6e4af2f0af2644719
+--- /dev/null
++++ b/components/stainless_vault/secret.cc
+@@ -0,0 +1,45 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/secret.h"
++
++#include "crypto/random.h"
++#include "crypto/secure_util.h"
++
++namespace stainless_vault {
++
++SecretBytes TakeSecret(base::span<uint8_t> bytes) {
++  SecretBytes secret(bytes.begin(), bytes.end());
++  crypto::SecureZeroBuffer(bytes);
++  return secret;
++}
++
++// static
++SecretKey SecretKey::Random() {
++  std::array<uint8_t, kSize> bytes;
++  crypto::RandBytes(bytes);
++  SecretKey key(bytes);
++  crypto::SecureZeroBuffer(bytes);
++  return key;
++}
++
++SecretKey::SecretKey(base::span<const uint8_t, kSize> bytes) {
++  base::span(bytes_).copy_from(bytes);
++}
++
++SecretKey::SecretKey(SecretKey&& other) : bytes_(other.bytes_) {
++  crypto::SecureZeroBuffer(other.bytes_);
++}
++
++SecretKey& SecretKey::operator=(SecretKey&& other) {
++  if (this != &other) {
++    bytes_ = other.bytes_;
++    crypto::SecureZeroBuffer(other.bytes_);
++  }
++  return *this;
++}
++
++SecretKey::~SecretKey() {
++  crypto::SecureZeroBuffer(bytes_);
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/secret.h b/components/stainless_vault/secret.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fcea21df018e40d372b77ed4ac666956c39b943
+--- /dev/null
++++ b/components/stainless_vault/secret.h
+@@ -0,0 +1,43 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_SECRET_H_
++#define COMPONENTS_STAINLESS_VAULT_SECRET_H_
++
++#include <array>
++#include <cstdint>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "crypto/process_bound_string.h"
++
++namespace stainless_vault {
++
++// Bytes that are overwritten when they are freed.
++using SecretBytes = std::vector<uint8_t, crypto::SecureAllocator<uint8_t>>;
++
++// Copies `bytes` into memory that is overwritten when freed, and clears them.
++SecretBytes TakeSecret(base::span<uint8_t> bytes);
++
++// A 256-bit key that is overwritten when it is moved from or destroyed.
++class SecretKey {
++ public:
++  static constexpr size_t kSize = 32;
++
++  static SecretKey Random();
++
++  explicit SecretKey(base::span<const uint8_t, kSize> bytes);
++  SecretKey(SecretKey&& other);
++  SecretKey& operator=(SecretKey&& other);
++  SecretKey(const SecretKey&) = delete;
++  SecretKey& operator=(const SecretKey&) = delete;
++  ~SecretKey();
++
++  base::span<const uint8_t, kSize> bytes() const { return bytes_; }
++
++ private:
++  std::array<uint8_t, kSize> bytes_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_SECRET_H_
+diff --git a/components/stainless_vault/slot.cc b/components/stainless_vault/slot.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..34c4f8aabb58a43e69c71bb2b0827900ad88e8ff
+--- /dev/null
++++ b/components/stainless_vault/slot.cc
+@@ -0,0 +1,279 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/slot.h"
++
++#include <bit>
++#include <string>
++
++#include "base/compiler_specific.h"
++#include "base/strings/utf_string_conversions.h"
++#include "crypto/aead.h"
++#include "crypto/hash.h"
++#include "crypto/hpke.h"
++#include "crypto/kdf.h"
++#include "crypto/kex.h"
++#include "crypto/keypair.h"
++#include "crypto/random.h"
++#include "crypto/secure_util.h"
++#include "third_party/boringssl/src/include/openssl/evp.h"
++#include "third_party/icu/source/common/unicode/unorm2.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr std::string_view kSlotKeyLabel = "Stainless Vault 1 slot key";
++constexpr std::string_view kSlotWrapLabel = "Stainless Vault 1 slot wrap";
++constexpr crypto::hpke::HpkeParams kHpke = {
++    crypto::hpke::KemType::kX25519HkdfSha256,
++    crypto::hpke::KdfType::kHkdfSha256, crypto::hpke::AeadType::kAes256Gcm};
++constexpr size_t kX25519Size = 32;
++constexpr size_t kP256PointSize = 65;
++constexpr size_t kNonceSize = 12;
++constexpr uint64_t kMaxScryptMemory = 1024 * 1024 * 1024;
++
++// The vault and the kind of slot, which are authenticated with the wrapped key.
++std::vector<uint8_t> Context(const VaultId& vault_id, SlotType type) {
++  std::vector<uint8_t> context(vault_id.begin(), vault_id.end());
++  context.push_back(static_cast<uint8_t>(type));
++  return context;
++}
++
++crypto::keypair::PrivateKey SlotPrivateKey(const VaultId& vault_id,
++                                           SlotType type,
++                                           const SecretKey& slot_secret) {
++  std::vector<uint8_t> info(kSlotKeyLabel.begin(), kSlotKeyLabel.end());
++  info.push_back(static_cast<uint8_t>(type));
++  auto scalar = crypto::kdf::Hkdf<kX25519Size>(
++      crypto::hash::kSha256, slot_secret.bytes(), vault_id, info);
++  auto key = crypto::keypair::PrivateKey::FromX25519PrivateKey(scalar);
++  crypto::SecureZeroBuffer(scalar);
++  return key;
++}
++
++SlotKey MakeX25519SlotKey(const VaultId& vault_id,
++                          SlotType type,
++                          const SecretKey& slot_secret) {
++  SlotKey key;
++  key.type = type;
++  const auto public_key =
++      SlotPrivateKey(vault_id, type, slot_secret).ToX25519PublicKey();
++  key.public_key.assign(public_key.begin(), public_key.end());
++  return key;
++}
++
++// As in ECIES, both public keys are part of what the key is derived from.
++SecretKey EnclaveWrappingKey(const VaultId& vault_id,
++                             base::span<const uint8_t> enclave_public_key,
++                             base::span<const uint8_t> peer_public_key,
++                             base::span<const uint8_t> agreed_secret) {
++  std::vector<uint8_t> info(kSlotWrapLabel.begin(), kSlotWrapLabel.end());
++  info.insert(info.end(), enclave_public_key.begin(), enclave_public_key.end());
++  info.insert(info.end(), peer_public_key.begin(), peer_public_key.end());
++  auto bytes = crypto::kdf::Hkdf<SecretKey::kSize>(
++      crypto::hash::kSha256, agreed_secret, vault_id, info);
++  SecretKey key(bytes);
++  crypto::SecureZeroBuffer(bytes);
++  return key;
++}
++
++std::optional<SecretKey> TakeKey(std::optional<std::vector<uint8_t>> bytes) {
++  if (!bytes) {
++    return std::nullopt;
++  }
++  std::optional<SecretKey> key;
++  if (bytes->size() == SecretKey::kSize) {
++    key.emplace(base::span(*bytes).to_fixed_extent<SecretKey::kSize>().value());
++  }
++  crypto::SecureZeroBuffer(*bytes);
++  return key;
++}
++
++// The same passphrase can be typed as different characters, for example é as
++// one character or as e with an accent. NFC makes them equal.
++std::optional<std::u16string> Normalize(std::u16string_view text) {
++  UErrorCode error = U_ZERO_ERROR;
++  const UNormalizer2* nfc = unorm2_getNFCInstance(&error);
++  if (U_FAILURE(error)) {
++    return std::nullopt;
++  }
++  // NFC makes UTF-16 at most three times as long.
++  std::u16string normalized(text.size() * 3, u'\0');
++  const int32_t size = unorm2_normalize(
++      nfc, text.data(), static_cast<int32_t>(text.size()), normalized.data(),
++      static_cast<int32_t>(normalized.size()), &error);
++  if (U_FAILURE(error)) {
++    crypto::SecureZeroBuffer(base::as_writable_byte_span(normalized));
++    return std::nullopt;
++  }
++  normalized.resize(static_cast<size_t>(size));
++  return normalized;
++}
++
++}  // namespace
++
++bool ScryptParams::IsAllowed() const {
++  const ScryptParams minimum;
++  return std::has_single_bit(cost) && cost >= minimum.cost &&
++         block_size == minimum.block_size && parallelization >= 1 &&
++         parallelization <= 4 && cost <= kMaxScryptMemory / 128 / block_size;
++}
++
++SlotKey::SlotKey() = default;
++SlotKey::SlotKey(const SlotKey&) = default;
++SlotKey::SlotKey(SlotKey&&) = default;
++SlotKey& SlotKey::operator=(const SlotKey&) = default;
++SlotKey& SlotKey::operator=(SlotKey&&) = default;
++SlotKey::~SlotKey() = default;
++bool SlotKey::operator==(const SlotKey&) const = default;
++
++Slot::Slot() = default;
++Slot::Slot(const Slot&) = default;
++Slot::Slot(Slot&&) = default;
++Slot& Slot::operator=(const Slot&) = default;
++Slot& Slot::operator=(Slot&&) = default;
++Slot::~Slot() = default;
++bool Slot::operator==(const Slot&) const = default;
++
++std::optional<SecretKey> PassphraseSecret(std::string_view passphrase,
++                                          base::span<const uint8_t, 16> salt,
++                                          const ScryptParams& params) {
++  constexpr size_t kMaxPassphrase = 1024;
++  std::u16string text;
++  if (passphrase.empty() || passphrase.size() > kMaxPassphrase ||
++      !params.IsAllowed() ||
++      !base::UTF8ToUTF16(passphrase.data(), passphrase.size(), &text)) {
++    return std::nullopt;
++  }
++  std::optional<std::u16string> normalized = Normalize(text);
++  crypto::SecureZeroBuffer(base::as_writable_byte_span(text));
++  if (!normalized) {
++    return std::nullopt;
++  }
++  std::string utf8 = base::UTF16ToUTF8(*normalized);
++  crypto::SecureZeroBuffer(base::as_writable_byte_span(*normalized));
++
++  std::array<uint8_t, SecretKey::kSize> bytes;
++  const uint64_t memory =
++      128 * params.block_size * (params.cost + params.parallelization + 32);
++  const bool derived =
++      EVP_PBE_scrypt(utf8.data(), utf8.size(), salt.data(), salt.size(),
++                     params.cost, params.block_size, params.parallelization,
++                     memory, bytes.data(), bytes.size());
++  crypto::SecureZeroBuffer(base::as_writable_byte_span(utf8));
++  std::optional<SecretKey> secret;
++  if (derived) {
++    secret.emplace(bytes);
++  }
++  crypto::SecureZeroBuffer(bytes);
++  return secret;
++}
++
++SlotKey MakeRecoverySlotKey(const VaultId& vault_id, const SecretKey& key) {
++  return MakeX25519SlotKey(vault_id, SlotType::kRecovery, key);
++}
++
++std::optional<SlotKey> MakePassphraseSlotKey(const VaultId& vault_id,
++                                             std::string_view passphrase) {
++  const auto salt = crypto::RandBytesAsArray<16>();
++  const ScryptParams scrypt;
++  std::optional<SecretKey> secret = PassphraseSecret(passphrase, salt, scrypt);
++  if (!secret) {
++    return std::nullopt;
++  }
++  SlotKey key = MakeX25519SlotKey(vault_id, SlotType::kPassphrase, *secret);
++  key.salt = salt;
++  key.scrypt = scrypt;
++  return key;
++}
++
++std::optional<SlotKey> MakeEnclaveSlotKey(
++    base::span<const uint8_t> public_key,
++    base::span<const uint8_t> enclave_key) {
++  if (public_key.size() != kP256PointSize || enclave_key.empty() ||
++      !crypto::keypair::PublicKey::FromEcP256Point(public_key)) {
++    return std::nullopt;
++  }
++  SlotKey key;
++  key.type = SlotType::kEnclave;
++  key.public_key.assign(public_key.begin(), public_key.end());
++  key.enclave_key.assign(enclave_key.begin(), enclave_key.end());
++  return key;
++}
++
++base::span<const uint8_t> EnclavePeerKey(const Slot& slot) {
++  if (slot.key.type != SlotType::kEnclave ||
++      slot.wrapped_vault_key.size() < kP256PointSize) {
++    return {};
++  }
++  return base::span(slot.wrapped_vault_key).first(kP256PointSize);
++}
++
++std::optional<Slot> WrapVaultKey(const VaultId& vault_id,
++                                 const SlotKey& slot_key,
++                                 const SecretKey& vault_key) {
++  const std::vector<uint8_t> context = Context(vault_id, slot_key.type);
++  Slot slot;
++  slot.key = slot_key;
++  if (slot_key.type != SlotType::kEnclave) {
++    const auto point =
++        base::span(slot_key.public_key).to_fixed_extent<kX25519Size>();
++    if (!point) {
++      return std::nullopt;
++    }
++    auto wrapped = crypto::hpke::Seal(
++        kHpke, crypto::keypair::PublicKey::FromX25519PublicKey(*point),
++        vault_key.bytes(), base::as_byte_span(kSlotWrapLabel), context);
++    if (!wrapped) {
++      return std::nullopt;
++    }
++    slot.wrapped_vault_key = std::move(*wrapped);
++    return slot;
++  }
++
++  const auto enclave =
++      crypto::keypair::PublicKey::FromEcP256Point(slot_key.public_key);
++  if (!enclave || slot_key.public_key.size() != kP256PointSize) {
++    return std::nullopt;
++  }
++  const auto ephemeral = crypto::keypair::PrivateKey::GenerateEcP256();
++  const std::vector<uint8_t> peer = ephemeral.ToUncompressedX962Point();
++  std::array<uint8_t, 32> agreed;
++  crypto::kex::EcdhP256(*enclave, ephemeral, agreed);
++  const SecretKey wrapping_key =
++      EnclaveWrappingKey(vault_id, slot_key.public_key, peer, agreed);
++  crypto::SecureZeroBuffer(agreed);
++  const auto nonce = crypto::RandBytesAsArray<kNonceSize>();
++  const std::vector<uint8_t> sealed =
++      crypto::aead::Seal(crypto::aead::AES_256_GCM, wrapping_key.bytes(),
++                         vault_key.bytes(), nonce, context);
++  slot.wrapped_vault_key = peer;
++  slot.wrapped_vault_key.insert(slot.wrapped_vault_key.end(), nonce.begin(),
++                                nonce.end());
++  slot.wrapped_vault_key.insert(slot.wrapped_vault_key.end(), sealed.begin(),
++                                sealed.end());
++  return slot;
++}
++
++std::optional<SecretKey> UnwrapVaultKey(const VaultId& vault_id,
++                                        const Slot& slot,
++                                        const SecretKey& slot_secret) {
++  const std::vector<uint8_t> context = Context(vault_id, slot.key.type);
++  const base::span<const uint8_t> wrapped = slot.wrapped_vault_key;
++  if (slot.key.type != SlotType::kEnclave) {
++    return TakeKey(crypto::hpke::Open(
++        kHpke, SlotPrivateKey(vault_id, slot.key.type, slot_secret), wrapped,
++        base::as_byte_span(kSlotWrapLabel), context));
++  }
++  if (wrapped.size() <= kP256PointSize + kNonceSize) {
++    return std::nullopt;
++  }
++  const auto [peer, sealed] = wrapped.split_at(kP256PointSize);
++  const SecretKey wrapping_key = EnclaveWrappingKey(
++      vault_id, slot.key.public_key, peer, slot_secret.bytes());
++  return TakeKey(crypto::aead::Open(
++      crypto::aead::AES_256_GCM, wrapping_key.bytes(),
++      sealed.subspan(kNonceSize), sealed.first(kNonceSize), context));
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/slot.h b/components/stainless_vault/slot.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..27399766c6a6db57ae5f55c077ee3d6023e7186d
+--- /dev/null
++++ b/components/stainless_vault/slot.h
+@@ -0,0 +1,111 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_SLOT_H_
++#define COMPONENTS_STAINLESS_VAULT_SLOT_H_
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_vault/secret.h"
++
++namespace stainless_vault {
++
++using VaultId = std::array<uint8_t, 16>;
++
++// A way to unlock the vault. The numbers are part of the file format.
++enum class SlotType {
++  // A key in this Mac's Secure Enclave that asks for the user.
++  kEnclave = 1,
++  // The recovery key that the user wrote down.
++  kRecovery = 2,
++  kPassphrase = 3,
++};
++
++// The cost of guessing a passphrase. OWASP's minimum is the default.
++struct ScryptParams {
++  bool operator==(const ScryptParams&) const = default;
++
++  // False for costs below the minimum, and for ones that would need more than
++  // 1 GiB of memory: the numbers come from a file that others can change.
++  bool IsAllowed() const;
++
++  uint64_t cost = 1 << 17;
++  uint64_t block_size = 8;
++  uint64_t parallelization = 1;
++};
++
++// The public half of a slot. It is enough to wrap a new vault key for the slot,
++// so replacing one slot does not need the secrets of the others.
++struct SlotKey {
++  SlotKey();
++  SlotKey(const SlotKey&);
++  SlotKey(SlotKey&&);
++  SlotKey& operator=(const SlotKey&);
++  SlotKey& operator=(SlotKey&&);
++  ~SlotKey();
++  bool operator==(const SlotKey&) const;
++
++  SlotType type = SlotType::kRecovery;
++  // X25519, or an uncompressed P-256 point for the enclave.
++  std::vector<uint8_t> public_key;
++  // kEnclave: the key in the form that only the enclave that made it can read.
++  std::vector<uint8_t> enclave_key;
++  // kPassphrase:
++  std::array<uint8_t, 16> salt = {};
++  ScryptParams scrypt;
++};
++
++struct Slot {
++  Slot();
++  Slot(const Slot&);
++  Slot(Slot&&);
++  Slot& operator=(const Slot&);
++  Slot& operator=(Slot&&);
++  ~Slot();
++  bool operator==(const Slot&) const;
++
++  SlotKey key;
++  std::vector<uint8_t> wrapped_vault_key;
++};
++
++// Each slot is opened with a 256-bit slot secret: the recovery key itself, the
++// result of PassphraseSecret(), or what the enclave agrees on with the key from
++// EnclavePeerKey().
++
++// Returns nothing for an empty passphrase, one that is not valid UTF-8, or
++// costs that are not allowed. Takes about half a second and 128 MiB.
++std::optional<SecretKey> PassphraseSecret(std::string_view passphrase,
++                                          base::span<const uint8_t, 16> salt,
++                                          const ScryptParams& params);
++
++SlotKey MakeRecoverySlotKey(const VaultId& vault_id, const SecretKey& key);
++
++// Returns nothing for the same reasons as PassphraseSecret().
++std::optional<SlotKey> MakePassphraseSlotKey(const VaultId& vault_id,
++                                             std::string_view passphrase);
++
++// Returns nothing if `public_key` is not an uncompressed P-256 point.
++std::optional<SlotKey> MakeEnclaveSlotKey(
++    base::span<const uint8_t> public_key,
++    base::span<const uint8_t> enclave_key);
++
++// The P-256 point that the enclave combines with its key to open `slot`.
++base::span<const uint8_t> EnclavePeerKey(const Slot& slot);
++
++// Encrypts the vault key so that only the slot's secret opens it. Returns
++// nothing if the slot's public key is not valid.
++std::optional<Slot> WrapVaultKey(const VaultId& vault_id,
++                                 const SlotKey& slot_key,
++                                 const SecretKey& vault_key);
++
++std::optional<SecretKey> UnwrapVaultKey(const VaultId& vault_id,
++                                        const Slot& slot,
++                                        const SecretKey& slot_secret);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_SLOT_H_
+diff --git a/components/stainless_vault/slot_unittest.cc b/components/stainless_vault/slot_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f350ba3d81b158110c4e3e2bc7b6cbf1ce94dae6
+--- /dev/null
++++ b/components/stainless_vault/slot_unittest.cc
+@@ -0,0 +1,136 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/slot.h"
++
++#include "base/containers/to_vector.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "components/stainless_vault/vault_test_vectors.h"
++#include "crypto/kex.h"
++#include "crypto/keypair.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr VaultId kVaultId = {1, 2, 3};
++constexpr VaultId kOtherVaultId = {3, 2, 1};
++
++bool Opens(const VaultId& vault_id,
++           const Slot& slot,
++           const SecretKey& secret,
++           const SecretKey& vault_key) {
++  const auto key = UnwrapVaultKey(vault_id, slot, secret);
++  return key && key->bytes() == vault_key.bytes();
++}
++
++TEST(StainlessVaultSlotTest, PassphraseKnownAnswer) {
++  std::array<uint8_t, 16> salt;
++  ASSERT_TRUE(base::HexStringToSpan(vectors::kSalt, salt));
++  // é as one character and as e with an accent.
++  for (const char* passphrase :
++       {"Caf\u00e9 synthetic passphrase", "Cafe\u0301 synthetic passphrase"}) {
++    const auto secret = PassphraseSecret(passphrase, salt, ScryptParams());
++    ASSERT_TRUE(secret);
++    EXPECT_EQ(base::ToLowerASCII(base::HexEncode(secret->bytes())),
++              vectors::kPassphraseSecret);
++  }
++}
++
++TEST(StainlessVaultSlotTest, PassphraseLimits) {
++  const std::array<uint8_t, 16> salt = {};
++  EXPECT_FALSE(PassphraseSecret("", salt, ScryptParams()));
++  EXPECT_FALSE(PassphraseSecret("\xff", salt, ScryptParams()));
++  EXPECT_FALSE(PassphraseSecret(std::string(1025, 'a'), salt, ScryptParams()));
++
++  EXPECT_TRUE(ScryptParams().IsAllowed());
++  EXPECT_TRUE((ScryptParams{1 << 20, 8, 1}.IsAllowed()));
++  EXPECT_FALSE((ScryptParams{1 << 16, 8, 1}.IsAllowed()));
++  EXPECT_FALSE((ScryptParams{1 << 21, 8, 1}.IsAllowed()));
++  EXPECT_FALSE((ScryptParams{(1 << 17) + 1, 8, 1}.IsAllowed()));
++  EXPECT_FALSE((ScryptParams{1 << 17, 1, 1}.IsAllowed()));
++  EXPECT_FALSE((ScryptParams{1 << 17, 8, 0}.IsAllowed()));
++  EXPECT_FALSE((ScryptParams{1 << 17, 8, 5}.IsAllowed()));
++  EXPECT_FALSE(PassphraseSecret("synthetic", salt, {1 << 10, 8, 1}));
++}
++
++TEST(StainlessVaultSlotTest, RecoverySlotOpensOnlyWithItsKeyAndVault) {
++  const SecretKey recovery = SecretKey::Random();
++  const SecretKey vault_key = SecretKey::Random();
++  const auto slot = WrapVaultKey(
++      kVaultId, MakeRecoverySlotKey(kVaultId, recovery), vault_key);
++  ASSERT_TRUE(slot);
++  EXPECT_TRUE(Opens(kVaultId, *slot, recovery, vault_key));
++  EXPECT_FALSE(UnwrapVaultKey(kVaultId, *slot, SecretKey::Random()));
++  EXPECT_FALSE(UnwrapVaultKey(kOtherVaultId, *slot, recovery));
++
++  Slot other_type = *slot;
++  other_type.key.type = SlotType::kPassphrase;
++  EXPECT_FALSE(UnwrapVaultKey(kVaultId, other_type, recovery));
++
++  for (size_t i = 0; i < slot->wrapped_vault_key.size(); ++i) {
++    Slot changed = *slot;
++    changed.wrapped_vault_key[i] ^= 1;
++    EXPECT_FALSE(UnwrapVaultKey(kVaultId, changed, recovery)) << i;
++  }
++}
++
++TEST(StainlessVaultSlotTest, PassphraseSlotOpensWithItsPassphrase) {
++  const SecretKey vault_key = SecretKey::Random();
++  const auto key = MakePassphraseSlotKey(kVaultId, "synthetic passphrase");
++  ASSERT_TRUE(key);
++  const auto slot = WrapVaultKey(kVaultId, *key, vault_key);
++  ASSERT_TRUE(slot);
++  const auto secret =
++      PassphraseSecret("synthetic passphrase", key->salt, key->scrypt);
++  ASSERT_TRUE(secret);
++  EXPECT_TRUE(Opens(kVaultId, *slot, *secret, vault_key));
++  EXPECT_FALSE(MakePassphraseSlotKey(kVaultId, ""));
++}
++
++// A key in software stands in for the enclave.
++TEST(StainlessVaultSlotTest, EnclaveSlotOpensWithTheAgreedSecret) {
++  const auto enclave = crypto::keypair::PrivateKey::GenerateEcP256();
++  const SecretKey vault_key = SecretKey::Random();
++  const std::vector<uint8_t> saved_key = {1, 2, 3};
++  const auto key =
++      MakeEnclaveSlotKey(enclave.ToUncompressedX962Point(), saved_key);
++  ASSERT_TRUE(key);
++  const auto slot = WrapVaultKey(kVaultId, *key, vault_key);
++  ASSERT_TRUE(slot);
++
++  const auto peer =
++      crypto::keypair::PublicKey::FromEcP256Point(EnclavePeerKey(*slot));
++  ASSERT_TRUE(peer);
++  std::array<uint8_t, 32> agreed;
++  crypto::kex::EcdhP256(*peer, enclave, agreed);
++  EXPECT_TRUE(Opens(kVaultId, *slot, SecretKey(agreed), vault_key));
++  EXPECT_FALSE(UnwrapVaultKey(kOtherVaultId, *slot, SecretKey(agreed)));
++  EXPECT_FALSE(UnwrapVaultKey(kVaultId, *slot, SecretKey::Random()));
++
++  for (size_t i = 0; i < slot->wrapped_vault_key.size(); ++i) {
++    Slot changed = *slot;
++    changed.wrapped_vault_key[i] ^= 1;
++    EXPECT_FALSE(UnwrapVaultKey(kVaultId, changed, SecretKey(agreed))) << i;
++  }
++}
++
++TEST(StainlessVaultSlotTest, RefusesInvalidPublicKeys) {
++  const auto enclave = crypto::keypair::PrivateKey::GenerateEcP256();
++  std::vector<uint8_t> point = enclave.ToUncompressedX962Point();
++  const std::vector<uint8_t> saved_key = {1};
++  EXPECT_FALSE(MakeEnclaveSlotKey(point, {}));
++  EXPECT_FALSE(MakeEnclaveSlotKey(base::span(point).first<64>(), saved_key));
++  point.back() ^= 1;
++  EXPECT_FALSE(MakeEnclaveSlotKey(point, saved_key));
++
++  SlotKey key = MakeRecoverySlotKey(kVaultId, SecretKey::Random());
++  key.public_key.pop_back();
++  EXPECT_FALSE(WrapVaultKey(kVaultId, key, SecretKey::Random()));
++  // A point that makes the agreed secret zero for everyone.
++  key.public_key.assign(32, 0);
++  EXPECT_FALSE(WrapVaultKey(kVaultId, key, SecretKey::Random()));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/vault.cc b/components/stainless_vault/vault.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b8f50a9e94c87964a5fc59ba1678f441afc4670
+--- /dev/null
++++ b/components/stainless_vault/vault.cc
+@@ -0,0 +1,486 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/vault.h"
++
++#include <algorithm>
++#include <string_view>
++
++#include "base/check.h"
++#include "base/check_op.h"
++#include "base/numerics/byte_conversions.h"
++#include "components/cbor/reader.h"
++#include "components/cbor/values.h"
++#include "components/cbor/writer.h"
++#include "crypto/aead.h"
++#include "crypto/hash.h"
++#include "crypto/hmac.h"
++#include "crypto/kdf.h"
++#include "crypto/random.h"
++#include "crypto/secure_util.h"
++
++namespace stainless_vault {
++
++namespace {
++
++// Also part of the labels, so that a later format cannot be confused with this.
++constexpr int64_t kFormat = 1;
++constexpr std::string_view kItemWrapLabel = "Stainless Vault 1 item key";
++constexpr std::string_view kItemLabel = "Stainless Vault 1 item";
++constexpr std::string_view kIndexLabel = "Stainless Vault 1 index";
++constexpr std::string_view kHeaderLabel = "Stainless Vault 1 header";
++
++constexpr size_t kMacSize = crypto::hash::kSha256Size;
++constexpr size_t kNonceSize = 12;
++constexpr size_t kTagSize = 16;
++constexpr size_t kLengthSize = 4;
++constexpr size_t kPadding = 256;
++constexpr size_t kMaxHeaderSize = 16 * 1024;
++constexpr size_t kIndexEntrySize = 24;
++constexpr size_t kMaxIndexSize = kMaxItems * kIndexEntrySize;
++
++// Keys of the header's maps. They must not be reused for something else.
++enum HeaderField { kFormatField = 1, kVaultIdField = 2, kSlotsField = 3 };
++enum SlotField {
++  kTypeField = 1,
++  kPublicKeyField = 2,
++  kWrappedKeyField = 3,
++  kEnclaveKeyField = 4,
++  kSaltField = 5,
++  kCostField = 6,
++  kBlockSizeField = 7,
++  kParallelizationField = 8,
++};
++
++SecretKey Derive(const SecretKey& vault_key,
++                 const VaultId& vault_id,
++                 std::string_view label) {
++  auto bytes = crypto::kdf::Hkdf<SecretKey::kSize>(crypto::hash::kSha256,
++                                                   vault_key.bytes(), vault_id,
++                                                   base::as_byte_span(label));
++  SecretKey key(bytes);
++  crypto::SecureZeroBuffer(bytes);
++  return key;
++}
++
++void Append(std::vector<uint8_t>& out, base::span<const uint8_t> bytes) {
++  out.insert(out.end(), bytes.begin(), bytes.end());
++}
++
++// What an item's data and key are bound to. All parts after the label have a
++// fixed size.
++std::vector<uint8_t> ItemContext(std::string_view label,
++                                 const VaultId& vault_id,
++                                 const ItemId& id,
++                                 uint64_t version) {
++  std::vector<uint8_t> context(label.begin(), label.end());
++  Append(context, vault_id);
++  Append(context, id);
++  Append(context, base::U64ToBigEndian(version));
++  return context;
++}
++
++std::vector<uint8_t> Seal(const SecretKey& key,
++                          base::span<const uint8_t> plaintext,
++                          base::span<const uint8_t> context) {
++  std::vector<uint8_t> out(kNonceSize);
++  crypto::RandBytes(out);
++  Append(out, crypto::aead::Seal(crypto::aead::AES_256_GCM, key.bytes(),
++                                 plaintext, out, context));
++  return out;
++}
++
++std::optional<SecretBytes> Open(const SecretKey& key,
++                                base::span<const uint8_t> sealed,
++                                base::span<const uint8_t> context) {
++  if (sealed.size() < kNonceSize + kTagSize) {
++    return std::nullopt;
++  }
++  auto plaintext = crypto::aead::Open(crypto::aead::AES_256_GCM, key.bytes(),
++                                      sealed.subspan(kNonceSize),
++                                      sealed.first(kNonceSize), context);
++  if (!plaintext) {
++    return std::nullopt;
++  }
++  return TakeSecret(*plaintext);
++}
++
++// Hides the exact size: length, content, zeros up to a multiple of kPadding.
++SecretBytes Pad(base::span<const uint8_t> content) {
++  const size_t size = kLengthSize + content.size();
++  SecretBytes padded((size + kPadding - 1) / kPadding * kPadding);
++  auto [length, rest] = base::span(padded).split_at<kLengthSize>();
++  length.copy_from(base::U32ToBigEndian(static_cast<uint32_t>(content.size())));
++  rest.copy_prefix_from(content);
++  return padded;
++}
++
++std::optional<SecretBytes> Unpad(const SecretBytes& padded) {
++  if (padded.size() < kLengthSize || padded.size() % kPadding != 0) {
++    return std::nullopt;
++  }
++  const auto [length, rest] = base::span(padded).split_at<kLengthSize>();
++  const size_t size = base::U32FromBigEndian(length);
++  if (size > rest.size() || rest.size() - size >= kPadding ||
++      std::ranges::any_of(rest.subspan(size),
++                          [](uint8_t byte) { return byte != 0; })) {
++    return std::nullopt;
++  }
++  const auto content = rest.first(size);
++  return SecretBytes(content.begin(), content.end());
++}
++
++// `Slots` holds Slot or SlotKey; `type_of` returns the kind of one.
++template <typename Slots, typename TypeOf>
++bool AreSlotsAllowed(const Slots& slots, TypeOf type_of) {
++  const auto count = [&](SlotType type) {
++    return std::ranges::count(slots, type, type_of);
++  };
++  return count(SlotType::kRecovery) == 1 && count(SlotType::kEnclave) <= 1 &&
++         count(SlotType::kPassphrase) <= 1;
++}
++
++std::vector<uint8_t> EncodeHeader(const VaultId& vault_id,
++                                  const std::vector<Slot>& slots) {
++  cbor::Value::ArrayValue list;
++  for (const Slot& slot : slots) {
++    cbor::Value::MapValue map;
++    map.emplace(kTypeField, static_cast<int64_t>(slot.key.type));
++    map.emplace(kPublicKeyField, slot.key.public_key);
++    map.emplace(kWrappedKeyField, slot.wrapped_vault_key);
++    if (slot.key.type == SlotType::kEnclave) {
++      map.emplace(kEnclaveKeyField, slot.key.enclave_key);
++    } else if (slot.key.type == SlotType::kPassphrase) {
++      map.emplace(kSaltField, base::span<const uint8_t>(slot.key.salt));
++      map.emplace(kCostField, static_cast<int64_t>(slot.key.scrypt.cost));
++      map.emplace(kBlockSizeField,
++                  static_cast<int64_t>(slot.key.scrypt.block_size));
++      map.emplace(kParallelizationField,
++                  static_cast<int64_t>(slot.key.scrypt.parallelization));
++    }
++    list.emplace_back(std::move(map));
++  }
++  cbor::Value::MapValue root;
++  root.emplace(kFormatField, kFormat);
++  root.emplace(kVaultIdField, base::span<const uint8_t>(vault_id));
++  root.emplace(kSlotsField, std::move(list));
++  return cbor::Writer::Write(cbor::Value(std::move(root))).value();
++}
++
++const cbor::Value* Find(const cbor::Value::MapValue& map, int field) {
++  const auto it = map.find(cbor::Value(field));
++  return it == map.end() ? nullptr : &it->second;
++}
++
++std::optional<std::vector<uint8_t>> FindBytes(const cbor::Value::MapValue& map,
++                                              int field) {
++  const cbor::Value* value = Find(map, field);
++  if (!value || !value->is_bytestring()) {
++    return std::nullopt;
++  }
++  return value->GetBytestring();
++}
++
++std::optional<uint64_t> FindNumber(const cbor::Value::MapValue& map,
++                                   int field) {
++  const cbor::Value* value = Find(map, field);
++  if (!value || !value->is_unsigned()) {
++    return std::nullopt;
++  }
++  return static_cast<uint64_t>(value->GetUnsigned());
++}
++
++std::optional<Slot> ReadSlot(const cbor::Value& value) {
++  if (!value.is_map()) {
++    return std::nullopt;
++  }
++  const auto& map = value.GetMap();
++  const auto type = FindNumber(map, kTypeField);
++  auto public_key = FindBytes(map, kPublicKeyField);
++  auto wrapped_key = FindBytes(map, kWrappedKeyField);
++  if (!type || !public_key || !wrapped_key) {
++    return std::nullopt;
++  }
++  Slot slot;
++  slot.key.public_key = std::move(*public_key);
++  slot.wrapped_vault_key = std::move(*wrapped_key);
++  size_t fields = 3;
++  switch (*type) {
++    case static_cast<uint64_t>(SlotType::kRecovery):
++      slot.key.type = SlotType::kRecovery;
++      break;
++    case static_cast<uint64_t>(SlotType::kEnclave): {
++      auto enclave_key = FindBytes(map, kEnclaveKeyField);
++      if (!enclave_key) {
++        return std::nullopt;
++      }
++      slot.key.type = SlotType::kEnclave;
++      slot.key.enclave_key = std::move(*enclave_key);
++      fields += 1;
++      break;
++    }
++    case static_cast<uint64_t>(SlotType::kPassphrase): {
++      const auto salt = FindBytes(map, kSaltField);
++      const auto cost = FindNumber(map, kCostField);
++      const auto block_size = FindNumber(map, kBlockSizeField);
++      const auto parallelization = FindNumber(map, kParallelizationField);
++      if (!salt || salt->size() != slot.key.salt.size() || !cost ||
++          !block_size || !parallelization) {
++        return std::nullopt;
++      }
++      slot.key.type = SlotType::kPassphrase;
++      base::span(slot.key.salt).copy_from(*salt);
++      slot.key.scrypt = {*cost, *block_size, *parallelization};
++      if (!slot.key.scrypt.IsAllowed()) {
++        return std::nullopt;
++      }
++      fields += 4;
++      break;
++    }
++    default:
++      return std::nullopt;
++  }
++  return map.size() == fields ? std::make_optional(std::move(slot))
++                              : std::nullopt;
++}
++
++}  // namespace
++
++Header::Header() = default;
++Header::Header(const Header&) = default;
++Header::Header(Header&&) = default;
++Header& Header::operator=(const Header&) = default;
++Header& Header::operator=(Header&&) = default;
++Header::~Header() = default;
++
++SealedItem::SealedItem() = default;
++SealedItem::SealedItem(const SealedItem&) = default;
++SealedItem::SealedItem(SealedItem&&) = default;
++SealedItem& SealedItem::operator=(const SealedItem&) = default;
++SealedItem& SealedItem::operator=(SealedItem&&) = default;
++SealedItem::~SealedItem() = default;
++bool SealedItem::operator==(const SealedItem&) const = default;
++
++base::expected<Header, HeaderError> ParseHeader(
++    base::span<const uint8_t> data) {
++  const auto damaged = base::unexpected(HeaderError::kDamaged);
++  if (data.size() <= kMacSize || data.size() > kMaxHeaderSize) {
++    return damaged;
++  }
++  const auto root = cbor::Reader::Read(data.subspan(kMacSize));
++  if (!root || !root->is_map()) {
++    return damaged;
++  }
++  const auto& map = root->GetMap();
++  const auto format = FindNumber(map, kFormatField);
++  if (!format || *format < kFormat) {
++    return damaged;
++  }
++  if (*format > kFormat) {
++    return base::unexpected(HeaderError::kNewerFormat);
++  }
++  Header header;
++  const auto vault_id = FindBytes(map, kVaultIdField);
++  const cbor::Value* slots = Find(map, kSlotsField);
++  if (map.size() != 3 || !vault_id ||
++      vault_id->size() != header.vault_id.size() || !slots ||
++      !slots->is_array()) {
++    return damaged;
++  }
++  base::span(header.vault_id).copy_from(*vault_id);
++  for (const cbor::Value& value : slots->GetArray()) {
++    std::optional<Slot> slot = ReadSlot(value);
++    if (!slot) {
++      return damaged;
++    }
++    header.slots.push_back(std::move(*slot));
++  }
++  if (!AreSlotsAllowed(header.slots,
++                       [](const Slot& slot) { return slot.key.type; })) {
++    return damaged;
++  }
++  return header;
++}
++
++Vault::Vault(const VaultId& vault_id,
++             std::vector<Slot> slots,
++             SecretKey vault_key)
++    : vault_id_(vault_id),
++      slots_(std::move(slots)),
++      item_wrapping_key_(Derive(vault_key, vault_id, kItemWrapLabel)),
++      index_key_(Derive(vault_key, vault_id, kIndexLabel)),
++      header_key_(Derive(vault_key, vault_id, kHeaderLabel)) {
++  const std::vector<uint8_t> body = EncodeHeader(vault_id_, slots_);
++  Append(header_, crypto::hmac::SignSha256(header_key_.bytes(), body));
++  Append(header_, body);
++}
++
++Vault::Vault(Vault&&) = default;
++Vault& Vault::operator=(Vault&&) = default;
++Vault::~Vault() = default;
++
++// static
++std::optional<Vault> Vault::CreateWithKey(const VaultId& vault_id,
++                                          base::span<const SlotKey> slots,
++                                          SecretKey vault_key) {
++  if (!AreSlotsAllowed(slots, [](const SlotKey& key) { return key.type; })) {
++    return std::nullopt;
++  }
++  std::vector<Slot> wrapped;
++  for (const SlotKey& slot_key : slots) {
++    std::optional<Slot> slot = WrapVaultKey(vault_id, slot_key, vault_key);
++    if (!slot) {
++      return std::nullopt;
++    }
++    wrapped.push_back(std::move(*slot));
++  }
++  Vault vault(vault_id, std::move(wrapped), std::move(vault_key));
++  // A header that could not be read again would lock the user out.
++  if (!ParseHeader(vault.header_).has_value()) {
++    return std::nullopt;
++  }
++  return vault;
++}
++
++// static
++std::optional<Vault> Vault::Create(const VaultId& vault_id,
++                                   base::span<const SlotKey> slots) {
++  return CreateWithKey(vault_id, slots, SecretKey::Random());
++}
++
++// static
++std::optional<Vault> Vault::Unlock(base::span<const uint8_t> header,
++                                   SlotType type,
++                                   const SecretKey& slot_secret) {
++  auto parsed = ParseHeader(header);
++  if (!parsed.has_value()) {
++    return std::nullopt;
++  }
++  const auto slot = std::ranges::find(
++      parsed->slots, type, [](const Slot& slot) { return slot.key.type; });
++  if (slot == parsed->slots.end()) {
++    return std::nullopt;
++  }
++  std::optional<SecretKey> vault_key =
++      UnwrapVaultKey(parsed->vault_id, *slot, slot_secret);
++  if (!vault_key) {
++    return std::nullopt;
++  }
++  Vault vault(parsed->vault_id, std::move(parsed->slots),
++              std::move(*vault_key));
++  // The slots, too, must be the ones that were stored with this key: a changed
++  // public key would hand the next vault key to someone else.
++  if (!crypto::SecureMemEqual(vault.header_, header)) {
++    return std::nullopt;
++  }
++  return vault;
++}
++
++std::vector<SlotKey> Vault::slot_keys() const {
++  std::vector<SlotKey> keys;
++  for (const Slot& slot : slots_) {
++    keys.push_back(slot.key);
++  }
++  return keys;
++}
++
++std::vector<uint8_t> Vault::WrapItemKey(const ItemId& id,
++                                        uint64_t version,
++                                        const SecretKey& key) const {
++  return Seal(item_wrapping_key_, key.bytes(),
++              ItemContext(kItemWrapLabel, vault_id_, id, version));
++}
++
++std::optional<SecretKey> Vault::UnwrapItemKey(const SealedItem& item) const {
++  const auto bytes =
++      Open(item_wrapping_key_, item.wrapped_key,
++           ItemContext(kItemWrapLabel, vault_id_, item.id, item.version));
++  if (!bytes || bytes->size() != SecretKey::kSize) {
++    return std::nullopt;
++  }
++  return SecretKey(
++      base::span(*bytes).to_fixed_extent<SecretKey::kSize>().value());
++}
++
++std::optional<SealedItem> Vault::SealItem(
++    const ItemId& id,
++    uint64_t version,
++    base::span<const uint8_t> content) const {
++  if (content.size() > kMaxItemSize) {
++    return std::nullopt;
++  }
++  const SecretKey key = SecretKey::Random();
++  SealedItem item;
++  item.id = id;
++  item.version = version;
++  item.wrapped_key = WrapItemKey(id, version, key);
++  item.data =
++      Seal(key, Pad(content), ItemContext(kItemLabel, vault_id_, id, version));
++  return item;
++}
++
++std::optional<SecretBytes> Vault::OpenItem(const SealedItem& item) const {
++  const std::optional<SecretKey> key = UnwrapItemKey(item);
++  if (!key) {
++    return std::nullopt;
++  }
++  const auto padded =
++      Open(*key, item.data,
++           ItemContext(kItemLabel, vault_id_, item.id, item.version));
++  return padded ? Unpad(*padded) : std::nullopt;
++}
++
++std::vector<uint8_t> Vault::SealIndex(const Index& index) const {
++  CHECK_LE(index.size(), kMaxItems);
++  std::vector<uint8_t> entries;
++  entries.reserve(index.size() * kIndexEntrySize);
++  for (const auto& [id, version] : index) {
++    Append(entries, id);
++    Append(entries, base::U64ToBigEndian(version));
++  }
++  return Seal(index_key_, Pad(entries), vault_id_);
++}
++
++std::optional<Index> Vault::OpenIndex(base::span<const uint8_t> data) const {
++  if (data.size() > kMaxIndexSize + 2 * kPadding) {
++    return std::nullopt;
++  }
++  const auto padded = Open(index_key_, data, vault_id_);
++  const auto entries = padded ? Unpad(*padded) : std::nullopt;
++  if (!entries || entries->size() % kIndexEntrySize != 0) {
++    return std::nullopt;
++  }
++  Index index;
++  for (base::span<const uint8_t> rest(*entries); !rest.empty();
++       rest = rest.subspan(kIndexEntrySize)) {
++    ItemId id;
++    base::span(id).copy_from(rest.first<sizeof(ItemId)>());
++    index[id] = base::U64FromBigEndian(rest.subspan<sizeof(ItemId), 8>());
++  }
++  return index;
++}
++
++std::optional<Vault::Rekeyed> Vault::Rekey(
++    base::span<const SlotKey> slots,
++    base::span<const SealedItem> items) const {
++  std::optional<Vault> vault = Create(vault_id_, slots);
++  if (!vault) {
++    return std::nullopt;
++  }
++  Rekeyed rekeyed(std::move(*vault));
++  for (const SealedItem& item : items) {
++    const std::optional<SecretKey> key = UnwrapItemKey(item);
++    if (key) {
++      rekeyed.wrapped_keys.emplace_back(
++          item.id, rekeyed.vault.WrapItemKey(item.id, item.version, *key));
++    } else {
++      rekeyed.damaged.push_back(item.id);
++    }
++  }
++  return rekeyed;
++}
++
++Vault::Rekeyed::Rekeyed(Vault vault) : vault(std::move(vault)) {}
++Vault::Rekeyed::Rekeyed(Rekeyed&&) = default;
++Vault::Rekeyed::~Rekeyed() = default;
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/vault.h b/components/stainless_vault/vault.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ad3b5cf1eb827df2dc366d863f1460b4eebe7cd
+--- /dev/null
++++ b/components/stainless_vault/vault.h
+@@ -0,0 +1,138 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_VAULT_H_
++#define COMPONENTS_STAINLESS_VAULT_VAULT_H_
++
++#include <array>
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/types/expected.h"
++#include "components/stainless_vault/secret.h"
++#include "components/stainless_vault/slot.h"
++
++namespace stainless_vault {
++
++inline constexpr size_t kMaxItemSize = 1024 * 1024;
++inline constexpr size_t kMaxItems = 100'000;
++
++using ItemId = std::array<uint8_t, 16>;
++// The current version of every item.
++using Index = std::map<ItemId, uint64_t>;
++
++enum class HeaderError {
++  kDamaged,
++  // Written by a newer version of the browser. It must not be changed.
++  kNewerFormat,
++};
++
++// What a locked vault shows: how it can be unlocked. The slots are only trusted
++// after Vault::Unlock() checked them.
++struct Header {
++  Header();
++  Header(const Header&);
++  Header(Header&&);
++  Header& operator=(const Header&);
++  Header& operator=(Header&&);
++  ~Header();
++
++  VaultId vault_id = {};
++  std::vector<Slot> slots;
++};
++
++base::expected<Header, HeaderError> ParseHeader(base::span<const uint8_t> data);
++
++// One version of an item as it is stored. All of it can be public.
++struct SealedItem {
++  SealedItem();
++  SealedItem(const SealedItem&);
++  SealedItem(SealedItem&&);
++  SealedItem& operator=(const SealedItem&);
++  SealedItem& operator=(SealedItem&&);
++  ~SealedItem();
++  bool operator==(const SealedItem&) const;
++
++  ItemId id = {};
++  uint64_t version = 0;
++  std::vector<uint8_t> wrapped_key;
++  std::vector<uint8_t> data;
++};
++
++// An unlocked vault: the vault key and what can be done with it. It does not
++// hold items and does not read or write files.
++class Vault {
++ public:
++  // `slots` needs exactly one recovery slot and at most one of each other kind.
++  // Returns nothing otherwise.
++  static std::optional<Vault> Create(const VaultId& vault_id,
++                                     base::span<const SlotKey> slots);
++
++  // Returns nothing if the secret is wrong, there is no such slot, or the
++  // header was changed.
++  static std::optional<Vault> Unlock(base::span<const uint8_t> header,
++                                     SlotType type,
++                                     const SecretKey& slot_secret);
++
++  Vault(Vault&&);
++  Vault& operator=(Vault&&);
++  ~Vault();
++
++  // The header to store.
++  const std::vector<uint8_t>& header() const { return header_; }
++  std::vector<SlotKey> slot_keys() const;
++
++  // Uses a new key each time. Returns nothing if `content` is too large.
++  std::optional<SealedItem> SealItem(const ItemId& id,
++                                     uint64_t version,
++                                     base::span<const uint8_t> content) const;
++  // Returns nothing if anything about the item was changed.
++  std::optional<SecretBytes> OpenItem(const SealedItem& item) const;
++
++  std::vector<uint8_t> SealIndex(const Index& index) const;
++  std::optional<Index> OpenIndex(base::span<const uint8_t> data) const;
++
++  struct Rekeyed;
++  // Makes a new vault key for `slots` and wraps the keys of all items again.
++  // Every change of a slot goes through this, so that a removed secret stops
++  // working. Returns nothing if `slots` would not be allowed in Create().
++  std::optional<Rekeyed> Rekey(base::span<const SlotKey> slots,
++                               base::span<const SealedItem> items) const;
++
++ private:
++  Vault(const VaultId& vault_id, std::vector<Slot> slots, SecretKey vault_key);
++
++  static std::optional<Vault> CreateWithKey(const VaultId& vault_id,
++                                            base::span<const SlotKey> slots,
++                                            SecretKey vault_key);
++  std::optional<SecretKey> UnwrapItemKey(const SealedItem& item) const;
++  std::vector<uint8_t> WrapItemKey(const ItemId& id,
++                                   uint64_t version,
++                                   const SecretKey& key) const;
++
++  VaultId vault_id_;
++  std::vector<Slot> slots_;
++  // Derived from the vault key, which itself is not kept.
++  SecretKey item_wrapping_key_;
++  SecretKey index_key_;
++  SecretKey header_key_;
++  std::vector<uint8_t> header_;
++};
++
++struct Vault::Rekeyed {
++  Rekeyed(Vault vault);
++  Rekeyed(Rekeyed&&);
++  ~Rekeyed();
++
++  Vault vault;
++  std::vector<std::pair<ItemId, std::vector<uint8_t>>> wrapped_keys;
++  // Items that were already damaged. They stay unreadable.
++  std::vector<ItemId> damaged;
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_VAULT_H_
+diff --git a/components/stainless_vault/vault_fuzz_unittest.cc b/components/stainless_vault/vault_fuzz_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..411f3843fde4ff3a0db68eee9576754b3eca58e0
+--- /dev/null
++++ b/components/stainless_vault/vault_fuzz_unittest.cc
+@@ -0,0 +1,66 @@
++// Copyright 2026 Synctune Open
++
++#include <string>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/no_destructor.h"
++#include "components/stainless_vault/recovery_key.h"
++#include "components/stainless_vault/vault.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/fuzztest/src/fuzztest/fuzztest.h"
++
++// Everything here can come from a file or from typing, and must never crash.
++
++namespace stainless_vault {
++namespace {
++
++constexpr VaultId kVaultId = {1, 2, 3};
++
++struct TestVault {
++  static TestVault& Get() {
++    static base::NoDestructor<TestVault> vault;
++    return *vault;
++  }
++
++  SecretKey recovery = SecretKey(std::array<uint8_t, 32>{7});
++  SlotKey slot = MakeRecoverySlotKey(kVaultId, recovery);
++  Vault vault = *Vault::Create(kVaultId, base::span_from_ref(slot));
++};
++
++void ReadsAnyHeader(const std::vector<uint8_t>& body) {
++  std::vector<uint8_t> header(32);
++  header.insert(header.end(), body.begin(), body.end());
++  const auto parsed = ParseHeader(header);
++  if (parsed.has_value()) {
++    EXPECT_LE(parsed->slots.size(), 3u);
++  }
++  EXPECT_FALSE(
++      Vault::Unlock(header, SlotType::kRecovery, TestVault::Get().recovery));
++}
++FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyHeader)
++    .WithSeeds([]() -> std::vector<std::tuple<std::vector<uint8_t>>> {
++      const auto& header = TestVault::Get().vault.header();
++      return {{std::vector<uint8_t>(header.begin() + 32, header.end())}};
++    });
++
++void ReadsAnyItem(const std::vector<uint8_t>& wrapped_key,
++                  const std::vector<uint8_t>& data) {
++  SealedItem item;
++  item.wrapped_key = wrapped_key;
++  item.data = data;
++  EXPECT_FALSE(TestVault::Get().vault.OpenItem(item));
++  EXPECT_FALSE(TestVault::Get().vault.OpenIndex(data));
++}
++FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyItem);
++
++void ReadsAnyRecoveryKey(const std::string& text) {
++  const auto key = RecoveryKeyFromText(text);
++  if (key) {
++    EXPECT_TRUE(RecoveryKeyFromText(RecoveryKeyToText(*key)));
++  }
++}
++FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyRecoveryKey);
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/vault_store.cc b/components/stainless_vault/vault_store.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b5dfb7c61c13c94e58d7615a1c15a2aa2480830
+--- /dev/null
++++ b/components/stainless_vault/vault_store.cc
+@@ -0,0 +1,209 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/vault_store.h"
++
++#include <utility>
++
++#include "base/files/file_util.h"
++#include "base/logging.h"
++#include "base/memory/ptr_util.h"
++#include "sql/error_delegate_util.h"
++#include "sql/statement.h"
++#include "sql/transaction.h"
++#include "third_party/sqlite/sqlite3.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr char kSchema[] =
++    "CREATE TABLE vault("
++    "id INTEGER PRIMARY KEY CHECK(id=1),"
++    "header BLOB NOT NULL,"
++    "contents BLOB NOT NULL)";
++constexpr char kItemsSchema[] =
++    "CREATE TABLE items("
++    "id BLOB PRIMARY KEY NOT NULL,"
++    "version INTEGER NOT NULL,"
++    "wrapped_key BLOB NOT NULL,"
++    "data BLOB NOT NULL)WITHOUT ROWID";
++
++}  // namespace
++
++VaultStore::Contents::Contents() = default;
++VaultStore::Contents::Contents(Contents&&) = default;
++VaultStore::Contents& VaultStore::Contents::operator=(Contents&&) = default;
++VaultStore::Contents::~Contents() = default;
++
++VaultStore::Change::Change() = default;
++VaultStore::Change::~Change() = default;
++
++VaultStore::VaultStore()
++    : db_(sql::DatabaseOptions().set_exclusive_locking(true),
++          sql::Database::Tag("StainlessVault")) {}
++
++VaultStore::~VaultStore() = default;
++
++// static
++base::expected<std::unique_ptr<VaultStore>, VaultStore::Error>
++VaultStore::Create(const base::FilePath& path,
++                   base::span<const uint8_t> header,
++                   base::span<const uint8_t> index) {
++  if (base::PathExists(path)) {
++    return base::unexpected(Error::kUnavailable);
++  }
++  auto store = base::WrapUnique(new VaultStore());
++  sql::Database& db = store->db_;
++  const auto write = [&] {
++    if (!db.Open(path)) {
++      return false;
++    }
++    sql::Transaction transaction(&db);
++    if (!transaction.Begin() || !db.Execute(kSchema) ||
++        !db.Execute(kItemsSchema)) {
++      return false;
++    }
++    sql::Statement insert(db.GetUniqueStatement(
++        "INSERT INTO vault(id,header,contents)VALUES(1,?,?)"));
++    insert.BindBlob(0, header);
++    insert.BindBlob(1, index);
++    return insert.Run() && transaction.Commit();
++  };
++  if (!write()) {
++    LOG(ERROR) << "Cannot create the vault file: " << db.GetErrorMessage();
++    // Nothing was in it: the file did not exist before.
++    db.Close();
++    sql::Database::Delete(path);
++    return base::unexpected(Error::kUnavailable);
++  }
++  return store;
++}
++
++// static
++base::expected<std::unique_ptr<VaultStore>, VaultStore::Error> VaultStore::Open(
++    const base::FilePath& path) {
++  if (!base::PathExists(path)) {
++    return base::unexpected(Error::kMissing);
++  }
++  auto store = base::WrapUnique(new VaultStore());
++  if (!store->db_.Open(path)) {
++    const int error = store->db_.GetErrorCode();
++    LOG(ERROR) << "Cannot open the vault file: "
++               << store->db_.GetErrorMessage();
++    return base::unexpected(sql::IsErrorCatastrophic(error)
++                                ? Error::kDamaged
++                                : Error::kUnavailable);
++  }
++  return store;
++}
++
++base::expected<VaultStore::Contents, VaultStore::Error> VaultStore::Read() {
++  const auto failed = [&] {
++    LOG(ERROR) << "Cannot read the vault file: " << db_.GetErrorMessage();
++    const int error = db_.GetErrorCode();
++    // Without an SQLite error, a table or row that must exist is missing.
++    const bool missing =
++        error == SQLITE_OK || error == SQLITE_ROW || error == SQLITE_DONE;
++    return base::unexpected(missing || sql::IsErrorCatastrophic(error)
++                                ? Error::kDamaged
++                                : Error::kUnavailable);
++  };
++  if (!db_.DoesTableExist("vault") || !db_.DoesTableExist("items")) {
++    return failed();
++  }
++  Contents contents;
++  sql::Statement vault(
++      db_.GetUniqueStatement("SELECT header,contents FROM vault"));
++  if (!vault.Step()) {
++    return failed();
++  }
++  contents.header = vault.ColumnBlobAsVector(0);
++  contents.index = vault.ColumnBlobAsVector(1);
++  const auto header = ParseHeader(contents.header);
++  if (!header.has_value()) {
++    return base::unexpected(header.error() == HeaderError::kNewerFormat
++                                ? Error::kNewerFormat
++                                : Error::kDamaged);
++  }
++
++  sql::Statement items(
++      db_.GetUniqueStatement("SELECT id,version,wrapped_key,data FROM items"));
++  while (items.Step()) {
++    SealedItem item;
++    const auto id = items.ColumnBlob(0);
++    if (id.size() != item.id.size() || contents.items.size() == kMaxItems) {
++      return base::unexpected(Error::kDamaged);
++    }
++    base::span(item.id).copy_from(id);
++    item.version = static_cast<uint64_t>(items.ColumnInt64(1));
++    item.wrapped_key = items.ColumnBlobAsVector(2);
++    item.data = items.ColumnBlobAsVector(3);
++    contents.items.push_back(std::move(item));
++  }
++  if (!items.Succeeded()) {
++    return failed();
++  }
++  return contents;
++}
++
++bool VaultStore::Write(const Change& change) {
++  sql::Transaction transaction(&db_);
++  if (transaction.Begin() && WriteRows(change) && transaction.Commit()) {
++    return true;
++  }
++  LOG(ERROR) << "Cannot write the vault file: " << db_.GetErrorMessage();
++  return false;
++}
++
++bool VaultStore::WriteRows(const Change& change) {
++  const auto changed_one_row = [&](sql::Statement& statement) {
++    return statement.Run() && db_.GetLastChangeCount() == 1;
++  };
++  if (change.header) {
++    sql::Statement header(
++        db_.GetUniqueStatement("UPDATE vault SET header=? WHERE id=1"));
++    header.BindBlob(0, base::span(*change.header));
++    if (!changed_one_row(header)) {
++      return false;
++    }
++  }
++  sql::Statement index(
++      db_.GetUniqueStatement("UPDATE vault SET contents=? WHERE id=1"));
++  index.BindBlob(0, base::span(change.index));
++  if (!changed_one_row(index)) {
++    return false;
++  }
++  for (const auto& [id, wrapped_key] : change.wrapped_keys) {
++    sql::Statement update(db_.GetCachedStatement(
++        SQL_FROM_HERE, "UPDATE items SET wrapped_key=? WHERE id=?"));
++    update.BindBlob(0, base::span(wrapped_key));
++    update.BindBlob(1, base::span(id));
++    if (!changed_one_row(update)) {
++      return false;
++    }
++  }
++  for (const ItemId& id : change.remove) {
++    sql::Statement remove(
++        db_.GetCachedStatement(SQL_FROM_HERE, "DELETE FROM items WHERE id=?"));
++    remove.BindBlob(0, base::span(id));
++    if (!changed_one_row(remove)) {
++      return false;
++    }
++  }
++  for (const SealedItem& item : change.put) {
++    sql::Statement put(db_.GetCachedStatement(
++        SQL_FROM_HERE,
++        "INSERT OR REPLACE INTO items(id,version,wrapped_key,data)"
++        "VALUES(?,?,?,?)"));
++    put.BindBlob(0, base::span(item.id));
++    put.BindInt64(1, static_cast<int64_t>(item.version));
++    put.BindBlob(2, base::span(item.wrapped_key));
++    put.BindBlob(3, base::span(item.data));
++    if (!put.Run()) {
++      return false;
++    }
++  }
++  return true;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/vault_store.h b/components/stainless_vault/vault_store.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e0a94558a1a331d84b3667f2f44285bb9e88732
+--- /dev/null
++++ b/components/stainless_vault/vault_store.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_VAULT_STORE_H_
++#define COMPONENTS_STAINLESS_VAULT_VAULT_STORE_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/files/file_path.h"
++#include "base/types/expected.h"
++#include "components/stainless_vault/vault.h"
++#include "sql/database.h"
++
++namespace stainless_vault {
++
++// The vault file of a profile. It knows no keys. A file that cannot be used is
++// left as it is: it is never repaired, emptied or replaced.
++class VaultStore {
++ public:
++  enum class Error {
++    kMissing,
++    // The file, its header or its tables are not what this version writes.
++    kDamaged,
++    kNewerFormat,
++    // The file could not be read or written, or is in use.
++    kUnavailable,
++  };
++
++  struct Contents {
++    Contents();
++    Contents(Contents&&);
++    Contents& operator=(Contents&&);
++    ~Contents();
++
++    std::vector<uint8_t> header;
++    std::vector<uint8_t> index;
++    std::vector<SealedItem> items;
++  };
++
++  // Changes that are written together or not at all. A new index is always
++  // needed, because it lists the versions of all items.
++  struct Change {
++    Change();
++    ~Change();
++
++    std::optional<std::vector<uint8_t>> header;
++    std::vector<uint8_t> index;
++    std::vector<SealedItem> put;
++    std::vector<ItemId> remove;
++    std::vector<std::pair<ItemId, std::vector<uint8_t>>> wrapped_keys;
++  };
++
++  // Fails if a file already exists.
++  static base::expected<std::unique_ptr<VaultStore>, Error> Create(
++      const base::FilePath& path,
++      base::span<const uint8_t> header,
++      base::span<const uint8_t> index);
++  static base::expected<std::unique_ptr<VaultStore>, Error> Open(
++      const base::FilePath& path);
++
++  VaultStore(const VaultStore&) = delete;
++  VaultStore& operator=(const VaultStore&) = delete;
++  ~VaultStore();
++
++  base::expected<Contents, Error> Read();
++  bool Write(const Change& change);
++
++ private:
++  VaultStore();
++
++  // Fails and keeps nothing if one of the rows to change is missing.
++  bool WriteRows(const Change& change);
++
++  sql::Database db_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_VAULT_STORE_H_
+diff --git a/components/stainless_vault/vault_store_unittest.cc b/components/stainless_vault/vault_store_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..df1865e034a0caa0381f02813de38e08a4bc5aea
+--- /dev/null
++++ b/components/stainless_vault/vault_store_unittest.cc
+@@ -0,0 +1,219 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/vault_store.h"
++
++#include <string>
++#include <string_view>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "sql/database.h"
++#include "sql/test/scoped_error_expecter.h"
++#include "sql/test/test_helpers.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++using Error = VaultStore::Error;
++
++constexpr VaultId kVaultId = {1, 2, 3};
++constexpr ItemId kItem = {4};
++constexpr ItemId kOtherItem = {5};
++constexpr std::string_view kContent = "synthetic-marked-value";
++
++class StainlessVaultStoreTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    ASSERT_TRUE(directory_.CreateUniqueTempDir());
++    path_ = directory_.GetPath().AppendASCII("Stainless Vault");
++  }
++
++  std::unique_ptr<VaultStore> Create() {
++    return VaultStore::Create(path_, vault_.header(), vault_.SealIndex({}))
++        .value_or(nullptr);
++  }
++
++  SealedItem Item(const ItemId& id, uint64_t version) {
++    return *vault_.SealItem(id, version, base::as_byte_span(kContent));
++  }
++
++  Error OpenError() {
++    auto store = VaultStore::Open(path_);
++    if (!store.has_value()) {
++      return store.error();
++    }
++    auto contents = (*store)->Read();
++    EXPECT_FALSE(contents.has_value());
++    return contents.error();
++  }
++
++  void Execute(base::cstring_view statement) {
++    sql::Database db(sql::test::kTestTag);
++    ASSERT_TRUE(db.Open(path_));
++    ASSERT_TRUE(db.Execute(statement));
++  }
++
++  base::ScopedTempDir directory_;
++  base::FilePath path_;
++  SecretKey recovery_ = SecretKey::Random();
++  SlotKey slot_ = MakeRecoverySlotKey(kVaultId, recovery_);
++  Vault vault_ = *Vault::Create(kVaultId, base::span_from_ref(slot_));
++};
++
++TEST_F(StainlessVaultStoreTest, KeepsWhatIsWritten) {
++  const SealedItem first = Item(kItem, 1);
++  const SealedItem second = Item(kItem, 2);
++  const SealedItem other = Item(kOtherItem, UINT64_MAX);
++  {
++    auto store = Create();
++    ASSERT_TRUE(store);
++    VaultStore::Change change;
++    change.index = vault_.SealIndex({{kItem, 1}, {kOtherItem, UINT64_MAX}});
++    change.put = {first, other};
++    ASSERT_TRUE(store->Write(change));
++    change.index = vault_.SealIndex({{kItem, 2}, {kOtherItem, UINT64_MAX}});
++    change.put = {second};
++    ASSERT_TRUE(store->Write(change));
++  }
++  auto store = VaultStore::Open(path_);
++  ASSERT_TRUE(store.has_value());
++  auto contents = (*store)->Read();
++  ASSERT_TRUE(contents.has_value());
++  EXPECT_EQ(contents->header, vault_.header());
++  EXPECT_EQ(vault_.OpenIndex(contents->index),
++            Index({{kItem, 2}, {kOtherItem, UINT64_MAX}}));
++  EXPECT_EQ(contents->items, std::vector<SealedItem>({second, other}));
++
++  VaultStore::Change change;
++  change.index = vault_.SealIndex({{kOtherItem, UINT64_MAX}});
++  change.remove = {kItem};
++  ASSERT_TRUE((*store)->Write(change));
++  EXPECT_EQ((*store)->Read()->items, std::vector<SealedItem>({other}));
++}
++
++TEST_F(StainlessVaultStoreTest, WritesEverythingOrNothing) {
++  auto store = Create();
++  ASSERT_TRUE(store);
++  VaultStore::Change change;
++  change.index = vault_.SealIndex({{kItem, 1}});
++  change.put = {Item(kItem, 1)};
++  ASSERT_TRUE(store->Write(change));
++  const auto before = store->Read();
++
++  // Each change has valid parts, and one row that does not exist.
++  const Vault other = *Vault::Create(kVaultId, base::span_from_ref(slot_));
++  VaultStore::Change missing_key;
++  missing_key.header = other.header();
++  missing_key.index = other.SealIndex({});
++  missing_key.wrapped_keys = {{kItem, {1}}, {kOtherItem, {1}}};
++  EXPECT_FALSE(store->Write(missing_key));
++  VaultStore::Change missing_item;
++  missing_item.index = other.SealIndex({});
++  missing_item.remove = {kItem, kOtherItem};
++  EXPECT_FALSE(store->Write(missing_item));
++
++  const auto after = store->Read();
++  ASSERT_TRUE(after.has_value());
++  EXPECT_EQ(after->header, before->header);
++  EXPECT_EQ(after->index, before->index);
++  EXPECT_EQ(after->items, before->items);
++}
++
++TEST_F(StainlessVaultStoreTest, ReplacesTheRecoveryKey) {
++  auto store = Create();
++  ASSERT_TRUE(store);
++  VaultStore::Change change;
++  change.index = vault_.SealIndex({{kItem, 1}});
++  change.put = {Item(kItem, 1)};
++  ASSERT_TRUE(store->Write(change));
++
++  const SecretKey new_recovery = SecretKey::Random();
++  const SlotKey slot = MakeRecoverySlotKey(kVaultId, new_recovery);
++  auto rekeyed = vault_.Rekey(base::span_from_ref(slot), store->Read()->items);
++  ASSERT_TRUE(rekeyed);
++  VaultStore::Change rekey;
++  rekey.header = rekeyed->vault.header();
++  rekey.index = rekeyed->vault.SealIndex({{kItem, 1}});
++  rekey.wrapped_keys = rekeyed->wrapped_keys;
++  ASSERT_TRUE(store->Write(rekey));
++
++  // As on another Mac: only the file and the recovery key.
++  store.reset();
++  const base::FilePath copy = directory_.GetPath().AppendASCII("copy");
++  ASSERT_TRUE(base::CopyFile(path_, copy));
++  auto opened = VaultStore::Open(copy);
++  ASSERT_TRUE(opened.has_value());
++  const auto contents = (*opened)->Read();
++  ASSERT_TRUE(contents.has_value());
++  EXPECT_FALSE(Vault::Unlock(contents->header, SlotType::kRecovery, recovery_));
++  const auto vault =
++      Vault::Unlock(contents->header, SlotType::kRecovery, new_recovery);
++  ASSERT_TRUE(vault);
++  EXPECT_EQ(vault->OpenIndex(contents->index), Index({{kItem, 1}}));
++  ASSERT_EQ(contents->items.size(), 1u);
++  const auto content = vault->OpenItem(contents->items[0]);
++  ASSERT_TRUE(content);
++  EXPECT_EQ(std::string(content->begin(), content->end()), kContent);
++}
++
++TEST_F(StainlessVaultStoreTest, TheFileHoldsNoPlaintext) {
++  auto store = Create();
++  ASSERT_TRUE(store);
++  VaultStore::Change change;
++  change.index = vault_.SealIndex({{kItem, 1}});
++  change.put = {Item(kItem, 1)};
++  ASSERT_TRUE(store->Write(change));
++  store.reset();
++  std::string file;
++  ASSERT_TRUE(base::ReadFileToString(path_, &file));
++  EXPECT_EQ(file.find(kContent), std::string::npos);
++  EXPECT_EQ(file.find(base::as_string_view(recovery_.bytes())),
++            std::string::npos);
++}
++
++TEST_F(StainlessVaultStoreTest, DoesNotReplaceAFile) {
++  EXPECT_EQ(OpenError(), Error::kMissing);
++  EXPECT_FALSE(base::PathExists(path_));
++  ASSERT_TRUE(base::WriteFile(path_, "something else"));
++  EXPECT_FALSE(Create());
++  std::string file;
++  ASSERT_TRUE(base::ReadFileToString(path_, &file));
++  EXPECT_EQ(file, "something else");
++}
++
++TEST_F(StainlessVaultStoreTest, LeavesDamagedFilesAlone) {
++  const std::string garbage(8192, 'x');
++  ASSERT_TRUE(base::WriteFile(path_, garbage));
++  {
++    sql::test::ScopedErrorExpecter expecter;
++    expecter.ExpectError(SQLITE_NOTADB);
++    EXPECT_EQ(OpenError(), Error::kDamaged);
++    EXPECT_TRUE(expecter.SawExpectedErrors());
++  }
++  std::string file;
++  ASSERT_TRUE(base::ReadFileToString(path_, &file));
++  EXPECT_EQ(file, garbage);
++}
++
++TEST_F(StainlessVaultStoreTest, RefusesTablesAndHeadersItDoesNotKnow) {
++  Create().reset();
++  Execute("UPDATE vault SET header=x'00'");
++  EXPECT_EQ(OpenError(), Error::kDamaged);
++  // A header of format 2 with an empty checksum.
++  Execute("UPDATE vault SET header=zeroblob(32)||x'a10102'");
++  EXPECT_EQ(OpenError(), Error::kNewerFormat);
++  Execute("DELETE FROM vault");
++  EXPECT_EQ(OpenError(), Error::kDamaged);
++  Execute("DROP TABLE vault");
++  EXPECT_EQ(OpenError(), Error::kDamaged);
++}
++
++TEST_F(StainlessVaultStoreTest, RefusesItemsWithAWrongId) {
++  Create().reset();
++  Execute("INSERT INTO items VALUES(x'01',1,x'01',x'01')");
++  EXPECT_EQ(OpenError(), Error::kDamaged);
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/vault_test_vectors.h b/components/stainless_vault/vault_test_vectors.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..328028105f93e97e8c370f03221e27c942c94e25
+--- /dev/null
++++ b/components/stainless_vault/vault_test_vectors.h
+@@ -0,0 +1,66 @@
++// Copyright 2026 Synctune Open
++
++// Written by vault_test_vectors.py. Every value is made up.
++
++#ifndef COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_
++#define COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_
++
++#include <string_view>
++
++namespace stainless_vault::vectors {
++
++inline constexpr std::string_view kRecoveryText =
++    "45CE-S92S-A4Z6-X21H-MV0J-JNP1-0H6J-PFF5-T9EV-TBVG-JE9P-T71P-6SFA-9GBX";
++inline constexpr std::string_view kRecoveryKey =
++    "2158eca459513e6e8831a6c12956c1044d2b3de5d25dbd2f7093936d1c36365e";
++inline constexpr std::string_view kSalt = "df78e3e5ba90348fbe926b2adb0915d6";
++inline constexpr std::string_view kPassphraseSecret =
++    "399a1e5b20243eef19a686a623ceebee91cd902b1339b1360c08d038b3012950";
++inline constexpr std::string_view kEnclaveAgreed =
++    "5cf2b26d6eb6894b30cfba7d8ef47331f2f952c488018e4600610c141fb28f37";
++inline constexpr std::string_view kEnclavePeer =
++    "04685380a14ff9b7d94e45f17a670a52532be3d08a21a2247bfe93880bd0e0aea812b2d8"
++    "8a3f8f4cc848d0bc07ec6a2857cd636221e79fdbf5314b040387f5989c";
++inline constexpr std::string_view kHeader =
++    "020eb0e4ca7f256b5321ec1f5e2c424f4b3856029c3a1b06423b879ca8dbb527a3010102"
++    "500755e05379f10adf5a82096e2e0895670383a30102025820ea3d6ba83d85f0786d5701"
++    "41a787c42757740d91d016c049cd478e9b32a608530358504fd4b24e997068e07612b73d"
++    "faeac2001a2ce27b65067eb83cb0031c6d1509276b9e1cceec0b02b569463173dc40a2ed"
++    "49301cebe66d7d1f9b084fdcf5b1f8cd6b4e8c85e89077bd10ec96c6e1ccef7ea4010102"
++    "584104abad24a79fb66a0020f0c619549c935f79ef6b24783b7680a8a8c5ebb8cf1a2cea"
++    "85317383488eb243a1e2f9dfc41c8e6bf6fdce7ae0f53b94df5f07b24d1f1d03587d0468"
++    "5380a14ff9b7d94e45f17a670a52532be3d08a21a2247bfe93880bd0e0aea812b2d88a3f"
++    "8f4cc848d0bc07ec6a2857cd636221e79fdbf5314b040387f5989c2029e6da424ccc0450"
++    "b87c3264a409c19fdab33e6cd81b6fa68e3d84c9ee0804baf42fb19777710627a14bee3b"
++    "5537d03386300295fc5640b5564c42045573796e74686574696320656e636c617665206b"
++    "6579a70103025820f96563072c3fe69e64505b9a18029637e937ec89555c8c15baffde15"
++    "bf09b41e035850a14d7d36ee91d5dbe7c373542db6a5c8ad238690c2e164844eb3953b10"
++    "028a6cdc6567af3e5d7e14dd3ae13bef14a952f6e90e82fd87ffda6ed249d466baf5305d"
++    "fb0a967d49381b64699dae712b37060550df78e3e5ba90348fbe926b2adb0915d6061a00"
++    "02000007080801";
++inline constexpr std::string_view kItemId = "127422c6c6a295e85cd436aa55c42127";
++inline constexpr std::string_view kItemWrappedKey =
++    "c4c50282b27217270f01cc3154703f49f73bab26be00ec7176f73d006ac3fa9a61d5656d"
++    "2c5c4edab8fb3133cd6bf0d566a40f9a88dc0f90b9c830f8";
++inline constexpr std::string_view kItemData =
++    "255b7a071cd92499200ff82667f956396d1189bd09958051a792033b1e1352f17711c5f3"
++    "4e56ad79b9417d56d57dffd46270a39001573df0bc9432b4c15be2776de282855b2574a2"
++    "c8931aed134fd4a48f6150613858c9ed56922bfb9093a55f37109b702647941a08833da5"
++    "4c0ff80a93af8b32e13a1d47282b7680e4861715957e45b1a6def1af522c46af8a933fb8"
++    "a8dec0584ff2bf929190488a1dfa10769f48d4ca25899d45b288a2ff84ea175f1e146c1c"
++    "4c04e50565cfd172aa60a38cb92c47b7b8d1f2719f6d8480f0a7f278273bf740bdddf207"
++    "337c07b90a3d9657c55e2755877c8c4275d8c558700cd61a06a24948900b19ff044bc5a2"
++    "c18a03ea130b99508c7f9a63535342de69da56c7d178556a3621e3b6d090c370";
++inline constexpr std::string_view kIndex =
++    "f546eb7cd9fbc44383fc9b67c0f0bc3df1e6af4b6ead7c80c1cd6b7349a7fc68561bd5e6"
++    "0b6ef8b4120bf70568afcbc5a1125de2c15324259455c51e4348a48e63596b3491b39e64"
++    "b9f0557126464f6311147581bd651fd1e96f36cc843f03ae32e0d446e34db00ace549f3c"
++    "be012d8b234259c0d6c865f1db97054b8684b99f479a537131f154f7ac3da7ec471c60a2"
++    "a1500a4509c83ad0cc7c2343005be08f145f96fb59c11965a17b492065f0bcc31edf3d45"
++    "0ca7adcd9c5904306efd2b484d2ae7b265a5268ee61dddb3821d7331cf728a29184cd5fe"
++    "9c277a360fcde32bb9b6aeb6c7210f504d195e38dd2fd680e5578a53482875370736828a"
++    "dc9914e7bf4b93210f1f8047156d6d9f4ed8668620a312720bc1e3faad2583f9";
++
++}  // namespace stainless_vault::vectors
++
++#endif  // COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_
+diff --git a/components/stainless_vault/vault_test_vectors.py b/components/stainless_vault/vault_test_vectors.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6012f45c9c78d955647de67c1f9d049219b60533
+--- /dev/null
++++ b/components/stainless_vault/vault_test_vectors.py
+@@ -0,0 +1,186 @@
++#!/usr/bin/env python3
++# Copyright 2026 Synctune Open
++"""Writes vault_test_vectors.h: a vault made without the code it tests.
++
++Needs the Python package "cryptography". Every key and text is made up.
++"""
++import hashlib
++import hmac
++import struct
++import sys
++import unicodedata
++
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import ec, x25519
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++from cryptography.hazmat.primitives.kdf.hkdf import HKDF
++
++RAW = serialization.Encoding.Raw, serialization.PublicFormat.Raw
++POINT = (serialization.Encoding.X962,
++         serialization.PublicFormat.UncompressedPoint)
++ENCLAVE, RECOVERY, PASSPHRASE = 1, 2, 3
++
++
++def fixed(label, size=32):
++  return hashlib.sha256(b"synthetic " + label.encode()).digest()[:size]
++
++
++def extract(salt, key):
++  return hmac.digest(salt or bytes(32), key, "sha256")
++
++
++def expand(key, info, size):
++  out, block, counter = b"", b"", 1
++  while len(out) < size:
++    block = hmac.digest(key, block + info + bytes([counter]), "sha256")
++    out, counter = out + block, counter + 1
++  return out[:size]
++
++
++def hkdf(secret, salt, info):
++  return HKDF(hashes.SHA256(), 32, salt, info).derive(secret)
++
++
++def hpke_seal(public, ephemeral, info, aad, plaintext):
++  """RFC 9180, base mode: X25519, HKDF-SHA256, AES-256-GCM."""
++  enc = ephemeral.public_key().public_bytes(*RAW)
++  dh = ephemeral.exchange(x25519.X25519PublicKey.from_public_bytes(public))
++  suite = b"KEM" + struct.pack(">H", 0x20)
++  prk = extract(b"", b"HPKE-v1" + suite + b"eae_prk" + dh)
++  shared = expand(
++      prk,
++      struct.pack(">H", 32) + b"HPKE-v1" + suite + b"shared_secret" + enc +
++      public, 32)
++  suite = b"HPKE" + struct.pack(">HHH", 0x20, 1, 2)
++
++  def labeled(label, value):
++    return b"HPKE-v1" + suite + label + value
++
++  context = (b"\0" + extract(b"", labeled(b"psk_id_hash", b"")) +
++             extract(b"", labeled(b"info_hash", info)))
++  secret = extract(shared, labeled(b"secret", b""))
++  key = expand(secret,
++               struct.pack(">H", 32) + labeled(b"key", context), 32)
++  nonce = expand(secret,
++                 struct.pack(">H", 12) + labeled(b"base_nonce", context), 12)
++  return enc + AESGCM(key).encrypt(nonce, plaintext, aad)
++
++
++def cbor(value):
++  def head(major, n):
++    if n < 24:
++      return bytes([major << 5 | n])
++    for code, form, limit in ((24, ">B", 1 << 8), (25, ">H", 1 << 16),
++                              (26, ">I", 1 << 32)):
++      if n < limit:
++        return bytes([major << 5 | code]) + struct.pack(form, n)
++    raise ValueError(n)
++
++  if isinstance(value, int):
++    return head(0, value)
++  if isinstance(value, bytes):
++    return head(2, len(value)) + value
++  if isinstance(value, list):
++    return head(4, len(value)) + b"".join(map(cbor, value))
++  return head(5, len(value)) + b"".join(
++      cbor(k) + cbor(value[k]) for k in sorted(value))
++
++
++def pad(content):
++  data = struct.pack(">I", len(content)) + content
++  return data + bytes(-len(data) % 256)
++
++
++def recovery_text(key):
++  alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
++  data = key + hashlib.sha256(b"Stainless Vault recovery key 1" +
++                              key).digest()[:3]
++  number, text = int.from_bytes(data, "big"), ""
++  for _ in range(56):
++    number, digit = divmod(number, 32)
++    text = alphabet[digit] + text
++  return "-".join(text[i:i + 4] for i in range(0, 56, 4))
++
++
++def main():
++  vault_id, vault_key = fixed("vault", 16), fixed("vault key")
++  recovery, salt = fixed("recovery key"), fixed("salt", 16)
++  # Written with a separate accent; the vault makes both forms equal.
++  passphrase = "Cafe\u0301 synthetic passphrase"
++  scrypt = hashlib.scrypt(unicodedata.normalize("NFC", passphrase).encode(),
++                          salt=salt, n=1 << 17, r=8, p=1, dklen=32,
++                          maxmem=1 << 28)
++
++  def x25519_slot(kind, secret):
++    private = x25519.X25519PrivateKey.from_private_bytes(
++        hkdf(secret, vault_id, b"Stainless Vault 1 slot key" + bytes([kind])))
++    public = private.public_key().public_bytes(*RAW)
++    ephemeral = x25519.X25519PrivateKey.from_private_bytes(
++        fixed(f"ephemeral {kind}"))
++    return {1: kind, 2: public, 3: hpke_seal(
++        public, ephemeral, b"Stainless Vault 1 slot wrap",
++        vault_id + bytes([kind]), vault_key)}
++
++  def p256(label):
++    return ec.derive_private_key(int.from_bytes(fixed(label), "big") >> 1,
++                                 ec.SECP256R1())
++
++  enclave, peer = p256("enclave"), p256("peer")
++  enclave_point = enclave.public_key().public_bytes(*POINT)
++  peer_point = peer.public_key().public_bytes(*POINT)
++  agreed = enclave.exchange(ec.ECDH(), peer.public_key())
++  nonce = fixed("slot nonce", 12)
++  wrapped = AESGCM(hkdf(agreed, vault_id, b"Stainless Vault 1 slot wrap" +
++                        enclave_point + peer_point)).encrypt(
++                            nonce, vault_key, vault_id + bytes([ENCLAVE]))
++  slots = [
++      x25519_slot(RECOVERY, recovery),
++      {1: ENCLAVE, 2: enclave_point, 3: peer_point + nonce + wrapped,
++       4: b"synthetic enclave key"},
++      x25519_slot(PASSPHRASE, scrypt) | {5: salt, 6: 1 << 17, 7: 8, 8: 1},
++  ]
++
++  def derived(label):
++    return hkdf(vault_key, vault_id, b"Stainless Vault 1 " + label)
++
++  body = cbor({1: 1, 2: vault_id, 3: slots})
++  header = hmac.digest(derived(b"header"), body, "sha256") + body
++
++  item_id, version, content = fixed("item", 16), 7, b"synthetic note"
++  item_key = fixed("item key")
++  bound = vault_id + item_id + struct.pack(">Q", version)
++  nonce = fixed("key nonce", 12)
++  wrapped_key = nonce + AESGCM(derived(b"item key")).encrypt(
++      nonce, item_key, b"Stainless Vault 1 item key" + bound)
++  nonce = fixed("item nonce", 12)
++  data = nonce + AESGCM(item_key).encrypt(nonce, pad(content),
++                                          b"Stainless Vault 1 item" + bound)
++  nonce = fixed("index nonce", 12)
++  index = nonce + AESGCM(derived(b"index")).encrypt(
++      nonce, pad(item_id + struct.pack(">Q", version)), vault_id)
++
++  out = [
++      "// Copyright 2026 Synctune Open", "",
++      "// Written by vault_test_vectors.py. Every value is made up.", "",
++      "#ifndef COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_",
++      "#define COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_", "",
++      "#include <string_view>", "", "namespace stainless_vault::vectors {", "",
++      f"inline constexpr std::string_view kRecoveryText =\n"
++      f'    "{recovery_text(recovery)}";'
++  ]
++  for name, value in (("RecoveryKey", recovery), ("Salt", salt),
++                      ("PassphraseSecret", scrypt), ("EnclaveAgreed", agreed),
++                      ("EnclavePeer", peer_point), ("Header", header),
++                      ("ItemId", item_id), ("ItemWrappedKey", wrapped_key),
++                      ("ItemData", data), ("Index", index)):
++    text = value.hex()
++    lines = "\n".join(f'    "{text[i:i + 72]}"'
++                      for i in range(0, len(text), 72))
++    out.append(f"inline constexpr std::string_view k{name} =\n{lines};")
++  out += ["", "}  // namespace stainless_vault::vectors", "",
++          "#endif  // COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_", ""]
++  sys.stdout.write("\n".join(out))
++
++
++if __name__ == "__main__":
++  main()
+diff --git a/components/stainless_vault/vault_unittest.cc b/components/stainless_vault/vault_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..516e4bbb5837e00d38aba40d6d92ff46efa06daa
+--- /dev/null
++++ b/components/stainless_vault/vault_unittest.cc
+@@ -0,0 +1,265 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/vault.h"
++
++#include <string>
++#include <string_view>
++
++#include "base/containers/to_vector.h"
++#include "base/strings/string_number_conversions.h"
++#include "components/cbor/reader.h"
++#include "components/cbor/values.h"
++#include "components/cbor/writer.h"
++#include "components/stainless_vault/vault_test_vectors.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr VaultId kVaultId = {1, 2, 3};
++constexpr ItemId kItem = {4};
++constexpr ItemId kOtherItem = {5};
++constexpr std::string_view kContent = "synthetic note";
++constexpr size_t kMacSize = 32;
++
++std::vector<uint8_t> FromHex(std::string_view hex) {
++  std::vector<uint8_t> bytes;
++  EXPECT_TRUE(base::HexStringToBytes(hex, &bytes));
++  return bytes;
++}
++
++SecretKey KeyFromHex(std::string_view hex) {
++  return SecretKey(
++      base::span(FromHex(hex)).to_fixed_extent<SecretKey::kSize>().value());
++}
++
++std::string Text(const std::optional<SecretBytes>& bytes) {
++  return bytes ? std::string(bytes->begin(), bytes->end()) : "none";
++}
++
++class StainlessVaultTest : public testing::Test {
++ protected:
++  SecretKey recovery_ = SecretKey::Random();
++  SlotKey recovery_slot_ = MakeRecoverySlotKey(kVaultId, recovery_);
++  std::optional<Vault> vault_ =
++      Vault::Create(kVaultId, base::span_from_ref(recovery_slot_));
++};
++
++TEST_F(StainlessVaultTest, OpensAVaultMadeByOtherCode) {
++  const std::vector<uint8_t> header = FromHex(vectors::kHeader);
++  SealedItem item;
++  base::span(item.id).copy_from(FromHex(vectors::kItemId));
++  item.version = 7;
++  item.wrapped_key = FromHex(vectors::kItemWrappedKey);
++  item.data = FromHex(vectors::kItemData);
++
++  const auto parsed = ParseHeader(header);
++  ASSERT_TRUE(parsed.has_value());
++  ASSERT_EQ(parsed->slots.size(), 3u);
++  EXPECT_EQ(base::ToVector(EnclavePeerKey(parsed->slots[1])),
++            FromHex(vectors::kEnclavePeer));
++
++  const std::pair<SlotType, std::string_view> kSecrets[] = {
++      {SlotType::kRecovery, vectors::kRecoveryKey},
++      {SlotType::kEnclave, vectors::kEnclaveAgreed},
++      {SlotType::kPassphrase, vectors::kPassphraseSecret}};
++  for (const auto& [type, secret] : kSecrets) {
++    SCOPED_TRACE(static_cast<int>(type));
++    const auto vault = Vault::Unlock(header, type, KeyFromHex(secret));
++    ASSERT_TRUE(vault);
++    EXPECT_EQ(vault->header(), header);
++    EXPECT_EQ(Text(vault->OpenItem(item)), kContent);
++    EXPECT_EQ(vault->OpenIndex(FromHex(vectors::kIndex)),
++              Index({{item.id, 7}}));
++  }
++}
++
++TEST_F(StainlessVaultTest, NeedsExactlyOneRecoverySlot) {
++  ASSERT_TRUE(vault_);
++  EXPECT_FALSE(Vault::Create(kVaultId, {}));
++  const SlotKey twice[] = {recovery_slot_, recovery_slot_};
++  EXPECT_FALSE(Vault::Create(kVaultId, twice));
++  SlotKey passphrase = recovery_slot_;
++  passphrase.type = SlotType::kPassphrase;
++  EXPECT_FALSE(Vault::Create(kVaultId, base::span_from_ref(passphrase)));
++  const SlotKey both[] = {recovery_slot_, passphrase};
++  EXPECT_TRUE(Vault::Create(kVaultId, both));
++}
++
++TEST_F(StainlessVaultTest, UnlocksOnlyWithTheRightSecret) {
++  EXPECT_TRUE(Vault::Unlock(vault_->header(), SlotType::kRecovery, recovery_));
++  EXPECT_FALSE(Vault::Unlock(vault_->header(), SlotType::kRecovery,
++                             SecretKey::Random()));
++  EXPECT_FALSE(
++      Vault::Unlock(vault_->header(), SlotType::kPassphrase, recovery_));
++}
++
++TEST_F(StainlessVaultTest, RefusesEveryChangedBitOfTheHeader) {
++  for (size_t i = 0; i < vault_->header().size(); ++i) {
++    for (int bit = 0; bit < 8; ++bit) {
++      std::vector<uint8_t> changed = vault_->header();
++      changed[i] ^= 1 << bit;
++      EXPECT_FALSE(Vault::Unlock(changed, SlotType::kRecovery, recovery_))
++          << i << " " << bit;
++    }
++  }
++}
++
++// Without the check, the next change of a slot would wrap the new vault key for
++// whoever put the slot there.
++TEST_F(StainlessVaultTest, RefusesASlotAddedBySomeoneElse) {
++  auto root =
++      cbor::Reader::Read(base::span(vault_->header()).subspan(kMacSize));
++  ASSERT_TRUE(root);
++  cbor::Value::MapValue map;
++  for (const auto& [key, value] : root->GetMap()) {
++    if (key.GetInteger() != 3) {
++      map.emplace(key.Clone(), value.Clone());
++      continue;
++    }
++    cbor::Value::ArrayValue slots;
++    slots.push_back(value.GetArray()[0].Clone());
++    cbor::Value::MapValue slot;
++    slot.emplace(1, 3);
++    slot.emplace(2, std::vector<uint8_t>(32, 9));
++    slot.emplace(3, std::vector<uint8_t>(80, 9));
++    slot.emplace(5, std::vector<uint8_t>(16, 9));
++    slot.emplace(6, 1 << 17);
++    slot.emplace(7, 8);
++    slot.emplace(8, 1);
++    slots.emplace_back(std::move(slot));
++    map.emplace(3, std::move(slots));
++  }
++  std::vector<uint8_t> header =
++      base::ToVector(base::span(vault_->header()).first<kMacSize>());
++  const auto body = cbor::Writer::Write(cbor::Value(std::move(map)));
++  header.insert(header.end(), body->begin(), body->end());
++  ASSERT_TRUE(ParseHeader(header).has_value());
++  EXPECT_FALSE(Vault::Unlock(header, SlotType::kRecovery, recovery_));
++}
++
++TEST_F(StainlessVaultTest, TellsANewerFormatFromDamage) {
++  std::vector<uint8_t> newer(kMacSize);
++  cbor::Value::MapValue map;
++  map.emplace(1, 2);
++  map.emplace(99, "something new");
++  const auto body = cbor::Writer::Write(cbor::Value(std::move(map)));
++  newer.insert(newer.end(), body->begin(), body->end());
++  EXPECT_EQ(ParseHeader(newer).error(), HeaderError::kNewerFormat);
++
++  EXPECT_EQ(ParseHeader({}).error(), HeaderError::kDamaged);
++  EXPECT_EQ(ParseHeader(std::vector<uint8_t>(100)).error(),
++            HeaderError::kDamaged);
++  std::vector<uint8_t> longer = vault_->header();
++  longer.push_back(0);
++  EXPECT_EQ(ParseHeader(longer).error(), HeaderError::kDamaged);
++}
++
++TEST_F(StainlessVaultTest, ItemsAreBoundToTheirPlace) {
++  const auto item = vault_->SealItem(kItem, 1, base::as_byte_span(kContent));
++  ASSERT_TRUE(item);
++  EXPECT_EQ(Text(vault_->OpenItem(*item)), kContent);
++
++  SealedItem changed = *item;
++  changed.id = kOtherItem;
++  EXPECT_FALSE(vault_->OpenItem(changed));
++  changed = *item;
++  changed.version = 2;
++  EXPECT_FALSE(vault_->OpenItem(changed));
++
++  // Data and key of different versions do not mix.
++  const auto next = vault_->SealItem(kItem, 2, base::as_byte_span(kContent));
++  changed = *next;
++  changed.data = item->data;
++  EXPECT_FALSE(vault_->OpenItem(changed));
++
++  const auto other_vault =
++      Vault::Create(kVaultId, base::span_from_ref(recovery_slot_));
++  EXPECT_FALSE(other_vault->OpenItem(*item));
++
++  for (size_t i = 0; i < item->data.size(); ++i) {
++    changed = *item;
++    changed.data[i] ^= 1;
++    EXPECT_FALSE(vault_->OpenItem(changed)) << i;
++  }
++  for (size_t i = 0; i < item->wrapped_key.size(); ++i) {
++    changed = *item;
++    changed.wrapped_key[i] ^= 1;
++    EXPECT_FALSE(vault_->OpenItem(changed)) << i;
++  }
++}
++
++TEST_F(StainlessVaultTest, SealingHidesTheContentAndItsExactSize) {
++  const auto item = vault_->SealItem(kItem, 1, base::as_byte_span(kContent));
++  const auto empty = vault_->SealItem(kItem, 1, {});
++  EXPECT_EQ(item->data.size(), empty->data.size());
++  EXPECT_EQ(Text(vault_->OpenItem(*empty)), "");
++  EXPECT_EQ(std::string(item->data.begin(), item->data.end()).find(kContent),
++            std::string::npos);
++  // 252 bytes and their length fill one block.
++  for (size_t size : {251u, 252u, 253u}) {
++    const std::string text(size, 'x');
++    const auto sealed = vault_->SealItem(kItem, 1, base::as_byte_span(text));
++    EXPECT_EQ(sealed->data.size(), (size > 252 ? 512u : 256u) + 28u);
++    EXPECT_EQ(Text(vault_->OpenItem(*sealed)), text);
++  }
++  EXPECT_TRUE(vault_->SealItem(kItem, 1, std::vector<uint8_t>(kMaxItemSize)));
++  EXPECT_FALSE(
++      vault_->SealItem(kItem, 1, std::vector<uint8_t>(kMaxItemSize + 1)));
++}
++
++TEST_F(StainlessVaultTest, Index) {
++  EXPECT_EQ(vault_->OpenIndex(vault_->SealIndex({})), Index());
++  const Index index = {{kItem, 1}, {kOtherItem, UINT64_MAX}};
++  const std::vector<uint8_t> sealed = vault_->SealIndex(index);
++  EXPECT_EQ(vault_->OpenIndex(sealed), index);
++  for (size_t i = 0; i < sealed.size(); ++i) {
++    std::vector<uint8_t> changed = sealed;
++    changed[i] ^= 1;
++    EXPECT_FALSE(vault_->OpenIndex(changed)) << i;
++  }
++  EXPECT_FALSE(vault_->OpenIndex({}));
++}
++
++TEST_F(StainlessVaultTest, ReplacingTheRecoveryKeyKeepsItemsAndOtherSlots) {
++  const SecretKey other_secret = SecretKey::Random();
++  SlotKey other = MakeRecoverySlotKey(kVaultId, other_secret);
++  other.type = SlotType::kPassphrase;
++  // The secret above is not from a passphrase, so its slot cannot be opened.
++  // Its description must still survive.
++  const SlotKey slots[] = {recovery_slot_, other};
++  vault_ = Vault::Create(kVaultId, slots);
++  ASSERT_TRUE(vault_);
++  EXPECT_EQ(vault_->slot_keys(), base::ToVector(slots));
++
++  SealedItem items[] = {
++      *vault_->SealItem(kItem, 1, base::as_byte_span(kContent)),
++      *vault_->SealItem(kOtherItem, 1, base::as_byte_span(kContent))};
++  items[1].wrapped_key.back() ^= 1;
++
++  const SecretKey new_recovery = SecretKey::Random();
++  const SlotKey new_slots[] = {MakeRecoverySlotKey(kVaultId, new_recovery),
++                               other};
++  auto rekeyed = vault_->Rekey(new_slots, items);
++  ASSERT_TRUE(rekeyed);
++  EXPECT_EQ(rekeyed->damaged, std::vector<ItemId>({kOtherItem}));
++  ASSERT_EQ(rekeyed->wrapped_keys.size(), 1u);
++  EXPECT_EQ(rekeyed->wrapped_keys[0].first, kItem);
++
++  const std::vector<uint8_t>& header = rekeyed->vault.header();
++  EXPECT_FALSE(Vault::Unlock(header, SlotType::kRecovery, recovery_));
++  const auto unlocked =
++      Vault::Unlock(header, SlotType::kRecovery, new_recovery);
++  ASSERT_TRUE(unlocked);
++  EXPECT_EQ(unlocked->slot_keys(), base::ToVector(new_slots));
++
++  EXPECT_FALSE(unlocked->OpenItem(items[0]));
++  EXPECT_FALSE(unlocked->OpenIndex(vault_->SealIndex({})));
++  items[0].wrapped_key = rekeyed->wrapped_keys[0].second;
++  EXPECT_EQ(Text(unlocked->OpenItem(items[0])), kContent);
++
++  EXPECT_FALSE(vault_->Rekey(base::span_from_ref(other), items));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/tools/metrics/histograms/metadata/sql/histograms.xml b/tools/metrics/histograms/metadata/sql/histograms.xml
+index b9332779e5bf5e41179004f155ba6cf143f5f3f6..124c97fccc4ca23c261b3fea914d91900cbfe24c 100644
+--- a/tools/metrics/histograms/metadata/sql/histograms.xml
++++ b/tools/metrics/histograms/metadata/sql/histograms.xml
+@@ -97,6 +97,7 @@ chromium-metrics-reviews@google.com.
+   <variant name="SharedDictionary" summary="SharedDictionary"/>
+   <variant name="Shortcuts" summary="Shortcuts"/>
+   <variant name="SQLiteDiagnostics" summary="SQLiteDiagnostics"/>
++  <variant name="StainlessVault" summary="StainlessVault"/>
+   <variant name="TabStateStorage" summary="TabStateStorage"/>
+   <variant name="Test" summary="Test"/>
+   <variant name="Thumbnail" summary="Thumbnail"/>
