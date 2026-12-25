@@ -49,11 +49,13 @@ Options:
       --jobs N    Chromium build parallelism, 1-64 (default 8)
       --update-key PATH
                   Update signing key file; repeat it to sign with several keys
+                  (default ~/.signing/stainless/release.key, if it exists)
       --remote R  Git remote for the release repository (default origin)
       --base B    Release base branch (default main)
   -h, --help      Show this help
 
 Environment: STAINLESS_CACHE_DIR is passed through to ./tools/stainless.
+SIGNING_DIR names another folder than ~/.signing.
 Timeouts in seconds: STAINLESS_RELEASE_CHECKS_TIMEOUT (600),
 STAINLESS_RELEASE_MERGE_TIMEOUT (1800), STAINLESS_RELEASE_RUN_TIMEOUT (600),
 STAINLESS_RELEASE_STOP_GRACE (30); STAINLESS_RELEASE_POLL_INTERVAL (10).
@@ -679,7 +681,7 @@ sign_package() {
 
 # Reads whether the release base pins update keys, before hours of building.
 check_update_keys() {
-    local policy index key
+    local policy index key default_key=${SIGNING_DIR:-$HOME/.signing}/stainless/release.key
     policy=$(git -C "$ROOT" show "$BASE_SHA:components/release/update-trust.json" 2>/dev/null) || policy=""
     if [[ -n $policy ]]; then
         SIGNING=$(python3 -c 'import json, sys; print(int(json.load(sys.stdin)["release_key"] is not None))' \
@@ -689,6 +691,9 @@ check_update_keys() {
         ((!${#UPDATE_KEYS[@]})) || die "The release base pins no update keys; see docs/update-signing.md"
         return 0
     fi
+    if ((!${#UPDATE_KEYS[@]})) && [[ -f $default_key && ! -f $PKG/$SIGNED_FEED ]]; then
+        UPDATE_KEYS=("$default_key")
+    fi
     for index in ${UPDATE_KEYS[@]+"${!UPDATE_KEYS[@]}"}; do
         key=${UPDATE_KEYS[index]}
         [[ $key == /* ]] || key="$PWD/$key"
@@ -696,7 +701,7 @@ check_update_keys() {
         UPDATE_KEYS[index]=$key
     done
     [[ $PLAN_STATE != new ]] || ((DRY_RUN)) || ((${#UPDATE_KEYS[@]})) || [[ -f $PKG/$SIGNED_FEED ]] ||
-        die "The release base pins update keys; pass --update-key PATH (docs/update-signing.md)"
+        die "The release base pins update keys; put the release key at $default_key or pass --update-key PATH (docs/update-signing.md)"
 }
 
 release_assets() {
@@ -878,7 +883,7 @@ dry_run_report() {
         printf 'The build stage needs --isolated-host (dedicated host or VM) or --this-mac.\n'
     fi
     if ((SIGNING)); then
-        printf 'Would sign the update feed with --update-key files and their passphrases.\n'
+        printf 'Would sign the update feed with %s and the passphrase of each key.\n' "${UPDATE_KEYS[*]:-the --update-key files}"
     else
         printf 'The update feed stays unsigned: the release base pins no update keys.\n'
     fi

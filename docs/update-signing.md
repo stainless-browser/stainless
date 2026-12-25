@@ -47,11 +47,13 @@ terminal on the build Mac. Two keys are needed:
 - The **recovery key** is the spare. It can also sign releases, and only it can revoke the release
   key. Keep it apart from the release key.
 
-1. Create both keys, each with its own passphrase of at least 14 characters. Use folders outside
-   any Git checkout, best on an encrypted external drive that is only connected for a release:
+1. Create both keys, each with its own passphrase of at least 14 characters. The release script
+   looks for the release key in `~/.signing/stainless`; `SIGNING_DIR` names another folder than
+   `~/.signing`. Put the recovery key on an encrypted external drive:
 
    ```sh
-   ./tools/stainless update-key create /Volumes/StainlessKeys/release.key
+   mkdir -p ~/.signing/stainless && chmod 700 ~/.signing ~/.signing/stainless
+   ./tools/stainless update-key create ~/.signing/stainless/release.key
    ./tools/stainless update-key create /Volumes/StainlessRecovery/recovery.key
    ```
 
@@ -78,16 +80,20 @@ again, so they are not a backup.
 
 ## Sign a release
 
-Pass the key to the release script. It asks for the passphrase after the package is built:
+The release script signs with `~/.signing/stainless/release.key`. It asks for the passphrase after
+the package is built:
 
 ```sh
-./scripts/release.sh --isolated-host --update-key /Volumes/StainlessKeys/release.key VERSION
+./scripts/release.sh --isolated-host VERSION
 ```
+
+For a key in another place, add `--update-key PATH`. The default key is then not used, so name every
+key that must sign.
 
 By hand, between `package` and `publish`:
 
 ```sh
-./tools/stainless sign-update dist/VERSION /Volumes/StainlessKeys/release.key
+./tools/stainless sign-update dist/VERSION ~/.signing/stainless/release.key
 ```
 
 This adds the signed feed to the package and to `SHA256SUMS`. `publish` and release CI refuse a

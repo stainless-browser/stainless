@@ -425,6 +425,24 @@ class ReleaseScriptTest(unittest.TestCase):
         self.assertFalse([line for line in self.logged() if line.startswith("stainless")])
         self.assert_clean()
 
+    def test_the_release_key_in_the_signing_folder_is_the_default(self):
+        self.pin_update_keys()
+        for folder, environment in [
+            (self.base / "home/.signing/stainless", {}),
+            (self.base / "other/stainless", {"SIGNING_DIR": str(self.base / "other")}),
+        ]:
+            with self.subTest(folder=folder):
+                folder.mkdir(parents=True)
+                (folder / "release.key").write_text("synthetic")
+                result = self.release("--dry-run", "0.1.0-preview.9", **environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"sign the update feed with {folder / 'release.key'} ", result.stdout)
+        result = self.release("0.1.0-preview.9")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        signed = [line for line in self.logged() if line.startswith("stainless sign-update")]
+        self.assertEqual(len(signed), 1)
+        self.assertTrue(signed[0].endswith(f"{self.base / 'home/.signing/stainless/release.key'}"), signed[0])
+
     def test_an_unused_update_key_is_refused(self):
         key = self.base / "release.key"
         key.write_text("synthetic")

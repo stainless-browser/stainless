@@ -99,6 +99,19 @@ A successful build leaves `Stainless.app` in
 targets need a [dedicated macOS test host or VM](docs/build-macos.md#native-macos-gui-test-isolation).
 The [build guide](docs/build-macos.md) has the details.
 
+#### Sign your own build
+
+Updates are signed with the project's key, and an installed browser only accepts updates signed with a key it was
+built with. The app itself has no Apple Developer ID signature. A fork that publishes updates needs its own keys:
+
+```sh
+mkdir -p ~/.signing/stainless && chmod 700 ~/.signing ~/.signing/stainless
+./tools/stainless update-key create ~/.signing/stainless/release.key
+```
+
+[Update signing](docs/update-signing.md#set-up-the-keys) covers the recovery key and pinning both public keys, or
+building with unsigned updates.
+
 ## Why Stainless
 
 - **Real Chromium, not a wrapper.** Stainless builds Chromium's full `chrome` target from a
