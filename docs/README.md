@@ -16,6 +16,7 @@ from which preview a newer feature is available.
 | [Update signing](update-signing.md) | What signed updates prove, key setup, signing, rotation and recovery |
 | [Feature availability](degoogling.md) | Removed Google services, replacement gaps and compatibility |
 | [Threat lists and breach checks](threat-protection.md) | On-device phishing/malware domain blocking and opt-in password breach checks |
+| [Risky downloads](risky-downloads.md) | Programs, installers and scripts wait until you keep them, and every file's checksum |
 | [Ad and tracker blocking](ad-tracker-blocking.md) | Built-in EasyList and EasyPrivacy rules, regional lists, your own rules, 30-day site exceptions, and which rule blocked a request |
 | [Allowed permissions](permission-list.md) | What you allowed sites to do, with dates, in one list with a Remove button |
 | [Certificate and connection details](connection-details.md) | Who vouches for a site, how it is encrypted, what was not checked, and warnings when a connection gets weaker |
