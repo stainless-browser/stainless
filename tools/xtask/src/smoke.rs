@@ -1,5 +1,5 @@
 use crate::{Workspace, output, run};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 /// Synthetic host on the seeded threat list, resolved to the loopback fixture.
 const THREAT_TEST_HOST: &str = "threat-test.example.com";
+/// EasyList turns its general hiding rules off for 127.0.0.1 and localhost.
+const BLOCKER_TEST_HOST: &str = "blocker-test.example.com";
 
 /// Stops a smoke helper and every process it started. Wrappers such as depot_tools'
 /// `python-bin/python3` run their interpreter as a child rather than exec'ing it, so killing
@@ -384,7 +386,7 @@ impl Driver {
             ),
             format!("--user-data-dir={}", profile.display()),
             format!(
-                "--host-resolver-rules=MAP {THREAT_TEST_HOST} 127.0.0.1, MAP *.{THREAT_TEST_HOST} 127.0.0.1"
+                "--host-resolver-rules=MAP {THREAT_TEST_HOST} 127.0.0.1, MAP *.{THREAT_TEST_HOST} 127.0.0.1, MAP {BLOCKER_TEST_HOST} 127.0.0.1"
             ),
         ];
         if matches!(
@@ -960,11 +962,24 @@ fn validate_builtin_policy(name: &str, policy: &Value, expected: &Value) -> Resu
     Ok(())
 }
 
-/// Loads a script that EasyList blocks by its path, and one that no rule matches.
-/// Returns whether each of them loaded.
-fn blocker_probe(driver: &Driver, session: &str, fixture: &Fixture) -> Result<(bool, bool)> {
-    driver.post(session, "/url", json!({"url": fixture.url("/second")}))?;
-    let loaded = driver.post(
+/// What a page at `origin` can load and show.
+#[derive(Debug, PartialEq)]
+struct BlockerProbe {
+    /// A script that EasyList blocks by its path loaded.
+    listed_script: bool,
+    /// A script that no rule matches loaded.
+    plain_script: bool,
+    /// An element that EasyList hides is visible: in the page, and in a frame in
+    /// quirks mode, which compares class names differently.
+    listed_element: bool,
+    listed_quirks_element: bool,
+    /// Elements that no rule matches are visible in both.
+    plain_elements: bool,
+}
+
+fn blocker_probe(driver: &Driver, session: &str, origin: &str) -> Result<BlockerProbe> {
+    driver.post(session, "/url", json!({"url": format!("{origin}/second")}))?;
+    let result = driver.post(
         session,
         "/execute/async",
         json!({
@@ -977,25 +992,65 @@ fn blocker_probe(driver: &Driver, session: &str, fixture: &Fixture) -> Result<(b
                     script.src = path;
                     document.head.append(script);
                 });
-                Promise.all([load('/pagead/conversion.js'), load('/plain.js')]).then(done);
+                const shows = (doc, name) => {
+                    const element = doc.createElement('div');
+                    element.className = name;
+                    element.textContent = 'synthetic';
+                    doc.body.append(element);
+                    return doc.defaultView.getComputedStyle(element).display !== 'none';
+                };
+                const frame = document.createElement('iframe');
+                document.body.append(frame);
+                const quirks = frame.contentDocument;
+                quirks.open();
+                quirks.write('<html><body></body></html>');
+                quirks.close();
+                Promise.all([load('/pagead/conversion.js'), load('/plain.js')]).then(([listed, plain]) => done({
+                    listed,
+                    plain,
+                    element: shows(document, 'adLeaderboard'),
+                    quirksMode: quirks.compatMode === 'BackCompat',
+                    quirksElement: shows(quirks, 'adLeaderboard'),
+                    plainElements: shows(document, 'story') && shows(quirks, 'story')
+                }));
             "#,
             "args": []
         }),
     )?;
-    match (loaded[0].as_bool(), loaded[1].as_bool()) {
-        (Some(listed), Some(plain)) => Ok((listed, plain)),
-        _ => bail!("The blocker probe returned {loaded}"),
-    }
+    ensure!(
+        result["quirksMode"] == true,
+        "The blocker probe has no quirks mode frame: {result}"
+    );
+    let field = |name: &str| {
+        result[name]
+            .as_bool()
+            .with_context(|| format!("The blocker probe returned {result}"))
+    };
+    Ok(BlockerProbe {
+        listed_script: field("listed")?,
+        plain_script: field("plain")?,
+        listed_element: field("element")?,
+        listed_quirks_element: field("quirksElement")?,
+        plain_elements: field("plainElements")?,
+    })
 }
 
 /// Blocking is on by default, one site can be allowed, and the settings page is there.
 fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Value> {
+    let origin = format!("http://{BLOCKER_TEST_HOST}:{}", fixture.address.port());
     // The rules are opened in the background when the browser starts.
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let (listed, plain) = blocker_probe(driver, session, fixture)?;
-        ensure!(plain, "The blocker stopped a script that no rule matches");
-        if !listed {
+        let probe = blocker_probe(driver, session, &origin)?;
+        ensure!(
+            probe.plain_script && probe.plain_elements,
+            "The blocker stopped something that no rule matches: {probe:?}"
+        );
+        if !probe.listed_script {
+            ensure!(
+                !probe.listed_element && !probe.listed_quirks_element,
+                "An element that EasyList hides is visible: {probe:?}"
+            );
             break;
         }
         ensure!(
@@ -1036,17 +1091,29 @@ fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Va
             }
             check();
         "#,
-        "args": [fixture.url("")]
+        "args": [origin]
     }))?;
     ensure!(
         page["shown"] == true,
         "Cannot use the blocker settings: {page}"
     );
+    let allowed = blocker_probe(driver, session, &origin)?;
     ensure!(
-        blocker_probe(driver, session, fixture)? == (true, true),
-        "Allowing ads on one site did not load the listed script"
+        allowed
+            == BlockerProbe {
+                listed_script: true,
+                plain_script: true,
+                listed_element: true,
+                listed_quirks_element: true,
+                plain_elements: true,
+            },
+        "Allowing ads on one site still blocks or hides something: {allowed:?}"
     );
-    Ok(json!({"blocked_by_default": true, "site_exception": true}))
+    Ok(json!({
+        "blocked_by_default": true,
+        "ad_elements_hidden_by_default": true,
+        "site_exception": true
+    }))
 }
 
 /// The browser must not save which sites it filtered.
