@@ -177,9 +177,10 @@ Open for the current source:
   question before an unencrypted site in private modes, the list of allowed permissions with a real device
   in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
   space prompts and menus.
-- The vault's Touch ID prompt, and with it opening a note and deleting a vault in a real window. It needs a
-  person: [how to check it](vault-design.md#checking-the-prompt). The vault's menu items and locking when
-  the Mac sleeps, the screen locks or the user switches need one too; tests send those events themselves.
+- The vault's Touch ID prompt, and with it opening a note, changing how the vault opens and deleting it in a
+  real window. It needs a person: [how to check it](vault-design.md#checking-the-prompt). The vault's menu items
+  and locking when the Mac sleeps, the screen locks or the user switches need one too; tests send those events
+  themselves.
 
 ## Open release gates
 

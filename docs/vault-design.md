@@ -1,9 +1,9 @@
 # Vault: design and threat model
 
-*Design reviewed on 25 December 2026. Steps 1 to 3 of the [order of work](#order-of-work) and the first half of
-step 4 are in the source. [Vault](vault.md) says how to use it.* It covers
-[#11](https://github.com/stainless-browser/stainless/issues/11) and follows the
-[maintainer's decisions](#decisions-from-the-review). The [order of work](#order-of-work) says what is built first.
+*Design reviewed on 25 December 2026. Steps 1 to 4 of the [order of work](#order-of-work) are in the source.
+[Vault](vault.md) says how to use it.* It covers [#11](https://github.com/stainless-browser/stainless/issues/11)
+and follows the [maintainer's decisions](#decisions-from-the-review). The [order of work](#order-of-work) says
+what is built first.
 
 The vault keeps passwords, passkeys, one-time codes, keys, cards and notes of one profile. It is optional:
 browsing works the same without it or while it is locked.
@@ -295,9 +295,7 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 2. The worker, its interface and handles. *Done:* `components/stainless_vault/worker`
 3. The Secure Enclave slot with a prototype of the prompt. *Done:* `components/stainless_vault/enclave`, except
    that a person still has to [check the prompt](#checking-the-prompt)
-4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`.
-   Still open: replacing the recovery key, the passphrase and the enclave key, the time until it locks, and the
-   audit log
+4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium
 6. One-time codes, API tokens, copy and reveal
 7. CSV and CXF import, encrypted export

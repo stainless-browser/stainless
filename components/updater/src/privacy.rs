@@ -35,6 +35,17 @@ pub enum Change {
     KeychainCertificates(bool),
     /// The certificates that were added in the browser itself.
     OwnCertificates,
+    Vault(Vault),
+}
+
+/// What happened to a vault, never what is in it or which item was used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Vault {
+    Created,
+    Deleted,
+    RecoveryKey,
+    Passphrase,
+    TouchId,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +109,11 @@ impl Change {
             ["proxy", "own"] => Self::Proxy(Proxy::Own),
             ["keychain-certificates", value] => Self::KeychainCertificates(switch(value)?),
             ["own-certificates", "changed"] => Self::OwnCertificates,
+            ["vault", "created"] => Self::Vault(Vault::Created),
+            ["vault", "deleted"] => Self::Vault(Vault::Deleted),
+            ["vault", "recovery-key"] => Self::Vault(Vault::RecoveryKey),
+            ["vault", "passphrase"] => Self::Vault(Vault::Passphrase),
+            ["vault", "touch-id"] => Self::Vault(Vault::TouchId),
             // The arguments are not repeated: they could hold what must not be recorded.
             _ => bail!("Unknown privacy setting or value"),
         })
@@ -117,6 +133,10 @@ impl Change {
             Self::Proxy(_) => "proxy",
             Self::KeychainCertificates(_) => "keychain-certificates",
             Self::OwnCertificates => "own-certificates",
+            Self::Vault(Vault::Created | Vault::Deleted) => "vault",
+            Self::Vault(Vault::RecoveryKey) => "vault-recovery-key",
+            Self::Vault(Vault::Passphrase) => "vault-passphrase",
+            Self::Vault(Vault::TouchId) => "vault-touch-id",
         }
     }
 
@@ -128,7 +148,14 @@ impl Change {
             | Self::HoldRiskyDownloads(on)
             | Self::KeychainCertificates(on) => if *on { "on" } else { "off" }.into(),
             Self::BlockerException { added } => if *added { "added" } else { "removed" }.into(),
-            Self::OwnRules(_) | Self::FirewallRules(_) | Self::OwnCertificates => "changed".into(),
+            Self::OwnRules(_)
+            | Self::FirewallRules(_)
+            | Self::OwnCertificates
+            | Self::Vault(Vault::RecoveryKey | Vault::Passphrase | Vault::TouchId) => {
+                "changed".into()
+            }
+            Self::Vault(Vault::Created) => "created".into(),
+            Self::Vault(Vault::Deleted) => "deleted".into(),
             Self::HttpsFirst(HttpsFirst::Off) | Self::SecureDns(SecureDns::Off) => "off".into(),
             Self::HttpsFirst(HttpsFirst::Balanced) => "balanced".into(),
             Self::HttpsFirst(HttpsFirst::Strict) => "strict".into(),
@@ -201,6 +228,15 @@ impl Change {
             Self::OwnCertificates => {
                 "The certificates added in Stainless changed. Their names are not recorded.".into()
             }
+            Self::Vault(Vault::Created) => "A vault was created.".into(),
+            Self::Vault(Vault::Deleted) => "The vault was deleted with everything in it.".into(),
+            Self::Vault(Vault::RecoveryKey) => "The vault has a new recovery key.".into(),
+            Self::Vault(Vault::Passphrase) => {
+                "The vault's passphrase was set, changed or removed.".into()
+            }
+            Self::Vault(Vault::TouchId) => {
+                "Unlocking the vault with Touch ID was set up, renewed or turned off.".into()
+            }
         }
     }
 }
@@ -245,6 +281,11 @@ mod tests {
             ("proxy own", "proxy", "own"),
             ("keychain-certificates on", "keychain-certificates", "on"),
             ("own-certificates changed", "own-certificates", "changed"),
+            ("vault created", "vault", "created"),
+            ("vault deleted", "vault", "deleted"),
+            ("vault recovery-key", "vault-recovery-key", "changed"),
+            ("vault passphrase", "vault-passphrase", "changed"),
+            ("vault touch-id", "vault-touch-id", "changed"),
         ] {
             let change = parse(arguments).unwrap();
             assert_eq!(change.action(), action, "{arguments}");
@@ -285,6 +326,8 @@ mod tests {
             "regional-list site.example on",
             "regional-list IT on",
             "secure-dns https://dns.example/query",
+            "vault site.example",
+            "vault created site.example",
             "site.example on",
         ] {
             let error = format!("{:#}", parse(arguments).unwrap_err());

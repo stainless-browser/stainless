@@ -1572,24 +1572,34 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         await until(() => status().includes('did not open'));
         unlock(passphrase);
         await until(() => state() === 'unlocked');
+        $('lock-after').value = '60';
+        $('lock-after').dispatchEvent(new Event('change'));
+        $('new-recovery').click();
+        await until(() => status().includes('could not confirm'));
         const titles = [...$('items').querySelectorAll('span')].map(row => row.textContent);
         $('delete-text').value = 'delete';
         submit('delete-form');
         await until(() => status().includes('could not confirm'));
         $('lock').click();
         await until(() => state() === 'locked');
-        return {titles};
+        return {titles, lockAfter: $('lock-after').value};
     "#,
     )?;
     ensure!(
-        unlocked["titles"] == json!([VAULT_TITLE]),
-        "The vault lost its note: {unlocked}"
+        unlocked == json!({"titles": [VAULT_TITLE], "lockAfter": "60"}),
+        "The vault lost its note or its lock time: {unlocked}"
     );
     Ok(())
 }
 
 /// Nothing of the vault may be readable in the profile after the browser quit.
 fn check_vault_storage(profile: &Path) -> Result<()> {
+    let preferences: Value =
+        serde_json::from_slice(&fs::read(profile.join("Default/Preferences"))?)?;
+    ensure!(
+        preferences["stainless"]["vault"]["lock_after_minutes"] == 60,
+        "The profile does not have the chosen lock time"
+    );
     ensure!(
         profile.join("Default/Stainless Vault").is_file(),
         "The vault file is missing"

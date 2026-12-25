@@ -1,0 +1,1238 @@
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+index fcb9dcd290f5c7f71b21221628f8d5947b2a070d..f2233eeb156d601e61d72c5e77463fbd8ba8dcc9 100644
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -475,6 +475,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_threats:prefs",
+       "//chrome/browser/stainless_updates:core",
++      "//chrome/browser/stainless_vault:core",
+       "//chrome/browser/ui/cocoa",
+       "//chrome/browser/web_applications",
+     ]
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 4155cb41f8aadde42f49732451b030dda7493765..364b89760003f7e99b23875ac296fa29beed26da 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -527,6 +527,7 @@
+ #include "chrome/browser/stainless_site_compatibility/site_compatibility.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/browser/stainless_updates/whats_new_state.h"
+ #include "chrome/common/stainless_pref_names.h"
+@@ -2167,6 +2168,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   stainless_blocker::RegisterProfilePrefs(registry);
+   stainless_local::RegisterProfilePrefs(registry);
+   stainless_search::RegisterProfilePrefs(registry);
++  stainless_vault::RegisterVaultPrefs(registry);
+   stainless::RegisterSiteCompatibilityProfilePrefs(registry);
+ #endif
+   registry->RegisterBooleanPref(prefs::kStainlessLazyTabRestoration, false);
+diff --git a/chrome/browser/stainless_audit/BUILD.gn b/chrome/browser/stainless_audit/BUILD.gn
+index 6e9bcffc1a3ea3c10fdcbb76f6cf850c29f7cf06..b678e4f7d1c211ffccf447e0d53eb2aff0132b4d 100644
+--- a/chrome/browser/stainless_audit/BUILD.gn
++++ b/chrome/browser/stainless_audit/BUILD.gn
+@@ -28,9 +28,11 @@ source_set("stainless_audit") {
+     "privacy_change_recorder.cc",
+     "privacy_change_recorder.h",
+   ]
+-  public_deps = [ "//chrome/browser:main_extra_parts" ]
+-  deps = [
++  public_deps = [
+     ":privacy_changes",
++    "//chrome/browser:main_extra_parts",
++  ]
++  deps = [
+     "//base",
+     "//chrome/browser:browser_process",
+     "//chrome/browser/content_settings:content_settings_factory",
+diff --git a/chrome/browser/stainless_audit/privacy_change_recorder.cc b/chrome/browser/stainless_audit/privacy_change_recorder.cc
+index 4e82f01096e58f56d1c59b62a09709188e3219b7..2ce4afcf3487883790109b58e04014fda61fc052 100644
+--- a/chrome/browser/stainless_audit/privacy_change_recorder.cc
++++ b/chrome/browser/stainless_audit/privacy_change_recorder.cc
+@@ -152,6 +152,12 @@ void PrivacyAuditMainParts::PostMainMessageLoopRun() {
+   changes_.reset();
+ }
+ 
++void RecordPrivacyChange(PrivacyChange change) {
++  if (HasAuditLog()) {
++    Record(std::move(change));
++  }
++}
++
+ void EnsureProfilePrivacyAuditFactory() {
+   static base::NoDestructor<ProfilePrivacyAuditFactory> factory;
+ }
+diff --git a/chrome/browser/stainless_audit/privacy_change_recorder.h b/chrome/browser/stainless_audit/privacy_change_recorder.h
+index 591ef67128933d04ccbccf00d801448c7809d7f5..6abdbb42145d52d219d0079c4abeeba323482d07 100644
+--- a/chrome/browser/stainless_audit/privacy_change_recorder.h
++++ b/chrome/browser/stainless_audit/privacy_change_recorder.h
+@@ -6,6 +6,7 @@
+ #include <memory>
+ 
+ #include "chrome/browser/chrome_browser_main_extra_parts.h"
++#include "chrome/browser/stainless_audit/privacy_changes.h"
+ 
+ namespace stainless_audit {
+ 
+@@ -28,6 +29,9 @@ class PrivacyAuditMainParts : public ChromeBrowserMainExtraParts {
+   std::unique_ptr<BrowserPrivacyChanges> changes_;
+ };
+ 
++// Adds an entry to the audit log of the installed app. Other copies have none.
++void RecordPrivacyChange(PrivacyChange change);
++
+ // Records changed privacy settings of each profile, except Guest and Incognito,
+ // which must leave no trace.
+ void EnsureProfilePrivacyAuditFactory();
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index 0f228a39eb0c46a972189e253db5230119be74a0..974bbe17593bdadc79143a1c56b74e4aa06b82ba 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -14,6 +14,7 @@ source_set("core") {
+   public_deps = [
+     "//base",
+     "//components/keyed_service/core",
++    "//components/prefs",
+     "//components/stainless_vault",
+     "//components/stainless_vault:store",
+     "//components/stainless_vault/enclave",
+@@ -45,6 +46,7 @@ source_set("stainless_vault") {
+     "//content/public/browser",
+   ]
+   deps = [
++    "//chrome/browser/stainless_audit",
+     "//content/public/common",
+     "//ui/base/idle",
+   ]
+@@ -58,6 +60,7 @@ source_set("unit_tests") {
+     ":core",
+     "//base",
+     "//base/test:test_support",
++    "//components/prefs:test_support",
+     "//components/stainless_vault:worker",
+     "//mojo/core/test:test_support",
+     "//mojo/public/cpp/bindings",
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 6fc6d421bfbe74a3fd2fb3674d956163d2d9ec8c..ede73d8a7073d6d2331a2da0e50c042a8aff165c 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -52,11 +52,13 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   <p>It opens the vault if this Mac or your other ways to unlock are gone. It is
+   shown only now, and nobody can reset the vault without it. Keep it on paper or
+   somewhere else that is not this Mac.</p>
++  <p id="replacing" hidden>Until you save it, the old recovery key stays valid.
++  Cancel locks the vault and keeps the old one.</p>
+   <p id="recovery-key"></p>
+   <form id="confirm">
+-    <p>Type these parts of it. The vault is saved after that.</p>
++    <p>Type these parts of it.</p>
+     <div id="groups"></div>
+-    <button>Save vault</button>
++    <button>Save</button>
+     <button id="cancel" type="button">Cancel</button>
+   </form>
+ </section>
+@@ -97,8 +99,40 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   <p id="damaged-note" hidden>Some items cannot be read. They were changed
+   outside Stainless or are older than the vault says. The others are fine.</p>
+   <ul id="damaged-items"></ul>
+-  <p>The vault locks after 15 minutes without use, and when the Mac sleeps, the
+-  screen locks or another user takes over.</p>
++  <p><label for="lock-after">Lock when it was not used for</label>
++  <select id="lock-after">
++    <option value="1">1 minute</option>
++    <option value="5">5 minutes</option>
++    <option value="15">15 minutes</option>
++    <option value="30">30 minutes</option>
++    <option value="60">1 hour</option>
++    <option value="240">4 hours</option>
++    <option value="480">8 hours</option>
++    <option value="0">Never</option>
++  </select></p>
++  <p>It also locks when the Mac sleeps, the screen locks or another user takes
++  over.</p>
++  <details id="slots">
++    <summary>Ways to unlock</summary>
++    <p>Each change asks for Touch ID or your password and makes a new key for the
++    vault. An old copy of the vault file, for example in a backup, still opens the
++    old way. If someone may have such a copy and the old secret, change what you
++    kept in the vault too.</p>
++    <h2>Touch ID or this Mac's password</h2>
++    <button id="add-enclave" type="button">Use on this Mac</button>
++    <button id="remove-enclave" type="button">Turn off</button>
++    <h2>Passphrase</h2>
++    <form id="change-passphrase">
++      <label for="new-passphrase">New passphrase</label>
++      <input id="new-passphrase" type="password" autocomplete="off">
++      <label for="new-passphrase-again">New passphrase again</label>
++      <input id="new-passphrase-again" type="password" autocomplete="off">
++      <button>Set passphrase</button>
++      <button id="remove-passphrase" type="button">Remove passphrase</button>
++    </form>
++    <h2>Recovery key</h2>
++    <button id="new-recovery" type="button">Make a new recovery key</button>
++  </details>
+ </section>
+ 
+ <section data-state="damaged" hidden>
+@@ -140,7 +174,7 @@ main { max-width: 42rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+ h1 { font-size: 1.5rem; }
+ h2 { font-size: 1.1rem; margin-top: 1.5rem; }
+ label { display: block; margin-top: .75rem; }
+-input, textarea, button { font: inherit; padding: .4rem .6rem; }
++input, textarea, select, button { font: inherit; padding: .4rem .6rem; }
+ input[type=text], input[type=password], textarea { width: 100%;
+   box-sizing: border-box; }
+ button { margin-top: .75rem; }
+@@ -173,7 +207,8 @@ const failures = {
+   wrong_secret: 'That did not open the vault.',
+   mistyped: 'The recovery key has a typing mistake.',
+   weak_passphrase: 'The passphrase needs at least 12 characters.',
+-  no_method: 'Choose Touch ID or this Mac\'s password, or set a passphrase.',
++  no_method: 'The vault needs Touch ID or this Mac\'s password, or a ' +
++      'passphrase.',
+   damaged: 'The vault file is damaged.',
+   newer: 'A newer version of Stainless wrote this vault.',
+   failed: 'That did not work. Nothing was changed.',
+@@ -289,6 +324,12 @@ function render(state) {
+   $('damaged-items').replaceChildren(...state.damaged.map(
+       (id, index) => row(id, 'Unreadable item ' + (index + 1), '',
+                          removeButton(id, 'unreadable item ' + (index + 1)))));
++  $('lock-after').value = state.lockAfter;
++  $('add-enclave').hidden = !state.hasEnclave;
++  $('add-enclave').textContent =
++      state.enclaveSlot ? 'Renew for this Mac' : 'Use on this Mac';
++  $('remove-enclave').hidden = !state.enclaveSlot;
++  $('remove-passphrase').hidden = !state.passphraseSlot;
+   $('delete').hidden =
+       !['locked', 'unlocked', 'damaged', 'newer'].includes(state.state);
+ }
+@@ -314,6 +355,11 @@ onSubmit('create', async () => {
+   if (!reply) return;
+   $('passphrase').value = '';
+   $('passphrase-again').value = '';
++  showRecoveryKey(reply, false);
++});
++
++function showRecoveryKey(reply, replacing) {
++  $('replacing').hidden = !replacing;
+   $('recovery-key').textContent = reply.recoveryKey;
+   $('groups').replaceChildren(...reply.groups.map(group => {
+     const label = document.createElement('label');
+@@ -325,13 +371,24 @@ onSubmit('create', async () => {
+     label.append('Part ' + (group + 1), input);
+     return label;
+   }));
+-});
++}
++
++async function changeSlot(change, passphrase = '') {
++  const reply = await ask('changeSlot', change, passphrase);
++  if (!reply) return;
++  if (reply.recoveryKey) {
++    showRecoveryKey(reply, true);
++  } else {
++    say('Changed.');
++  }
++}
++
+ onSubmit('confirm', async () => {
+   const groups =
+       [...$('groups').querySelectorAll('input')].map(input => input.value);
+   say('');
+   const {result} = await sendWithPromise('confirmRecoveryKey', groups);
+-  say(result === 'ok' ? 'The vault is saved.' :
++  say(result === 'ok' ? 'Saved.' :
+       result === 'wrong_secret' ? 'Those parts do not match the recovery key.' :
+       failures[result]);
+ });
+@@ -345,6 +402,28 @@ onSubmit('unlock-passphrase', async () => {
+ });
+ onSubmit('unlock-recovery',
+     () => ask('unlock', 'recovery', $('unlock-recovery-text').value));
++$('lock-after').addEventListener('change',
++    () => ask('setLockAfter', Number($('lock-after').value)));
++$('add-enclave').addEventListener('click', () => changeSlot('enclave'));
++$('remove-enclave').addEventListener(
++    'click', () => changeSlot('removeEnclave'));
++$('remove-passphrase').addEventListener(
++    'click', () => changeSlot('passphrase'));
++$('new-recovery').addEventListener('click', () => changeSlot('recovery'));
++onSubmit('change-passphrase', async () => {
++  const passphrase = $('new-passphrase').value;
++  if (passphrase !== $('new-passphrase-again').value) {
++    say('The two passphrases are different.');
++    return;
++  }
++  if (!passphrase) {
++    say(failures.weak_passphrase);
++    return;
++  }
++  $('new-passphrase').value = '';
++  $('new-passphrase-again').value = '';
++  await changeSlot('passphrase', passphrase);
++});
+ $('lock').addEventListener('click', () => ask('lock'));
+ $('retry').addEventListener('click', () => ask('retry'));
+ $('new-note').addEventListener('click', () => openEditor('', '', ''));
+diff --git a/chrome/browser/stainless_vault/vault_platform.cc b/chrome/browser/stainless_vault/vault_platform.cc
+index a2512c0158d8fded21c9e858534b67ebbd32636e..ae634f0518dad6665698f835a82b1b66fc2ccff3 100644
+--- a/chrome/browser/stainless_vault/vault_platform.cc
++++ b/chrome/browser/stainless_vault/vault_platform.cc
+@@ -5,6 +5,7 @@
+ #include <utility>
+ 
+ #include "base/command_line.h"
++#include "chrome/browser/stainless_audit/privacy_change_recorder.h"
+ #include "chrome/browser/stainless_vault/lock_triggers.h"
+ #include "content/public/browser/service_process_host.h"
+ 
+@@ -12,6 +13,22 @@ namespace stainless_vault {
+ 
+ namespace {
+ 
++// The words of the updater's `record-privacy-change` command.
++const char* EventName(VaultEvent event) {
++  switch (event) {
++    case VaultEvent::kCreated:
++      return "created";
++    case VaultEvent::kDeleted:
++      return "deleted";
++    case VaultEvent::kRecoveryKeyReplaced:
++      return "recovery-key";
++    case VaultEvent::kPassphraseChanged:
++      return "passphrase";
++    case VaultEvent::kEnclaveKeyChanged:
++      return "touch-id";
++  }
++}
++
+ class MacVaultPlatform final : public VaultPlatform {
+  public:
+   // VaultPlatform:
+@@ -28,6 +45,10 @@ class MacVaultPlatform final : public VaultPlatform {
+     triggers_ = std::make_unique<LockTriggers>(std::move(lock));
+   }
+ 
++  void Record(VaultEvent event) override {
++    stainless_audit::RecordPrivacyChange({"vault", EventName(event)});
++  }
++
+   bool HasEnclave() override { return IsEnclaveAvailable(); }
+ 
+   std::optional<EnclaveKeyPair> CreateEnclaveKey() override {
+diff --git a/chrome/browser/stainless_vault/vault_platform.h b/chrome/browser/stainless_vault/vault_platform.h
+index ffdfa629368594d25b522726129509f397b873d2..d3ad8f48646813f4fc50d75d37d165e4f1abff96 100644
+--- a/chrome/browser/stainless_vault/vault_platform.h
++++ b/chrome/browser/stainless_vault/vault_platform.h
+@@ -15,6 +15,15 @@
+ 
+ namespace stainless_vault {
+ 
++// What the audit log keeps. Never which item was used.
++enum class VaultEvent {
++  kCreated,
++  kDeleted,
++  kRecoveryKeyReplaced,
++  kPassphraseChanged,
++  kEnclaveKeyChanged,
++};
++
+ // What the vault needs from the Mac: its own process, the Secure Enclave and
+ // the prompts. Tests replace it, because they must not show a prompt.
+ class VaultPlatform {
+@@ -26,6 +35,8 @@ class VaultPlatform {
+   // Runs `lock` when the screen locks or another user takes over the Mac.
+   virtual void WatchForLock(base::RepeatingClosure lock) = 0;
+ 
++  virtual void Record(VaultEvent event) = 0;
++
+   virtual bool HasEnclave() = 0;
+   virtual std::optional<EnclaveKeyPair> CreateEnclaveKey() = 0;
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 2809bdae5ed634a2eb55c8f1173e5b933c4ca91e..a383e429a8bd8dbad7ad4e816e9db58bc23b485f 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -16,6 +16,8 @@
+ #include "base/strings/utf_string_conversion_utils.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/thread_pool.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
+ #include "crypto/secure_util.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ 
+@@ -120,8 +122,8 @@ VaultService::ResultCallback AlwaysRun(VaultService::ResultCallback callback) {
+ 
+ }  // namespace
+ 
+-struct VaultService::NewVault {
+-  ~NewVault() {
++struct VaultService::UnconfirmedKey {
++  ~UnconfirmedKey() {
+     for (std::string& group : groups) {
+       Wipe(group);
+     }
+@@ -129,10 +131,21 @@ struct VaultService::NewVault {
+ 
+   // The parts of the recovery key that the user has to type.
+   std::vector<std::string> groups;
+-  std::vector<uint8_t> header;
+-  std::vector<uint8_t> index;
++  // Has a header. For a new vault this is all of it.
++  mojom::ChangePtr change;
++  bool new_vault = false;
+ };
+ 
++void RegisterVaultPrefs(PrefRegistrySimple* registry) {
++  registry->RegisterIntegerPref(kLockAfterMinutesPref, 15);
++}
++
++VaultService::SlotChanges::SlotChanges() = default;
++VaultService::SlotChanges::SlotChanges(const SlotChanges&) = default;
++VaultService::SlotChanges::~SlotChanges() {
++  Wipe(new_passphrase);
++}
++
+ VaultService::Setup::Setup() = default;
+ VaultService::Setup::Setup(Setup&&) = default;
+ VaultService::Setup& VaultService::Setup::operator=(Setup&&) = default;
+@@ -142,16 +155,13 @@ VaultService::Setup::~Setup() {
+ 
+ VaultService::VaultService(const base::FilePath& path,
+                            std::unique_ptr<VaultPlatform> platform,
+-                           base::TimeDelta lock_delay)
++                           PrefService* prefs)
+     : platform_(std::move(platform)),
+       file_(base::ThreadPool::CreateSequencedTaskRunner(
+                 {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+                  base::TaskShutdownBehavior::BLOCK_SHUTDOWN}),
+             path),
+-      lock_timer_(
+-          FROM_HERE,
+-          lock_delay,
+-          base::BindRepeating(&VaultService::Lock, base::Unretained(this))) {
++      prefs_(prefs) {
+   base::PowerMonitor::GetInstance()->AddPowerSuspendObserver(this);
+   platform_->WatchForLock(
+       base::BindRepeating(&VaultService::Lock, weak_factory_.GetWeakPtr()));
+@@ -217,7 +227,7 @@ void VaultService::EndSession() {
+   session_factory_.InvalidateWeakPtrs();
+   lock_timer_.Stop();
+   platform_->ClosePrompt();
+-  new_vault_.reset();
++  unconfirmed_key_.reset();
+   damaged_.clear();
+   busy_ = false;
+   file_.AsyncCall(&VaultFile::Close);
+@@ -225,8 +235,33 @@ void VaultService::EndSession() {
+   worker_.reset();
+ }
+ 
++int VaultService::lock_after_minutes() const {
++  const int minutes = prefs_->GetInteger(kLockAfterMinutesPref);
++  // Someone may have edited the file.
++  return std::ranges::contains(kLockAfterMinutesChoices, minutes) ? minutes
++                                                                  : 15;
++}
++
++void VaultService::SetLockAfterMinutes(int minutes) {
++  if (!std::ranges::contains(kLockAfterMinutesChoices, minutes)) {
++    return;
++  }
++  prefs_->SetInteger(kLockAfterMinutesPref, minutes);
++  if (state_ == VaultState::kUnlocked) {
++    OnUsed();
++  }
++  observers_.Notify(&Observer::OnVaultChanged);
++}
++
+ void VaultService::OnUsed() {
+-  lock_timer_.Reset();
++  const int minutes = lock_after_minutes();
++  if (minutes == 0) {
++    lock_timer_.Stop();
++    return;
++  }
++  lock_timer_.Start(
++      FROM_HERE, base::Minutes(minutes),
++      base::BindOnce(&VaultService::Lock, base::Unretained(this)));
+ }
+ 
+ void VaultService::Create(std::optional<std::string> passphrase,
+@@ -273,7 +308,19 @@ void VaultService::OnCreated(base::OnceCallback<void(Setup)> callback,
+     std::move(callback).Run(std::move(setup));
+     return;
+   }
+-  const std::vector<std::string> groups = Groups(vault->recovery_key);
++  auto change = mojom::Change::New();
++  change->header = std::move(vault->header);
++  change->index = std::move(vault->index);
++  setup = ShowRecoveryKey(std::move(vault->recovery_key), std::move(change));
++  unconfirmed_key_->new_vault = true;
++  SetState(VaultState::kConfirmingRecoveryKey);
++  std::move(callback).Run(std::move(setup));
++}
++
++VaultService::Setup VaultService::ShowRecoveryKey(std::string recovery_key,
++                                                  mojom::ChangePtr change) {
++  Setup setup;
++  const std::vector<std::string> groups = Groups(recovery_key);
+   CHECK_GT(groups.size(), kGroupsToConfirm);
+   while (setup.groups.size() < kGroupsToConfirm) {
+     const size_t group = base::RandGenerator(groups.size());
+@@ -282,19 +329,16 @@ void VaultService::OnCreated(base::OnceCallback<void(Setup)> callback,
+     }
+   }
+   std::ranges::sort(setup.groups);
+-
+-  new_vault_ = std::make_unique<NewVault>();
++  unconfirmed_key_ = std::make_unique<UnconfirmedKey>();
+   for (size_t group : setup.groups) {
+-    new_vault_->groups.push_back(groups[group]);
++    unconfirmed_key_->groups.push_back(groups[group]);
+   }
+-  new_vault_->header = std::move(vault->header);
+-  new_vault_->index = std::move(vault->index);
++  unconfirmed_key_->change = std::move(change);
+   setup.result = VaultResult::kOk;
+-  setup.recovery_key = std::move(vault->recovery_key);
++  setup.recovery_key = std::move(recovery_key);
+   busy_ = false;
+   OnUsed();
+-  SetState(VaultState::kConfirmingRecoveryKey);
+-  std::move(callback).Run(std::move(setup));
++  return setup;
+ }
+ 
+ void VaultService::ConfirmRecoveryKey(const std::vector<std::string>& groups,
+@@ -304,19 +348,29 @@ void VaultService::ConfirmRecoveryKey(const std::vector<std::string>& groups,
+     return;
+   }
+   OnUsed();
+-  if (!std::ranges::equal(groups, new_vault_->groups, {}, &NormalizeGroup)) {
++  if (!std::ranges::equal(groups, unconfirmed_key_->groups, {},
++                          &NormalizeGroup)) {
+     busy_ = false;
+     std::move(callback).Run(VaultResult::kWrongSecret);
+     return;
+   }
+-  file_.AsyncCall(&VaultFile::Create)
+-      .WithArgs(new_vault_->header, new_vault_->index)
+-      .Then(base::BindOnce(&VaultService::OnWrittenFirstTime,
+-                           weak_factory_.GetWeakPtr(),
+-                           AlwaysRun(std::move(callback))));
++  const mojom::Change& change = *unconfirmed_key_->change;
++  auto written = base::BindOnce(&VaultService::OnConfirmedKeyWritten,
++                                weak_factory_.GetWeakPtr(),
++                                AlwaysRun(std::move(callback)));
++  if (unconfirmed_key_->new_vault) {
++    file_.AsyncCall(&VaultFile::Create)
++        .WithArgs(*change.header, change.index)
++        .Then(std::move(written));
++  } else {
++    file_.AsyncCall(&VaultFile::Write)
++        .WithArgs(change.Clone())
++        .Then(std::move(written));
++  }
+ }
+ 
+-void VaultService::OnWrittenFirstTime(ResultCallback callback, bool written) {
++void VaultService::OnConfirmedKeyWritten(ResultCallback callback,
++                                         bool written) {
+   if (state_ != VaultState::kConfirmingRecoveryKey) {
+     // It was locked while the file was written. The recovery key is confirmed,
+     // so the vault stays if it is in the file.
+@@ -331,8 +385,11 @@ void VaultService::OnWrittenFirstTime(ResultCallback callback, bool written) {
+     return;
+   }
+   // The worker made this header.
+-  header_ = *ParseHeader(new_vault_->header);
+-  new_vault_.reset();
++  header_ = *ParseHeader(*unconfirmed_key_->change->header);
++  platform_->Record(unconfirmed_key_->new_vault
++                        ? VaultEvent::kCreated
++                        : VaultEvent::kRecoveryKeyReplaced);
++  unconfirmed_key_.reset();
+   busy_ = false;
+   SetState(VaultState::kUnlocked);
+   std::move(callback).Run(VaultResult::kOk);
+@@ -465,10 +522,12 @@ void VaultService::FailUnlock(VaultResult result, ResultCallback callback) {
+ 
+ void VaultService::Lock() {
+   switch (state_) {
+-    case VaultState::kConfirmingRecoveryKey:
++    case VaultState::kConfirmingRecoveryKey: {
++      const bool new_vault = unconfirmed_key_->new_vault;
+       EndSession();
+-      SetState(VaultState::kNone);
++      SetState(new_vault ? VaultState::kNone : VaultState::kLocked);
+       return;
++    }
+     case VaultState::kLocked:
+     case VaultState::kUnlocked:
+       EndSession();
+@@ -499,7 +558,9 @@ void VaultService::List(
+ void VaultService::Put(const std::optional<ItemId>& id,
+                        mojom::ItemContentPtr content,
+                        ResultCallback callback) {
+-  if (state_ != VaultState::kUnlocked) {
++  // While the ways to unlock change, the file does not know the key yet that
++  // the worker would use.
++  if (busy_ || state_ != VaultState::kUnlocked) {
+     std::move(callback).Run(VaultResult::kNotNow);
+     return;
+   }
+@@ -511,7 +572,7 @@ void VaultService::Put(const std::optional<ItemId>& id,
+ }
+ 
+ void VaultService::Remove(const ItemId& id, ResultCallback callback) {
+-  if (state_ != VaultState::kUnlocked) {
++  if (busy_ || state_ != VaultState::kUnlocked) {
+     std::move(callback).Run(VaultResult::kNotNow);
+     return;
+   }
+@@ -602,6 +663,132 @@ void VaultService::OnRevealed(
+   std::move(callback).Run(VaultResult::kOk, values->at(field));
+ }
+ 
++void VaultService::ChangeSlots(const SlotChanges& changes,
++                               base::OnceCallback<void(Setup)> callback) {
++  using Change = SlotChanges::Change;
++  const auto remains = [this](Change change, SlotType type) {
++    return change == Change::kReplace ||
++           (change == Change::kKeep && HasSlot(type));
++  };
++  CHECK_EQ(1, changes.new_recovery_key + (changes.passphrase != Change::kKeep) +
++                  (changes.enclave != Change::kKeep));
++  VaultResult refused = VaultResult::kOk;
++  if (changes.passphrase == Change::kReplace &&
++      CountCharacters(changes.new_passphrase) < kMinPassphraseLength) {
++    refused = VaultResult::kWeakPassphrase;
++  } else if (!remains(changes.passphrase, SlotType::kPassphrase) &&
++             !remains(changes.enclave, SlotType::kEnclave)) {
++    refused = VaultResult::kNeedsUnlockMethod;
++  } else if (!Begin({VaultState::kUnlocked})) {
++    refused = VaultResult::kNotNow;
++  }
++  if (refused != VaultResult::kOk) {
++    Setup setup;
++    setup.result = refused;
++    std::move(callback).Run(std::move(setup));
++    return;
++  }
++  OnUsed();
++  platform_->AskForUser(
++      u"change how your vault opens",
++      base::BindOnce(&VaultService::OnChangeSlotsAllowed,
++                     session_factory_.GetWeakPtr(), changes,
++                     mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                         std::move(callback), Setup())));
++}
++
++void VaultService::OnChangeSlotsAllowed(
++    const SlotChanges& changes,
++    base::OnceCallback<void(Setup)> callback,
++    base::expected<void, EnclaveError> allowed) {
++  using Change = SlotChanges::Change;
++  Setup setup;
++  mojom::NewEnclaveKeyPtr enclave;
++  if (!allowed.has_value()) {
++    setup.result = ToResult(allowed.error());
++  } else if (changes.enclave == Change::kReplace) {
++    std::optional<EnclaveKeyPair> key = platform_->CreateEnclaveKey();
++    if (key) {
++      enclave = mojom::NewEnclaveKey::New(mojom::EnclaveKey::New(
++          std::move(key->public_key), std::move(key->saved_key)));
++      setup.result = VaultResult::kOk;
++    } else {
++      setup.result = VaultResult::kFailed;
++    }
++  } else {
++    if (changes.enclave == Change::kRemove) {
++      enclave = mojom::NewEnclaveKey::New();
++    }
++    setup.result = VaultResult::kOk;
++  }
++  if (setup.result != VaultResult::kOk) {
++    busy_ = false;
++    std::move(callback).Run(std::move(setup));
++    return;
++  }
++  mojom::NewPassphrasePtr passphrase;
++  if (changes.passphrase != Change::kKeep) {
++    passphrase =
++        mojom::NewPassphrase::New(changes.passphrase == Change::kReplace
++                                      ? std::optional(changes.new_passphrase)
++                                      : std::nullopt);
++  }
++  worker_->ReplaceSlots(changes.new_recovery_key, std::move(passphrase),
++                        std::move(enclave),
++                        base::BindOnce(&VaultService::OnSlotsReplaced,
++                                       session_factory_.GetWeakPtr(), changes,
++                                       std::move(callback)));
++}
++
++void VaultService::OnSlotsReplaced(const SlotChanges& changes,
++                                   base::OnceCallback<void(Setup)> callback,
++                                   mojom::ReplacedSlotsPtr slots) {
++  if (!slots) {
++    busy_ = false;
++    Setup setup;
++    setup.result = VaultResult::kFailed;
++    std::move(callback).Run(std::move(setup));
++    return;
++  }
++  if (slots->recovery_key) {
++    Setup setup = ShowRecoveryKey(std::move(*slots->recovery_key),
++                                  std::move(slots->change));
++    SetState(VaultState::kConfirmingRecoveryKey);
++    std::move(callback).Run(std::move(setup));
++    return;
++  }
++  std::vector<uint8_t> header = *slots->change->header;
++  file_.AsyncCall(&VaultFile::Write)
++      .WithArgs(std::move(slots->change))
++      .Then(base::BindOnce(&VaultService::OnSlotsWritten,
++                           session_factory_.GetWeakPtr(), changes,
++                           std::move(header), std::move(callback)));
++}
++
++void VaultService::OnSlotsWritten(const SlotChanges& changes,
++                                  std::vector<uint8_t> header,
++                                  base::OnceCallback<void(Setup)> callback,
++                                  bool written) {
++  Setup setup;
++  setup.result = written ? VaultResult::kOk : VaultResult::kFailed;
++  if (written) {
++    busy_ = false;
++    // The worker made this header.
++    header_ = *ParseHeader(header);
++    if (changes.passphrase != SlotChanges::Change::kKeep) {
++      platform_->Record(VaultEvent::kPassphraseChanged);
++    }
++    if (changes.enclave != SlotChanges::Change::kKeep) {
++      platform_->Record(VaultEvent::kEnclaveKeyChanged);
++    }
++    observers_.Notify(&Observer::OnVaultChanged);
++  } else {
++    LOG(ERROR) << "Locking the vault because a change could not be saved";
++    Lock();
++  }
++  std::move(callback).Run(std::move(setup));
++}
++
+ void VaultService::Delete(ResultCallback callback) {
+   if (!Begin({VaultState::kLocked, VaultState::kUnlocked, VaultState::kDamaged,
+               VaultState::kNewerFormat})) {
+@@ -632,6 +819,9 @@ void VaultService::OnDeleteAllowed(ResultCallback callback,
+ void VaultService::OnDeleted(ResultCallback callback, bool deleted) {
+   // Shows what is left if this failed.
+   ReadHeader();
++  if (deleted) {
++    platform_->Record(VaultEvent::kDeleted);
++  }
+   std::move(callback).Run(deleted ? VaultResult::kOk : VaultResult::kFailed);
+ }
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 4fb5dea26e2a540b797c1f8c5ab7f3317bde8c92..f3cdf18460de61fd123e6916075e1bcb33bb287b 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -11,6 +11,7 @@
+ 
+ #include "base/files/file_path.h"
+ #include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/observer_list.h"
+ #include "base/observer_list_types.h"
+@@ -25,14 +26,18 @@
+ #include "components/stainless_vault/vault.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ 
++class PrefRegistrySimple;
++class PrefService;
++
+ namespace stainless_vault {
+ 
+ enum class VaultState {
+   // The file is being looked at.
+   kLoading,
+   kNone,
+-  // A new vault waits until the user typed parts of the recovery key. It is not
+-  // in the file yet: leaving now leaves nothing behind.
++  // A new recovery key waits until the user typed parts of it. The file does
++  // not
++  // know it yet: locking now leaves no vault, or the old one.
+   kConfirmingRecoveryKey,
+   kLocked,
+   kUnlocked,
+@@ -63,7 +68,14 @@ enum class VaultResult {
+ };
+ 
+ inline constexpr size_t kMinPassphraseLength = 12;
+-inline constexpr base::TimeDelta kDefaultLockDelay = base::Minutes(15);
++
++// Minutes without use before the vault locks; 0 is never.
++inline constexpr char kLockAfterMinutesPref[] =
++    "stainless.vault.lock_after_minutes";
++inline constexpr int kLockAfterMinutesChoices[] = {1,  5,   15,  30,
++                                                   60, 240, 480, 0};
++
++void RegisterVaultPrefs(PrefRegistrySimple* registry);
+ 
+ // The vault of one profile. It decides when the vault is open and asks for the
+ // user; keys and items are in the worker process, which only exists while the
+@@ -76,6 +88,21 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+     virtual void OnVaultChanged() = 0;
+   };
+ 
++  // One change of the ways to unlock.
++  struct SlotChanges {
++    SlotChanges();
++    SlotChanges(const SlotChanges&);
++    ~SlotChanges();
++
++    enum class Change { kKeep, kReplace, kRemove };
++
++    bool new_recovery_key = false;
++    Change passphrase = Change::kKeep;
++    std::string new_passphrase;
++    // kReplace makes a new key in this Mac's enclave.
++    Change enclave = Change::kKeep;
++  };
++
+   using ResultCallback = base::OnceCallback<void(VaultResult)>;
+ 
+   struct Setup {
+@@ -85,7 +112,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+     ~Setup();
+ 
+     VaultResult result = VaultResult::kCancelled;
+-    // To show once.
++    // To show once. Empty if ChangeSlots() did not make a new one.
+     std::string recovery_key;
+     // The groups of it that ConfirmRecoveryKey() wants, counted from 0.
+     std::vector<size_t> groups;
+@@ -93,7 +120,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+ 
+   VaultService(const base::FilePath& path,
+                std::unique_ptr<VaultPlatform> platform,
+-               base::TimeDelta lock_delay = kDefaultLockDelay);
++               PrefService* prefs);
+   VaultService(const VaultService&) = delete;
+   VaultService& operator=(const VaultService&) = delete;
+   ~VaultService() override;
+@@ -112,7 +139,8 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void Create(std::optional<std::string> passphrase,
+               bool use_enclave,
+               base::OnceCallback<void(Setup)> callback);
+-  // Writes the vault if `groups` are the right parts of the recovery key.
++  // Writes the new vault or recovery key if `groups` are the right parts of the
++  // recovery key.
+   void ConfirmRecoveryKey(const std::vector<std::string>& groups,
+                           ResultCallback callback);
+ 
+@@ -122,6 +150,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void UnlockWithRecoveryKey(const std::string& recovery_key,
+                              ResultCallback callback);
+ 
++  int lock_after_minutes() const;
++  // Ignores what is not in kLockAfterMinutesChoices.
++  void SetLockAfterMinutes(int minutes);
++
+   // Looks at the file again if it could not be read.
+   void Retry();
+ 
+@@ -140,6 +172,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   using RevealCallback =
+       base::OnceCallback<void(VaultResult, const std::string& value)>;
+   void Reveal(const ItemId& id, mojom::Field field, RevealCallback callback);
++  // A new recovery key is used once ConfirmRecoveryKey() worked. Locking before
++  // that keeps the old one.
++  void ChangeSlots(const SlotChanges& changes,
++                   base::OnceCallback<void(Setup)> callback);
+   // Also works while the vault is locked or cannot be read. There is no way
+   // back.
+   void Delete(ResultCallback callback);
+@@ -154,7 +190,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void OnSuspend() override;
+ 
+  private:
+-  struct NewVault;
++  struct UnconfirmedKey;
+ 
+   void SetState(VaultState state);
+   void ReadHeader();
+@@ -166,9 +202,11 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void EndSession();
+   void OnUsed();
+ 
++  // Waits for ConfirmRecoveryKey().
++  Setup ShowRecoveryKey(std::string recovery_key, mojom::ChangePtr change);
+   void OnCreated(base::OnceCallback<void(Setup)> callback,
+                  mojom::NewVaultPtr vault);
+-  void OnWrittenFirstTime(ResultCallback callback, bool written);
++  void OnConfirmedKeyWritten(ResultCallback callback, bool written);
+ 
+   // `secret` is empty for the enclave, which is asked after the file was read.
+   void Unlock(mojom::SlotSecretPtr secret, ResultCallback callback);
+@@ -203,6 +241,17 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+       RevealCallback callback,
+       const std::optional<base::flat_map<mojom::Field, std::string>>& values);
+ 
++  void OnChangeSlotsAllowed(const SlotChanges& changes,
++                            base::OnceCallback<void(Setup)> callback,
++                            base::expected<void, EnclaveError> allowed);
++  void OnSlotsReplaced(const SlotChanges& changes,
++                       base::OnceCallback<void(Setup)> callback,
++                       mojom::ReplacedSlotsPtr slots);
++  void OnSlotsWritten(const SlotChanges& changes,
++                      std::vector<uint8_t> header,
++                      base::OnceCallback<void(Setup)> callback,
++                      bool written);
++
+   void OnDeleteAllowed(ResultCallback callback,
+                        base::expected<void, EnclaveError> allowed);
+   void OnDeleted(ResultCallback callback, bool deleted);
+@@ -212,10 +261,11 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   VaultState state_ = VaultState::kLoading;
+   Header header_;
+   bool busy_ = false;
+-  std::unique_ptr<NewVault> new_vault_;
++  std::unique_ptr<UnconfirmedKey> unconfirmed_key_;
+   std::vector<ItemId> damaged_;
+   mojo::Remote<mojom::VaultWorker> worker_;
+-  base::RetainingOneShotTimer lock_timer_;
++  const raw_ptr<PrefService> prefs_;
++  base::OneShotTimer lock_timer_;
+   base::ObserverList<Observer> observers_;
+ 
+   // Everything that must not go on after the vault was locked.
+diff --git a/chrome/browser/stainless_vault/vault_service_factory.cc b/chrome/browser/stainless_vault/vault_service_factory.cc
+index 2ae8d823d6828af8adb9a33ced61245b7895af3b..2ebf3eea23c98c7b5a6fcd1beccb6f91621c20ff 100644
+--- a/chrome/browser/stainless_vault/vault_service_factory.cc
++++ b/chrome/browser/stainless_vault/vault_service_factory.cc
+@@ -44,8 +44,9 @@ VaultServiceFactory::~VaultServiceFactory() = default;
+ std::unique_ptr<KeyedService>
+ VaultServiceFactory::BuildServiceInstanceForBrowserContext(
+     content::BrowserContext* context) const {
+-  return std::make_unique<VaultService>(context->GetPath().Append(kFileName),
+-                                        CreateVaultPlatform());
++  return std::make_unique<VaultService>(
++      context->GetPath().Append(kFileName), CreateVaultPlatform(),
++      Profile::FromBrowserContext(context)->GetPrefs());
+ }
+ 
+ }  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index b956f922d592c9ee3fca3d9a097d4e67d4a67b42..2cdd1809f86cfd643ff3199938ce22906b679ae0 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -11,11 +11,13 @@
+ #include "base/files/file_util.h"
+ #include "base/files/scoped_temp_dir.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
+ #include "base/test/power_monitor_test.h"
+ #include "base/test/run_until.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
++#include "components/prefs/testing_pref_service.h"
+ #include "components/stainless_vault/worker/vault_worker.h"
+ #include "mojo/core/test/scoped_mojo_support.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -41,11 +43,27 @@ class FakePlatform : public VaultPlatform {
+   }
+   bool HasEnclave() override { return true; }
+   std::optional<EnclaveKeyPair> CreateEnclaveKey() override {
+-    return std::nullopt;
++    // The base point of P-256. Its private key is 1, so the secret that the
++    // enclave would agree on is the peer key's first coordinate.
++    EnclaveKeyPair key;
++    CHECK(base::HexStringToBytes(
++        "046B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296"
++        "4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5",
++        &key.public_key));
++    key.saved_key = {1};
++    return key;
+   }
+-  void AskForSlotSecret(const Slot&, EnclavePrompt::Callback) override {
+-    ADD_FAILURE() << "No vault in these tests has an enclave slot";
++  void AskForSlotSecret(const Slot& slot,
++                        EnclavePrompt::Callback callback) override {
++    ++prompts;
++    if (!answer.has_value()) {
++      std::move(callback).Run(base::unexpected(answer.error()));
++      return;
++    }
++    std::move(callback).Run(
++        SecretKey(EnclavePeerKey(slot).subspan<1, SecretKey::kSize>()));
+   }
++  void Record(VaultEvent event) override { events.push_back(event); }
+   void AskForUser(const std::u16string&,
+                   EnclavePrompt::ConfirmCallback callback) override {
+     ++prompts;
+@@ -64,12 +82,14 @@ class FakePlatform : public VaultPlatform {
+   EnclavePrompt::ConfirmCallback pending;
+   int prompts = 0;
+   int workers = 0;
++  std::vector<VaultEvent> events;
+ };
+ 
+ class StainlessVaultServiceTest : public testing::Test {
+  protected:
+   void SetUp() override {
+     ASSERT_TRUE(directory_.CreateUniqueTempDir());
++    RegisterVaultPrefs(prefs_.registry());
+     Start();
+   }
+ 
+@@ -84,7 +104,8 @@ class StainlessVaultServiceTest : public testing::Test {
+     environment_.RunUntilIdle();
+     auto platform = std::make_unique<FakePlatform>();
+     platform_ = platform.get();
+-    service_ = std::make_unique<VaultService>(path(), std::move(platform));
++    service_ =
++        std::make_unique<VaultService>(path(), std::move(platform), &prefs_);
+     WaitWhile(VaultState::kLoading);
+   }
+ 
+@@ -128,6 +149,30 @@ class StainlessVaultServiceTest : public testing::Test {
+     return result.Get();
+   }
+ 
++  VaultResult UnlockWithRecoveryKey(const std::string& key) {
++    base::test::TestFuture<VaultResult> result;
++    service_->UnlockWithRecoveryKey(key, result.GetCallback());
++    return result.Get();
++  }
++
++  VaultResult UnlockWithEnclave() {
++    base::test::TestFuture<VaultResult> result;
++    service_->UnlockWithEnclave(result.GetCallback());
++    return result.Get();
++  }
++
++  VaultService::Setup Change(const VaultService::SlotChanges& changes) {
++    base::test::TestFuture<VaultService::Setup> setup;
++    service_->ChangeSlots(changes, setup.GetCallback());
++    return setup.Take();
++  }
++
++  VaultResult Confirm(const VaultService::Setup& setup) {
++    base::test::TestFuture<VaultResult> confirmed;
++    service_->ConfirmRecoveryKey(AskedGroups(setup), confirmed.GetCallback());
++    return confirmed.Get();
++  }
++
+   VaultResult SaveNote(const std::string& title, const std::string& text) {
+     auto content = mojom::ItemContent::New();
+     content->kind = mojom::ItemKind::kNote;
+@@ -163,6 +208,7 @@ class StainlessVaultServiceTest : public testing::Test {
+   mojo::core::test::ScopedMojoSupport mojo_;
+   base::test::ScopedPowerMonitorTestSource power_;
+   base::ScopedTempDir directory_;
++  TestingPrefServiceSimple prefs_;
+   std::unique_ptr<VaultService> service_;
+   raw_ptr<FakePlatform> platform_ = nullptr;
+ };
+@@ -312,6 +358,108 @@ TEST_F(StainlessVaultServiceTest, LocksIfAChangeCannotBeSaved) {
+   EXPECT_EQ(List().size(), 1u);
+ }
+ 
++TEST_F(StainlessVaultServiceTest, UsesTheChosenLockTime) {
++  MakeVault();
++  EXPECT_EQ(service_->lock_after_minutes(), 15);
++  service_->SetLockAfterMinutes(7);
++  EXPECT_EQ(service_->lock_after_minutes(), 15);
++  service_->SetLockAfterMinutes(1);
++  environment_.FastForwardBy(base::Minutes(1));
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++
++  service_->SetLockAfterMinutes(0);
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  environment_.FastForwardBy(base::Days(2));
++  EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++  platform_->screen_locked.Run();
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++  // A value that someone wrote into the file.
++  prefs_.SetInteger(kLockAfterMinutesPref, -5);
++  EXPECT_EQ(service_->lock_after_minutes(), 15);
++}
++
++TEST_F(StainlessVaultServiceTest, ChangesThePassphrase) {
++  MakeVault();
++  EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
++  VaultService::SlotChanges changes;
++  changes.passphrase = VaultService::SlotChanges::Change::kReplace;
++  changes.new_passphrase = "short";
++  EXPECT_EQ(Change(changes).result, VaultResult::kWeakPassphrase);
++
++  changes.new_passphrase = "second synthetic passphrase";
++  platform_->answer = base::unexpected(EnclaveError::kNeedsUser);
++  EXPECT_EQ(Change(changes).result, VaultResult::kNeedsUser);
++  platform_->answer = base::ok();
++  const VaultService::Setup changed = Change(changes);
++  EXPECT_EQ(changed.result, VaultResult::kOk);
++  EXPECT_EQ(changed.recovery_key, "");
++  // Goes on with the new key.
++  EXPECT_EQ(SaveNote("Later", "text"), VaultResult::kOk);
++  EXPECT_EQ(platform_->events, std::vector({VaultEvent::kCreated,
++                                            VaultEvent::kPassphraseChanged}));
++
++  Start();
++  EXPECT_EQ(Unlock(), VaultResult::kWrongSecret);
++  EXPECT_EQ(Unlock(changes.new_passphrase), VaultResult::kOk);
++  EXPECT_TRUE(service_->damaged_items().empty());
++  EXPECT_EQ(List().size(), 2u);
++}
++
++TEST_F(StainlessVaultServiceTest, KeepsOneWayToUnlock) {
++  using Change = VaultService::SlotChanges::Change;
++  MakeVault();
++  VaultService::SlotChanges remove_passphrase;
++  remove_passphrase.passphrase = Change::kRemove;
++  EXPECT_EQ(this->Change(remove_passphrase).result,
++            VaultResult::kNeedsUnlockMethod);
++
++  VaultService::SlotChanges add_enclave;
++  add_enclave.enclave = Change::kReplace;
++  EXPECT_EQ(this->Change(add_enclave).result, VaultResult::kOk);
++  EXPECT_TRUE(service_->HasSlot(SlotType::kEnclave));
++  EXPECT_EQ(this->Change(remove_passphrase).result, VaultResult::kOk);
++  EXPECT_FALSE(service_->HasSlot(SlotType::kPassphrase));
++
++  VaultService::SlotChanges remove_enclave;
++  remove_enclave.enclave = Change::kRemove;
++  EXPECT_EQ(this->Change(remove_enclave).result,
++            VaultResult::kNeedsUnlockMethod);
++
++  service_->Lock();
++  EXPECT_EQ(Unlock(), VaultResult::kWrongSecret);
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_EQ(UnlockWithEnclave(), VaultResult::kCancelled);
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++  platform_->answer = base::ok();
++  EXPECT_EQ(UnlockWithEnclave(), VaultResult::kOk);
++}
++
++TEST_F(StainlessVaultServiceTest, ReplacesTheRecoveryKeyOnlyOnceItIsSaved) {
++  const std::string first = MakeVault();
++  EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
++  VaultService::SlotChanges changes;
++  changes.new_recovery_key = true;
++
++  const VaultService::Setup abandoned = Change(changes);
++  EXPECT_EQ(service_->state(), VaultState::kConfirmingRecoveryKey);
++  EXPECT_EQ(SaveNote("Too early", "text"), VaultResult::kNotNow);
++  service_->Lock();
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++  EXPECT_EQ(UnlockWithRecoveryKey(abandoned.recovery_key),
++            VaultResult::kWrongSecret);
++  EXPECT_EQ(UnlockWithRecoveryKey(first), VaultResult::kOk);
++
++  const VaultService::Setup saved = Change(changes);
++  EXPECT_EQ(Confirm(saved), VaultResult::kOk);
++  EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++  EXPECT_EQ(platform_->events, std::vector({VaultEvent::kCreated,
++                                            VaultEvent::kRecoveryKeyReplaced}));
++  service_->Lock();
++  EXPECT_EQ(UnlockWithRecoveryKey(first), VaultResult::kWrongSecret);
++  EXPECT_EQ(UnlockWithRecoveryKey(saved.recovery_key), VaultResult::kOk);
++  EXPECT_EQ(List().size(), 1u);
++}
++
+ TEST_F(StainlessVaultServiceTest, DeletingAsksAndLeavesNothing) {
+   MakeVault();
+   platform_->answer = base::unexpected(EnclaveError::kCancelled);
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 021cd7245f6387f71163a4546c5f8f30886f6f10..95b5b2f34010b69e3d627a08ae1e1a91a9350699 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -104,6 +104,8 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("showNote", 2, &VaultHandler::ShowNote);
+     Register("removeItem", 2, &VaultHandler::RemoveItem);
+     Register("deleteVault", 1, &VaultHandler::DeleteVault);
++    Register("changeSlot", 3, &VaultHandler::ChangeSlot);
++    Register("setLockAfter", 2, &VaultHandler::SetLockAfter);
+   }
+ 
+   void OnJavascriptAllowed() override {
+@@ -153,7 +155,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     return VaultServiceFactory::GetForProfile(Profile::FromWebUI(web_ui()));
+   }
+ 
+-  // The recovery key was only on this page, so nobody else can finish.
++  // The new recovery key was only on this page, so nobody else can finish.
+   void AbandonSetup() {
+     if (std::exchange(setting_up_, false)) {
+       if (VaultService* vault = service();
+@@ -201,6 +203,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+         base::DictValue()
+             .Set("state", StateName(vault.state()))
+             .Set("hasEnclave", vault.HasEnclave())
++            .Set("lockAfter", vault.lock_after_minutes())
+             .Set("enclaveSlot", vault.HasSlot(SlotType::kEnclave))
+             .Set("passphraseSlot", vault.HasSlot(SlotType::kPassphrase))
+             .Set("items", std::move(items))
+@@ -213,12 +216,12 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     const std::string& passphrase = args[1].GetString();
+     vault.Create(passphrase.empty() ? std::nullopt : std::optional(passphrase),
+                  args[2].GetBool(),
+-                 base::BindOnce(&VaultHandler::OnCreated, weak_.GetWeakPtr(),
++                 base::BindOnce(&VaultHandler::SendSetup, weak_.GetWeakPtr(),
+                                 callback.Clone()));
+   }
+ 
+-  void OnCreated(base::Value callback, VaultService::Setup setup) {
+-    setting_up_ = setup.result == VaultResult::kOk;
++  void SendSetup(base::Value callback, VaultService::Setup setup) {
++    setting_up_ = !setup.recovery_key.empty();
+     base::ListValue groups;
+     for (size_t group : setup.groups) {
+       groups.Append(static_cast<int>(group));
+@@ -319,7 +322,36 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     vault.Delete(Reply(callback));
+   }
+ 
+-  // This page shows the recovery key of a vault that is not saved yet.
++  // The passphrase is empty if there is none or it is removed.
++  void ChangeSlot(VaultService& vault,
++                  const base::Value& callback,
++                  const base::ListValue& args) {
++    using Change = VaultService::SlotChanges::Change;
++    const std::string& change = args[1].GetString();
++    VaultService::SlotChanges changes;
++    if (change == "recovery") {
++      changes.new_recovery_key = true;
++    } else if (change == "passphrase") {
++      changes.new_passphrase = args[2].GetString();
++      changes.passphrase =
++          changes.new_passphrase.empty() ? Change::kRemove : Change::kReplace;
++    } else {
++      changes.enclave =
++          change == "removeEnclave" ? Change::kRemove : Change::kReplace;
++    }
++    vault.ChangeSlots(
++        changes, base::BindOnce(&VaultHandler::SendSetup, weak_.GetWeakPtr(),
++                                callback.Clone()));
++  }
++
++  void SetLockAfter(VaultService& vault,
++                    const base::Value& callback,
++                    const base::ListValue& args) {
++    vault.SetLockAfterMinutes(args[1].GetInt());
++    Resolve(callback.Clone(), VaultResult::kOk);
++  }
++
++  // This page shows a recovery key that is not in use yet.
+   bool setting_up_ = false;
+   base::ScopedObservation<VaultService, VaultService::Observer> observation_{
+       this};

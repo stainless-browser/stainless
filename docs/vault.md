@@ -21,11 +21,24 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 ## Use it
 
 - The list shows the titles of your notes. Opening a note asks for Touch ID or your password every time.
-- The vault locks after 15 minutes without use, and when the Mac sleeps, the screen locks, another user takes
-  over, the profile closes or the vault's own process stops.
+- The vault locks after 15 minutes without use (you can choose 1 minute to 8 hours, or never), and when the Mac
+  sleeps, the screen locks, another user takes over, the profile closes or the vault's own process stops.
 - **Delete this vault** also asks, and works while the vault is locked. It cannot be undone.
 
 If the vault file is damaged or a newer Stainless wrote it, the page says so and leaves the file as it is.
+
+## Change how it opens
+
+Unlock the vault and open **Ways to unlock**. You can renew or turn off Touch ID, set, change or remove the passphrase,
+and make a new recovery key. Each change asks for Touch ID or your password. Touch ID or a passphrase must remain.
+
+A new recovery key counts only after you typed three parts of it back. If you cancel, the vault locks and the old
+key stays valid.
+
+Every change makes a new key for the whole vault. An old copy of the vault file, for example in a backup, still opens
+with the old secret. If someone may have both, change what you kept in the vault too.
+
+After you opened the vault on another Mac with the recovery key, choose **Renew for this Mac** to use Touch ID there.
 
 ## What it protects
 
@@ -37,6 +50,9 @@ the network.
 It does **not** protect from a program that runs under your macOS account: it could imitate Stainless or read its
 memory while the vault is open. Previews are not signed with an Apple Developer ID, so macOS cannot tell a changed
 copy apart. The [threat model](vault-design.md#threat-model) lists every case.
+
+The [audit log](audit-log.md) of the installed app records that a vault was created, deleted or opens in another way. It
+never records which item you used.
 
 ## Where it is not available
 
@@ -50,5 +66,4 @@ stays in the Secure Enclave of the Mac that made it. Use the passphrase or the r
 
 ## Not there yet
 
-Changing the passphrase or the recovery key, choosing the time until it locks, and the entries in the
-[audit log](audit-log.md) come next, then passwords. The [order of work](vault-design.md#order-of-work) has the rest.
+Passwords come next. The [order of work](vault-design.md#order-of-work) has the rest.
