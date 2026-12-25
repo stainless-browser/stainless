@@ -20,6 +20,7 @@ There is one row per represented process, even when multiple visible tabs share 
 | CPU (%) | Chromium's last completed background sample for the whole process. 100% represents one CPU core; multithreaded processes can exceed 100%. |
 | Memory footprint (MiB) | Chromium's process footprint in mebibytes, rounded to one decimal place. 1 MiB is 1,048,576 bytes. It is not an exact tab allocation, JS heap, or total physical RAM impact. |
 | Network (KiB/s) | Data the whole process sent and received during Chromium's last sample, in kibibytes per second, rounded to one decimal place. 1 KiB is 1,024 bytes. It is a rate, not a running total. |
+| Battery use, estimate (W) | Average power of the whole process over about the last five seconds, in watts, from the energy that macOS counts for it. |
 | Site storage (MiB) | What the sites of the row's tabs keep in databases, service worker caches and files, in mebibytes, rounded to one decimal place. **n/a** for rows without a website. |
 
 Renderer rows can include out-of-process frames and cached renderers associated
@@ -34,6 +35,12 @@ a tab, such as the browser's own requests, to the Browser row, which can include
 profiles. The first network sample can contain data counted before the overview asked for
 rates, for example while the background tab memory limit was sampling. The overview skips that
 sample, so network readings can appear a moment after CPU and memory.
+
+Battery use is an **estimate**. It is the change in the energy counter that macOS keeps for each process,
+divided by the time between two readings. It is not a reading of the battery: the screen is not in it, and
+macOS does not say how completely it covers graphics and wireless work. The value is shown on mains
+power too. It is for comparing rows, not for working out how long the battery will last. A Mac that does
+not count energy per process shows **Unavailable**.
 
 Site storage comes from Chromium's storage quota system and is read again about every ten seconds
 while the overview is open. It belongs to the site, not to the tab: two tabs of the same site show the
@@ -71,7 +78,8 @@ same-user isolation claim.
 Everything stays in the browser process and transient native view state. There
 is no history persistence, export, telemetry, account, cloud endpoint, helper
 protocol, root privilege or new runtime service. The view requests only CPU,
-memory and network-rate refreshes at Chromium's one-second observer cadence. Closing it or its
+memory and network-rate refreshes at Chromium's one-second observer cadence, and reads the energy
+counters and site storage itself, less often. Closing it or its
 owner removes its tab/provider observers and clears its rows. If another resource
 view or Chromium Task Manager is open, Chromium retains only the refresh work
 required by those remaining observers.
@@ -204,7 +212,7 @@ Headers, the table name and unavailable status use native accessibility and
 localized resources. New Stainless labels follow the existing untranslated
 resource convention; physical keyboard/VoiceOver evidence remains separate.
 
-The view does not activate tabs. Battery, extension, workspace, agent and model
+The view does not activate tabs. Extension, workspace, agent and model
 metrics and dashboard adapters are not implemented here. No numerical performance or
 reliability gate is introduced.
 Ordinary browsing is unchanged. Chromium's existing Task Manager keeps its

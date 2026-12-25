@@ -270,8 +270,8 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    freezing votes, and an opt-in, per-profile
    [background tab memory limit](resource-overview.md#background-tab-memory-limit), off by
    default, hibernates only background tabs that lose nothing. A
-   [network rate](resource-overview.md#metrics-and-attribution) is shown per process and [site storage](resource-overview.md#metrics-and-attribution) per tab. Battery
-   metrics, other resource domains and adapters remain unimplemented. This
+   [network rate](resource-overview.md#metrics-and-attribution) and estimated battery use are shown per process,
+   and site storage for the sites of the tabs. Other resource domains and adapters remain unimplemented. This
    source slice is not an installed-preview update or completion of #29.
 
 **Exit gate:** Separate profiles cannot read each other's protected data; migration/restart/safe-mode
