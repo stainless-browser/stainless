@@ -2,8 +2,8 @@
 
 *Current source.* Installed previews do not have this yet.
 
-**Settings > Privacy and security > Site settings > Allowed permissions** lists everything you allowed
-sites to do, on one page. Chromium shows the same settings per site or per permission only.
+**Settings > Privacy and security > Site settings > Allowed permissions** lists what you allowed sites
+to do, on one page. Chromium shows the same settings per site or per permission only.
 
 Each entry shows:
 

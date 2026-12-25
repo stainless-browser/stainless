@@ -1449,9 +1449,9 @@ fn check_permission_list(driver: &Driver, session: &str) -> Result<()> {
                 return null;
             };
             const rows = () => [...find(document, 'settings-permission-list-page')
-                ?.shadowRoot.querySelectorAll('.grant') ?? []];
+                ?.shadowRoot?.querySelectorAll('.grant') ?? []];
             const isEmpty = () => find(document, 'settings-permission-list-page')
-                ?.shadowRoot.querySelector('#empty')?.hidden === false;
+                ?.shadowRoot?.querySelector('#empty')?.hidden === false;
             async function until(condition, step) {
                 while (!condition()) {
                     if (Date.now() > deadline) throw new Error(`Timed out: ${step}`);
