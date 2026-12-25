@@ -32,6 +32,16 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 
 If the vault file is damaged or a newer Stainless wrote it, the page says so and leaves the file as it is.
 
+## Import the passwords you have
+
+**Import passwords that Stainless saved** shows what this profile's password manager has, without the passwords:
+what is new, what the vault already has and what cannot be imported. **Import** copies the new ones with their notes.
+
+- Nothing in the vault is replaced. If a password changed since the last import, you get a second item.
+- Only passwords for forms on HTTPS sites and this Mac can be imported. Those for plain HTTP sites, server prompts
+  and Android apps stay where they are.
+- The saved passwords are not deleted, because the vault does not fill websites yet.
+
 ## Change how it opens
 
 Unlock the vault and open **Ways to unlock**. You can renew or turn off Touch ID, set, change or remove the passphrase,
@@ -61,8 +71,8 @@ never records which item you used.
 
 ## Where it is not available
 
-Incognito, managed Incognito and Guest have no vault. Your saved passwords are still in Chromium's password manager,
-and the vault does not read them.
+Incognito, managed Incognito and Guest have no vault. Your saved passwords are still in Chromium's password manager.
+The vault reads them only when you open the import.
 
 ## Backups and other Macs
 
@@ -71,4 +81,4 @@ stays in the Secure Enclave of the Mac that made it. Use the passphrase or the r
 
 ## Not there yet
 
-Saving and filling passwords on websites and importing the ones you already have come next. The [order of work](vault-design.md#order-of-work) has the rest.
+Saving and filling passwords on websites come next. The [order of work](vault-design.md#order-of-work) has the rest.

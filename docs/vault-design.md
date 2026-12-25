@@ -80,11 +80,12 @@ network service cannot get it.
 | --- | --- |
 | `Create(passphrase, enclave key)` | The recovery key to show once, and the new file |
 | `Unlock(slot secret, header, index)`, `Load(items)` | A reason if it fails; the items that cannot be read |
+| `Import(items, write)` | What is new, already there or refused; ciphertext if it is written |
 | `List()` | Titles, user names and sites, without secrets |
 | `Put(item)`, `Remove(item)`, `ReplaceSlots(…)` | Ciphertext to write |
 | `FindPasswords(origin)`, `GetHandle(item, field, action)` | Handles |
 | `Use(handle, action, origin)` | Only what the action needs |
-| *Later:* `Import(bytes, format)`, `Export(passphrase)` | A preview without secrets; an encrypted file |
+| *Later:* reading CSV and CXF files, `Export(passphrase)` | Items to import; an encrypted file |
 
 There is no request for locking: the browser process closes the connection and the process ends, also when it
 does not answer. If the file cannot be written, the vault locks, because the worker already uses the new state.
@@ -297,7 +298,7 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
    that a person still has to [check the prompt](#checking-the-prompt)
 4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium. So far they can be kept on the
-   vault's page
+   vault's page and imported
 6. One-time codes, API tokens, copy and reveal
 7. CSV and CXF import, encrypted export
 8. Passkeys
