@@ -117,11 +117,11 @@ A Homebrew cask is planned but not available yet; install from Releases.
 
 ## Current source
 
-The default branch is versioned **0.1.0-preview.16, build 16**
-([`chromium/manifest.json`](../chromium/manifest.json)), the source of the newest release.
+The default branch is versioned **0.1.0-preview.17, build 17**
+([`chromium/manifest.json`](../chromium/manifest.json)), prepared for release but not published.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
-Unreleased so far: [built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by
+New since preview.16: [built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by
 default, with your own rules and optional [regional lists](ad-tracker-blocking.md#regional-lists), a list of what was
 blocked on each page, [updates from a file](offline-updates.md) for Macs without internet access, a
 [network rate per process](resource-overview.md#metrics-and-attribution) in the
@@ -138,7 +138,7 @@ Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, P
 isolated VM, and browser tests enforce the
 [managed mode policy matrix](profile-isolation.md#managed-browsing-modes). The versioned
 [architecture and threat model](architecture-threat-model.md) maps the current source.
-A newer preview needs a fresh version and the [release process](releasing.md).
+Publishing it follows the [release process](releasing.md).
 
 ## Tests not run
 

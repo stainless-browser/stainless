@@ -1,6 +1,6 @@
 # Update from a file
 
-*Current source.* You can update a Mac that cannot reach GitHub or a
+*From preview.17.* You can update a Mac that cannot reach GitHub or a
 [mirror](update-mirrors.md) with files that you download on another computer. They get the same
 checks as an automatic update.
 
