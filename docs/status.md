@@ -133,6 +133,7 @@ the update bar is closed.
 The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
 25 December 2026, including ad blocking with a site exception. What was not run is
 listed under [tests not run](#tests-not-run).
+New tabs can show an optional, local [dashboard](new-tab-dashboard.md).
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the
@@ -151,6 +152,7 @@ Open for the current source:
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
   import dialog and the update notice.
+- On screen: the [new tab dashboard](new-tab-dashboard.md). The headless smoke covers its content.
 
 ## Open release gates
 
