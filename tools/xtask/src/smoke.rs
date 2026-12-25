@@ -1018,11 +1018,18 @@ fn check_blocker(driver: &Driver, session: &str, fixture: &Fixture) -> Result<Va
             }
             function check() {
                 const page = roots(document).map(r => r.querySelector('settings-ads-page')).find(Boolean);
-                if (page && page.getBoundingClientRect().height > 0) {
+                // A settings subpage is positioned absolutely, so only its contents have a height.
+                const option = page && roots(page.shadowRoot).map(r => r.querySelector('#blockRadioOption')).find(Boolean);
+                if (option?.getBoundingClientRect().height > 0) {
                     chrome.send('setCategoryPermissionForPattern', [origin, '', 'ads', 'allow', false]);
                     done({shown: true});
                 } else if (Date.now() > deadline) {
-                    done({error: 'The ads and trackers settings did not load'});
+                    done({
+                        error: 'The ads and trackers settings did not load',
+                        address: location.href,
+                        page: Boolean(page),
+                        option: Boolean(option)
+                    });
                 } else {
                     setTimeout(check, 100);
                 }

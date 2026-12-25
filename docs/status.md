@@ -130,6 +130,9 @@ profile changes with signed export,
 [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after
 the update bar is closed. The native browser tests for the network rate and the update notice are
 compiled but have not been run.
+The unpackaged build of these changes passed the headless browser smoke on the maintainer's Mac on
+25 December 2026, including ad blocking with a site exception. The new menus, the certificate tab and
+the warnings have not been checked on screen.
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the

@@ -31,7 +31,8 @@ site information panel next to the address. After 30 days the site is filtered a
 
 **Settings > Privacy and security > Site settings > Additional content settings > Ads and
 trackers** lists every exception, removes them, and turns blocking off for the whole profile.
-An exception added by hand on that page does not expire.
+You cannot add a site there. Choosing **Allow** for ads and trackers in one site's own settings page
+adds an exception that does not expire.
 
 ## Which rule blocked a request
 
