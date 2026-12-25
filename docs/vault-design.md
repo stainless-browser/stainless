@@ -1,7 +1,7 @@
 # Vault: design and threat model
 
-*Design reviewed on 25 December 2026. Steps 1 to 3 of the [order of work](#order-of-work) are in the source;
-the app does not use them yet.* It covers
+*Design reviewed on 25 December 2026. Steps 1 to 3 of the [order of work](#order-of-work) and the first half of
+step 4 are in the source. [Vault](vault.md) says how to use it.* It covers
 [#11](https://github.com/stainless-browser/stainless/issues/11) and follows the
 [maintainer's decisions](#decisions-from-the-review). The [order of work](#order-of-work) says what is built first.
 
@@ -268,8 +268,9 @@ dumps. The Touch ID prompt needs a person at an isolated Mac and stays on the li
 What exists so far runs with `stainless_privacy_unittests --gtest_filter='StainlessVault*'`
 ([how to build it](build-macos.md)). It covers changed bits in every field, wrong secrets, slots added by
 someone else, failed writes, damaged and newer files, replacing the recovery key, and handles that are expired,
-used twice or used for something else. The worker runs inside the test there; its own sandboxed process
-starts for the first time in step 4. Tests use this Mac's Secure Enclave with keys that do not ask for the user
+used twice or used for something else. The worker runs inside the test there. The headless
+smoke starts its real sandboxed process, creates, locks and unlocks a vault on its page, checks that everything that
+needs the user is refused, and searches the whole profile for marked values after the browser quit. Tests use this Mac's Secure Enclave with keys that do not ask for the user
 and check that a key that asks does not work without a prompt. The fuzz tests run for one second each there. The expected values in `vault_test_vectors.h` come from a separate Python program,
 `vault_test_vectors.py`, which does not share code with the vault.
 
@@ -294,7 +295,9 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 2. The worker, its interface and handles. *Done:* `components/stainless_vault/worker`
 3. The Secure Enclave slot with a prototype of the prompt. *Done:* `components/stainless_vault/enclave`, except
    that a person still has to [check the prompt](#checking-the-prompt)
-4. Create, unlock, lock, recover and delete a vault, with secure notes
+4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`.
+   Still open: replacing the recovery key, the passphrase and the enclave key, the time until it locks, and the
+   audit log
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium
 6. One-time codes, API tokens, copy and reveal
 7. CSV and CXF import, encrypted export

@@ -245,7 +245,8 @@ fn every_mode_denies_unimplemented_capabilities() {
 
     for mode in Mode::ALL {
         let policy = mode.policy();
-        assert!(!policy.ai && !policy.agents && !policy.vault, "{mode:?}");
+        assert!(!policy.ai && !policy.agents, "{mode:?}");
+        assert_eq!(policy.vault, mode == Mode::Standard, "{mode:?}");
         if policy.unavailable_reason.is_some() {
             assert!(matches!(policy.storage, StoragePolicy::Unavailable));
             assert!(matches!(policy.history, HistoryPolicy::Unavailable));

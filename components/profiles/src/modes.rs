@@ -84,7 +84,7 @@ impl Mode {
             local_passwords: self == Self::Standard,
             ai: false,
             agents: false,
-            vault: false,
+            vault: self == Self::Standard,
             // Guest blocks downloads, Save Page As, Save as PDF and File System Access writes.
             user_directed_downloads: matches!(self, Self::Standard | Self::Incognito),
             direct_network: unavailable_reason.is_none(),

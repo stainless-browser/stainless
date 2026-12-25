@@ -1,0 +1,2945 @@
+diff --git a/chrome/app/chrome_command_ids.h b/chrome/app/chrome_command_ids.h
+index cc4fbceac453522834f2da334487299a5e7313ff..482492e6d18d14394ee2b806350f7c691a6f6e0d 100644
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -46,6 +46,8 @@
+ #define IDC_STAINLESS_NEW_SPACE          33022
+ #define IDC_STAINLESS_SWITCH_SPACE       33023
+ #define IDC_STAINLESS_NEXT_SPACE         33024
++#define IDC_STAINLESS_VAULT              33025
++#define IDC_STAINLESS_LOCK_VAULT         33026
+ 
+ // Window management commands
+ #define IDC_NEW_WINDOW                  34000
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index dd2872fd7bc5ed1d36b038f1069291778557f4f5..200ce2aa5fd4d604a7748f4fa846b76ca30d1b25 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3957,6 +3957,12 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_SPACE_NONE" desc="Spaces: named windows of a profile." translateable="false">
+         There is no other space yet. A space is a window with a name. Use New Space to open one.
+       </message>
++      <message name="IDS_STAINLESS_VAULT_MENU" desc="Opens the page of the encrypted vault." translateable="false">
++        Vault
++      </message>
++      <message name="IDS_STAINLESS_VAULT_LOCK_MENU" desc="Locks the encrypted vault." translateable="false">
++        Lock Vault
++      </message>
+       <message name="IDS_STAINLESS_SETTINGS_MENU" desc="Native browser menu route to export or import settings." translateable="false">
+         Settings Transfer...
+       </message>
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index da90b06f8f36ef68afbd7351f436e7c17dfc024c..b67fda72324495108425c4de003d60df2a3bd346 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1862,6 +1862,7 @@ source_set("core") {
+       "//chrome/browser/stainless_threats",
+       "//chrome/browser/stainless_updates",
+       "//chrome/browser/stainless_updates:update_prompt",
++      "//chrome/browser/stainless_vault",
+       "//chrome/browser/ui/webui/version:stainless_version_buildflags",
+       "//chrome/browser/ui:browser_mac",
+       "//chrome/browser/ui/browser_window:create_browser_window",
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index c421009bd89a7b577e94c72167f7c2da096615dd..6fb0338528f43261dbe2aca5df7555c376b13f23 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -218,6 +218,7 @@
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_local/local_models.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #endif
+ #include "chrome/browser/readaloud/read_aloud_service_factory.h"
+ #include "chrome/browser/reader_mode/reader_mode_service_factory.h"
+@@ -1386,6 +1387,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+   stainless::EnsurePushMessagingServiceFactory();
+   stainless_blocker::GetCustomRulesFactory();
+   stainless_audit::EnsureProfilePrivacyAuditFactory();
++  stainless_vault::VaultServiceFactory::GetInstance();
+   stainless_local::EnsureLocalModelsFactory();
+   stainless::EnsureResourceLimiterFactory();
+ #endif
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f228a39eb0c46a972189e253db5230119be74a0
+--- /dev/null
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -0,0 +1,66 @@
++# Copyright 2026 Synctune Open
++
++assert(is_mac)
++
++# Tests replace the Mac's part of it.
++source_set("core") {
++  sources = [
++    "vault_file.cc",
++    "vault_file.h",
++    "vault_platform.h",
++    "vault_service.cc",
++    "vault_service.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/keyed_service/core",
++    "//components/stainless_vault",
++    "//components/stainless_vault:store",
++    "//components/stainless_vault/enclave",
++    "//components/stainless_vault/public/mojom",
++    "//mojo/public/cpp/bindings",
++  ]
++  deps = [
++    "//crypto",
++    "//sql",
++  ]
++}
++
++source_set("stainless_vault") {
++  sources = [
++    "lock_triggers.h",
++    "lock_triggers.mm",
++    "vault_page.cc",
++    "vault_page.h",
++    "vault_platform.cc",
++    "vault_service_factory.cc",
++    "vault_service_factory.h",
++    "vault_ui.cc",
++    "vault_ui.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//chrome/browser/profiles:profile",
++    "//content/public/browser",
++  ]
++  deps = [
++    "//content/public/common",
++    "//ui/base/idle",
++  ]
++  frameworks = [ "AppKit.framework" ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "vault_service_unittest.cc" ]
++  deps = [
++    ":core",
++    "//base",
++    "//base/test:test_support",
++    "//components/stainless_vault:worker",
++    "//mojo/core/test:test_support",
++    "//mojo/public/cpp/bindings",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/stainless_vault/DEPS b/chrome/browser/stainless_vault/DEPS
+new file mode 100644
+index 0000000000000000000000000000000000000000..484cd382c3a42f2209291cf7b7e2c58ce4bdbbd5
+--- /dev/null
++++ b/chrome/browser/stainless_vault/DEPS
+@@ -0,0 +1,5 @@
++include_rules = [
++  "+components/stainless_vault",
++  "+mojo/core/test",
++  "+sql",
++]
+diff --git a/chrome/browser/stainless_vault/lock_triggers.h b/chrome/browser/stainless_vault/lock_triggers.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..872bd7c03eb6f3cca2f7fc47c87095032c257a08
+--- /dev/null
++++ b/chrome/browser/stainless_vault/lock_triggers.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_LOCK_TRIGGERS_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_LOCK_TRIGGERS_H_
++
++#include <memory>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++
++namespace stainless_vault {
++
++// Runs `lock` when the screen locks or another user takes over the Mac.
++class LockTriggers {
++ public:
++  explicit LockTriggers(base::RepeatingClosure lock);
++  LockTriggers(const LockTriggers&) = delete;
++  LockTriggers& operator=(const LockTriggers&) = delete;
++  ~LockTriggers();
++
++ private:
++  struct Observer;
++
++  base::CallbackListSubscription screen_lock_;
++  std::unique_ptr<Observer> user_switch_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_LOCK_TRIGGERS_H_
+diff --git a/chrome/browser/stainless_vault/lock_triggers.mm b/chrome/browser/stainless_vault/lock_triggers.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..40c3772888d3abe0cdff15c87c07d2ba92652b33
+--- /dev/null
++++ b/chrome/browser/stainless_vault/lock_triggers.mm
+@@ -0,0 +1,39 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/lock_triggers.h"
++
++#import <AppKit/AppKit.h>
++
++#include "base/functional/bind.h"
++#include "ui/base/idle/idle.h"
++
++namespace stainless_vault {
++
++struct LockTriggers::Observer {
++  id __strong token;
++};
++
++LockTriggers::LockTriggers(base::RepeatingClosure lock)
++    : screen_lock_(ui::AddScreenLockCallback(base::BindRepeating(
++          [](const base::RepeatingClosure& lock, bool locked) {
++            if (locked) {
++              lock.Run();
++            }
++          },
++          lock))),
++      user_switch_(std::make_unique<Observer>()) {
++  user_switch_->token = [NSWorkspace.sharedWorkspace.notificationCenter
++      addObserverForName:NSWorkspaceSessionDidResignActiveNotification
++                  object:nil
++                   queue:NSOperationQueue.mainQueue
++              usingBlock:^(NSNotification*) {
++                lock.Run();
++              }];
++}
++
++LockTriggers::~LockTriggers() {
++  [NSWorkspace.sharedWorkspace.notificationCenter
++      removeObserver:user_switch_->token];
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_file.cc b/chrome/browser/stainless_vault/vault_file.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..514b316c8c2cda25ddb0f93353d98b008844d3cd
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_file.cc
+@@ -0,0 +1,83 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_file.h"
++
++#include <utility>
++
++#include "base/logging.h"
++#include "sql/database.h"
++
++namespace stainless_vault {
++
++VaultFile::VaultFile(base::FilePath path) : path_(std::move(path)) {}
++VaultFile::~VaultFile() = default;
++
++base::expected<Header, VaultStore::Error> VaultFile::ReadHeader() {
++  const auto contents = Open();
++  Close();
++  if (!contents.has_value()) {
++    return base::unexpected(contents.error());
++  }
++  // Reading the file checked it.
++  return *ParseHeader(contents->header);
++}
++
++base::expected<VaultStore::Contents, VaultStore::Error> VaultFile::Open() {
++  Close();
++  auto store = VaultStore::Open(path_);
++  if (!store.has_value()) {
++    return base::unexpected(store.error());
++  }
++  auto contents = (*store)->Read();
++  if (contents.has_value()) {
++    store_ = std::move(*store);
++  }
++  return contents;
++}
++
++bool VaultFile::Create(std::vector<uint8_t> header,
++                       std::vector<uint8_t> index) {
++  auto store = VaultStore::Create(path_, header, index);
++  if (!store.has_value()) {
++    return false;
++  }
++  store_ = std::move(*store);
++  return true;
++}
++
++bool VaultFile::Write(mojom::ChangePtr change) {
++  if (!store_) {
++    return false;
++  }
++  VaultStore::Change rows;
++  rows.header = std::move(change->header);
++  rows.index = std::move(change->index);
++  for (mojom::SealedItemPtr& item : change->put) {
++    SealedItem row;
++    row.id = item->id;
++    row.version = item->version;
++    row.wrapped_key = std::move(item->wrapped_key);
++    row.data = std::move(item->data);
++    rows.put.push_back(std::move(row));
++  }
++  rows.remove = std::move(change->remove);
++  for (mojom::WrappedKeyPtr& key : change->wrapped_keys) {
++    rows.wrapped_keys.emplace_back(key->id, std::move(key->wrapped_key));
++  }
++  return store_->Write(rows);
++}
++
++void VaultFile::Close() {
++  store_.reset();
++}
++
++bool VaultFile::Delete() {
++  Close();
++  if (!sql::Database::Delete(path_)) {
++    LOG(ERROR) << "Cannot delete the vault file";
++    return false;
++  }
++  return true;
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_file.h b/chrome/browser/stainless_vault/vault_file.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..045b970da9404f5ee77e12c1c8e7994b9fe430a6
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_file.h
+@@ -0,0 +1,42 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_FILE_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_FILE_H_
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/types/expected.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "components/stainless_vault/vault_store.h"
++
++namespace stainless_vault {
++
++// The vault file of one profile, on a sequence that may block. The file is only
++// open while the vault is.
++class VaultFile {
++ public:
++  explicit VaultFile(base::FilePath path);
++  VaultFile(const VaultFile&) = delete;
++  VaultFile& operator=(const VaultFile&) = delete;
++  ~VaultFile();
++
++  // Leaves the file closed.
++  base::expected<Header, VaultStore::Error> ReadHeader();
++  // Leaves the file open if this succeeds.
++  base::expected<VaultStore::Contents, VaultStore::Error> Open();
++  bool Create(std::vector<uint8_t> header, std::vector<uint8_t> index);
++  bool Write(mojom::ChangePtr change);
++  void Close();
++  bool Delete();
++
++ private:
++  const base::FilePath path_;
++  std::unique_ptr<VaultStore> store_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_FILE_H_
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6fc6d421bfbe74a3fd2fb3674d956163d2d9ec8c
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -0,0 +1,384 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_page.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr char kDocument[] = R"HTML(<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="referrer" content="no-referrer">
++<meta name="color-scheme" content="light dark">
++<title>Vault</title>
++<link rel="stylesheet" href="vault.css">
++</head>
++<body>
++<main>
++<h1>Vault</h1>
++<p id="status" role="status" aria-live="polite"></p>
++
++<section data-state="elsewhere" hidden>
++  <p>Incognito and Guest windows have no vault. Open this page in a normal
++  window.</p>
++</section>
++
++<section data-state="none" hidden>
++  <p>The vault keeps notes encrypted on this Mac. It is separate from your saved
++  passwords, which it does not use yet. Browsing works the same without it.</p>
++  <form id="create">
++    <label id="enclave-row"><input id="use-enclave" type="checkbox">
++      Unlock with Touch ID or this Mac's password</label>
++    <p id="no-enclave" hidden>This Mac has no Secure Enclave that Stainless can
++    use, so the vault needs a passphrase.</p>
++    <label for="passphrase">Passphrase <span id="optional">(optional)</span></label>
++    <input id="passphrase" type="password" autocomplete="off"
++        aria-describedby="passphrase-help">
++    <label for="passphrase-again">Passphrase again</label>
++    <input id="passphrase-again" type="password" autocomplete="off">
++    <p id="passphrase-help">At least 12 characters. Several random words are
++    best: someone who has the vault file can try many passphrases.</p>
++    <h2>What it does not protect from</h2>
++    <p>A program that runs under your macOS account can imitate Stainless or read
++    its memory while the vault is open. This preview is not signed with an Apple
++    Developer ID, so macOS cannot tell a changed copy apart.</p>
++    <button>Create vault</button>
++  </form>
++</section>
++
++<section data-state="confirming" hidden>
++  <h2>Write down your recovery key</h2>
++  <p>It opens the vault if this Mac or your other ways to unlock are gone. It is
++  shown only now, and nobody can reset the vault without it. Keep it on paper or
++  somewhere else that is not this Mac.</p>
++  <p id="recovery-key"></p>
++  <form id="confirm">
++    <p>Type these parts of it. The vault is saved after that.</p>
++    <div id="groups"></div>
++    <button>Save vault</button>
++    <button id="cancel" type="button">Cancel</button>
++  </form>
++</section>
++
++<section data-state="locked" hidden>
++  <p>The vault is locked.</p>
++  <button id="unlock-enclave" type="button">Unlock with Touch ID or
++    password</button>
++  <form id="unlock-passphrase">
++    <label for="unlock-passphrase-text">Passphrase</label>
++    <input id="unlock-passphrase-text" type="password" autocomplete="off">
++    <button>Unlock</button>
++  </form>
++  <details>
++    <summary>Use the recovery key</summary>
++    <form id="unlock-recovery">
++      <label for="unlock-recovery-text">Recovery key</label>
++      <input id="unlock-recovery-text" type="text" autocomplete="off"
++          autocapitalize="characters" spellcheck="false">
++      <button>Unlock</button>
++    </form>
++  </details>
++</section>
++
++<section data-state="unlocked" hidden>
++  <p><button id="lock" type="button">Lock vault</button>
++  <button id="new-note" type="button">New note</button></p>
++  <p id="empty">There are no notes yet.</p>
++  <ul id="items" aria-label="Notes"></ul>
++  <form id="editor" hidden>
++    <label for="title">Title</label>
++    <input id="title" type="text" maxlength="200" required>
++    <label for="text">Note</label>
++    <textarea id="text" rows="10" spellcheck="false"></textarea>
++    <button>Save</button>
++    <button id="close" type="button">Close</button>
++  </form>
++  <p id="damaged-note" hidden>Some items cannot be read. They were changed
++  outside Stainless or are older than the vault says. The others are fine.</p>
++  <ul id="damaged-items"></ul>
++  <p>The vault locks after 15 minutes without use, and when the Mac sleeps, the
++  screen locks or another user takes over.</p>
++</section>
++
++<section data-state="damaged" hidden>
++  <p>The vault file is damaged. Stainless leaves it as it is. If you have a
++  backup of your profile, restore the file <code>Stainless Vault</code> from
++  it.</p>
++</section>
++
++<section data-state="newer" hidden>
++  <p>A newer version of Stainless wrote this vault. Update Stainless to open
++  it.</p>
++</section>
++
++<section data-state="unavailable" hidden>
++  <p>The vault file cannot be read right now.</p>
++  <button id="retry" type="button">Try again</button>
++</section>
++
++<details id="delete" hidden>
++  <summary>Delete this vault</summary>
++  <form id="delete-form">
++    <p>This removes the vault and everything in it from this profile. It cannot be
++    undone, and the recovery key does not bring it back.</p>
++    <label for="delete-text">Type <b>delete</b> to go on</label>
++    <input id="delete-text" type="text" autocomplete="off" spellcheck="false">
++    <button>Delete vault</button>
++  </form>
++</details>
++</main>
++<script type="module" src="vault.js"></script>
++</body>
++</html>
++)HTML";
++
++constexpr char kStyle[] = R"CSS(
++:root { font: 15px/1.5 system-ui, sans-serif; }
++body { margin: 0; }
++main { max-width: 42rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
++h1 { font-size: 1.5rem; }
++h2 { font-size: 1.1rem; margin-top: 1.5rem; }
++label { display: block; margin-top: .75rem; }
++input, textarea, button { font: inherit; padding: .4rem .6rem; }
++input[type=text], input[type=password], textarea { width: 100%;
++  box-sizing: border-box; }
++button { margin-top: .75rem; }
++#status { min-height: 1.5rem; font-weight: 600; }
++#recovery-key { font: 1.2rem/1.8 ui-monospace, monospace; border: 1px solid;
++  border-radius: .5rem; padding: .75rem 1rem; }
++#groups { display: flex; gap: 1rem; }
++#groups input { font-family: ui-monospace, monospace; }
++ul { padding: 0; list-style: none; }
++li { display: flex; gap: .5rem; align-items: center;
++  border-bottom: 1px solid color-mix(in srgb, currentColor 25%, transparent);
++  padding: .4rem 0; }
++li span { flex: 1; overflow-wrap: anywhere; }
++li small { opacity: .8; }
++li button { margin: 0; }
++details { margin-top: 2rem; }
++)CSS";
++
++constexpr char kScript[] = R"JS(
++import {addWebUiListener, sendWithPromise} from
++    'chrome://resources/js/cr.js';
++
++const $ = id => document.getElementById(id);
++const failures = {
++  not_now: 'The vault is busy or its state changed. Try again.',
++  cancelled: 'Stopped.',
++  needs_user: 'macOS could not confirm that it is you.',
++  other_mac: 'This vault was made on another Mac. Use the passphrase or the ' +
++      'recovery key.',
++  wrong_secret: 'That did not open the vault.',
++  mistyped: 'The recovery key has a typing mistake.',
++  weak_passphrase: 'The passphrase needs at least 12 characters.',
++  no_method: 'Choose Touch ID or this Mac\'s password, or set a passphrase.',
++  damaged: 'The vault file is damaged.',
++  newer: 'A newer version of Stainless wrote this vault.',
++  failed: 'That did not work. Nothing was changed.',
++};
++
++let editing = '';
++
++function say(text) {
++  $('status').textContent = text;
++}
++
++// Returns the reply if it worked, and says why otherwise.
++async function ask(message, ...args) {
++  say('');
++  const reply = await sendWithPromise(message, ...args);
++  if (reply.result === 'ok') return reply;
++  say(failures[reply.result] || failures.failed);
++  return null;
++}
++
++// Forgets everything that was typed or shown.
++function clearFields() {
++  for (const field of document.querySelectorAll('input, textarea')) {
++    if (field.type !== 'checkbox') field.value = '';
++  }
++  $('recovery-key').textContent = '';
++  $('groups').replaceChildren();
++  closeEditor();
++}
++
++function closeEditor() {
++  editing = '';
++  $('title').value = '';
++  $('text').value = '';
++  $('editor').hidden = true;
++}
++
++function openEditor(id, title, text) {
++  editing = id;
++  $('title').value = title;
++  $('text').value = text;
++  $('editor').hidden = false;
++  $('title').focus();
++}
++
++function button(text, label, action) {
++  const node = document.createElement('button');
++  node.type = 'button';
++  node.textContent = text;
++  node.setAttribute('aria-label', text + ' ' + label);
++  node.addEventListener('click', () => action(node));
++  return node;
++}
++
++// The first click only asks.
++function removeButton(id, label) {
++  return button('Remove', label, async node => {
++    if (!node.dataset.asked) {
++      node.dataset.asked = 'true';
++      node.textContent = 'Remove for good?';
++      node.setAttribute('aria-label', 'Remove ' + label + ' for good?');
++      return;
++    }
++    if (await ask('removeItem', id)) {
++      if (editing === id) closeEditor();
++      say('Removed.');
++    }
++  });
++}
++
++function row(id, title, note, ...buttons) {
++  const item = document.createElement('li');
++  item.dataset.id = id;
++  const name = document.createElement('span');
++  name.textContent = title;
++  const small = document.createElement('small');
++  small.textContent = note;
++  item.append(name, small, ...buttons);
++  return item;
++}
++
++function renderItem(item) {
++  return row(
++      item.id, item.title, new Date(item.modified).toLocaleDateString(),
++      button('Open', item.title, async () => {
++        const reply = item.empty ? {text: ''} : await ask('showNote', item.id);
++        if (reply) openEditor(item.id, item.title, reply.text);
++      }),
++      removeButton(item.id, item.title));
++}
++
++function render(state) {
++  const changed = document.body.dataset.state !== state.state;
++  for (const section of document.querySelectorAll('section')) {
++    section.hidden = section.dataset.state !== state.state;
++  }
++  document.body.dataset.state = state.state;
++  if (state.state === 'elsewhere') return;
++  if (changed && state.state !== 'confirming') {
++    clearFields();
++    $('use-enclave').checked = state.hasEnclave;
++  }
++  $('enclave-row').hidden = !state.hasEnclave;
++  $('no-enclave').hidden = state.hasEnclave;
++  $('optional').hidden = !state.hasEnclave;
++  $('unlock-enclave').hidden = !state.enclaveSlot;
++  $('unlock-passphrase').hidden = !state.passphraseSlot;
++  $('items').replaceChildren(
++      ...state.items.sort((a, b) => a.title.localeCompare(b.title))
++          .map(renderItem));
++  $('empty').hidden = state.items.length !== 0;
++  $('damaged-note').hidden = state.damaged.length === 0;
++  $('damaged-items').replaceChildren(...state.damaged.map(
++      (id, index) => row(id, 'Unreadable item ' + (index + 1), '',
++                         removeButton(id, 'unreadable item ' + (index + 1)))));
++  $('delete').hidden =
++      !['locked', 'unlocked', 'damaged', 'newer'].includes(state.state);
++}
++
++async function update() {
++  render(await sendWithPromise('getState'));
++}
++
++function onSubmit(form, action) {
++  $(form).addEventListener('submit', event => {
++    event.preventDefault();
++    action();
++  });
++}
++
++onSubmit('create', async () => {
++  const passphrase = $('passphrase').value;
++  if (passphrase !== $('passphrase-again').value) {
++    say('The two passphrases are different.');
++    return;
++  }
++  const reply = await ask('create', passphrase, $('use-enclave').checked);
++  if (!reply) return;
++  $('passphrase').value = '';
++  $('passphrase-again').value = '';
++  $('recovery-key').textContent = reply.recoveryKey;
++  $('groups').replaceChildren(...reply.groups.map(group => {
++    const label = document.createElement('label');
++    const input = document.createElement('input');
++    input.type = 'text';
++    input.maxLength = 8;
++    input.autocomplete = 'off';
++    input.spellcheck = false;
++    label.append('Part ' + (group + 1), input);
++    return label;
++  }));
++});
++onSubmit('confirm', async () => {
++  const groups =
++      [...$('groups').querySelectorAll('input')].map(input => input.value);
++  say('');
++  const {result} = await sendWithPromise('confirmRecoveryKey', groups);
++  say(result === 'ok' ? 'The vault is saved.' :
++      result === 'wrong_secret' ? 'Those parts do not match the recovery key.' :
++      failures[result]);
++});
++$('cancel').addEventListener('click', () => ask('lock'));
++$('unlock-enclave').addEventListener(
++    'click', () => ask('unlock', 'enclave', ''));
++onSubmit('unlock-passphrase', async () => {
++  const secret = $('unlock-passphrase-text').value;
++  $('unlock-passphrase-text').value = '';
++  await ask('unlock', 'passphrase', secret);
++});
++onSubmit('unlock-recovery',
++    () => ask('unlock', 'recovery', $('unlock-recovery-text').value));
++$('lock').addEventListener('click', () => ask('lock'));
++$('retry').addEventListener('click', () => ask('retry'));
++$('new-note').addEventListener('click', () => openEditor('', '', ''));
++$('close').addEventListener('click', closeEditor);
++onSubmit('editor', async () => {
++  if (await ask('saveNote', editing, $('title').value, $('text').value)) {
++    closeEditor();
++    say('Saved.');
++  }
++});
++onSubmit('delete-form', async () => {
++  if ($('delete-text').value.trim().toLowerCase() !== 'delete') {
++    say('Type delete to go on.');
++    return;
++  }
++  if (await ask('deleteVault')) say('The vault is deleted.');
++});
++addWebUiListener('vault-changed', update);
++update();
++)JS";
++
++}  // namespace
++
++std::string_view VaultPageResource(std::string_view path) {
++  if (path.empty()) {
++    return kDocument;
++  }
++  if (path == "vault.css") {
++    return kStyle;
++  }
++  if (path == "vault.js") {
++    return kScript;
++  }
++  return {};
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_page.h b/chrome/browser/stainless_vault/vault_page.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef0829b82dbfc29e01de5f6d7decaf1efceb789e
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_page.h
+@@ -0,0 +1,17 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_PAGE_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_PAGE_H_
++
++#include <string_view>
++
++namespace stainless_vault {
++
++// The page's document, script or style sheet for a request path, or an empty
++// view for an unknown path. The page is built into the browser and loads
++// nothing from the network.
++std::string_view VaultPageResource(std::string_view path);
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_PAGE_H_
+diff --git a/chrome/browser/stainless_vault/vault_platform.cc b/chrome/browser/stainless_vault/vault_platform.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2512c0158d8fded21c9e858534b67ebbd32636e
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_platform.cc
+@@ -0,0 +1,71 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_platform.h"
++
++#include <utility>
++
++#include "base/command_line.h"
++#include "chrome/browser/stainless_vault/lock_triggers.h"
++#include "content/public/browser/service_process_host.h"
++
++namespace stainless_vault {
++
++namespace {
++
++class MacVaultPlatform final : public VaultPlatform {
++ public:
++  // VaultPlatform:
++  mojo::PendingRemote<mojom::VaultWorker> StartWorker() override {
++    mojo::PendingRemote<mojom::VaultWorker> worker;
++    content::ServiceProcessHost::Launch(worker.InitWithNewPipeAndPassReceiver(),
++                                        content::ServiceProcessHost::Options()
++                                            .WithDisplayName("Stainless vault")
++                                            .Pass());
++    return worker;
++  }
++
++  void WatchForLock(base::RepeatingClosure lock) override {
++    triggers_ = std::make_unique<LockTriggers>(std::move(lock));
++  }
++
++  bool HasEnclave() override { return IsEnclaveAvailable(); }
++
++  std::optional<EnclaveKeyPair> CreateEnclaveKey() override {
++    return stainless_vault::CreateEnclaveKey();
++  }
++
++  void AskForSlotSecret(const Slot& slot,
++                        EnclavePrompt::Callback callback) override {
++    MakePrompt(u"unlock your vault");
++    prompt_->Agree(slot.key.enclave_key, EnclavePeerKey(slot),
++                   std::move(callback));
++  }
++
++  void AskForUser(const std::u16string& reason,
++                  EnclavePrompt::ConfirmCallback callback) override {
++    MakePrompt(reason);
++    prompt_->Confirm(std::move(callback));
++  }
++
++  void ClosePrompt() override { prompt_.reset(); }
++
++ private:
++  void MakePrompt(const std::u16string& reason) {
++    prompt_ = std::make_unique<EnclavePrompt>(reason);
++    // Nobody can answer, and the prompt would still open a window.
++    if (base::CommandLine::ForCurrentProcess()->HasSwitch("headless")) {
++      prompt_->ForbidInteraction();
++    }
++  }
++
++  std::unique_ptr<EnclavePrompt> prompt_;
++  std::unique_ptr<LockTriggers> triggers_;
++};
++
++}  // namespace
++
++std::unique_ptr<VaultPlatform> CreateVaultPlatform() {
++  return std::make_unique<MacVaultPlatform>();
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_platform.h b/chrome/browser/stainless_vault/vault_platform.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffdfa629368594d25b522726129509f397b873d2
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_platform.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_PLATFORM_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_PLATFORM_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/functional/callback.h"
++#include "components/stainless_vault/enclave/enclave_key.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "components/stainless_vault/slot.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++
++namespace stainless_vault {
++
++// What the vault needs from the Mac: its own process, the Secure Enclave and
++// the prompts. Tests replace it, because they must not show a prompt.
++class VaultPlatform {
++ public:
++  virtual ~VaultPlatform() = default;
++
++  virtual mojo::PendingRemote<mojom::VaultWorker> StartWorker() = 0;
++
++  // Runs `lock` when the screen locks or another user takes over the Mac.
++  virtual void WatchForLock(base::RepeatingClosure lock) = 0;
++
++  virtual bool HasEnclave() = 0;
++  virtual std::optional<EnclaveKeyPair> CreateEnclaveKey() = 0;
++
++  // Both show a prompt, one at a time. The callback is dropped if the prompt is
++  // closed by ClosePrompt().
++  virtual void AskForSlotSecret(const Slot& slot,
++                                EnclavePrompt::Callback callback) = 0;
++  // `reason` completes the sentence "Stainless is trying to ...".
++  virtual void AskForUser(const std::u16string& reason,
++                          EnclavePrompt::ConfirmCallback callback) = 0;
++  virtual void ClosePrompt() = 0;
++};
++
++std::unique_ptr<VaultPlatform> CreateVaultPlatform();
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_PLATFORM_H_
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2809bdae5ed634a2eb55c8f1173e5b933c4ca91e
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -0,0 +1,650 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_service.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/check.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/power_monitor/power_monitor.h"
++#include "base/rand_util.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversion_utils.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "crypto/secure_util.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr size_t kGroupsToConfirm = 3;
++// Mojo does not send a message of any size.
++constexpr size_t kLoadBytesPerMessage = 8 * 1024 * 1024;
++
++void Wipe(std::string& text) {
++  crypto::SecureZeroBuffer(base::as_writable_byte_span(text));
++  text.clear();
++}
++
++std::vector<std::string> Groups(std::string_view recovery_key) {
++  return base::SplitString(recovery_key, " -", base::TRIM_WHITESPACE,
++                           base::SPLIT_WANT_NONEMPTY);
++}
++
++// The letters that the recovery key does not use are read as digits, as in
++// RecoveryKeyFromText().
++std::string NormalizeGroup(std::string_view group) {
++  std::string normalized =
++      base::ToUpperASCII(base::TrimWhitespaceASCII(group, base::TRIM_ALL));
++  std::ranges::replace(normalized, 'O', '0');
++  std::ranges::replace(normalized, 'I', '1');
++  std::ranges::replace(normalized, 'L', '1');
++  return normalized;
++}
++
++size_t CountCharacters(std::string_view text) {
++  size_t count = 0;
++  for (size_t i = 0; i < text.size(); ++i) {
++    base_icu::UChar32 character;
++    if (!base::ReadUnicodeCharacter(text, &i, &character)) {
++      return 0;
++    }
++    ++count;
++  }
++  return count;
++}
++
++VaultState ToState(VaultStore::Error error) {
++  switch (error) {
++    case VaultStore::Error::kMissing:
++      return VaultState::kNone;
++    case VaultStore::Error::kDamaged:
++      return VaultState::kDamaged;
++    case VaultStore::Error::kNewerFormat:
++      return VaultState::kNewerFormat;
++    case VaultStore::Error::kUnavailable:
++      return VaultState::kUnavailable;
++  }
++}
++
++VaultResult ToResult(VaultStore::Error error) {
++  switch (error) {
++    case VaultStore::Error::kDamaged:
++      return VaultResult::kDamaged;
++    case VaultStore::Error::kNewerFormat:
++      return VaultResult::kNewerFormat;
++    case VaultStore::Error::kMissing:
++    case VaultStore::Error::kUnavailable:
++      return VaultResult::kFailed;
++  }
++}
++
++VaultResult ToResult(EnclaveError error) {
++  switch (error) {
++    case EnclaveError::kCancelled:
++      return VaultResult::kCancelled;
++    case EnclaveError::kNeedsUser:
++      return VaultResult::kNeedsUser;
++    case EnclaveError::kOtherMac:
++      return VaultResult::kOtherMac;
++    case EnclaveError::kFailed:
++      return VaultResult::kFailed;
++  }
++}
++
++VaultResult ToResult(mojom::UnlockResult result) {
++  switch (result) {
++    case mojom::UnlockResult::kOk:
++      return VaultResult::kOk;
++    case mojom::UnlockResult::kWrongSecret:
++      return VaultResult::kWrongSecret;
++    case mojom::UnlockResult::kMistypedRecoveryKey:
++      return VaultResult::kMistypedRecoveryKey;
++    case mojom::UnlockResult::kDamaged:
++      return VaultResult::kDamaged;
++    case mojom::UnlockResult::kNewerFormat:
++      return VaultResult::kNewerFormat;
++  }
++}
++
++VaultService::ResultCallback AlwaysRun(VaultService::ResultCallback callback) {
++  return mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback),
++                                                     VaultResult::kCancelled);
++}
++
++}  // namespace
++
++struct VaultService::NewVault {
++  ~NewVault() {
++    for (std::string& group : groups) {
++      Wipe(group);
++    }
++  }
++
++  // The parts of the recovery key that the user has to type.
++  std::vector<std::string> groups;
++  std::vector<uint8_t> header;
++  std::vector<uint8_t> index;
++};
++
++VaultService::Setup::Setup() = default;
++VaultService::Setup::Setup(Setup&&) = default;
++VaultService::Setup& VaultService::Setup::operator=(Setup&&) = default;
++VaultService::Setup::~Setup() {
++  Wipe(recovery_key);
++}
++
++VaultService::VaultService(const base::FilePath& path,
++                           std::unique_ptr<VaultPlatform> platform,
++                           base::TimeDelta lock_delay)
++    : platform_(std::move(platform)),
++      file_(base::ThreadPool::CreateSequencedTaskRunner(
++                {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++                 base::TaskShutdownBehavior::BLOCK_SHUTDOWN}),
++            path),
++      lock_timer_(
++          FROM_HERE,
++          lock_delay,
++          base::BindRepeating(&VaultService::Lock, base::Unretained(this))) {
++  base::PowerMonitor::GetInstance()->AddPowerSuspendObserver(this);
++  platform_->WatchForLock(
++      base::BindRepeating(&VaultService::Lock, weak_factory_.GetWeakPtr()));
++  ReadHeader();
++}
++
++VaultService::~VaultService() {
++  base::PowerMonitor::GetInstance()->RemovePowerSuspendObserver(this);
++}
++
++void VaultService::AddObserver(Observer* observer) {
++  observers_.AddObserver(observer);
++}
++
++void VaultService::RemoveObserver(Observer* observer) {
++  observers_.RemoveObserver(observer);
++}
++
++bool VaultService::HasSlot(SlotType type) const {
++  return std::ranges::contains(header_.slots, type,
++                               [](const Slot& slot) { return slot.key.type; });
++}
++
++void VaultService::SetState(VaultState state) {
++  state_ = state;
++  observers_.Notify(&Observer::OnVaultChanged);
++}
++
++void VaultService::ReadHeader() {
++  SetState(VaultState::kLoading);
++  file_.AsyncCall(&VaultFile::ReadHeader)
++      .Then(
++          base::BindOnce(&VaultService::OnHeader, weak_factory_.GetWeakPtr()));
++}
++
++void VaultService::OnHeader(base::expected<Header, VaultStore::Error> header) {
++  if (!header.has_value()) {
++    header_ = Header();
++    SetState(ToState(header.error()));
++    return;
++  }
++  header_ = std::move(*header);
++  SetState(VaultState::kLocked);
++}
++
++bool VaultService::Begin(std::initializer_list<VaultState> states) {
++  if (busy_ || !std::ranges::contains(states, state_)) {
++    return false;
++  }
++  busy_ = true;
++  return true;
++}
++
++void VaultService::StartWorker() {
++  worker_.reset();
++  worker_.Bind(platform_->StartWorker());
++  // Also when it crashes: the vault is then locked.
++  worker_.set_disconnect_handler(
++      base::BindOnce(&VaultService::Lock, base::Unretained(this)));
++}
++
++void VaultService::EndSession() {
++  session_factory_.InvalidateWeakPtrs();
++  lock_timer_.Stop();
++  platform_->ClosePrompt();
++  new_vault_.reset();
++  damaged_.clear();
++  busy_ = false;
++  file_.AsyncCall(&VaultFile::Close);
++  // Last, because callbacks that wait for the worker run now.
++  worker_.reset();
++}
++
++void VaultService::OnUsed() {
++  lock_timer_.Reset();
++}
++
++void VaultService::Create(std::optional<std::string> passphrase,
++                          bool use_enclave,
++                          base::OnceCallback<void(Setup)> callback) {
++  const auto fail = [&callback](VaultResult result) {
++    Setup setup;
++    setup.result = result;
++    std::move(callback).Run(std::move(setup));
++  };
++  if (!passphrase && !use_enclave) {
++    return fail(VaultResult::kNeedsUnlockMethod);
++  }
++  if (passphrase && CountCharacters(*passphrase) < kMinPassphraseLength) {
++    return fail(VaultResult::kWeakPassphrase);
++  }
++  if (!Begin({VaultState::kNone})) {
++    return fail(VaultResult::kNotNow);
++  }
++  mojom::EnclaveKeyPtr enclave;
++  if (use_enclave) {
++    std::optional<EnclaveKeyPair> key = platform_->CreateEnclaveKey();
++    if (!key) {
++      busy_ = false;
++      return fail(VaultResult::kFailed);
++    }
++    enclave = mojom::EnclaveKey::New(std::move(key->public_key),
++                                     std::move(key->saved_key));
++  }
++  StartWorker();
++  worker_->Create(
++      passphrase, std::move(enclave),
++      base::BindOnce(&VaultService::OnCreated, session_factory_.GetWeakPtr(),
++                     mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                         std::move(callback), Setup())));
++}
++
++void VaultService::OnCreated(base::OnceCallback<void(Setup)> callback,
++                             mojom::NewVaultPtr vault) {
++  Setup setup;
++  if (!vault) {
++    EndSession();
++    setup.result = VaultResult::kFailed;
++    std::move(callback).Run(std::move(setup));
++    return;
++  }
++  const std::vector<std::string> groups = Groups(vault->recovery_key);
++  CHECK_GT(groups.size(), kGroupsToConfirm);
++  while (setup.groups.size() < kGroupsToConfirm) {
++    const size_t group = base::RandGenerator(groups.size());
++    if (!std::ranges::contains(setup.groups, group)) {
++      setup.groups.push_back(group);
++    }
++  }
++  std::ranges::sort(setup.groups);
++
++  new_vault_ = std::make_unique<NewVault>();
++  for (size_t group : setup.groups) {
++    new_vault_->groups.push_back(groups[group]);
++  }
++  new_vault_->header = std::move(vault->header);
++  new_vault_->index = std::move(vault->index);
++  setup.result = VaultResult::kOk;
++  setup.recovery_key = std::move(vault->recovery_key);
++  busy_ = false;
++  OnUsed();
++  SetState(VaultState::kConfirmingRecoveryKey);
++  std::move(callback).Run(std::move(setup));
++}
++
++void VaultService::ConfirmRecoveryKey(const std::vector<std::string>& groups,
++                                      ResultCallback callback) {
++  if (!Begin({VaultState::kConfirmingRecoveryKey})) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  OnUsed();
++  if (!std::ranges::equal(groups, new_vault_->groups, {}, &NormalizeGroup)) {
++    busy_ = false;
++    std::move(callback).Run(VaultResult::kWrongSecret);
++    return;
++  }
++  file_.AsyncCall(&VaultFile::Create)
++      .WithArgs(new_vault_->header, new_vault_->index)
++      .Then(base::BindOnce(&VaultService::OnWrittenFirstTime,
++                           weak_factory_.GetWeakPtr(),
++                           AlwaysRun(std::move(callback))));
++}
++
++void VaultService::OnWrittenFirstTime(ResultCallback callback, bool written) {
++  if (state_ != VaultState::kConfirmingRecoveryKey) {
++    // It was locked while the file was written. The recovery key is confirmed,
++    // so the vault stays if it is in the file.
++    ReadHeader();
++    std::move(callback).Run(written ? VaultResult::kOk : VaultResult::kFailed);
++    return;
++  }
++  if (!written) {
++    EndSession();
++    ReadHeader();
++    std::move(callback).Run(VaultResult::kFailed);
++    return;
++  }
++  // The worker made this header.
++  header_ = *ParseHeader(new_vault_->header);
++  new_vault_.reset();
++  busy_ = false;
++  SetState(VaultState::kUnlocked);
++  std::move(callback).Run(VaultResult::kOk);
++}
++
++void VaultService::Retry() {
++  if (state_ == VaultState::kUnavailable) {
++    ReadHeader();
++  }
++}
++
++void VaultService::UnlockWithEnclave(ResultCallback callback) {
++  Unlock(nullptr, std::move(callback));
++}
++
++void VaultService::UnlockWithPassphrase(const std::string& passphrase,
++                                        ResultCallback callback) {
++  Unlock(mojom::SlotSecret::NewPassphrase(passphrase), std::move(callback));
++}
++
++void VaultService::UnlockWithRecoveryKey(const std::string& recovery_key,
++                                         ResultCallback callback) {
++  Unlock(mojom::SlotSecret::NewRecoveryKey(recovery_key), std::move(callback));
++}
++
++void VaultService::Unlock(mojom::SlotSecretPtr secret,
++                          ResultCallback callback) {
++  if (!Begin({VaultState::kLocked})) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  file_.AsyncCall(&VaultFile::Open)
++      .Then(base::BindOnce(&VaultService::OnOpened,
++                           session_factory_.GetWeakPtr(), std::move(secret),
++                           AlwaysRun(std::move(callback))));
++}
++
++void VaultService::OnOpened(
++    mojom::SlotSecretPtr secret,
++    ResultCallback callback,
++    base::expected<VaultStore::Contents, VaultStore::Error> file) {
++  if (!file.has_value()) {
++    EndSession();
++    SetState(ToState(file.error()));
++    std::move(callback).Run(ToResult(file.error()));
++    return;
++  }
++  // Reading the file checked it. It may be another vault than at the start.
++  header_ = *ParseHeader(file->header);
++  if (secret) {
++    SendSecret(std::move(*file), std::move(secret), std::move(callback));
++    return;
++  }
++  const auto slot =
++      std::ranges::find(header_.slots, SlotType::kEnclave,
++                        [](const Slot& slot) { return slot.key.type; });
++  if (slot == header_.slots.end()) {
++    FailUnlock(VaultResult::kWrongSecret, std::move(callback));
++    return;
++  }
++  platform_->AskForSlotSecret(
++      *slot, base::BindOnce(&VaultService::OnEnclaveSecret,
++                            session_factory_.GetWeakPtr(), std::move(*file),
++                            std::move(callback)));
++}
++
++void VaultService::OnEnclaveSecret(
++    VaultStore::Contents contents,
++    ResultCallback callback,
++    base::expected<SecretKey, EnclaveError> secret) {
++  if (!secret.has_value()) {
++    FailUnlock(ToResult(secret.error()), std::move(callback));
++    return;
++  }
++  SendSecret(std::move(contents),
++             mojom::SlotSecret::NewEnclave(
++                 std::vector<uint8_t>(std::from_range, secret->bytes())),
++             std::move(callback));
++}
++
++void VaultService::SendSecret(VaultStore::Contents contents,
++                              mojom::SlotSecretPtr secret,
++                              ResultCallback callback) {
++  StartWorker();
++  worker_->Unlock(
++      std::move(secret), contents.header, contents.index,
++      base::BindOnce(&VaultService::OnUnlocked, session_factory_.GetWeakPtr(),
++                     std::move(contents.items), std::move(callback)));
++}
++
++void VaultService::OnUnlocked(std::vector<SealedItem> items,
++                              ResultCallback callback,
++                              mojom::UnlockResult result) {
++  if (result != mojom::UnlockResult::kOk) {
++    FailUnlock(ToResult(result), std::move(callback));
++    return;
++  }
++  std::vector<mojom::SealedItemPtr> message;
++  size_t bytes = 0;
++  for (SealedItem& item : items) {
++    bytes += item.data.size();
++    message.push_back(mojom::SealedItem::New(item.id, item.version,
++                                             std::move(item.wrapped_key),
++                                             std::move(item.data)));
++    if (bytes >= kLoadBytesPerMessage) {
++      worker_->Load(std::exchange(message, {}));
++      bytes = 0;
++    }
++  }
++  worker_->Load(std::move(message));
++  worker_->FinishLoading(base::BindOnce(&VaultService::OnLoaded,
++                                        session_factory_.GetWeakPtr(),
++                                        std::move(callback)));
++}
++
++void VaultService::OnLoaded(ResultCallback callback,
++                            const std::vector<ItemId>& damaged) {
++  damaged_ = damaged;
++  busy_ = false;
++  OnUsed();
++  SetState(VaultState::kUnlocked);
++  std::move(callback).Run(VaultResult::kOk);
++}
++
++void VaultService::FailUnlock(VaultResult result, ResultCallback callback) {
++  EndSession();
++  SetState(VaultState::kLocked);
++  std::move(callback).Run(result);
++}
++
++void VaultService::Lock() {
++  switch (state_) {
++    case VaultState::kConfirmingRecoveryKey:
++      EndSession();
++      SetState(VaultState::kNone);
++      return;
++    case VaultState::kLocked:
++    case VaultState::kUnlocked:
++      EndSession();
++      SetState(VaultState::kLocked);
++      return;
++    case VaultState::kNone:
++      // Setup may be waiting for the worker.
++      EndSession();
++      return;
++    case VaultState::kLoading:
++    case VaultState::kDamaged:
++    case VaultState::kNewerFormat:
++    case VaultState::kUnavailable:
++      return;
++  }
++}
++
++void VaultService::List(
++    base::OnceCallback<void(std::vector<mojom::ItemSummaryPtr>)> callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run({});
++    return;
++  }
++  worker_->List(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++      std::move(callback), std::vector<mojom::ItemSummaryPtr>()));
++}
++
++void VaultService::Put(const std::optional<ItemId>& id,
++                       mojom::ItemContentPtr content,
++                       ResultCallback callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  OnUsed();
++  worker_->Put(
++      id, std::move(content),
++      base::BindOnce(&VaultService::OnChange, session_factory_.GetWeakPtr(),
++                     AlwaysRun(std::move(callback))));
++}
++
++void VaultService::Remove(const ItemId& id, ResultCallback callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  OnUsed();
++  std::erase(damaged_, id);
++  worker_->Remove(
++      id, base::BindOnce(&VaultService::OnChange, session_factory_.GetWeakPtr(),
++                         AlwaysRun(std::move(callback))));
++}
++
++void VaultService::OnChange(ResultCallback callback, mojom::ChangePtr change) {
++  if (!change) {
++    std::move(callback).Run(VaultResult::kFailed);
++    return;
++  }
++  file_.AsyncCall(&VaultFile::Write)
++      .WithArgs(std::move(change))
++      .Then(base::BindOnce(&VaultService::OnWritten,
++                           session_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void VaultService::OnWritten(ResultCallback callback, bool written) {
++  if (!written) {
++    // The worker already uses the new state, which is not in the file.
++    LOG(ERROR) << "Locking the vault because a change could not be saved";
++    Lock();
++    std::move(callback).Run(VaultResult::kFailed);
++    return;
++  }
++  observers_.Notify(&Observer::OnVaultChanged);
++  std::move(callback).Run(VaultResult::kOk);
++}
++
++void VaultService::Reveal(const ItemId& id,
++                          mojom::Field field,
++                          RevealCallback callback) {
++  if (!Begin({VaultState::kUnlocked})) {
++    std::move(callback).Run(VaultResult::kNotNow, std::string());
++    return;
++  }
++  OnUsed();
++  platform_->AskForUser(
++      u"show an item of your vault",
++      base::BindOnce(
++          &VaultService::OnRevealAllowed, session_factory_.GetWeakPtr(), id,
++          field,
++          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++              std::move(callback), VaultResult::kCancelled, std::string())));
++}
++
++void VaultService::OnRevealAllowed(const ItemId& id,
++                                   mojom::Field field,
++                                   RevealCallback callback,
++                                   base::expected<void, EnclaveError> allowed) {
++  busy_ = false;
++  if (!allowed.has_value()) {
++    std::move(callback).Run(ToResult(allowed.error()), std::string());
++    return;
++  }
++  worker_->GetHandle(id, field, mojom::Action::kReveal,
++                     base::BindOnce(&VaultService::OnRevealHandle,
++                                    session_factory_.GetWeakPtr(), field,
++                                    std::move(callback)));
++}
++
++void VaultService::OnRevealHandle(
++    mojom::Field field,
++    RevealCallback callback,
++    const std::optional<base::UnguessableToken>& handle) {
++  if (!handle) {
++    std::move(callback).Run(VaultResult::kFailed, std::string());
++    return;
++  }
++  worker_->Use(
++      *handle, mojom::Action::kReveal, std::nullopt,
++      base::BindOnce(&VaultService::OnRevealed, session_factory_.GetWeakPtr(),
++                     field, std::move(callback)));
++}
++
++void VaultService::OnRevealed(
++    mojom::Field field,
++    RevealCallback callback,
++    const std::optional<base::flat_map<mojom::Field, std::string>>& values) {
++  if (!values || !values->contains(field)) {
++    std::move(callback).Run(VaultResult::kFailed, std::string());
++    return;
++  }
++  std::move(callback).Run(VaultResult::kOk, values->at(field));
++}
++
++void VaultService::Delete(ResultCallback callback) {
++  if (!Begin({VaultState::kLocked, VaultState::kUnlocked, VaultState::kDamaged,
++              VaultState::kNewerFormat})) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  platform_->AskForUser(u"delete your vault",
++                        base::BindOnce(&VaultService::OnDeleteAllowed,
++                                       session_factory_.GetWeakPtr(),
++                                       AlwaysRun(std::move(callback))));
++}
++
++void VaultService::OnDeleteAllowed(ResultCallback callback,
++                                   base::expected<void, EnclaveError> allowed) {
++  if (!allowed.has_value()) {
++    busy_ = false;
++    std::move(callback).Run(ToResult(allowed.error()));
++    return;
++  }
++  EndSession();
++  // Nothing can start until the file is looked at again.
++  SetState(VaultState::kLoading);
++  file_.AsyncCall(&VaultFile::Delete)
++      .Then(base::BindOnce(&VaultService::OnDeleted, weak_factory_.GetWeakPtr(),
++                           AlwaysRun(std::move(callback))));
++}
++
++void VaultService::OnDeleted(ResultCallback callback, bool deleted) {
++  // Shows what is left if this failed.
++  ReadHeader();
++  std::move(callback).Run(deleted ? VaultResult::kOk : VaultResult::kFailed);
++}
++
++void VaultService::BreakFileForTesting() {
++  file_.AsyncCall(&VaultFile::Close);
++}
++
++void VaultService::Shutdown() {
++  Lock();
++}
++
++void VaultService::OnSuspend() {
++  Lock();
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fb5dea26e2a540b797c1f8c5ab7f3317bde8c92
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -0,0 +1,228 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_SERVICE_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_SERVICE_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/observer_list.h"
++#include "base/observer_list_types.h"
++#include "base/power_monitor/power_observer.h"
++#include "base/threading/sequence_bound.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/stainless_vault/vault_file.h"
++#include "chrome/browser/stainless_vault/vault_platform.h"
++#include "components/keyed_service/core/keyed_service.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "components/stainless_vault/vault.h"
++#include "mojo/public/cpp/bindings/remote.h"
++
++namespace stainless_vault {
++
++enum class VaultState {
++  // The file is being looked at.
++  kLoading,
++  kNone,
++  // A new vault waits until the user typed parts of the recovery key. It is not
++  // in the file yet: leaving now leaves nothing behind.
++  kConfirmingRecoveryKey,
++  kLocked,
++  kUnlocked,
++  // The file is left as it is.
++  kDamaged,
++  kNewerFormat,
++  kUnavailable,
++};
++
++enum class VaultResult {
++  kOk,
++  // The vault is not in the right state, or already does something else.
++  kNotNow,
++  // Closed by the user, or because the vault was locked.
++  kCancelled,
++  // macOS could not confirm who is at the Mac.
++  kNeedsUser,
++  // The enclave key was made on another Mac.
++  kOtherMac,
++  kWrongSecret,
++  kMistypedRecoveryKey,
++  kWeakPassphrase,
++  // Nothing to unlock it with except the recovery key.
++  kNeedsUnlockMethod,
++  kDamaged,
++  kNewerFormat,
++  kFailed,
++};
++
++inline constexpr size_t kMinPassphraseLength = 12;
++inline constexpr base::TimeDelta kDefaultLockDelay = base::Minutes(15);
++
++// The vault of one profile. It decides when the vault is open and asks for the
++// user; keys and items are in the worker process, which only exists while the
++// vault is open. Everything that this returns is for the vault's own pages.
++class VaultService : public KeyedService, public base::PowerSuspendObserver {
++ public:
++  class Observer : public base::CheckedObserver {
++   public:
++    // The state or the items changed.
++    virtual void OnVaultChanged() = 0;
++  };
++
++  using ResultCallback = base::OnceCallback<void(VaultResult)>;
++
++  struct Setup {
++    Setup();
++    Setup(Setup&&);
++    Setup& operator=(Setup&&);
++    ~Setup();
++
++    VaultResult result = VaultResult::kCancelled;
++    // To show once.
++    std::string recovery_key;
++    // The groups of it that ConfirmRecoveryKey() wants, counted from 0.
++    std::vector<size_t> groups;
++  };
++
++  VaultService(const base::FilePath& path,
++               std::unique_ptr<VaultPlatform> platform,
++               base::TimeDelta lock_delay = kDefaultLockDelay);
++  VaultService(const VaultService&) = delete;
++  VaultService& operator=(const VaultService&) = delete;
++  ~VaultService() override;
++
++  void AddObserver(Observer* observer);
++  void RemoveObserver(Observer* observer);
++
++  VaultState state() const { return state_; }
++  // How the existing vault can be unlocked, besides the recovery key.
++  bool HasSlot(SlotType type) const;
++  bool HasEnclave() const { return platform_->HasEnclave(); }
++  // Items that are in the file but cannot be read.
++  const std::vector<ItemId>& damaged_items() const { return damaged_; }
++
++  // Every callback runs, also if the vault is locked in the meantime.
++  void Create(std::optional<std::string> passphrase,
++              bool use_enclave,
++              base::OnceCallback<void(Setup)> callback);
++  // Writes the vault if `groups` are the right parts of the recovery key.
++  void ConfirmRecoveryKey(const std::vector<std::string>& groups,
++                          ResultCallback callback);
++
++  void UnlockWithEnclave(ResultCallback callback);
++  void UnlockWithPassphrase(const std::string& passphrase,
++                            ResultCallback callback);
++  void UnlockWithRecoveryKey(const std::string& recovery_key,
++                             ResultCallback callback);
++
++  // Looks at the file again if it could not be read.
++  void Retry();
++
++  // Ends the worker. During setup this throws the new vault away.
++  void Lock();
++
++  void List(
++      base::OnceCallback<void(std::vector<mojom::ItemSummaryPtr>)> callback);
++  // Adds an item, or changes the one with `id`.
++  void Put(const std::optional<ItemId>& id,
++           mojom::ItemContentPtr content,
++           ResultCallback callback);
++  void Remove(const ItemId& id, ResultCallback callback);
++
++  // These ask for the user every time.
++  using RevealCallback =
++      base::OnceCallback<void(VaultResult, const std::string& value)>;
++  void Reveal(const ItemId& id, mojom::Field field, RevealCallback callback);
++  // Also works while the vault is locked or cannot be read. There is no way
++  // back.
++  void Delete(ResultCallback callback);
++
++  // Makes the next change fail.
++  void BreakFileForTesting();
++
++  // KeyedService:
++  void Shutdown() override;
++
++  // base::PowerSuspendObserver:
++  void OnSuspend() override;
++
++ private:
++  struct NewVault;
++
++  void SetState(VaultState state);
++  void ReadHeader();
++  void OnHeader(base::expected<Header, VaultStore::Error> header);
++  // Starts something that nothing else may interrupt except locking.
++  bool Begin(std::initializer_list<VaultState> states);
++  void StartWorker();
++  // Drops the worker and everything that waits for it, a prompt or the file.
++  void EndSession();
++  void OnUsed();
++
++  void OnCreated(base::OnceCallback<void(Setup)> callback,
++                 mojom::NewVaultPtr vault);
++  void OnWrittenFirstTime(ResultCallback callback, bool written);
++
++  // `secret` is empty for the enclave, which is asked after the file was read.
++  void Unlock(mojom::SlotSecretPtr secret, ResultCallback callback);
++  void OnOpened(mojom::SlotSecretPtr secret,
++                ResultCallback callback,
++                base::expected<VaultStore::Contents, VaultStore::Error> file);
++  void OnEnclaveSecret(VaultStore::Contents contents,
++                       ResultCallback callback,
++                       base::expected<SecretKey, EnclaveError> secret);
++  void SendSecret(VaultStore::Contents contents,
++                  mojom::SlotSecretPtr secret,
++                  ResultCallback callback);
++  void OnUnlocked(std::vector<SealedItem> items,
++                  ResultCallback callback,
++                  mojom::UnlockResult result);
++  void OnLoaded(ResultCallback callback, const std::vector<ItemId>& damaged);
++  // Back to locked, because unlocking did not work.
++  void FailUnlock(VaultResult result, ResultCallback callback);
++
++  void OnChange(ResultCallback callback, mojom::ChangePtr change);
++  void OnWritten(ResultCallback callback, bool written);
++
++  void OnRevealAllowed(const ItemId& id,
++                       mojom::Field field,
++                       RevealCallback callback,
++                       base::expected<void, EnclaveError> allowed);
++  void OnRevealHandle(mojom::Field field,
++                      RevealCallback callback,
++                      const std::optional<base::UnguessableToken>& handle);
++  void OnRevealed(
++      mojom::Field field,
++      RevealCallback callback,
++      const std::optional<base::flat_map<mojom::Field, std::string>>& values);
++
++  void OnDeleteAllowed(ResultCallback callback,
++                       base::expected<void, EnclaveError> allowed);
++  void OnDeleted(ResultCallback callback, bool deleted);
++
++  const std::unique_ptr<VaultPlatform> platform_;
++  base::SequenceBound<VaultFile> file_;
++  VaultState state_ = VaultState::kLoading;
++  Header header_;
++  bool busy_ = false;
++  std::unique_ptr<NewVault> new_vault_;
++  std::vector<ItemId> damaged_;
++  mojo::Remote<mojom::VaultWorker> worker_;
++  base::RetainingOneShotTimer lock_timer_;
++  base::ObserverList<Observer> observers_;
++
++  // Everything that must not go on after the vault was locked.
++  base::WeakPtrFactory<VaultService> session_factory_{this};
++  base::WeakPtrFactory<VaultService> weak_factory_{this};
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_SERVICE_H_
+diff --git a/chrome/browser/stainless_vault/vault_service_factory.cc b/chrome/browser/stainless_vault/vault_service_factory.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ae8d823d6828af8adb9a33ced61245b7895af3b
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_service_factory.cc
+@@ -0,0 +1,51 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
++
++#include <memory>
++
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_vault/vault_platform.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr base::FilePath::CharType kFileName[] =
++    FILE_PATH_LITERAL("Stainless Vault");
++
++}  // namespace
++
++// static
++VaultServiceFactory* VaultServiceFactory::GetInstance() {
++  static base::NoDestructor<VaultServiceFactory> factory;
++  return factory.get();
++}
++
++// static
++VaultService* VaultServiceFactory::GetForProfile(Profile* profile) {
++  return static_cast<VaultService*>(
++      GetInstance()->GetServiceForBrowserContext(profile, /*create=*/true));
++}
++
++// static
++VaultService* VaultServiceFactory::GetForProfileIfExists(Profile* profile) {
++  return static_cast<VaultService*>(
++      GetInstance()->GetServiceForBrowserContext(profile, /*create=*/false));
++}
++
++VaultServiceFactory::VaultServiceFactory()
++    : ProfileKeyedServiceFactory("StainlessVault",
++                                 ProfileSelections::BuildForRegularProfile()) {}
++
++VaultServiceFactory::~VaultServiceFactory() = default;
++
++std::unique_ptr<KeyedService>
++VaultServiceFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  return std::make_unique<VaultService>(context->GetPath().Append(kFileName),
++                                        CreateVaultPlatform());
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_service_factory.h b/chrome/browser/stainless_vault/vault_service_factory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4f8144942f86b72dd9533bc1d249e22802ed6f8
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_service_factory.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_SERVICE_FACTORY_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_SERVICE_FACTORY_H_
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++class Profile;
++
++namespace stainless_vault {
++
++class VaultService;
++
++// Incognito and Guest have no vault.
++class VaultServiceFactory final : public ProfileKeyedServiceFactory {
++ public:
++  static VaultServiceFactory* GetInstance();
++  static VaultService* GetForProfile(Profile* profile);
++  // Null also if nothing used the vault yet. It is then not unlocked.
++  static VaultService* GetForProfileIfExists(Profile* profile);
++
++ private:
++  friend base::NoDestructor<VaultServiceFactory>;
++
++  VaultServiceFactory();
++  ~VaultServiceFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_SERVICE_FACTORY_H_
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b956f922d592c9ee3fca3d9a097d4e67d4a67b42
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -0,0 +1,345 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_service.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/memory/raw_ptr.h"
++#include "base/strings/string_split.h"
++#include "base/test/power_monitor_test.h"
++#include "base/test/run_until.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/stainless_vault/worker/vault_worker.h"
++#include "mojo/core/test/scoped_mojo_support.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr char kPassphrase[] = "synthetic passphrase";
++constexpr char kSecret[] = "MARKED-SECRET-NOTE";
++
++// Runs the worker in the test and answers prompts without showing any.
++class FakePlatform : public VaultPlatform {
++ public:
++  mojo::PendingRemote<mojom::VaultWorker> StartWorker() override {
++    mojo::PendingRemote<mojom::VaultWorker> remote;
++    worker =
++        std::make_unique<VaultWorker>(remote.InitWithNewPipeAndPassReceiver());
++    ++workers;
++    return remote;
++  }
++  void WatchForLock(base::RepeatingClosure lock) override {
++    screen_locked = std::move(lock);
++  }
++  bool HasEnclave() override { return true; }
++  std::optional<EnclaveKeyPair> CreateEnclaveKey() override {
++    return std::nullopt;
++  }
++  void AskForSlotSecret(const Slot&, EnclavePrompt::Callback) override {
++    ADD_FAILURE() << "No vault in these tests has an enclave slot";
++  }
++  void AskForUser(const std::u16string&,
++                  EnclavePrompt::ConfirmCallback callback) override {
++    ++prompts;
++    if (leave_open) {
++      pending = std::move(callback);
++      return;
++    }
++    std::move(callback).Run(answer);
++  }
++  void ClosePrompt() override { pending.Reset(); }
++
++  std::unique_ptr<VaultWorker> worker;
++  base::RepeatingClosure screen_locked;
++  base::expected<void, EnclaveError> answer = base::ok();
++  bool leave_open = false;
++  EnclavePrompt::ConfirmCallback pending;
++  int prompts = 0;
++  int workers = 0;
++};
++
++class StainlessVaultServiceTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    ASSERT_TRUE(directory_.CreateUniqueTempDir());
++    Start();
++  }
++
++  base::FilePath path() const {
++    return directory_.GetPath().AppendASCII("vault");
++  }
++
++  // Like a browser start.
++  void Start() {
++    platform_ = nullptr;
++    service_.reset();
++    environment_.RunUntilIdle();
++    auto platform = std::make_unique<FakePlatform>();
++    platform_ = platform.get();
++    service_ = std::make_unique<VaultService>(path(), std::move(platform));
++    WaitWhile(VaultState::kLoading);
++  }
++
++  void WaitWhile(VaultState state) {
++    ASSERT_TRUE(
++        base::test::RunUntil([&] { return service_->state() != state; }));
++  }
++
++  VaultService::Setup Create(std::optional<std::string> passphrase) {
++    base::test::TestFuture<VaultService::Setup> setup;
++    service_->Create(std::move(passphrase), false, setup.GetCallback());
++    return setup.Take();
++  }
++
++  static std::vector<std::string> AskedGroups(
++      const VaultService::Setup& setup) {
++    const auto all =
++        base::SplitString(setup.recovery_key, " -", base::TRIM_WHITESPACE,
++                          base::SPLIT_WANT_NONEMPTY);
++    std::vector<std::string> asked;
++    for (size_t group : setup.groups) {
++      asked.push_back(all[group]);
++    }
++    return asked;
++  }
++
++  // Returns the recovery key.
++  std::string MakeVault() {
++    const VaultService::Setup setup = Create(kPassphrase);
++    EXPECT_EQ(setup.result, VaultResult::kOk);
++    base::test::TestFuture<VaultResult> confirmed;
++    service_->ConfirmRecoveryKey(AskedGroups(setup), confirmed.GetCallback());
++    EXPECT_EQ(confirmed.Get(), VaultResult::kOk);
++    EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++    return setup.recovery_key;
++  }
++
++  VaultResult Unlock(const std::string& passphrase = kPassphrase) {
++    base::test::TestFuture<VaultResult> result;
++    service_->UnlockWithPassphrase(passphrase, result.GetCallback());
++    return result.Get();
++  }
++
++  VaultResult SaveNote(const std::string& title, const std::string& text) {
++    auto content = mojom::ItemContent::New();
++    content->kind = mojom::ItemKind::kNote;
++    content->title = title;
++    content->fields[mojom::Field::kNote] = text;
++    base::test::TestFuture<VaultResult> result;
++    service_->Put(std::nullopt, std::move(content), result.GetCallback());
++    return result.Get();
++  }
++
++  std::vector<mojom::ItemSummaryPtr> List() {
++    base::test::TestFuture<std::vector<mojom::ItemSummaryPtr>> items;
++    service_->List(items.GetCallback());
++    return items.Take();
++  }
++
++  std::pair<VaultResult, std::string> Reveal(const ItemId& id) {
++    base::test::TestFuture<VaultResult, const std::string&> revealed;
++    service_->Reveal(id, mojom::Field::kNote,
++                     revealed.GetCallback<VaultResult, const std::string&>());
++    return {revealed.Get<0>(), revealed.Get<1>()};
++  }
++
++  VaultResult Delete() {
++    base::test::TestFuture<VaultResult> result;
++    service_->Delete(result.GetCallback());
++    return result.Get();
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME,
++      base::test::TaskEnvironment::MainThreadType::IO};
++  mojo::core::test::ScopedMojoSupport mojo_;
++  base::test::ScopedPowerMonitorTestSource power_;
++  base::ScopedTempDir directory_;
++  std::unique_ptr<VaultService> service_;
++  raw_ptr<FakePlatform> platform_ = nullptr;
++};
++
++TEST_F(StainlessVaultServiceTest, KeepsNotesAcrossRestarts) {
++  EXPECT_EQ(service_->state(), VaultState::kNone);
++  MakeVault();
++  EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
++
++  Start();
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++  EXPECT_TRUE(service_->HasSlot(SlotType::kPassphrase));
++  EXPECT_FALSE(service_->HasSlot(SlotType::kEnclave));
++  EXPECT_TRUE(List().empty());
++  EXPECT_EQ(SaveNote("Locked", "text"), VaultResult::kNotNow);
++  // Nothing about the vault starts before it is unlocked.
++  EXPECT_EQ(platform_->workers, 0);
++
++  EXPECT_EQ(Unlock("another passphrase"), VaultResult::kWrongSecret);
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  const auto items = List();
++  ASSERT_EQ(items.size(), 1u);
++  EXPECT_EQ(items[0]->title, "Synthetic");
++  EXPECT_EQ(Reveal(items[0]->id),
++            std::pair(VaultResult::kOk, std::string(kSecret)));
++
++  std::string file;
++  ASSERT_TRUE(base::ReadFileToString(path(), &file));
++  EXPECT_FALSE(file.contains(kSecret));
++  EXPECT_FALSE(file.contains("Synthetic"));
++}
++
++TEST_F(StainlessVaultServiceTest, NeedsAWayToUnlockIt) {
++  EXPECT_EQ(Create(std::nullopt).result, VaultResult::kNeedsUnlockMethod);
++  EXPECT_EQ(Create("eleven char").result, VaultResult::kWeakPassphrase);
++  // Characters count, not bytes.
++  EXPECT_EQ(Create("éééééééé").result, VaultResult::kWeakPassphrase);
++  EXPECT_EQ(service_->state(), VaultState::kNone);
++}
++
++TEST_F(StainlessVaultServiceTest, WritesNothingBeforeTheRecoveryKeyIsSaved) {
++  const VaultService::Setup setup = Create(kPassphrase);
++  EXPECT_EQ(service_->state(), VaultState::kConfirmingRecoveryKey);
++  ASSERT_EQ(setup.groups.size(), 3u);
++  EXPECT_LT(setup.groups[0], setup.groups[1]);
++  EXPECT_LT(setup.groups[1], setup.groups[2]);
++
++  base::test::TestFuture<VaultResult> wrong;
++  service_->ConfirmRecoveryKey({"0000", "0000", "0000"}, wrong.GetCallback());
++  EXPECT_EQ(wrong.Get(), VaultResult::kWrongSecret);
++  base::test::TestFuture<VaultResult> none;
++  service_->ConfirmRecoveryKey({}, none.GetCallback());
++  EXPECT_EQ(none.Get(), VaultResult::kWrongSecret);
++  EXPECT_EQ(service_->state(), VaultState::kConfirmingRecoveryKey);
++  EXPECT_FALSE(base::PathExists(path()));
++
++  service_->Lock();
++  EXPECT_EQ(service_->state(), VaultState::kNone);
++  Start();
++  EXPECT_EQ(service_->state(), VaultState::kNone);
++}
++
++TEST_F(StainlessVaultServiceTest, RecoveryKeyOpensACopyOfTheFile) {
++  const std::string recovery_key = MakeVault();
++  EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
++  Start();
++
++  base::test::TestFuture<VaultResult> mistyped;
++  service_->UnlockWithRecoveryKey("ABCD", mistyped.GetCallback());
++  EXPECT_EQ(mistyped.Get(), VaultResult::kMistypedRecoveryKey);
++  base::test::TestFuture<VaultResult> result;
++  service_->UnlockWithRecoveryKey(recovery_key, result.GetCallback());
++  EXPECT_EQ(result.Get(), VaultResult::kOk);
++  EXPECT_EQ(List().size(), 1u);
++}
++
++TEST_F(StainlessVaultServiceTest, LocksByItself) {
++  MakeVault();
++  const auto expect_locked = [&] {
++    EXPECT_EQ(service_->state(), VaultState::kLocked);
++    EXPECT_TRUE(List().empty());
++    EXPECT_EQ(Unlock(), VaultResult::kOk);
++  };
++
++  environment_.FastForwardBy(base::Minutes(14));
++  EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++  // Using it starts the time again.
++  EXPECT_EQ(SaveNote("Synthetic", "text"), VaultResult::kOk);
++  environment_.FastForwardBy(base::Minutes(14));
++  EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++  environment_.FastForwardBy(base::Minutes(1));
++  expect_locked();
++
++  power_.GenerateSuspendEvent();
++  expect_locked();
++
++  platform_->screen_locked.Run();
++  expect_locked();
++
++  // A crash of the worker.
++  platform_->worker.reset();
++  WaitWhile(VaultState::kUnlocked);
++  expect_locked();
++}
++
++TEST_F(StainlessVaultServiceTest, RevealAsksEveryTime) {
++  MakeVault();
++  EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
++  const ItemId id = List()[0]->id;
++  EXPECT_EQ(Reveal(id).first, VaultResult::kOk);
++  EXPECT_EQ(Reveal(id).first, VaultResult::kOk);
++  EXPECT_EQ(platform_->prompts, 2);
++
++  platform_->answer = base::unexpected(EnclaveError::kNeedsUser);
++  EXPECT_EQ(Reveal(id), std::pair(VaultResult::kNeedsUser, std::string()));
++  EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++}
++
++TEST_F(StainlessVaultServiceTest, LockingEndsAnOpenPrompt) {
++  MakeVault();
++  EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
++  const ItemId id = List()[0]->id;
++  platform_->leave_open = true;
++  base::test::TestFuture<VaultResult, const std::string&> revealed;
++  service_->Reveal(id, mojom::Field::kNote,
++                   revealed.GetCallback<VaultResult, const std::string&>());
++  EXPECT_FALSE(revealed.IsReady());
++  // Only one prompt at a time.
++  EXPECT_EQ(Delete(), VaultResult::kNotNow);
++
++  service_->Lock();
++  EXPECT_EQ(revealed.Get<0>(), VaultResult::kCancelled);
++  EXPECT_EQ(revealed.Get<1>(), "");
++}
++
++TEST_F(StainlessVaultServiceTest, LocksIfAChangeCannotBeSaved) {
++  MakeVault();
++  EXPECT_EQ(SaveNote("Kept", "text"), VaultResult::kOk);
++  const ItemId id = List()[0]->id;
++  service_->BreakFileForTesting();
++  base::test::TestFuture<VaultResult> removed;
++  service_->Remove(id, removed.GetCallback());
++  EXPECT_EQ(removed.Get(), VaultResult::kFailed);
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  EXPECT_EQ(List().size(), 1u);
++}
++
++TEST_F(StainlessVaultServiceTest, DeletingAsksAndLeavesNothing) {
++  MakeVault();
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_EQ(Delete(), VaultResult::kCancelled);
++  EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++  EXPECT_TRUE(base::PathExists(path()));
++
++  service_->Lock();
++  platform_->answer = base::ok();
++  EXPECT_EQ(Delete(), VaultResult::kOk);
++  WaitWhile(VaultState::kLoading);
++  EXPECT_EQ(service_->state(), VaultState::kNone);
++  EXPECT_TRUE(base::IsDirectoryEmpty(directory_.GetPath()));
++  MakeVault();
++}
++
++TEST_F(StainlessVaultServiceTest, LeavesADamagedFileAlone) {
++  const std::string noise(5000, 'x');
++  ASSERT_TRUE(base::WriteFile(path(), noise));
++  Start();
++  EXPECT_EQ(service_->state(), VaultState::kDamaged);
++  EXPECT_EQ(Create(kPassphrase).result, VaultResult::kNotNow);
++  EXPECT_EQ(Unlock(), VaultResult::kNotNow);
++  std::string file;
++  ASSERT_TRUE(base::ReadFileToString(path(), &file));
++  EXPECT_EQ(file, noise);
++  EXPECT_EQ(Delete(), VaultResult::kOk);
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..021cd7245f6387f71163a4546c5f8f30886f6f10
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -0,0 +1,354 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_ui.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/memory/ref_counted_memory.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_vault/vault_page.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_ui.h"
++#include "content/public/browser/web_ui_data_source.h"
++#include "content/public/browser/web_ui_message_handler.h"
++#include "content/public/common/url_constants.h"
++
++namespace stainless_vault {
++namespace {
++
++const char* StateName(VaultState state) {
++  switch (state) {
++    case VaultState::kLoading:
++      return "loading";
++    case VaultState::kNone:
++      return "none";
++    case VaultState::kConfirmingRecoveryKey:
++      return "confirming";
++    case VaultState::kLocked:
++      return "locked";
++    case VaultState::kUnlocked:
++      return "unlocked";
++    case VaultState::kDamaged:
++      return "damaged";
++    case VaultState::kNewerFormat:
++      return "newer";
++    case VaultState::kUnavailable:
++      return "unavailable";
++  }
++}
++
++const char* ResultName(VaultResult result) {
++  switch (result) {
++    case VaultResult::kOk:
++      return "ok";
++    case VaultResult::kNotNow:
++      return "not_now";
++    case VaultResult::kCancelled:
++      return "cancelled";
++    case VaultResult::kNeedsUser:
++      return "needs_user";
++    case VaultResult::kOtherMac:
++      return "other_mac";
++    case VaultResult::kWrongSecret:
++      return "wrong_secret";
++    case VaultResult::kMistypedRecoveryKey:
++      return "mistyped";
++    case VaultResult::kWeakPassphrase:
++      return "weak_passphrase";
++    case VaultResult::kNeedsUnlockMethod:
++      return "no_method";
++    case VaultResult::kDamaged:
++      return "damaged";
++    case VaultResult::kNewerFormat:
++      return "newer";
++    case VaultResult::kFailed:
++      return "failed";
++  }
++}
++
++std::optional<ItemId> ParseId(std::string_view text) {
++  ItemId id;
++  if (!base::HexStringToSpan(text, id)) {
++    return std::nullopt;
++  }
++  return id;
++}
++
++class VaultHandler final : public content::WebUIMessageHandler,
++                           public VaultService::Observer {
++ public:
++  VaultHandler() = default;
++  ~VaultHandler() override { AbandonSetup(); }
++
++  void RegisterMessages() override {
++    Register("getState", 1, &VaultHandler::GetState);
++    Register("create", 3, &VaultHandler::Create);
++    Register("confirmRecoveryKey", 2, &VaultHandler::ConfirmRecoveryKey);
++    Register("unlock", 3, &VaultHandler::Unlock);
++    Register("lock", 1, &VaultHandler::Lock);
++    Register("retry", 1, &VaultHandler::Retry);
++    Register("saveNote", 4, &VaultHandler::SaveNote);
++    Register("showNote", 2, &VaultHandler::ShowNote);
++    Register("removeItem", 2, &VaultHandler::RemoveItem);
++    Register("deleteVault", 1, &VaultHandler::DeleteVault);
++  }
++
++  void OnJavascriptAllowed() override {
++    if (VaultService* vault = service()) {
++      observation_.Observe(vault);
++    }
++  }
++
++  void OnJavascriptDisallowed() override {
++    AbandonSetup();
++    observation_.Reset();
++    weak_.InvalidateWeakPtrs();
++  }
++
++  // VaultService::Observer:
++  void OnVaultChanged() override { FireWebUIListener("vault-changed"); }
++
++ private:
++  using Method = void (VaultHandler::*)(VaultService&,
++                                        const base::Value& callback,
++                                        const base::ListValue&);
++
++  // Messages with the wrong number of arguments are dropped: only the page's
++  // own script sends them.
++  void Register(std::string_view message, size_t arguments, Method method) {
++    web_ui()->RegisterMessageCallback(
++        message,
++        base::BindRepeating(&VaultHandler::Receive, base::Unretained(this),
++                            arguments, method));
++  }
++
++  void Receive(size_t arguments, Method method, const base::ListValue& args) {
++    if (args.size() != arguments) {
++      return;
++    }
++    AllowJavascript();
++    VaultService* vault = service();
++    if (!vault) {
++      ResolveJavascriptCallback(args[0],
++                                base::DictValue().Set("state", "elsewhere"));
++      return;
++    }
++    (this->*method)(*vault, args[0], args);
++  }
++
++  VaultService* service() {
++    return VaultServiceFactory::GetForProfile(Profile::FromWebUI(web_ui()));
++  }
++
++  // The recovery key was only on this page, so nobody else can finish.
++  void AbandonSetup() {
++    if (std::exchange(setting_up_, false)) {
++      if (VaultService* vault = service();
++          vault && vault->state() == VaultState::kConfirmingRecoveryKey) {
++        vault->Lock();
++      }
++    }
++  }
++
++  void Resolve(base::Value callback, VaultResult result) {
++    ResolveJavascriptCallback(
++        callback, base::DictValue().Set("result", ResultName(result)));
++  }
++
++  VaultService::ResultCallback Reply(const base::Value& callback) {
++    return base::BindOnce(&VaultHandler::Resolve, weak_.GetWeakPtr(),
++                          callback.Clone());
++  }
++
++  void GetState(VaultService& vault,
++                const base::Value& callback,
++                const base::ListValue&) {
++    vault.List(base::BindOnce(&VaultHandler::SendState, weak_.GetWeakPtr(),
++                              callback.Clone()));
++  }
++
++  void SendState(base::Value callback,
++                 std::vector<mojom::ItemSummaryPtr> summaries) {
++    const VaultService& vault = *service();
++    base::ListValue items;
++    for (const auto& item : summaries) {
++      items.Append(
++          base::DictValue()
++              .Set("id", base::HexEncode(item->id))
++              .Set("title", item->title)
++              .Set("empty", item->secrets.empty())
++              .Set("modified", item->modified.InMillisecondsFSinceUnixEpoch()));
++    }
++    base::ListValue damaged;
++    for (const ItemId& id : vault.damaged_items()) {
++      damaged.Append(base::HexEncode(id));
++    }
++    ResolveJavascriptCallback(
++        callback,
++        base::DictValue()
++            .Set("state", StateName(vault.state()))
++            .Set("hasEnclave", vault.HasEnclave())
++            .Set("enclaveSlot", vault.HasSlot(SlotType::kEnclave))
++            .Set("passphraseSlot", vault.HasSlot(SlotType::kPassphrase))
++            .Set("items", std::move(items))
++            .Set("damaged", std::move(damaged)));
++  }
++
++  void Create(VaultService& vault,
++              const base::Value& callback,
++              const base::ListValue& args) {
++    const std::string& passphrase = args[1].GetString();
++    vault.Create(passphrase.empty() ? std::nullopt : std::optional(passphrase),
++                 args[2].GetBool(),
++                 base::BindOnce(&VaultHandler::OnCreated, weak_.GetWeakPtr(),
++                                callback.Clone()));
++  }
++
++  void OnCreated(base::Value callback, VaultService::Setup setup) {
++    setting_up_ = setup.result == VaultResult::kOk;
++    base::ListValue groups;
++    for (size_t group : setup.groups) {
++      groups.Append(static_cast<int>(group));
++    }
++    ResolveJavascriptCallback(callback,
++                              base::DictValue()
++                                  .Set("result", ResultName(setup.result))
++                                  .Set("recoveryKey", setup.recovery_key)
++                                  .Set("groups", std::move(groups)));
++  }
++
++  void ConfirmRecoveryKey(VaultService& vault,
++                          const base::Value& callback,
++                          const base::ListValue& args) {
++    std::vector<std::string> groups;
++    for (const base::Value& group : args[1].GetList()) {
++      groups.push_back(group.GetString());
++    }
++    vault.ConfirmRecoveryKey(groups, Reply(callback));
++  }
++
++  void Unlock(VaultService& vault,
++              const base::Value& callback,
++              const base::ListValue& args) {
++    const std::string& method = args[1].GetString();
++    const std::string& secret = args[2].GetString();
++    if (method == "enclave") {
++      vault.UnlockWithEnclave(Reply(callback));
++    } else if (method == "passphrase") {
++      vault.UnlockWithPassphrase(secret, Reply(callback));
++    } else {
++      vault.UnlockWithRecoveryKey(secret, Reply(callback));
++    }
++  }
++
++  void Lock(VaultService& vault,
++            const base::Value& callback,
++            const base::ListValue&) {
++    vault.Lock();
++    Resolve(callback.Clone(), VaultResult::kOk);
++  }
++
++  void Retry(VaultService& vault,
++             const base::Value& callback,
++             const base::ListValue&) {
++    vault.Retry();
++    Resolve(callback.Clone(), VaultResult::kOk);
++  }
++
++  void SaveNote(VaultService& vault,
++                const base::Value& callback,
++                const base::ListValue& args) {
++    auto content = mojom::ItemContent::New();
++    content->kind = mojom::ItemKind::kNote;
++    content->title =
++        base::TrimWhitespaceASCII(args[2].GetString(), base::TRIM_ALL);
++    content->fields[mojom::Field::kNote] = args[3].GetString();
++    // An empty ID is a new note.
++    vault.Put(ParseId(args[1].GetString()), std::move(content),
++              Reply(callback));
++  }
++
++  void ShowNote(VaultService& vault,
++                const base::Value& callback,
++                const base::ListValue& args) {
++    const std::optional<ItemId> id = ParseId(args[1].GetString());
++    if (!id) {
++      Resolve(callback.Clone(), VaultResult::kFailed);
++      return;
++    }
++    vault.Reveal(*id, mojom::Field::kNote,
++                 base::BindOnce(&VaultHandler::SendNote, weak_.GetWeakPtr(),
++                                callback.Clone()));
++  }
++
++  void SendNote(base::Value callback,
++                VaultResult result,
++                const std::string& text) {
++    ResolveJavascriptCallback(
++        callback,
++        base::DictValue().Set("result", ResultName(result)).Set("text", text));
++  }
++
++  void RemoveItem(VaultService& vault,
++                  const base::Value& callback,
++                  const base::ListValue& args) {
++    const std::optional<ItemId> id = ParseId(args[1].GetString());
++    if (!id) {
++      Resolve(callback.Clone(), VaultResult::kFailed);
++      return;
++    }
++    vault.Remove(*id, Reply(callback));
++  }
++
++  void DeleteVault(VaultService& vault,
++                   const base::Value& callback,
++                   const base::ListValue&) {
++    vault.Delete(Reply(callback));
++  }
++
++  // This page shows the recovery key of a vault that is not saved yet.
++  bool setting_up_ = false;
++  base::ScopedObservation<VaultService, VaultService::Observer> observation_{
++      this};
++  base::WeakPtrFactory<VaultHandler> weak_{this};
++};
++
++void ServeResource(const std::string& path,
++                   content::WebUIDataSource::GotDataCallback callback) {
++  std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
++      std::string(VaultPageResource(path))));
++}
++
++bool HasResource(const std::string& path) {
++  return !VaultPageResource(path).empty();
++}
++
++}  // namespace
++
++VaultUI::VaultUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
++  auto* source = content::WebUIDataSource::CreateAndAdd(
++      web_ui->GetWebContents()->GetBrowserContext(), kVaultHost);
++  source->SetRequestFilter(base::BindRepeating(&HasResource),
++                           base::BindRepeating(&ServeResource));
++  web_ui->AddMessageHandler(std::make_unique<VaultHandler>());
++}
++
++VaultUI::~VaultUI() = default;
++
++VaultUIConfig::VaultUIConfig()
++    : DefaultWebUIConfig(content::kChromeUIScheme, kVaultHost) {}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_ui.h b/chrome/browser/stainless_vault/vault_ui.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..44a18432d533499246603f7100a9a9a85766f502
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_ui.h
+@@ -0,0 +1,28 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_UI_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_UI_H_
++
++#include "content/public/browser/web_ui_controller.h"
++#include "content/public/browser/webui_config.h"
++
++namespace stainless_vault {
++
++inline constexpr char kVaultHost[] = "vault";
++inline constexpr char kVaultUrl[] = "chrome://vault/";
++
++// The page that creates, unlocks and shows the profile's vault.
++class VaultUI final : public content::WebUIController {
++ public:
++  explicit VaultUI(content::WebUI* web_ui);
++  ~VaultUI() override;
++};
++
++class VaultUIConfig final : public content::DefaultWebUIConfig<VaultUI> {
++ public:
++  VaultUIConfig();
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_UI_H_
+diff --git a/chrome/browser/ui/actions/chrome_action_id.h b/chrome/browser/ui/actions/chrome_action_id.h
+index e3f1f4493a5c43bce4ff04acd482ea79faa1e87c..8ccc09bd867f1568091915ff72093d72860e33d7 100644
+--- a/chrome/browser/ui/actions/chrome_action_id.h
++++ b/chrome/browser/ui/actions/chrome_action_id.h
+@@ -43,6 +43,8 @@
+   E(kActionStainlessNewSpace, IDC_STAINLESS_NEW_SPACE) \
+   E(kActionStainlessSwitchSpace, IDC_STAINLESS_SWITCH_SPACE) \
+   E(kActionStainlessNextSpace, IDC_STAINLESS_NEXT_SPACE) \
++  E(kActionStainlessVault, IDC_STAINLESS_VAULT) \
++  E(kActionStainlessLockVault, IDC_STAINLESS_LOCK_VAULT) \
+   /* Window management commands */ \
+   E(kActionNewWindow, IDC_NEW_WINDOW) \
+   E(kActionCloseWindow, IDC_CLOSE_WINDOW) \
+diff --git a/chrome/browser/ui/browser_actions.cc b/chrome/browser/ui/browser_actions.cc
+index 7c1a08f2ffb33359eee4dc93311366787802e5db..625f978a8c27929b042c332576d0a8a4af686eb0 100644
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -2443,7 +2443,12 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+                       &chrome::ShowStainlessSpaceSwitcher},
+            std::tuple{kActionStainlessNextSpace,
+                       IDS_STAINLESS_SPACE_NEXT_MENU,
+-                      &chrome::SwitchToNextStainlessSpace}}) {
++                      &chrome::SwitchToNextStainlessSpace},
++           std::tuple{kActionStainlessVault, IDS_STAINLESS_VAULT_MENU,
++                      &chrome::ShowStainlessVault},
++           std::tuple{kActionStainlessLockVault,
++                      IDS_STAINLESS_VAULT_LOCK_MENU,
++                      &chrome::LockStainlessVault}}) {
+     const auto& [id, label, callback] = entry;
+     root_action_item_->AddChild(
+         actions::ActionItem::Builder(base::BindRepeating(
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+index e87e4ecd82511c281107871260600fe3f76f26bf..ee157a39f1cc4d27809ad4c2a41fc47483f5b9fd 100644
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -793,7 +793,8 @@ void BrowserCommandController::InitCommandState() {
+   command_updater_->UpdateCommandEnabled(IDC_STAINLESS_SETTINGS_TRANSFER,
+                                          normal_window);
+   for (int command : {IDC_STAINLESS_NEW_SPACE, IDC_STAINLESS_SWITCH_SPACE,
+-                      IDC_STAINLESS_NEXT_SPACE}) {
++                      IDC_STAINLESS_NEXT_SPACE, IDC_STAINLESS_VAULT,
++                      IDC_STAINLESS_LOCK_VAULT}) {
+     command_updater_->UpdateCommandEnabled(command,
+                                            normal_window && !guest_session);
+   }
+diff --git a/chrome/browser/ui/browser_commands.h b/chrome/browser/ui/browser_commands.h
+index 7acfeb477e1b00baf7f1c52e4dd709afea1d9761..ec6b2ade2508e482e357947a5139ea06a763e576 100644
+--- a/chrome/browser/ui/browser_commands.h
++++ b/chrome/browser/ui/browser_commands.h
+@@ -331,6 +331,8 @@ void ShowStainlessSettingsTransfer(BrowserWindowInterface* browser);
+ void ShowNewStainlessSpace(BrowserWindowInterface* browser);
+ void ShowStainlessSpaceSwitcher(BrowserWindowInterface* browser);
+ void SwitchToNextStainlessSpace(BrowserWindowInterface* browser);
++void ShowStainlessVault(BrowserWindowInterface* browser);
++void LockStainlessVault(BrowserWindowInterface* browser);
+ void ShowStainlessOnboarding(BrowserWindowInterface* browser);
+ bool CanOpenStainlessLocalControls(BrowserWindowInterface* browser);
+ bool CanOpenLocalTranslation(BrowserWindowInterface* browser);
+diff --git a/chrome/browser/ui/stainless_browser_actions.h b/chrome/browser/ui/stainless_browser_actions.h
+index 19dc55db8c1819f4762b651b87dd19978ac5db3e..63437066194a0bd0995f5162480b41602afad821 100644
+--- a/chrome/browser/ui/stainless_browser_actions.h
++++ b/chrome/browser/ui/stainless_browser_actions.h
+@@ -42,6 +42,8 @@ inline constexpr std::array kShortcutActions = {
+     BrowserAction{IDC_STAINLESS_NEW_SPACE, "new_space"},
+     BrowserAction{IDC_STAINLESS_SWITCH_SPACE, "switch_space"},
+     BrowserAction{IDC_STAINLESS_NEXT_SPACE, "next_space"},
++    BrowserAction{IDC_STAINLESS_VAULT, "vault"},
++    BrowserAction{IDC_STAINLESS_LOCK_VAULT, "lock_vault"},
+     BrowserAction{IDC_SHOW_COMMAND_PALETTE, "command_palette"},
+ };
+ 
+diff --git a/chrome/browser/ui/toolbar/app_menu_model.cc b/chrome/browser/ui/toolbar/app_menu_model.cc
+index b7bb40264f086310dd838ddd794470341d794b8d..91d59edad76ffb1d03daa44a19cc1e565105c3ee 100644
+--- a/chrome/browser/ui/toolbar/app_menu_model.cc
++++ b/chrome/browser/ui/toolbar/app_menu_model.cc
+@@ -2223,6 +2223,9 @@ void AppMenuModel::Build() {
+       AddItemWithStringId(IDC_STAINLESS_NEW_SPACE, IDS_STAINLESS_SPACE_NEW_MENU);
+       AddItemWithStringId(IDC_STAINLESS_SWITCH_SPACE,
+                           IDS_STAINLESS_SPACE_SWITCH_MENU);
++      AddItemWithStringId(IDC_STAINLESS_VAULT, IDS_STAINLESS_VAULT_MENU);
++      AddItemWithStringId(IDC_STAINLESS_LOCK_VAULT,
++                          IDS_STAINLESS_VAULT_LOCK_MENU);
+     }
+     AddItemWithStringId(IDC_STAINLESS_TRANSLATE_PAGE,
+                         IDS_STAINLESS_TRANSLATION_PAGE);
+diff --git a/chrome/browser/ui/views/BUILD.gn b/chrome/browser/ui/views/BUILD.gn
+index e1d02189396a5a57abb84482f4c0e09137376d28..b6d21af81d91dbd8094a52833ea12d0e0d250297 100644
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -178,6 +178,7 @@ source_set("browser_commands_views") {
+       "stainless_summary_view.h",
+       "stainless_translation_view.cc",
+       "stainless_translation_view.h",
++      "stainless_vault_commands.cc",
+     ]
+     deps += [
+       "//base:i18n",
+@@ -192,6 +193,8 @@ source_set("browser_commands_views") {
+       "//chrome/browser/stainless_resources:site_storage",
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_spaces",
++      "//chrome/browser/stainless_vault",
++      "//chrome/browser/ui:singleton_tabs",
+       "//chrome/browser/ui/dialogs:browser_dialogs",
+       "//chrome/browser/ui/window_metadata",
+       "//chrome/browser/stainless_threats:prefs",
+diff --git a/chrome/browser/ui/views/stainless_vault_commands.cc b/chrome/browser/ui/views/stainless_vault_commands.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..442c584d7b81d15ec108c76277c5e1c01b12dcf6
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_vault_commands.cc
+@@ -0,0 +1,25 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
++#include "chrome/browser/stainless_vault/vault_ui.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/singleton_tabs.h"
++#include "url/gurl.h"
++
++namespace chrome {
++
++void ShowStainlessVault(BrowserWindowInterface* browser) {
++  ShowSingletonTab(browser, GURL(stainless_vault::kVaultUrl));
++}
++
++void LockStainlessVault(BrowserWindowInterface* browser) {
++  if (auto* vault = stainless_vault::VaultServiceFactory::GetForProfileIfExists(
++          browser->GetProfile()->GetOriginalProfile())) {
++    vault->Lock();
++  }
++}
++
++}  // namespace chrome
+diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
+index bd205a0a15c73500b500e4ca3395b18986ff762f..ed7651f689cb33a215f15c8eb2e8407309a001b8 100644
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -52,6 +52,7 @@ source_set("configs") {
+     "//chrome/browser/actor/ui:actor_overlay",
+     "//chrome/browser/stainless_search",
+     "//chrome/browser/stainless_updates",
++    "//chrome/browser/stainless_vault",
+     "//chrome/browser/browser_actuator/internals",
+     "//chrome/browser/contextual_tasks:ui",
+     "//chrome/browser/glic",
+diff --git a/chrome/browser/ui/webui/chrome_web_ui_configs.cc b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+index 0a346ceb3d3224bbcce493edf2c31716ec1ab824..4da6d854118fb3086b8cdce34d319e538af13e35 100644
+--- a/chrome/browser/ui/webui/chrome_web_ui_configs.cc
++++ b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/optimization_guide/optimization_guide_internals_ui.h"
+ #include "chrome/browser/stainless_search/search_ui.h"
+ #include "chrome/browser/stainless_updates/whats_new_ui.h"
++#include "chrome/browser/stainless_vault/vault_ui.h"
+ #include "chrome/browser/ui/webui/about/about_ui.h"
+ #include "chrome/browser/ui/webui/accessibility/accessibility_ui.h"
+ #include "chrome/browser/ui/webui/actor_internals/actor_internals_ui.h"
+@@ -522,4 +523,5 @@ void RegisterChromeWebUIConfigs() {
+         // BUILDFLAG(IS_CHROMEOS)
+ 
+   map.AddWebUIConfig(std::make_unique<stainless_search::SearchUIConfig>());
++  map.AddWebUIConfig(std::make_unique<stainless_vault::VaultUIConfig>());
+ }
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index ebc80c60cb9ca852ae7b8ceb6e1997611bd86a0b..695e9eb44915f73b8b85dd18c2b15e4786e20b0f 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1474,6 +1474,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_startup:unit_tests",
+         "//chrome/browser/stainless_threats:unit_tests",
+         "//chrome/browser/stainless_updates:unit_tests",
++        "//chrome/browser/stainless_vault:unit_tests",
+         "//chrome/renderer/stainless_hiding:unit_tests",
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
+diff --git a/components/stainless_vault/enclave/enclave_key.h b/components/stainless_vault/enclave/enclave_key.h
+index 9689d235609ed04121f85316e68083cda294e888..efad8990c67a87a5529cd1264d3368c19d56bfa6 100644
+--- a/components/stainless_vault/enclave/enclave_key.h
++++ b/components/stainless_vault/enclave/enclave_key.h
+@@ -53,8 +53,8 @@ enum class EnclaveError {
+   kFailed,
+ };
+ 
+-// Asks for the user once and lets the enclave combine its key with the slot's
+-// peer key. Destroying this closes the prompt; the callback does not run then.
++// Asks for the user once. Destroying this closes the prompt; the callback does
++// not run then.
+ class EnclavePrompt {
+  public:
+   using Callback =
+@@ -66,18 +66,25 @@ class EnclavePrompt {
+   EnclavePrompt& operator=(const EnclavePrompt&) = delete;
+   ~EnclavePrompt();
+ 
++  // Lets the enclave combine its key with the slot's peer key.
+   void Agree(base::span<const uint8_t> saved_key,
+              base::span<const uint8_t> peer_key,
+              Callback callback);
+ 
++  // Only asks who is at the Mac.
++  using ConfirmCallback =
++      base::OnceCallback<void(base::expected<void, EnclaveError>)>;
++  void Confirm(ConfirmCallback callback);
++
+   // Makes macOS refuse instead of showing a prompt.
+-  void ForbidInteractionForTesting();
++  void ForbidInteraction();
+ 
+  private:
+   struct Context;
+ 
+   void OnAgreed(Callback callback,
+                 base::expected<SecretKey, EnclaveError> result);
++  void OnConfirmed(ConfirmCallback callback, long error);
+ 
+   std::unique_ptr<Context> context_;
+   base::WeakPtrFactory<EnclavePrompt> weak_factory_{this};
+diff --git a/components/stainless_vault/enclave/enclave_key.mm b/components/stainless_vault/enclave/enclave_key.mm
+index 4f2d70f5da48475c9246d7d5c8bfa4fd44303294..3c1f5e9772af5af0f886d6417624cd6d33777e73 100644
+--- a/components/stainless_vault/enclave/enclave_key.mm
++++ b/components/stainless_vault/enclave/enclave_key.mm
+@@ -10,6 +10,7 @@
+ #include "base/check.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/task/bind_post_task.h"
+ #include "base/task/thread_pool.h"
+ #include "components/stainless_vault/enclave/secure_enclave.h"
+ #include "crypto/secure_util.h"
+@@ -110,7 +111,34 @@ void EnclavePrompt::Agree(base::span<const uint8_t> saved_key,
+                      std::move(callback)));
+ }
+ 
+-void EnclavePrompt::ForbidInteractionForTesting() {
++void EnclavePrompt::Confirm(ConfirmCallback callback) {
++  // macOS answers on a queue of its own.
++  __block auto reply = base::BindPostTaskToCurrentDefault(
++      base::BindOnce(&EnclavePrompt::OnConfirmed, weak_factory_.GetWeakPtr(),
++                     std::move(callback)));
++  [context_->context evaluatePolicy:LAPolicyDeviceOwnerAuthentication
++                    localizedReason:context_->context.localizedReason
++                              reply:^(BOOL success, NSError* error) {
++                                std::move(reply).Run(success ? 0 : error.code);
++                              }];
++}
++
++void EnclavePrompt::OnConfirmed(ConfirmCallback callback, long error) {
++  switch (error) {
++    case 0:
++      std::move(callback).Run(base::ok());
++      return;
++    case LAErrorUserCancel:
++    case LAErrorSystemCancel:
++    case LAErrorAppCancel:
++      std::move(callback).Run(base::unexpected(EnclaveError::kCancelled));
++      return;
++    default:
++      std::move(callback).Run(base::unexpected(EnclaveError::kNeedsUser));
++  }
++}
++
++void EnclavePrompt::ForbidInteraction() {
+   context_->context.interactionNotAllowed = YES;
+ }
+ 
+diff --git a/components/stainless_vault/enclave/enclave_key_unittest.cc b/components/stainless_vault/enclave/enclave_key_unittest.cc
+index d282a27ae85f3f4c74702e232a63e1054dc7e2f8..90223b2baa1a77fc583fc3c805481e48a6a81ec6 100644
+--- a/components/stainless_vault/enclave/enclave_key_unittest.cc
++++ b/components/stainless_vault/enclave/enclave_key_unittest.cc
+@@ -35,7 +35,7 @@ class StainlessVaultEnclaveTest : public testing::Test {
+       base::span<const uint8_t> saved_key,
+       base::span<const uint8_t> peer_key) {
+     EnclavePrompt prompt(u"test the vault");
+-    prompt.ForbidInteractionForTesting();
++    prompt.ForbidInteraction();
+     base::test::TestFuture<base::expected<SecretKey, EnclaveError>> future;
+     prompt.Agree(saved_key, peer_key, future.GetCallback());
+     return future.Take();
+@@ -72,6 +72,14 @@ TEST_F(StainlessVaultEnclaveTest, DoesNothingWithoutTheUser) {
+   EXPECT_EQ(secret.error(), EnclaveError::kNeedsUser);
+ }
+ 
++TEST_F(StainlessVaultEnclaveTest, NobodyConfirmsWithoutAPrompt) {
++  EnclavePrompt prompt(u"test the vault");
++  prompt.ForbidInteraction();
++  base::test::TestFuture<base::expected<void, EnclaveError>> future;
++  prompt.Confirm(future.GetCallback());
++  EXPECT_EQ(future.Take(), base::unexpected(EnclaveError::kNeedsUser));
++}
++
+ TEST_F(StainlessVaultEnclaveTest, RefusesKeysItDidNotMake) {
+   auto key = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
+   const std::vector<uint8_t> peer = key->public_key;
+@@ -85,7 +93,7 @@ TEST_F(StainlessVaultEnclaveTest, ClosingThePromptDropsTheAnswer) {
+   const auto key = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
+   {
+     EnclavePrompt prompt(u"test the vault");
+-    prompt.ForbidInteractionForTesting();
++    prompt.ForbidInteraction();
+     prompt.Agree(key->saved_key, key->public_key,
+                  base::BindOnce([](base::expected<SecretKey, EnclaveError>) {
+                    FAIL() << "The prompt is gone";
