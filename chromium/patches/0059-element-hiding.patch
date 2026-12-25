@@ -1,0 +1,840 @@
+diff --git a/chrome/browser/stainless_blocker/BUILD.gn b/chrome/browser/stainless_blocker/BUILD.gn
+index d602bd00348b216a090944f440f7f23a2c5a2062..ae6d0fcbfab1da57aec86324a1f1b96fd5987369 100644
+--- a/chrome/browser/stainless_blocker/BUILD.gn
++++ b/chrome/browser/stainless_blocker/BUILD.gn
+@@ -1,14 +1,7 @@
+ # Copyright 2026 Synctune Open
+ 
+ import("//build/compiled_action.gni")
+-
+-declare_args() {
+-  # Absolute path of the directory with the pinned filter lists, and their
+-  # version. Both are set by the Stainless coordinator from
+-  # chromium/filter-lists/manifest.json, after it has checked their hashes.
+-  stainless_filter_lists_dir = ""
+-  stainless_filter_lists_version = ""
+-}
++import("//chrome/browser/stainless_blocker/filter_lists.gni")
+ 
+ _have_lists = stainless_filter_lists_dir != ""
+ _unindexed = "$target_gen_dir/unindexed_rules"
+@@ -16,19 +9,15 @@ _metadata = "$target_gen_dir/rules_metadata.json"
+ _rules = "$target_gen_dir/Stainless Blocker Rules"
+ 
+ if (_have_lists) {
+-  _lists = [
+-    "$stainless_filter_lists_dir/easylist.txt",
+-    "$stainless_filter_lists_dir/easyprivacy.txt",
+-  ]
+-
+   compiled_action("convert_rules") {
+     tool = "//components/subresource_filter/tools:ruleset_converter"
+-    inputs = _lists
++    inputs = stainless_filter_lists
+     outputs = [ _unindexed ]
+     args = [
+       "--input_format=filter-list",
+       "--output_format=unindexed-ruleset",
+-      "--input_files=" + string_join(",", rebase_path(_lists, root_build_dir)),
++      "--input_files=" +
++          string_join(",", rebase_path(stainless_filter_lists, root_build_dir)),
+       "--output_file=" + rebase_path(_unindexed, root_build_dir),
+     ]
+   }
+diff --git a/chrome/browser/stainless_blocker/filter_lists.gni b/chrome/browser/stainless_blocker/filter_lists.gni
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a0486a4f7b3389df418e2dc46727168119dc0cd
+--- /dev/null
++++ b/chrome/browser/stainless_blocker/filter_lists.gni
+@@ -0,0 +1,17 @@
++# Copyright 2026 Synctune Open
++
++declare_args() {
++  # Absolute path of the directory with the pinned filter lists, and their
++  # version. Both are set by the Stainless coordinator from
++  # chromium/filter-lists/manifest.json, after it has checked their hashes.
++  stainless_filter_lists_dir = ""
++  stainless_filter_lists_version = ""
++}
++
++stainless_filter_lists = []
++if (stainless_filter_lists_dir != "") {
++  stainless_filter_lists = [
++    "$stainless_filter_lists_dir/easylist.txt",
++    "$stainless_filter_lists_dir/easyprivacy.txt",
++  ]
++}
+diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
+index 773672001c3298952fd4ab6e795fb92e904daaf5..146979984a6758bbd46b4ef6c1ed3a229a205e81 100644
+--- a/chrome/renderer/BUILD.gn
++++ b/chrome/renderer/BUILD.gn
+@@ -197,6 +197,7 @@ static_library("renderer") {
+     "//components/security_interstitials/core:",
+     "//components/security_interstitials/core/common/mojom:",
+     "//components/spellcheck:buildflags",
++    "//chrome/renderer/stainless_hiding",
+     "//components/subresource_filter/content/renderer",
+     "//components/subresource_filter/core/common",
+     "//components/supervised_user/core/common:buildflags",
+diff --git a/chrome/renderer/chrome_content_renderer_client.cc b/chrome/renderer/chrome_content_renderer_client.cc
+index 47833d707e822dc4f0f13dbbc77cc4a93f9458f7..3cb87a7ff5ca657ed9470fc92ef6fe01b5f2781f 100644
+--- a/chrome/renderer/chrome_content_renderer_client.cc
++++ b/chrome/renderer/chrome_content_renderer_client.cc
+@@ -66,6 +66,7 @@
+ #include "chrome/renderer/plugins/non_loadable_plugin_placeholder.h"
+ #include "chrome/renderer/plugins/pdf_plugin_placeholder.h"
+ #include "chrome/renderer/process_state.h"
++#include "chrome/renderer/stainless_hiding/element_hider.h"
+ #include "chrome/renderer/supervised_user/supervised_user_error_page_controller_delegate_impl.h"
+ #include "chrome/renderer/tab_context_decryption_token_extension.h"
+ #include "chrome/renderer/trusted_vault_encryption_keys_extension.h"
+@@ -829,6 +830,7 @@ void ChromeContentRendererClient::RenderFrameCreated(
+         new subresource_filter::SubresourceFilterAgent(
+             render_frame, subresource_filter_ruleset_dealer_.get());
+     subresource_filter_agent->Initialize();
++    new stainless_hiding::ElementHider(render_frame);
+   }
+ 
+ #if BUILDFLAG(ENABLE_WEBUI_NTP)
+diff --git a/chrome/renderer/stainless_hiding/BUILD.gn b/chrome/renderer/stainless_hiding/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd802ef127deb6377d194acc00adbe146a566bd8
+--- /dev/null
++++ b/chrome/renderer/stainless_hiding/BUILD.gn
+@@ -0,0 +1,54 @@
++# Copyright 2026 Synctune Open
++
++import("//chrome/browser/stainless_blocker/filter_lists.gni")
++
++# The rules are part of the signed code, so every renderer shares one read-only
++# copy and there is no file that could be missing or damaged.
++action("make_hiding_rules") {
++  script = "make_hiding_rules.py"
++  inputs = stainless_filter_lists
++  outputs = [ "$target_gen_dir/hiding_rules_data.cc" ]
++  args = rebase_path(outputs + inputs, root_build_dir)
++}
++
++source_set("hiding_rules") {
++  sources = [
++    "hiding_rules.cc",
++    "hiding_rules.h",
++  ]
++  sources += get_target_outputs(":make_hiding_rules")
++  deps = [
++    ":make_hiding_rules",
++    "//base",
++    "//components/url_pattern_index",
++    "//net",
++    "//url",
++  ]
++}
++
++source_set("stainless_hiding") {
++  sources = [
++    "element_hider.cc",
++    "element_hider.h",
++  ]
++  deps = [
++    ":hiding_rules",
++    "//base",
++    "//components/subresource_filter/content/renderer",
++    "//content/public/renderer",
++    "//third_party/blink/public:blink",
++    "//url",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "hiding_rules_unittest.cc" ]
++  deps = [
++    ":hiding_rules",
++    "//base",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+diff --git a/chrome/renderer/stainless_hiding/element_hider.cc b/chrome/renderer/stainless_hiding/element_hider.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..821f1a5fee994a938e9d73c6c2b9be9485039e5e
+--- /dev/null
++++ b/chrome/renderer/stainless_hiding/element_hider.cc
+@@ -0,0 +1,57 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/renderer/stainless_hiding/element_hider.h"
++
++#include <string>
++
++#include "chrome/renderer/stainless_hiding/hiding_rules.h"
++#include "components/subresource_filter/content/renderer/subresource_filter_agent.h"
++#include "content/public/renderer/render_frame.h"
++#include "third_party/blink/public/platform/web_string.h"
++#include "third_party/blink/public/web/web_document.h"
++#include "third_party/blink/public/web/web_local_frame.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace stainless_hiding {
++
++ElementHider::ElementHider(content::RenderFrame* render_frame)
++    : content::RenderFrameObserver(render_frame) {}
++
++ElementHider::~ElementHider() = default;
++
++void ElementHider::DidCreateNewDocument() {
++  applied_ = false;
++}
++
++void ElementHider::DidCreateDocumentElement() {
++  const auto* agent =
++      subresource_filter::SubresourceFilterAgent::Get(render_frame());
++  if (applied_ || !agent || !agent->IsFilteringCurrentDocument()) {
++    return;
++  }
++  applied_ = true;
++
++  blink::WebDocument document = render_frame()->GetWebFrame()->GetDocument();
++  // A frame without an address of its own belongs to the site that made it.
++  const url::Origin origin = document.GetSecurityOrigin();
++  const url::SchemeHostPort site = origin.GetTupleOrPrecursorTupleIfOpaque();
++  const GURL url = document.Url();
++  const bool with_generic = AllowsGenericRules(
++      url.SchemeIsHTTPOrHTTPS() ? url : site.GetURL(), kGenericExceptions);
++  if (with_generic) {
++    document.InsertSharedUserStyleSheet(kGenericStyleSheet);
++  }
++  const std::string sheet =
++      StyleSheetForHost(site.host(), with_generic, kSiteRules);
++  if (!sheet.empty()) {
++    document.InsertStyleSheet(blink::WebString::FromUtf8(sheet),
++                              /*key=*/nullptr, blink::WebCssOrigin::kUser);
++  }
++}
++
++void ElementHider::OnDestruct() {
++  delete this;
++}
++
++}  // namespace stainless_hiding
+diff --git a/chrome/renderer/stainless_hiding/element_hider.h b/chrome/renderer/stainless_hiding/element_hider.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5d827e10f9d16faf1ee73549d0f6aa5ade2e7cf
+--- /dev/null
++++ b/chrome/renderer/stainless_hiding/element_hider.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_RENDERER_STAINLESS_HIDING_ELEMENT_HIDER_H_
++#define CHROME_RENDERER_STAINLESS_HIDING_ELEMENT_HIDER_H_
++
++#include "content/public/renderer/render_frame_observer.h"
++
++namespace stainless_hiding {
++
++// Hides ad elements in the documents of one frame, wherever the blocker filters
++// requests. Deletes itself with the frame.
++class ElementHider : public content::RenderFrameObserver {
++ public:
++  explicit ElementHider(content::RenderFrame* render_frame);
++  ElementHider(const ElementHider&) = delete;
++  ElementHider& operator=(const ElementHider&) = delete;
++
++ private:
++  ~ElementHider() override;
++
++  // content::RenderFrameObserver:
++  void DidCreateNewDocument() override;
++  void DidCreateDocumentElement() override;
++  void OnDestruct() override;
++
++  // document.open() creates another document element in the same document.
++  bool applied_ = false;
++};
++
++}  // namespace stainless_hiding
++
++#endif  // CHROME_RENDERER_STAINLESS_HIDING_ELEMENT_HIDER_H_
+diff --git a/chrome/renderer/stainless_hiding/hiding_rules.cc b/chrome/renderer/stainless_hiding/hiding_rules.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5116982727706783d0339e2fe9873d49a363242
+--- /dev/null
++++ b/chrome/renderer/stainless_hiding/hiding_rules.cc
+@@ -0,0 +1,135 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/renderer/stainless_hiding/hiding_rules.h"
++
++#include <optional>
++#include <set>
++#include <vector>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "components/url_pattern_index/url_pattern.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "url/gurl.h"
++
++namespace stainless_hiding {
++
++namespace {
++
++namespace proto = url_pattern_index::proto;
++
++// The rules of exactly `domain`, found by binary search over the sorted lines.
++std::vector<std::string_view> RulesOfDomain(std::string_view domain,
++                                            std::string_view site_rules) {
++  size_t begin = 0;
++  size_t end = site_rules.size();
++  while (begin < end) {
++    const size_t middle = begin + (end - begin) / 2;
++    const size_t before = site_rules.substr(0, middle).rfind('\n');
++    const size_t line_begin = before == std::string_view::npos ? 0 : before + 1;
++    size_t line_end = site_rules.find('\n', middle);
++    if (line_end == std::string_view::npos) {
++      line_end = site_rules.size();
++    }
++    const std::string_view line =
++        site_rules.substr(line_begin, line_end - line_begin);
++    const std::string_view name = line.substr(0, line.find('\t'));
++    if (name == domain) {
++      std::vector<std::string_view> rules = base::SplitStringPiece(
++          line, "\t", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++      rules.erase(rules.begin());
++      return rules;
++    }
++    if (name < domain) {
++      begin = line_end + 1;
++    } else {
++      end = line_begin;
++    }
++  }
++  return {};
++}
++
++// `host` and its parent domains, then the same with "*" for the public suffix.
++std::vector<std::string> DomainsOf(std::string_view host) {
++  std::vector<std::string> domains;
++  auto add_with_parents = [&domains](std::string_view name,
++                                     std::string_view suffix) {
++    while (!name.empty()) {
++      domains.push_back(base::StrCat({name, suffix}));
++      const size_t dot = name.find('.');
++      name = dot == std::string_view::npos ? "" : name.substr(dot + 1);
++    }
++  };
++  add_with_parents(host, "");
++  const std::optional<std::string_view> registry =
++      net::registry_controlled_domains::GetCanonicalHostRegistry(
++          host, net::registry_controlled_domains::EXCLUDE_UNKNOWN_REGISTRIES,
++          net::registry_controlled_domains::EXCLUDE_PRIVATE_REGISTRIES);
++  if (registry && !registry->empty() && registry->size() < host.size()) {
++    add_with_parents(host.substr(0, host.size() - registry->size() - 1), ".*");
++  }
++  return domains;
++}
++
++}  // namespace
++
++bool AllowsGenericRules(const GURL& url, std::string_view exceptions) {
++  const url_pattern_index::UrlPattern::UrlInfo info(url);
++  for (std::string_view pattern :
++       base::SplitStringPiece(exceptions, "\n", base::KEEP_WHITESPACE,
++                              base::SPLIT_WANT_NONEMPTY)) {
++    proto::AnchorType left = proto::ANCHOR_TYPE_NONE;
++    proto::AnchorType right = proto::ANCHOR_TYPE_NONE;
++    if (auto rest = base::RemovePrefix(pattern, "||")) {
++      left = proto::ANCHOR_TYPE_SUBDOMAIN;
++      pattern = *rest;
++    } else if (auto address = base::RemovePrefix(pattern, "|")) {
++      left = proto::ANCHOR_TYPE_BOUNDARY;
++      pattern = *address;
++    }
++    if (auto rest = base::RemoveSuffix(pattern, "|")) {
++      right = proto::ANCHOR_TYPE_BOUNDARY;
++      pattern = *rest;
++    }
++    if (url_pattern_index::UrlPattern(pattern, left, right).MatchesUrl(info)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::string StyleSheetForHost(std::string_view host,
++                              bool with_generic,
++                              std::string_view site_rules) {
++  std::vector<std::string_view> hidden;
++  std::set<std::string_view> cancelled;
++  auto add = [&](std::string_view domain) {
++    for (std::string_view rule : RulesOfDomain(domain, site_rules)) {
++      if (rule.starts_with('+')) {
++        hidden.push_back(rule.substr(1));
++      } else {
++        cancelled.insert(rule.substr(1));
++      }
++    }
++  };
++  if (with_generic) {
++    add("");
++  }
++  if (!host.empty()) {
++    for (const std::string& domain : DomainsOf(host)) {
++      add(domain);
++    }
++  }
++
++  // One rule for each selector: an invalid one voids only its own rule.
++  std::string sheet;
++  for (std::string_view selector : hidden) {
++    if (!cancelled.contains(selector)) {
++      base::StrAppend(&sheet, {selector, "{display:none!important}\n"});
++    }
++  }
++  return sheet;
++}
++
++}  // namespace stainless_hiding
+diff --git a/chrome/renderer/stainless_hiding/hiding_rules.h b/chrome/renderer/stainless_hiding/hiding_rules.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..48394423002efb5d6cbe7281f0c922276ef9dead
+--- /dev/null
++++ b/chrome/renderer/stainless_hiding/hiding_rules.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_RENDERER_STAINLESS_HIDING_HIDING_RULES_H_
++#define CHROME_RENDERER_STAINLESS_HIDING_HIDING_RULES_H_
++
++#include <string>
++#include <string_view>
++
++class GURL;
++
++namespace stainless_hiding {
++
++// The element-hiding rules of the pinned filter lists. make_hiding_rules.py
++// generates them and describes the format.
++extern const std::string_view kGenericStyleSheet;
++extern const std::string_view kSiteRules;
++extern const std::string_view kGenericExceptions;
++
++// Whether the rules for every site apply to the page at `url`.
++bool AllowsGenericRules(const GURL& url, std::string_view exceptions);
++
++// The style sheet for `host` in addition to the generic one, or "".
++// `with_generic` adds the rules for every site that this host does not cancel.
++std::string StyleSheetForHost(std::string_view host,
++                              bool with_generic,
++                              std::string_view site_rules);
++
++}  // namespace stainless_hiding
++
++#endif  // CHROME_RENDERER_STAINLESS_HIDING_HIDING_RULES_H_
+diff --git a/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc b/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec0322a0913243cbf5ebffd11d430496c1afba5c
+--- /dev/null
++++ b/chrome/renderer/stainless_hiding/hiding_rules_unittest.cc
+@@ -0,0 +1,90 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/renderer/stainless_hiding/hiding_rules.h"
++
++#include <string>
++#include <string_view>
++
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_hiding {
++namespace {
++
++using ::testing::HasSubstr;
++using ::testing::Not;
++
++constexpr std::string_view kRules =
++    "\t+.sometimes\t+.always\n"
++    "example\t-.never\n"
++    "news.example\t+.box\t+div > .ad:has(a)\n"
++    "quiet.news.example\t-.box\t-.sometimes\n"
++    "shop.*\t+.shop-ad";
++
++TEST(HidingRulesTest, FindsRulesOfTheHostAndItsParents) {
++  EXPECT_EQ(StyleSheetForHost("www.news.example", false, kRules),
++            ".box{display:none!important}\n"
++            "div > .ad:has(a){display:none!important}\n");
++  EXPECT_EQ(StyleSheetForHost("othernews.example", false, kRules), "");
++  EXPECT_EQ(StyleSheetForHost("", false, kRules), "");
++  EXPECT_EQ(StyleSheetForHost("news.example", false, ""), "");
++}
++
++TEST(HidingRulesTest, ASiteCancelsRules) {
++  EXPECT_EQ(StyleSheetForHost("quiet.news.example", true, kRules),
++            ".always{display:none!important}\n"
++            "div > .ad:has(a){display:none!important}\n");
++  EXPECT_EQ(StyleSheetForHost("elsewhere.test", true, kRules),
++            ".sometimes{display:none!important}\n"
++            ".always{display:none!important}\n");
++}
++
++TEST(HidingRulesTest, AStarStandsForThePublicSuffix) {
++  const std::string hidden = ".shop-ad{display:none!important}\n";
++  EXPECT_EQ(StyleSheetForHost("www.shop.co.uk", false, kRules), hidden);
++  EXPECT_EQ(StyleSheetForHost("shop.com", false, kRules), hidden);
++  EXPECT_EQ(StyleSheetForHost("shop.elsewhere.com", false, kRules), "");
++  EXPECT_EQ(StyleSheetForHost("127.0.0.1", false, kRules), "");
++}
++
++TEST(HidingRulesTest, PagesCanBeExemptFromTheGenericRules) {
++  constexpr std::string_view kExceptions =
++      "||news.example^\n||search.example/find?\n://10.0.0.";
++  EXPECT_FALSE(
++      AllowsGenericRules(GURL("https://www.news.example/a"), kExceptions));
++  EXPECT_FALSE(
++      AllowsGenericRules(GURL("https://search.example/find?q=1"), kExceptions));
++  EXPECT_FALSE(AllowsGenericRules(GURL("http://10.0.0.7/"), kExceptions));
++  EXPECT_TRUE(
++      AllowsGenericRules(GURL("https://search.example/about"), kExceptions));
++  EXPECT_TRUE(
++      AllowsGenericRules(GURL("https://othernews.example/"), kExceptions));
++  EXPECT_TRUE(AllowsGenericRules(GURL("https://news.example/"), ""));
++}
++
++TEST(HidingRulesTest, TheBundledRulesAreComplete) {
++  ASSERT_FALSE(kGenericStyleSheet.empty()) << "Built without filter lists";
++  EXPECT_GT(kGenericStyleSheet.size(), 100'000u);
++  EXPECT_GT(kSiteRules.size(), 200'000u);
++  // Every rule only hides.
++  std::string_view rest = kGenericStyleSheet;
++  while (!rest.empty()) {
++    const size_t end = rest.find('\n');
++    const std::string_view rule = rest.substr(0, end);
++    EXPECT_TRUE(rule.ends_with("{display:none!important}")) << rule;
++    rest = end == std::string_view::npos ? "" : rest.substr(end + 1);
++  }
++  EXPECT_TRUE(
++      AllowsGenericRules(GURL("https://news.example/"), kGenericExceptions));
++  EXPECT_FALSE(
++      AllowsGenericRules(GURL("http://127.0.0.1:8000/"), kGenericExceptions));
++  // Extended selectors need scripts and must not reach a style sheet.
++  for (std::string_view extended :
++       {":has-text(", ":-abp-", ":style(", "+js("}) {
++    EXPECT_THAT(std::string(kSiteRules), Not(HasSubstr(extended)));
++  }
++}
++
++}  // namespace
++}  // namespace stainless_hiding
+diff --git a/chrome/renderer/stainless_hiding/make_hiding_rules.py b/chrome/renderer/stainless_hiding/make_hiding_rules.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f674bd03899549984a62f38189b880024746ca4
+--- /dev/null
++++ b/chrome/renderer/stainless_hiding/make_hiding_rules.py
+@@ -0,0 +1,183 @@
++# Copyright 2026 Synctune Open
++"""Turns the element-hiding rules of the pinned filter lists into C++ data.
++
++Usage: make_hiding_rules.py OUTPUT.cc [LIST...]
++
++It writes three texts:
++  kGenericStyleSheet  The style sheet for every site.
++  kSiteRules          One line per domain, sorted by its bytes:
++                      DOMAIN {TAB (+|-) SELECTOR}. "+" hides on that domain and
++                      its subdomains, "-" cancels a rule there. The line of the
++                      empty domain has the rules for every site that some site
++                      cancels. They are not in kGenericStyleSheet.
++  kGenericExceptions  URL patterns, one per line, of the pages where rules for
++                      every site do not apply.
++"""
++
++import re
++import sys
++
++STYLE = '{display:none!important}'
++SIMPLE = re.compile(r'[.#][A-Za-z_][A-Za-z0-9_-]*')
++RULE = re.compile(r'(?P<domains>[^#]*?)(?P<kind>##|#@#|#\?#|#@\?#)(?P<selector>.+)')
++DOMAIN = re.compile(r'~?[a-z0-9_-]+(\.[a-z0-9_-]+)*(\.\*)?')
++# Everything else is an extended selector that needs scripts, such as
++# :has-text(), or changes something other than visibility, such as :style().
++PSEUDO_CLASSES = frozenset("""
++    active after before checked disabled empty enabled first-child
++    first-of-type has hover is lang last-child last-of-type link not nth-child
++    nth-last-child nth-last-of-type nth-of-type only-child only-of-type root
++    target visited where""".split())
++# Many selectors in one rule save memory. The engine allows a few thousand.
++GROUP = 500
++
++
++def is_supported(selector):
++  bare = re.sub(r'"(\\.|[^"\\])*"|\'(\\.|[^\'\\])*\'', '""', selector)
++  bare = re.sub(r'\\.', '_', bare)
++  if re.search(r'[{}\t\\]|/\*', bare) or '\t' in selector or bare[0] in '+^':
++    return False
++  if any(bare.count(a) != bare.count(b) for a, b in ('()', '[]')):
++    return False
++  if '"' in bare.replace('""', '') or "'" in bare:
++    return False
++  bare = re.sub(r'\[[^\]]*\]', '', bare)
++  return all(name.lower() in PSEUDO_CLASSES
++             for name in re.findall(r':+([A-Za-z-]*)', bare))
++
++
++def exception_patterns(line):
++  """The URL patterns of a $generichide exception, or None."""
++  pattern, _, options = line[2:].rpartition('$')
++  options = options.split(',')
++  if 'generichide' not in options:
++    return []
++  options.remove('generichide')
++  if not options:
++    return [pattern] if pattern else None
++  if pattern or len(options) != 1 or not options[0].startswith('domain='):
++    return None
++  domains = options[0].removeprefix('domain=').split('|')
++  if any(domain.startswith('~') for domain in domains):
++    return None
++  return [f'||{domain}^' for domain in domains]
++
++
++class Rules:
++  def __init__(self):
++    self.generic = {}  # A dict keeps the order of the lists.
++    self.cancelled = set()
++    self.sites = {}
++    self.exceptions = {}
++    self.unsupported = 0
++
++  def _site(self, domain, sign, selector):
++    self.sites.setdefault(domain, {})[sign + selector] = None
++
++  def add(self, line):
++    line = line.strip()
++    if not line or line.startswith(('!', '[')):
++      return
++    if line.startswith('@@'):
++      patterns = exception_patterns(line)
++      if patterns is None:
++        self.unsupported += 1
++      else:
++        self.exceptions.update(dict.fromkeys(patterns))
++      return
++    if re.search(r'#@?[$%]#', line):
++      self.unsupported += 1
++      return
++    match = RULE.fullmatch(line)
++    if not match:
++      return
++    selector = match['selector'].strip()
++    domains = [d for d in match['domains'].lower().split(',') if d]
++    if (not selector or not is_supported(selector) or
++        not all(DOMAIN.fullmatch(domain) for domain in domains)):
++      self.unsupported += 1
++      return
++    if '@' in match['kind']:
++      if not domains:
++        self.cancelled.add(selector)
++      for domain in domains:
++        self._site(domain.removeprefix('~'), '-', selector)
++      return
++    if all(domain.startswith('~') for domain in domains):
++      self.generic[selector] = None
++    for domain in domains:
++      if domain.startswith('~'):
++        self._site(domain[1:], '-', selector)
++      else:
++        self._site(domain, '+', selector)
++
++  def write(self):
++    """Returns the three texts."""
++    varying = {
++        rule[1:]
++        for rules in self.sites.values() for rule in rules if rule[0] == '-'
++    }
++    generic = [s for s in self.generic if s not in self.cancelled]
++    fixed = [s for s in generic if s not in varying]
++    simple = [s for s in fixed if SIMPLE.fullmatch(s)]
++    sheet = [
++        ','.join(simple[i:i + GROUP]) + STYLE
++        for i in range(0, len(simple), GROUP)
++    ]
++    # An invalid selector voids its whole rule, so these get one each.
++    sheet += [s + STYLE for s in fixed if not SIMPLE.fullmatch(s)]
++
++    lines = {'': ['+' + s for s in generic if s in varying]}
++    for domain, rules in self.sites.items():
++      lines[domain] = [
++          rule for rule in rules
++          if rule[0] == '-' or rule[1:] not in self.cancelled
++      ]
++    site_rules = [
++        '\t'.join([domain, *rules])
++        for domain, rules in sorted(lines.items(), key=lambda i: i[0].encode())
++    ]
++    return '\n'.join(sheet), '\n'.join(site_rules), '\n'.join(self.exceptions)
++
++
++def literal(text):
++  """The C++ string literals for `text`."""
++  parts = []
++  for line in text.splitlines(keepends=True):
++    data = ''.join(
++        chr(b) if 32 <= b < 127 and b not in b'"\\?' else f'\\{b:03o}'
++        for b in line.encode())
++    parts.append(f'    "{data}"')
++  return '\n'.join(parts) or '    ""'
++
++
++def main(output, lists):
++  rules = Rules()
++  for path in lists:
++    with open(path, encoding='utf-8') as file:
++      for line in file:
++        rules.add(line)
++  sheet, site_rules, exceptions = rules.write()
++  with open(output, 'w', encoding='ascii') as file:
++    file.write(f"""// Generated by make_hiding_rules.py from the pinned filter lists.
++// {rules.unsupported} unsupported rules were left out.
++
++#include "chrome/renderer/stainless_hiding/hiding_rules.h"
++
++namespace stainless_hiding {{
++
++const std::string_view kGenericStyleSheet =
++{literal(sheet)};
++
++const std::string_view kSiteRules =
++{literal(site_rules)};
++
++const std::string_view kGenericExceptions =
++{literal(exceptions)};
++
++}}  // namespace stainless_hiding
++""")
++
++
++if __name__ == '__main__':
++  main(sys.argv[1], sys.argv[2:])
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 4d1f0261c25a1e783d718ef78211b935e704b79e..7ea3ee7eb9f9a19b97633f3c1bba5a2110de1264 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1451,6 +1451,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_startup:unit_tests",
+         "//chrome/browser/stainless_threats:unit_tests",
+         "//chrome/browser/stainless_updates:unit_tests",
++        "//chrome/renderer/stainless_hiding:unit_tests",
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
+         "//chrome/browser/stainless_connection:unit_tests",
+diff --git a/components/subresource_filter/content/renderer/subresource_filter_agent.cc b/components/subresource_filter/content/renderer/subresource_filter_agent.cc
+index fd8479fe6ccd739ecf5e1c20e23fc6a3a93b7a9b..03c01f193ee79c6b551e842a210d11fd011a28fd 100644
+--- a/components/subresource_filter/content/renderer/subresource_filter_agent.cc
++++ b/components/subresource_filter/content/renderer/subresource_filter_agent.cc
+@@ -123,6 +123,16 @@ void SubresourceFilterAgent::Initialize() {
+ 
+ SubresourceFilterAgent::~SubresourceFilterAgent() = default;
+ 
++bool SubresourceFilterAgent::IsFilteringCurrentDocument() const {
++  if (!filter_for_last_created_document_) {
++    return false;
++  }
++  const mojom::ActivationState& state =
++      filter_for_last_created_document_->activation_state();
++  return state.activation_level == mojom::ActivationLevel::kEnabled &&
++         !state.filtering_disabled_for_document;
++}
++
+ GURL SubresourceFilterAgent::GetDocumentURL() {
+   return render_frame()->GetWebFrame()->GetDocument().Url();
+ }
+diff --git a/components/subresource_filter/content/renderer/subresource_filter_agent.h b/components/subresource_filter/content/renderer/subresource_filter_agent.h
+index 22ab7037f8fd9ffae665c3dc8a6d2502e33cbebd..e2757ea10c297f368eb6b2aeb92630309ae2928d 100644
+--- a/components/subresource_filter/content/renderer/subresource_filter_agent.h
++++ b/components/subresource_filter/content/renderer/subresource_filter_agent.h
+@@ -51,6 +51,9 @@ class SubresourceFilterAgent
+   // in the constructor, so we need an Initialize() method.
+   void Initialize();
+ 
++  // Whether requests of the current document that match a rule are blocked.
++  bool IsFilteringCurrentDocument() const;
++
+  protected:
+   // Below methods are protected virtual so they can be mocked out in tests.
+ 
+diff --git a/third_party/blink/public/web/web_document.h b/third_party/blink/public/web/web_document.h
+index e3b349b74b11ec55ab980b8fcf5b581b8d5a34e2..ae2370b5e015610b5054d40cd4d9cc37bcab6dfc 100644
+--- a/third_party/blink/public/web/web_document.h
++++ b/third_party/blink/public/web/web_document.h
+@@ -32,6 +32,7 @@
+ #define THIRD_PARTY_BLINK_PUBLIC_WEB_WEB_DOCUMENT_H_
+ 
+ #include <optional>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/types/expected.h"
+@@ -154,6 +155,11 @@ class BLINK_EXPORT WebDocument : public WebNode {
+       WebCssOrigin = WebCssOrigin::kAuthor,
+       BackForwardCacheAware = BackForwardCacheAware::kAllow);
+ 
++  // Inserts the one style sheet that all documents of this process share, with
++  // user origin. It is parsed once, so it can be large. `source_code` must be
++  // the same ASCII text in every call.
++  void InsertSharedUserStyleSheet(std::string_view source_code);
++
+   // Removes the CSS which was previously inserted by a call to
+   // InsertStyleSheet().
+   void RemoveInsertedStyleSheet(const WebStyleSheetKey&,
+diff --git a/third_party/blink/renderer/core/exported/web_document.cc b/third_party/blink/renderer/core/exported/web_document.cc
+index 1c5fb6c99f59644ef2bbc71e3072f699173bb7b8..251e144a8c4e93e19a48a5fb35267c6844b9b455 100644
+--- a/third_party/blink/renderer/core/exported/web_document.cc
++++ b/third_party/blink/renderer/core/exported/web_document.cc
+@@ -32,6 +32,7 @@
+ 
+ #include "base/containers/to_vector.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/no_destructor.h"
+ #include "base/unguessable_token.h"
+ #include "net/storage_access_api/status.h"
+ #include "services/network/public/mojom/referrer_policy.mojom-blink.h"
+@@ -46,6 +47,7 @@
+ #include "third_party/blink/public/web/web_form_element.h"
+ #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
+ #include "third_party/blink/renderer/core/css/css_selector_watch.h"
++#include "third_party/blink/renderer/core/css/parser/css_parser_context.h"
+ #include "third_party/blink/renderer/core/css/style_engine.h"
+ #include "third_party/blink/renderer/core/css/style_sheet_contents.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+@@ -301,6 +303,27 @@ WebStyleSheetKey WebDocument::InsertStyleSheet(
+   return injection_key;
+ }
+ 
++void WebDocument::InsertSharedUserStyleSheet(std::string_view source_code) {
++  // Quirks mode folds the case of class names and ids while parsing.
++  static base::NoDestructor<Persistent<StyleSheetContents>> standard_sheet;
++  static base::NoDestructor<Persistent<StyleSheetContents>> quirks_sheet;
++  Document* document = Unwrap<Document>();
++  const bool quirks = document->InQuirksMode();
++  Persistent<StyleSheetContents>& sheet =
++      quirks ? *quirks_sheet : *standard_sheet;
++  if (!sheet) {
++    sheet = MakeGarbageCollected<StyleSheetContents>(
++        MakeGarbageCollected<CSSParserContext>(
++            quirks ? kHTMLQuirksMode : kHTMLStandardMode,
++            SecureContextMode::kInsecureContext));
++    sheet->ParseString(String::FromUtf8(source_code));
++    // Makes the inspector copy the contents before it edits them.
++    sheet->SetIsUsedFromTextCache();
++  }
++  document->GetStyleEngine().InjectSheet(GenerateStyleSheetKey(), sheet,
++                                         WebCssOrigin::kUser);
++}
++
+ void WebDocument::RemoveInsertedStyleSheet(const WebStyleSheetKey& key,
+                                            WebCssOrigin origin) {
+   Unwrap<Document>()->GetStyleEngine().RemoveInjectedSheet(key, origin);

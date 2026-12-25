@@ -12,21 +12,28 @@ The rules are [EasyList](https://easylist.to/) and [EasyPrivacy](https://easylis
 published by their authors. Scripts, images, frames, fetches, WebSockets and other requests
 that match a rule are stopped before they leave this Mac.
 
+The lists also name page elements that hold ads. Stainless hides them, so a page does not keep an
+empty box where an ad was, and ads that a site serves itself disappear too. A hidden element is
+still in the page: hiding saves no traffic and is not a privacy protection.
+
 This first version has limits:
 
-- **Empty spaces stay.** Element-hiding rules are not applied, so a page can show the gap
-  where an ad was.
 - **Pages themselves always open.** Rules that would block a whole page or a popup window
   are not used. [Threat lists](threat-protection.md) cover dangerous sites.
 - **A few rules are left out.** The engine has no regular-expression matching, and no
   redirect or response-rewriting rules. In the pinned lists the converter rejects 622 of about 117,000
   network rules for unsupported options, three of them exceptions.
+- **Some hiding rules are left out.** Hiding uses style sheets only. The converter leaves out about
+  400 of 25,000 rules that need a script, such as those that look for a text, or that restyle a page
+  instead of hiding a part of it. If the lists name a whole site as an exception for the general
+  rules, only the rules written for that site apply to it.
 - There are no custom rules, regional lists, scriptlets or list of blocked requests per page yet.
 
 ## When a site does not work
 
 An icon in the address bar shows that something was blocked. Click it and choose
-**Allow ads and trackers on this site for 30 days**, then reload. The same choice is in the
+**Allow ads and trackers on this site for 30 days**, then reload. Nothing is blocked or hidden on
+the site then. The same choice is in the
 site information panel next to the address. After 30 days the site is filtered again.
 
 **Settings > Privacy and security > Site settings > Additional content settings > Ads and
@@ -45,6 +52,9 @@ Stainless blocked https://cdn.example/pagead/conversion.js: it matches the ad or
 
 A blocked frame is listed too, without its rule.
 
+Hidden elements are not in the console. Select one in **Elements**: the **Styles** pane shows the
+rule that hides it as an injected or user style sheet with `display: none !important`.
+
 ## Privacy
 
 - Matching happens on this Mac. No address is sent anywhere, and the lists are not downloaded
@@ -59,7 +69,8 @@ A blocked frame is listed too, without its rule.
 
 The unmodified lists are in [`chromium/filter-lists`](../chromium/filter-lists), with their
 version, upstream revision and SHA-256 in `manifest.json`. The build checks the hashes,
-compiles the lists into one index and puts it in the app, so the rules are covered by the
+compiles the lists into one index and puts it in the app. The hiding rules are compiled into the
+browser itself. Both are covered by the
 same [signed update](update-signing.md) as the browser and change only when the app is
 updated. The browser checks the index against a checksum compiled into it. If the file is
 missing or damaged, it logs an error and pages load without blocking.
@@ -75,7 +86,7 @@ It reads `easylist/easylist` on GitHub, and refuses truncated, renamed or older 
 ## License
 
 EasyList and EasyPrivacy are by [The EasyList authors](https://easylist.to/), under
-GPL-3.0-or-later or CC BY-SA 3.0-or-later. Stainless uses them, and offers the compiled index,
+GPL-3.0-or-later or CC BY-SA 3.0-or-later. Stainless uses them, and offers the compiled rules,
 under [CC BY-SA 3.0](../chromium/filter-lists/LICENSE.txt). The text is in the app beside the
 index, and both lists are in the [SBOMs](sbom.md). The Apache-2.0 license of Stainless does not
 cover them.
