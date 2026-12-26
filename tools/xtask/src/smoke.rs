@@ -1573,10 +1573,23 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
         if (!$('import-now').hidden || !$('delete-imported').hidden) {
           throw new Error('The import offers something without saved passwords');
         }
+        $('import-file').open = true;
+        const choose = text => {
+            const files = new DataTransfer();
+            files.items.add(new File([text], 'synthetic.csv'));
+            $('file').files = files.files;
+            $('file').dispatchEvent(new Event('change'));
+        };
+        choose('not a list');
+        await until(() => status().includes('not a CSV file'));
+        choose('name,url,username,password\nFrom a file,https://csv.example.test,csv-user,' + text + '\nOld,http://csv.example.test,csv-user,x\n');
+        await until(() => $('file-summary').textContent.includes('1 new, 0 already in the vault, 1 cannot'));
+        $('import-file-now').click();
+        await until(() => $('items').children.length === 4 && !$('delete-file').hidden);
         const refused = $('editor').hidden && !$('password').value && !$('code-key').value && !document.body.innerText.includes(text);
         $('lock').click();
         await until(() => state() === 'locked');
-        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value,
+        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value && !$('file').files.length && !$('file-list').children.length,
             remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name))};
     "#,
     )?;
@@ -1633,7 +1646,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
     let unlocked = run(
         "using it again",
         r#"
-        await until(() => state() === 'unlocked' && $('items').children.length === 3);
+        await until(() => state() === 'unlocked' && $('items').children.length === 4);
         $('lock-after').value = '60';
         $('lock-after').dispatchEvent(new Event('change'));
         $('new-recovery').click();
@@ -1649,7 +1662,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
     )?;
     ensure!(
         unlocked
-            == json!({"titles": ["Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
+            == json!({"titles": ["From a file", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
         "The vault lost an item or its lock time: {unlocked}"
     );
     Ok(())
