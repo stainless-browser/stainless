@@ -1,0 +1,828 @@
+diff --git a/chrome/browser/autofill/BUILD.gn b/chrome/browser/autofill/BUILD.gn
+index 4351972d18c51389368b2521f839ca3090cd2d35..23e5950aac999cad0c74387fca377cb5a8e9533a 100644
+--- a/chrome/browser/autofill/BUILD.gn
++++ b/chrome/browser/autofill/BUILD.gn
+@@ -193,6 +193,12 @@ static_library("autofill") {
+       "//components/sync/base",
+     ]
+   }
++  if (is_mac) {
++    deps += [
++      "//chrome/browser/stainless_vault:addresses",
++      "//chrome/browser/stainless_vault:factory",
++    ]
++  }
+ }
+ 
+ static_library("test_support") {
+diff --git a/chrome/browser/autofill/personal_data_manager_factory.cc b/chrome/browser/autofill/personal_data_manager_factory.cc
+index 9c942f1cdceeb5aebe7bd2e5e6d1c318beabcc5d..84eea8bd920b5ddea250730edd0b5bf864a93aeb 100644
+--- a/chrome/browser/autofill/personal_data_manager_factory.cc
++++ b/chrome/browser/autofill/personal_data_manager_factory.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/no_destructor.h"
+ #include "base/strings/string_util.h"
++#include "build/build_config.h"
+ #include "chrome/browser/autofill/autofill_image_fetcher_factory.h"
+ #include "chrome/browser/autofill/autofill_optimization_guide_decider_factory.h"
+ #include "chrome/browser/browser_process.h"
+@@ -22,6 +23,11 @@
+ #include "components/strike_database/strike_database.h"
+ #include "components/variations/service/variations_service.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_vault/vault_addresses.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
++#endif
++
+ namespace autofill {
+ 
+ namespace {
+@@ -69,6 +75,9 @@ PersonalDataManagerFactory::PersonalDataManagerFactory()
+   DependsOn(AutofillImageFetcherFactory::GetInstance());
+   DependsOn(SyncServiceFactory::GetInstance());
+   DependsOn(AutofillOptimizationGuideDeciderFactory::GetInstance());
++#if BUILDFLAG(IS_MAC)
++  DependsOn(stainless_vault::VaultServiceFactory::GetInstance());
++#endif
+ }
+ 
+ PersonalDataManagerFactory::~PersonalDataManagerFactory() = default;
+@@ -76,7 +85,7 @@ PersonalDataManagerFactory::~PersonalDataManagerFactory() = default;
+ std::unique_ptr<KeyedService>
+ PersonalDataManagerFactory::BuildServiceInstanceForBrowserContext(
+     content::BrowserContext* context) const {
+- Profile* profile = Profile::FromBrowserContext(context);
++  Profile* profile = Profile::FromBrowserContext(context);
+   // WebDataServiceFactory redirects to the original profile.
+   auto local_storage = WebDataServiceFactory::GetAutofillWebDataForProfile(
+       profile, ServiceAccessType::EXPLICIT_ACCESS);
+@@ -99,11 +108,21 @@ PersonalDataManagerFactory::BuildServiceInstanceForBrowserContext(
+   auto* autofill_optimization_guide_decider =
+       AutofillOptimizationGuideDeciderFactory::GetForProfile(profile);
+ 
+-  return std::make_unique<PersonalDataManager>(
++  auto manager = std::make_unique<PersonalDataManager>(
+       local_storage, account_storage, profile->GetPrefs(), identity_manager,
+       history_service, sync_service, strike_database, image_fetcher,
+       g_browser_process->GetFeatures()->application_locale_storage()->GetTag(),
+       GetCountryCodeFromVariations(), autofill_optimization_guide_decider);
++#if BUILDFLAG(IS_MAC)
++  if (auto* vault =
++          stainless_vault::VaultServiceFactory::GetForProfile(profile)) {
++    AddressDataManager& addresses = manager->address_data_manager();
++    addresses.SetVaultAddresses(
++        std::make_unique<stainless_vault::VaultAddresses>(
++            *vault, addresses.app_locale()));
++  }
++#endif
++  return manager;
+ }
+ 
+ }  // namespace autofill
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index 037c24f801c4877438654efd8c164e5de03ef6ff..23f0dff12c1f20c3ccf5724262a784db160c37a1 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -91,6 +91,20 @@ source_set("password_backend") {
+   ]
+ }
+ 
++# The vault's addresses for Chromium's autofill.
++source_set("addresses") {
++  sources = [
++    "vault_addresses.cc",
++    "vault_addresses.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//base:i18n",
++    "//components/autofill/core/browser",
++  ]
++}
++
+ # The vault as a provider of passkeys for websites.
+ source_set("authenticator") {
+   sources = [
+@@ -131,14 +145,46 @@ source_set("stainless_vault") {
+   ]
+ }
+ 
++source_set("test_support") {
++  testonly = true
++  sources = [
++    "vault_service_test_base.cc",
++    "vault_service_test_base.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//base/test:test_support",
++    "//components/prefs:test_support",
++    "//components/stainless_vault:worker",
++    "//crypto",
++    "//mojo/core/test:test_support",
++    "//mojo/public/cpp/bindings",
++    "//testing/gtest",
++  ]
++}
++
++# Needs the browser's resources.
++source_set("addresses_unit_tests") {
++  testonly = true
++  sources = [ "vault_addresses_unittest.cc" ]
++  deps = [
++    ":addresses",
++    ":test_support",
++    "//components/autofill/core/browser",
++    "//components/autofill/core/browser:test_support",
++    "//components/autofill/core/common",
++    "//testing/gmock",
++    "//testing/gtest",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+     "vault_authenticator_unittest.cc",
+     "vault_clipboard_unittest.mm",
+     "vault_password_backend_unittest.cc",
+-    "vault_service_test_base.cc",
+-    "vault_service_test_base.h",
+     "vault_service_unittest.cc",
+     "vault_sites_unittest.cc",
+   ]
+@@ -147,6 +193,7 @@ source_set("unit_tests") {
+     ":clipboard",
+     ":core",
+     ":password_backend",
++    ":test_support",
+     "//base",
+     "//base/test:test_support",
+     "//components/autofill/core/common",
+diff --git a/chrome/browser/stainless_vault/DEPS b/chrome/browser/stainless_vault/DEPS
+index 7ba5da4e9b4bbed33604d696850e2f972bb1e5b2..e552690944df267ac82e66269f769ae016e6097d 100644
+--- a/chrome/browser/stainless_vault/DEPS
++++ b/chrome/browser/stainless_vault/DEPS
+@@ -1,5 +1,6 @@
+ include_rules = [
+   "+components/affiliations/core/browser",
++  "+components/autofill/core/browser",
+   "+components/autofill/core/common",
+   "+components/password_manager/core/browser",
+   "+components/stainless_vault",
+diff --git a/chrome/browser/stainless_vault/vault_addresses.cc b/chrome/browser/stainless_vault/vault_addresses.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6f929d01bb0ecf9e7f911cc7900f642eabfdea9
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_addresses.cc
+@@ -0,0 +1,87 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_addresses.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "components/autofill/core/browser/country_type.h"
++#include "components/autofill/core/browser/field_types.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr std::pair<mojom::Field, autofill::FieldType> kTypes[] = {
++    {mojom::Field::kFullName, autofill::NAME_FULL},
++    {mojom::Field::kCompany, autofill::COMPANY_NAME},
++    {mojom::Field::kEmail, autofill::EMAIL_ADDRESS},
++    {mojom::Field::kPhone, autofill::PHONE_HOME_WHOLE_NUMBER},
++    {mojom::Field::kStreet, autofill::ADDRESS_HOME_STREET_ADDRESS},
++    {mojom::Field::kPostalCode, autofill::ADDRESS_HOME_ZIP},
++    {mojom::Field::kCity, autofill::ADDRESS_HOME_CITY},
++    {mojom::Field::kRegion, autofill::ADDRESS_HOME_STATE},
++};
++
++autofill::AutofillProfile ToProfile(const mojom::ItemDetails& item,
++                                    const base::i18n::LanguageTag& locale) {
++  const auto country = item.fields.find(mojom::Field::kCountry);
++  autofill::AutofillProfile profile(
++      // Not a UUID like the ones in the database, which must not have it. The
++      // same each time, so that an open list of suggestions stays valid.
++      base::HexEncode(item.id),
++      autofill::AutofillProfile::RecordType::kLocalOrSyncable,
++      autofill::AddressCountryCode(
++          country == item.fields.end() ? "" : country->second));
++  for (const auto& [field, type] : kTypes) {
++    if (const auto it = item.fields.find(field); it != item.fields.end()) {
++      profile.SetInfo(type, base::UTF8ToUTF16(it->second), locale);
++    }
++  }
++  // Also splits the name and the street into their parts.
++  profile.FinalizeAfterImport();
++  return profile;
++}
++
++}  // namespace
++
++VaultAddresses::VaultAddresses(VaultService& vault,
++                               const base::i18n::LanguageTag& locale)
++    : vault_(vault), locale_(locale) {
++  observation_.Observe(&vault);
++  OnVaultChanged();
++}
++
++VaultAddresses::~VaultAddresses() = default;
++
++const std::vector<autofill::AutofillProfile>& VaultAddresses::GetProfiles()
++    const {
++  return profiles_;
++}
++
++void VaultAddresses::OnFilled() {
++  vault_->OnFilled();
++}
++
++void VaultAddresses::OnVaultChanged() {
++  // An answer from before the change may be wrong now.
++  weak_.InvalidateWeakPtrs();
++  if (vault_->state() != VaultState::kUnlocked) {
++    profiles_.clear();
++    return;
++  }
++  vault_->GetAllDetails(
++      mojom::ItemKind::kAddress,
++      base::BindOnce(&VaultAddresses::OnDetails, weak_.GetWeakPtr()));
++}
++
++void VaultAddresses::OnDetails(std::vector<mojom::ItemDetailsPtr> items) {
++  profiles_.clear();
++  for (const mojom::ItemDetailsPtr& item : items) {
++    profiles_.push_back(ToProfile(*item, locale_));
++  }
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_addresses.h b/chrome/browser/stainless_vault/vault_addresses.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f32bc102f13311edfb9ab4d7a131a393b8a40543
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_addresses.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_ADDRESSES_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_ADDRESSES_H_
++
++#include <vector>
++
++#include "base/i18n/language_tag.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "components/autofill/core/browser/data_manager/addresses/address_data_manager.h"
++
++namespace stainless_vault {
++
++// The vault's addresses, for Chromium's autofill. Holds them only while the
++// vault is unlocked.
++class VaultAddresses final : public autofill::VaultAddresses,
++                             public VaultService::Observer {
++ public:
++  // `vault` must outlive this.
++  VaultAddresses(VaultService& vault, const base::i18n::LanguageTag& locale);
++  ~VaultAddresses() override;
++
++  // autofill::VaultAddresses:
++  const std::vector<autofill::AutofillProfile>& GetProfiles() const override;
++  void OnFilled() override;
++
++  // VaultService::Observer:
++  void OnVaultChanged() override;
++
++ private:
++  void OnDetails(std::vector<mojom::ItemDetailsPtr> items);
++
++  const raw_ref<VaultService> vault_;
++  const base::i18n::LanguageTag locale_;
++  std::vector<autofill::AutofillProfile> profiles_;
++  base::ScopedObservation<VaultService, VaultService::Observer> observation_{
++      this};
++  base::WeakPtrFactory<VaultAddresses> weak_{this};
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_ADDRESSES_H_
+diff --git a/chrome/browser/stainless_vault/vault_addresses_unittest.cc b/chrome/browser/stainless_vault/vault_addresses_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ceb51e85a6ed8da1767896f1453d3a097af86b2
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_addresses_unittest.cc
+@@ -0,0 +1,135 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_addresses.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/test/test_future.h"
++#include "chrome/browser/stainless_vault/vault_service_test_base.h"
++#include "components/autofill/core/browser/data_manager/addresses/test_address_data_manager.h"
++#include "components/autofill/core/browser/form_import/addresses/autofill_profile_import_process.h"
++#include "components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.h"
++#include "components/autofill/core/common/form_field_data.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr base::i18n::LanguageTag kLocale =
++    base::i18n::GetKnownLanguageTag("en-US");
++
++class StainlessVaultAddressesTest : public StainlessVaultServiceTest {
++ protected:
++  StainlessVaultAddressesTest()
++      : StainlessVaultServiceTest(/*start_mojo=*/false) {}
++
++  void SetUp() override {
++    StainlessVaultServiceTest::SetUp();
++    addresses_ = std::make_unique<autofill::TestAddressDataManager>(kLocale);
++    addresses_->SetAutofillProfileEnabled(true);
++    addresses_->SetVaultAddresses(
++        std::make_unique<VaultAddresses>(*service_, kLocale));
++  }
++
++  void TearDown() override {
++    addresses_.reset();
++    StainlessVaultServiceTest::TearDown();
++  }
++
++  void Add(const std::string& city) {
++    auto item = mojom::ItemContent::New();
++    item->kind = mojom::ItemKind::kAddress;
++    item->title = "Synthetic";
++    item->fields = {{mojom::Field::kFullName, "Synthetic User"},
++                    {mojom::Field::kEmail, "user@example.test"},
++                    {mojom::Field::kStreet, "Example street 1"},
++                    {mojom::Field::kPostalCode, "00100"},
++                    {mojom::Field::kCity, city},
++                    {mojom::Field::kCountry, "IT"}};
++    base::test::TestFuture<VaultResult> saved;
++    service_->Put(std::nullopt, std::move(item), saved.GetCallback());
++    EXPECT_EQ(saved.Get(), VaultResult::kOk);
++    // The list of the manager follows on its own.
++    base::test::TestFuture<std::vector<mojom::ItemSummaryPtr>> listed;
++    service_->List(listed.GetCallback());
++    EXPECT_TRUE(listed.Wait());
++  }
++
++  std::vector<autofill::AutofillProfile> Suggested() {
++    return autofill::GetProfilesToSuggestForTest(
++        *addresses_, autofill::FormFieldData(), autofill::ADDRESS_HOME_CITY,
++        {autofill::NAME_FULL, autofill::ADDRESS_HOME_CITY});
++  }
++
++  autofill::AutofillProfileImportType Submit(
++      const autofill::AutofillProfile& profile) {
++    return autofill::ProfileImportProcess(
++               profile, kLocale, GURL("https://example.test"),
++               ukm::kInvalidSourceId, addresses_.get(),
++               /*allow_only_silent_updates=*/false)
++        .import_type();
++  }
++
++  std::unique_ptr<autofill::TestAddressDataManager> addresses_;
++};
++
++TEST_F(StainlessVaultAddressesTest, OffersThemWhileUnlocked) {
++  MakeVault();
++  EXPECT_TRUE(Suggested().empty());
++  Add("Example city");
++  const auto suggested = Suggested();
++  ASSERT_EQ(suggested.size(), 1u);
++  EXPECT_EQ(suggested[0].GetInfo(autofill::NAME_FIRST, kLocale), u"Synthetic");
++  EXPECT_EQ(suggested[0].GetInfo(autofill::ADDRESS_HOME_CITY, kLocale),
++            u"Example city");
++  EXPECT_EQ(suggested[0].GetRawInfo(autofill::ADDRESS_HOME_COUNTRY), u"IT");
++  EXPECT_TRUE(addresses_->GetVaultProfileByGUID(suggested[0].guid()));
++
++  // Nothing that writes, syncs or lists them knows them.
++  EXPECT_TRUE(addresses_->GetProfiles().empty());
++  EXPECT_FALSE(addresses_->GetProfileByGUID(suggested[0].guid()));
++
++  addresses_->SetAutofillProfileEnabled(false);
++  EXPECT_TRUE(Suggested().empty());
++  addresses_->SetAutofillProfileEnabled(true);
++
++  service_->Lock();
++  EXPECT_TRUE(Suggested().empty());
++  EXPECT_FALSE(addresses_->GetVaultProfileByGUID(suggested[0].guid()));
++
++  ASSERT_EQ(Unlock(), VaultResult::kOk);
++  base::test::TestFuture<std::vector<mojom::ItemSummaryPtr>> listed;
++  service_->List(listed.GetCallback());
++  ASSERT_TRUE(listed.Wait());
++  EXPECT_EQ(Suggested().size(), 1u);
++}
++
++TEST_F(StainlessVaultAddressesTest, DoesNotAskToSaveThemAgain) {
++  MakeVault();
++  Add("Example city");
++  autofill::AutofillProfile profile = Suggested()[0];
++  EXPECT_EQ(Submit(profile),
++            autofill::AutofillProfileImportType::kDuplicateImport);
++  profile.SetInfo(autofill::ADDRESS_HOME_CITY, u"Other city", kLocale);
++  EXPECT_EQ(Submit(profile), autofill::AutofillProfileImportType::kNewProfile);
++}
++
++TEST_F(StainlessVaultAddressesTest, FillingCountsAsUse) {
++  MakeVault();
++  Add("Example city");
++  const autofill::AutofillProfile profile = Suggested()[0];
++  environment_.AdvanceClock(base::Minutes(14));
++  environment_.RunUntilIdle();
++  // Not the test's version.
++  addresses_->AddressDataManager::RecordUseOf(profile);
++  environment_.FastForwardBy(base::Minutes(14));
++  EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++  environment_.FastForwardBy(base::Minutes(2));
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++  EXPECT_TRUE(addresses_->GetProfiles().empty());
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 830acc61642d9d6c49c1bd2f92e6ff0725ba4e2e..9307887b38cf67daf89a9c5d7664e9bf1dc3b33d 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -1234,6 +1234,18 @@ void VaultService::GetDetails(const ItemId& id, DetailsCallback callback) {
+                           base::flat_map<mojom::Field, std::string>()));
+ }
+ 
++void VaultService::GetAllDetails(
++    mojom::ItemKind kind,
++    base::OnceCallback<void(std::vector<mojom::ItemDetailsPtr>)> callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run({});
++    return;
++  }
++  worker_->GetAllDetails(
++      kind, mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                std::move(callback), std::vector<mojom::ItemDetailsPtr>()));
++}
++
+ void VaultService::OnCopyCodeAllowed(
+     const ItemId& id,
+     CodeCallback callback,
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 06715d7e24d615eab1ae6eb43a0cb0643e570fe3..1bc7e757fabcc5fbadb5f43dd318e13b7f685c43 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -268,6 +268,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   using DetailsCallback = base::OnceCallback<
+       void(VaultResult, const base::flat_map<mojom::Field, std::string>&)>;
+   void GetDetails(const ItemId& id, DetailsCallback callback);
++  // The same for all items of a kind. Does not count as use.
++  void GetAllDetails(
++      mojom::ItemKind kind,
++      base::OnceCallback<void(std::vector<mojom::ItemDetailsPtr>)> callback);
+   // The user filled something.
+   void OnFilled();
+   // Adds passwords that the vault does not have yet. Without `write` this only
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.cc b/chrome/browser/stainless_vault/vault_service_test_base.cc
+index 342512cad41552166265b52c869887f46425a914..3fb32e62c74d32692c4d3e62316a486a57e7a2a5 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.cc
++++ b/chrome/browser/stainless_vault/vault_service_test_base.cc
+@@ -90,7 +90,12 @@ void FakePlatform::ClosePrompt() {
+   pending.Reset();
+ }
+ 
+-StainlessVaultServiceTest::StainlessVaultServiceTest() = default;
++StainlessVaultServiceTest::StainlessVaultServiceTest(bool start_mojo) {
++  if (start_mojo) {
++    mojo_.emplace();
++  }
++}
++
+ StainlessVaultServiceTest::~StainlessVaultServiceTest() = default;
+ 
+ void StainlessVaultServiceTest::SetUp() {
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.h b/chrome/browser/stainless_vault/vault_service_test_base.h
+index 46443b6def9fc266193454c51cf19744d34dd12e..79b1ed1f3c0f85fe538c00fb1fa7ab995520cee7 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.h
++++ b/chrome/browser/stainless_vault/vault_service_test_base.h
+@@ -70,7 +70,8 @@ class FakePlatform : public VaultPlatform {
+ 
+ class StainlessVaultServiceTest : public testing::Test {
+  protected:
+-  StainlessVaultServiceTest();
++  // Without `start_mojo` the test program runs Mojo already, for all tests.
++  explicit StainlessVaultServiceTest(bool start_mojo = true);
+   ~StainlessVaultServiceTest() override;
+ 
+   void SetUp() override;
+@@ -113,7 +114,7 @@ class StainlessVaultServiceTest : public testing::Test {
+   base::test::TaskEnvironment environment_{
+       base::test::TaskEnvironment::TimeSource::MOCK_TIME,
+       base::test::TaskEnvironment::MainThreadType::IO};
+-  mojo::core::test::ScopedMojoSupport mojo_;
++  std::optional<mojo::core::test::ScopedMojoSupport> mojo_;
+   base::test::ScopedPowerMonitorTestSource power_;
+   base::ScopedTempDir directory_;
+   TestingPrefServiceSimple prefs_;
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 465ed1495cf2e23fbd2d62b4c25695fa24b0756e..b214194e5cfe3b0f878bff79459e83e81138abf3 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1454,6 +1454,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_dashboard:unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
+         "//chrome/browser/download:target_determiner_unit_tests",
++        "//chrome/browser/stainless_vault:addresses_unit_tests",
+         "//chrome/browser/webauthn:stainless_unit_tests",
+       ]
+     }
+diff --git a/components/autofill/core/browser/data_manager/addresses/address_data_manager.cc b/components/autofill/core/browser/data_manager/addresses/address_data_manager.cc
+index 8b3887990499c2b65dce0486c05d5ce11dd3dc14..7f6f988411b479a4cf30570e82ecf1bc3b95a014 100644
+--- a/components/autofill/core/browser/data_manager/addresses/address_data_manager.cc
++++ b/components/autofill/core/browser/data_manager/addresses/address_data_manager.cc
+@@ -370,7 +370,30 @@ void AddressDataManager::LoadProfiles() {
+                      weak_ptr_factory_.GetWeakPtr()));
+ }
+ 
++void AddressDataManager::SetVaultAddresses(
++    std::unique_ptr<VaultAddresses> addresses) {
++  vault_addresses_ = std::move(addresses);
++}
++
++base::span<const AutofillProfile> AddressDataManager::GetVaultProfiles() const {
++  if (!vault_addresses_) {
++    return {};
++  }
++  return vault_addresses_->GetProfiles();
++}
++
++const AutofillProfile* AddressDataManager::GetVaultProfileByGUID(
++    const std::string& guid) const {
++  const base::span<const AutofillProfile> profiles = GetVaultProfiles();
++  const auto it = std::ranges::find(profiles, guid, &AutofillProfile::guid);
++  return it == profiles.end() ? nullptr : &*it;
++}
++
+ void AddressDataManager::RecordUseOf(const AutofillProfile& profile) {
++  if (GetVaultProfileByGUID(profile.guid())) {
++    vault_addresses_->OnFilled();
++    return;
++  }
+   const AutofillProfile* adm_profile = GetProfileByGUID(profile.guid());
+   if (!adm_profile) {
+     return;
+diff --git a/components/autofill/core/browser/data_manager/addresses/address_data_manager.h b/components/autofill/core/browser/data_manager/addresses/address_data_manager.h
+index c5759c12dbdbb765b708aada645e970687d10df1..6275e20f98219a5604d5e3f4b274732a68bcf1cb 100644
+--- a/components/autofill/core/browser/data_manager/addresses/address_data_manager.h
++++ b/components/autofill/core/browser/data_manager/addresses/address_data_manager.h
+@@ -12,6 +12,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/containers/span.h"
+ #include "base/i18n/language_tag.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -55,6 +56,18 @@ class AddressDataCleaner;
+ class AlternativeStateNameMapUpdater;
+ class HomeAndWorkMetadataStore;
+ 
++// Addresses that are kept outside of the database, in the Stainless vault.
++// They can be filled, but are never written, synced or listed.
++class VaultAddresses {
++ public:
++  virtual ~VaultAddresses() = default;
++
++  // None while the vault is locked. Valid until the next task.
++  virtual const std::vector<AutofillProfile>& GetProfiles() const = 0;
++  // The user filled one of them.
++  virtual void OnFilled() = 0;
++};
++
+ // Contains all address-related logic of the `PersonalDataManager`. See comment
+ // above the `PersonalDataManager` first. In the `AddressDataManager` (ADM),
+ // `Refresh()` is called `LoadProfiles()`.
+@@ -152,6 +165,11 @@ class AddressDataManager : public AutofillWebDataServiceObserverOnUISequence {
+   // such profile. See `GetProfiles()` for the lifetime of the pointer.
+   const AutofillProfile* GetProfileByGUID(const std::string& guid) const;
+ 
++  void SetVaultAddresses(std::unique_ptr<VaultAddresses> addresses);
++  // These are not part of any of the methods above.
++  base::span<const AutofillProfile> GetVaultProfiles() const;
++  const AutofillProfile* GetVaultProfileByGUID(const std::string& guid) const;
++
+   // Adds |profile| to the web database.
+   virtual void AddProfile(const AutofillProfile& profile);
+ 
+@@ -488,6 +506,8 @@ class AddressDataManager : public AutofillWebDataServiceObserverOnUISequence {
+ 
+   const base::i18n::LanguageTag app_locale_;
+ 
++  std::unique_ptr<VaultAddresses> vault_addresses_;
++
+   base::WeakPtrFactory<AddressDataManager> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/components/autofill/core/browser/form_import/addresses/autofill_profile_import_process.cc b/components/autofill/core/browser/form_import/addresses/autofill_profile_import_process.cc
+index cca0175697c582d14f7acb27e33e86a1cd25f43b..28d76d9ee2278694885853aed6ae78d5ddb07da6 100644
+--- a/components/autofill/core/browser/form_import/addresses/autofill_profile_import_process.cc
++++ b/components/autofill/core/browser/form_import/addresses/autofill_profile_import_process.cc
+@@ -166,6 +166,18 @@ bool ProfileImportProcess::UserAccepted() const {
+ }
+ 
+ void ProfileImportProcess::DetermineProfileImportType() {
++  // The vault has it already, so there is nothing to ask. This also keeps an
++  // address that was filled from the vault out of the database.
++  if (std::ranges::any_of(address_data_manager_->GetVaultProfiles(),
++                          [&](const AutofillProfile& profile) {
++                            return observed_profile_.IsSubsetOf(
++                                AutofillProfileComparator(app_locale_),
++                                profile);
++                          })) {
++    import_type_ = AutofillProfileImportType::kDuplicateImport;
++    return;
++  }
++
+   // TODO(crbug.com/453945181): Currently `ShouldCountryApproximationBeRemoved`
+   // and `GetImportCandidates` double the work and should be optimised.
+ 
+diff --git a/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc b/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc
+index f03473935516298066c7e172aaa77dbb89d32e7e..5da09e313204c1c40628c45ffbf2aac725f85990 100644
+--- a/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc
++++ b/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc
+@@ -455,11 +455,19 @@ std::vector<AutofillProfile> GetProfilesToSuggest(
+     const AddressDataManager& address_data,
+     const FormFieldData& trigger_field,
+     FieldType trigger_field_type,
+-    const FieldTypeSet& field_types) {
++    const FieldTypeSet& field_types,
++    bool include_vault) {
++  std::vector<const AutofillProfile*> profiles;
++  if (include_vault && address_data.IsAutofillProfileEnabled()) {
++    // First, so that they stay if there is an equal one.
++    for (const AutofillProfile& profile : address_data.GetVaultProfiles()) {
++      profiles.push_back(&profile);
++    }
++  }
++  base::Extend(profiles, address_data.GetProfilesToSuggest());
+   // Get the profiles with text to suggest, which are already sorted.
+   std::vector<ProfileWithText> profiles_to_suggest = base::ToVector(
+-      address_data.GetProfilesToSuggest(),
+-      [&](const AutofillProfile* profile) -> ProfileWithText {
++      profiles, [&](const AutofillProfile* profile) -> ProfileWithText {
+         return {profile, GetProfileSuggestionMainText(
+                              *profile, address_data.app_locale(), trigger_field,
+                              trigger_field_type)};
+@@ -942,7 +950,9 @@ std::vector<AutofillProfile> MaybeFetchRegularAddressSuggestionData(
+ 
+   std::vector<AutofillProfile> profiles_to_suggest = GetProfilesToSuggest(
+       client.GetPersonalDataManager().address_data_manager(), trigger_field,
+-      trigger_autofill_field->Type().GetAddressType(), field_types);
++      trigger_autofill_field->Type().GetAddressType(), field_types,
++      // Private windows do not use the vault, but share the data manager.
++      /*include_vault=*/!client.IsOffTheRecord());
+ 
+   // Add devtools test addresses if it exists. A test addresses will
+   // exist if devtools is open and therefore test addresses were set.
+@@ -990,7 +1000,7 @@ std::vector<AutofillProfile> GetProfilesToSuggestForTest(
+     FieldType trigger_field_type,
+     const FieldTypeSet& field_types) {
+   return GetProfilesToSuggest(address_data, trigger_field, trigger_field_type,
+-                              field_types);
++                              field_types, /*include_vault=*/true);
+ }
+ 
+ std::vector<Suggestion> CreateSuggestionsFromProfilesForTest(
+diff --git a/components/autofill/core/browser/ui/autofill_external_delegate.cc b/components/autofill/core/browser/ui/autofill_external_delegate.cc
+index ef3fe52f1ce0e118daac70b9fcc6e84b6ab4dd6a..de50b0e825b7b6e517614904d5a6db5731ef46b8 100644
+--- a/components/autofill/core/browser/ui/autofill_external_delegate.cc
++++ b/components/autofill/core/browser/ui/autofill_external_delegate.cc
+@@ -373,6 +373,10 @@ std::optional<AutofillProfile> GetProfileFromPayload(
+           adm.GetProfileByGUID(payload.guid.value())) {
+     return *profile;
+   }
++  if (const AutofillProfile* profile =
++          adm.GetVaultProfileByGUID(payload.guid.value())) {
++    return *profile;
++  }
+   return std::nullopt;
+ }
+ 
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index f762fd3f945772973060aef894369feb7c5a8153..84ca2a67469fd01493731b2a6fdb3dea79871998 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -119,6 +119,12 @@ struct ItemSummary {
+   mojo_base.mojom.Time modified;
+ };
+ 
++// What a card or an address has apart from secrets.
++struct ItemDetails {
++  ItemId id;
++  map<Field, string> fields;
++};
++
+ // Ciphertext.
+ struct SealedItem {
+   ItemId id;
+@@ -355,6 +361,8 @@ interface VaultWorker {
+ 
+   // What a card or an address has apart from secrets.
+   GetDetails(ItemId id) => (map<Field, string> details);
++  // The same for all items of a kind.
++  GetAllDetails(ItemKind kind) => (array<ItemDetails> items);
+ 
+   // The current code of an item that has a key for them.
+   GetOneTimeCode(ItemId id) => (OneTimeCode? code);
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 1c0dd6a8a7bc58241238491823ef69ca99a2a811..8678026599147310ee0032549d88a4acc36d6fe4 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -48,6 +48,13 @@ bool IsDetail(mojom::Field field) {
+   return field >= mojom::Field::kFullName && field <= mojom::Field::kCountry;
+ }
+ 
++Fields Details(Item item) {
++  Fields details = std::move(item.content->fields);
++  base::EraseIf(details,
++                [](const auto& field) { return !IsDetail(field.first); });
++  return details;
++}
++
+ mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+   auto summary = mojom::ItemSummary::New();
+   summary->id = id;
+@@ -890,13 +897,22 @@ void VaultWorker::SignWithPasskey(
+ }
+ 
+ void VaultWorker::GetDetails(const ItemId& id, GetDetailsCallback callback) {
+-  Fields details;
+-  if (std::optional<Item> item = OpenItem(id)) {
+-    details = std::move(item->content->fields);
+-    base::EraseIf(details,
+-                  [](const auto& field) { return !IsDetail(field.first); });
++  std::optional<Item> item = OpenItem(id);
++  std::move(callback).Run(item ? Details(*std::move(item)) : Fields());
++}
++
++void VaultWorker::GetAllDetails(mojom::ItemKind kind,
++                                GetAllDetailsCallback callback) {
++  std::vector<mojom::ItemDetailsPtr> items;
++  for (const auto& [id, entry] : entries_) {
++    if (entry.summary->kind != kind) {
++      continue;
++    }
++    if (std::optional<Item> item = OpenItem(id)) {
++      items.push_back(mojom::ItemDetails::New(id, Details(*std::move(item))));
++    }
+   }
+-  std::move(callback).Run(std::move(details));
++  std::move(callback).Run(std::move(items));
+ }
+ 
+ void VaultWorker::GetOneTimeCode(const ItemId& id,
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 708173ce7ad93578478cefa020f5218f0eb42328..1a4916c26473da59e6f269f7032c52aefd46bb52 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -83,6 +83,8 @@ class VaultWorker : public mojom::VaultWorker {
+                        mojom::PrfValuesPtr prf_salts,
+                        SignWithPasskeyCallback callback) override;
+   void GetDetails(const ItemId& id, GetDetailsCallback callback) override;
++  void GetAllDetails(mojom::ItemKind kind,
++                     GetAllDetailsCallback callback) override;
+   void GetOneTimeCode(const ItemId& id,
+                       GetOneTimeCodeCallback callback) override;
+   void GetHandle(const ItemId& id,
+diff --git a/components/stainless_vault/worker/vault_worker_unittest.cc b/components/stainless_vault/worker/vault_worker_unittest.cc
+index ecc0c5a67c9c9f01a8003d539692fdeb0d6bc03a..c90dccc196c8544966a7efde131bd18517a04214 100644
+--- a/components/stainless_vault/worker/vault_worker_unittest.cc
++++ b/components/stainless_vault/worker/vault_worker_unittest.cc
+@@ -583,6 +583,12 @@ TEST_F(StainlessVaultWorkerTest, KeepsCardsAndAddresses) {
+   EXPECT_TRUE(details(Add(Password("https://example.test"))).empty());
+   EXPECT_TRUE(details(ItemId{9}).empty());
+ 
++  base::test::TestFuture<std::vector<mojom::ItemDetailsPtr>> all;
++  client_.remote->GetAllDetails(ItemKind::kAddress, all.GetCallback());
++  ASSERT_EQ(all.Get().size(), 1u);
++  EXPECT_EQ(all.Get()[0]->id, address);
++  EXPECT_EQ(all.Get()[0]->fields, details(address));
++
+   // Another card with the same title is not the same card.
+   auto other = card.Clone();
+   other->fields[Field::kCardNumber] = "5555555555554444";
