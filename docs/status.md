@@ -145,9 +145,10 @@ It pins Chromium **160.0.8195.45**
 
 New since preview.17:
 
-- A [vault](vault.md) that keeps passwords, one-time codes, API tokens, cards, addresses and notes encrypted, opens with Touch ID,
-  a passphrase or a recovery key, saves and fills passwords for exact addresses, and keeps passkeys for websites. The [rest of
-  it](vault-design.md#order-of-work) is not built yet.
+- A [vault](vault.md) that keeps passwords, passkeys, one-time codes, API tokens, cards, addresses, SSH keys, client certificates
+  and notes encrypted. It opens with Touch ID, a passphrase or a recovery key. All steps of the
+  [order of work](vault-design.md#order-of-work) are built, but a person still has to check what needs a real prompt
+  or window, listed below.
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
 25 December 2026. What was not run is

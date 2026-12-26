@@ -267,4 +267,11 @@ stays in the Secure Enclave of the Mac that made it. Use the passphrase or the r
 
 ## Not there yet
 
-The [order of work](vault-design.md#order-of-work) has the rest.
+- Checkup, with its [breach checks](threat-protection.md#password-breach-checks) and weak and reused passwords, looks
+  only at Chromium's own passwords, not at the vault's.
+- Incognito cannot use the vault of its profile.
+- One-time codes are copied by hand; the vault does not fill them into pages.
+- Sync between devices, and handles for agents. Both wait until Stainless has sync and agents.
+- A recovery key split into shares.
+- Signing Stainless with an Apple Developer ID, which would make attacks by other programs on this Mac harder. To be
+  decided before a stable release.
