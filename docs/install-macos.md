@@ -22,7 +22,7 @@ enabled.
 
 Preview.17 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
 see [project status](status.md) for what it adds. The default branch is versioned
-0.1.0-preview.17 until the next one is prepared. A local package from it is a development
+0.1.0-preview.18, which is prepared for release. A local package from it is a development
 build, not a release; publishing follows the [release process](releasing.md).
 
 Local preview.5 to preview.7 candidates were built and checked locally but never published.

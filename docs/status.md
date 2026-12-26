@@ -138,8 +138,8 @@ A Homebrew cask is planned but not available yet; install from Releases.
 
 ## Current source
 
-The default branch is versioned **0.1.0-preview.17, build 17**
-([`chromium/manifest.json`](../chromium/manifest.json)), the same as the newest preview.
+The default branch is versioned **0.1.0-preview.18, build 18**
+([`chromium/manifest.json`](../chromium/manifest.json)), prepared for release.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 
@@ -147,11 +147,11 @@ New since preview.17:
 
 - A [vault](vault.md) that keeps passwords, passkeys, one-time codes, API tokens, cards, addresses, SSH keys, client certificates
   and notes encrypted. It opens with Touch ID, a passphrase or a recovery key. All steps of the
-  [order of work](vault-design.md#order-of-work) are built, but a person still has to check what needs a real prompt
-  or window, listed below.
+  [order of work](vault-design.md#order-of-work) are built, but a person still has to check most of what needs a
+  real window, listed below.
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
-25 December 2026. What was not run is
+26 December 2026, and unlocking the vault with Touch ID was checked by hand. What was not run is
 listed under [tests not run](#tests-not-run).
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
@@ -180,7 +180,7 @@ Open for the current source:
   in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
   space prompts and menus.
 - A breach check of the vault's passwords against the real Have I Been Pwned service.
-- The vault's Touch ID prompt, and with it opening a note, changing how the vault opens and deleting it in a
+- With the vault's Touch ID prompt: opening a note, changing how the vault opens and deleting it in a
   real window. Also choosing one of its passwords in a login form, also one inside another site's page, its other rows there (unlock, add this site,
   lookalike warning), the save prompt, one of its addresses, also with an email alias, or cards in a form, importing saved passwords and deleting them, choosing a file to import,
   exporting, and copying or showing a value, such as a card's number. Making and using a passkey in the dialog of a real website too, also one that is only on this Mac, and

@@ -1,7 +1,7 @@
 # Vault
 
-*In the source, after preview.17. The first version keeps passwords, passkeys, one-time codes, API tokens,
-cards, addresses, SSH keys, client certificates and notes, and fills passwords, cards and addresses on websites.*
+*From preview.18.* The first version keeps passwords, passkeys, one-time codes, API tokens,
+cards, addresses, SSH keys, client certificates and notes, and fills passwords, cards and addresses on websites.
 
 The vault is an encrypted store of its own in your profile. You open it with Touch ID, this Mac's password, or
 a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
