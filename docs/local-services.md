@@ -810,9 +810,14 @@ for one exact revision, expires on a fixed UTC date, and is bound to a hash of t
 advisory's summary, details and severity. The check also reads the named caller and needs
 its safe setting to be present and the unsafe calls to be absent. If any of these no longer
 holds, the build stops. Accepted exceptions are printed and recorded in the build evidence.
-The only one is `CVE-2026-150756` in whisper.cpp 1.9.5, until **2027-01-31**: `speech.cc`
-fixes the start offset at 0 and calls only `whisper_full`. Remove it when a fixed upstream
-release is pinned.
+There are three, all until **2027-01-31**. Remove each when a fixed upstream release is pinned:
+
+- `CVE-2026-150756` in whisper.cpp 1.9.5: `speech.cc` fixes the start offset at 0 and calls only `whisper_full`.
+- `CVE-2026-155920` and `CVE-2026-158483` in llama.cpp v1.1.0: both are in the RPC server, which is not compiled.
+  The build also checks `GGML_RPC=OFF` in the actual CMake cache. On 2026-12-26 the upstream fixes
+  ([34105](https://github.com/ggml-org/llama.cpp/pull/34105),
+  [35110](https://github.com/ggml-org/llama.cpp/pull/35110)) were not merged.
+
 The published RPC-only `GHSA-j8rj-fmpv-wcxw` has no stated fixed version:
 its reviewed scope is hash-bound, and the build must independently verify
 `GGML_RPC`, dynamic backend loading, server and connection support are all
