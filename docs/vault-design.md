@@ -210,6 +210,15 @@ The vault is one more authenticator in Chromium's own passkey dialog (`VaultAuth
 - `isUserVerifyingPlatformAuthenticatorAvailable()` is true if there is a vault that a prompt can open. Without it,
   most sites do not offer passkeys.
 
+A new passkey can be **only on this Mac**. Its P-256 key is made in the Secure Enclave and cannot leave it. The vault
+keeps what the enclave needs to use the key again, encrypted like everything else.
+
+- The worker still checks the site. Then it hands the enclave's data to the browser process, which lets the enclave
+  sign. The enclave asks for the user itself, and takes the answer that the vault's question just got.
+- The site learns that the passkey is not backed up, and so that losing the Mac loses it.
+- It is left out of exports. With the vault on another Mac it stays in the list, but does not sign.
+- The secret of the PRF extension is in the vault, not in the enclave. Only signing is tied to the Mac.
+
 ## Copying
 
 Copied values are marked as concealed and transient, so clipboard managers that respect the marks skip them.
@@ -310,7 +319,7 @@ both. Build it like the unit tests, with this name instead, and run it from a te
 
 | Do | Expect |
 | --- | --- |
-| Approve with Touch ID, or with your login password | `The test vault is unlocked.` |
+| Approve with Touch ID, or with your login password | `The test vault is unlocked.`, then `Signed.` twice without another prompt |
 | Press **Cancel** | `Not unlocked: cancelled.` |
 
 The prompt should name the program and say that it wants to unlock a test vault. In the app it will name
@@ -329,8 +338,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
    frames of other sites
 6. One-time codes, API tokens, copy and reveal.
 7. CSV and CXF import, encrypted export
-8. Passkeys. *Done:* the worker makes them, signs with them, and imports and exports them, and
-   [websites can use them](#passkeys-on-websites). *Still open:* tying one to this Mac
+8. Passkeys: [websites can use them](#passkeys-on-websites), they can be imported and exported, and one can be tied
+   to this Mac. *Done*
 9. Cards, addresses and personas
 10. SSH keys and client certificates
 

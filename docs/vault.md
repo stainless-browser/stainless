@@ -77,13 +77,17 @@ Chromium's password manager page, its export and **Delete browsing data** do not
 A website that supports passkeys offers to make one. Choose **Stainless vault** in the dialog that opens. Touch ID or
 your password confirms it, every time you make or use a passkey.
 
+Choose **Stainless vault, only on this Mac** for a passkey that nothing can copy, not even you. **If you lose or erase
+this Mac, that passkey is gone**, so add another way to sign in to the account. The recovery key does not bring it
+back, and exports leave it out.
+
 - When you sign in, the dialog lists the vault's passkeys for exactly that site. They are also in the list of the
   user name field, if the site supports it.
 - While the vault is locked, the dialog lists **Stainless vault** instead. It does not know whether there is a
   passkey for the site. Choosing it opens the vault and signs in with one prompt.
 - If you unlock the vault from a login field, reload the page to see its passkeys in that field.
 - If the vault opens only with a passphrase or the recovery key, unlock it before you make or use a passkey.
-- The passkeys are in the vault's file, so the recovery key and an export recover them.
+- The other passkeys are in the vault's file, so the recovery key and an export recover them.
 - Remove a passkey on the vault's page. The website is not told: remove it in your account there too.
 - A site can see that this browser can keep passkeys, not whether you have one.
 - Private windows and Guest do not use the vault.
