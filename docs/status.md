@@ -8,11 +8,16 @@ truth for published versions; the linked docs hold the detailed evidence.
 
 ## Published previews
 
-- The newest published download is **0.1.0-preview.17, build 17**, an Apple Silicon prerelease
+- The newest published download is **0.1.0-preview.18, build 18**, an Apple Silicon prerelease
   built on official Mac Stable Chromium **160.0.8195.45**
+  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.18),
+  2026-12-26, source `7b205d5`). The app is unsigned and unnotarized; its update feed is signed.
+  It adds an encrypted [vault](vault.md) for passwords, passkeys, one-time codes, API tokens, cards, addresses,
+  SSH keys, client certificates and notes. It opens with Touch ID, a passphrase or a recovery key. Most of what
+  it does in a real window [still has to be checked by hand](vault-checklist.md).
+- **0.1.0-preview.17**, build 17
   ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.17),
-  2026-12-25, source `1c217ab`). The app is unsigned and unnotarized; its update feed is signed.
-  It adds:
+  2026-12-25, source `1c217ab`), added:
   - [Built-in ad and tracker blocking](ad-tracker-blocking.md) on every site by default, with your own rules,
     optional [regional lists](ad-tracker-blocking.md#regional-lists) and a list of what was blocked on each page.
   - [Certificate and connection details](connection-details.md) with warnings for weaker connections.
@@ -121,7 +126,7 @@ truth for published versions; the linked docs hold the detailed evidence.
 - Preview.12 and preview.13 passed the built-app browser smoke during packaging in an
   isolated macOS VM. The installed preview.12 to preview.13 update passed on a clean macOS VM
   ([2026-12-13 run](update-verification.md#recorded-run-2026-12-13-preview12-to-preview13)).
-- Preview.14 to preview.17 passed the headless built-app smoke during packaging on
+- Preview.14 to preview.18 passed the headless built-app smoke during packaging on
   the maintainer's Mac. No native browser GUI test run or installed update is recorded for them.
 - **Known issue in preview.12 and preview.13:** an automatic installation can stop with
   "Chromium singleton ownership is present" if it starts as the browser quits; choose
@@ -139,16 +144,11 @@ A Homebrew cask is planned but not available yet; install from Releases.
 ## Current source
 
 The default branch is versioned **0.1.0-preview.18, build 18**
-([`chromium/manifest.json`](../chromium/manifest.json)), prepared for release.
+([`chromium/manifest.json`](../chromium/manifest.json)), the same as the newest preview.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 
-New since preview.17:
-
-- A [vault](vault.md) that keeps passwords, passkeys, one-time codes, API tokens, cards, addresses, SSH keys, client certificates
-  and notes encrypted. It opens with Touch ID, a passphrase or a recovery key. All steps of the
-  [order of work](vault-design.md#order-of-work) are built, but a person still has to check most of what needs a
-  real window, listed below.
+New since preview.18: nothing that shows in the app.
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
 26 December 2026, and unlocking the vault with Touch ID was checked by hand. What was not run is
@@ -184,7 +184,7 @@ Open for the current source:
   real window. Also choosing one of its passwords in a login form, also one inside another site's page, its other rows there (unlock, add this site,
   lookalike warning), the save prompt, one of its addresses, also with an email alias, or cards in a form, importing saved passwords and deleting them, choosing a file to import,
   exporting, and copying or showing a value, such as a card's number. Making and using a passkey in the dialog of a real website too, also one that is only on this Mac, and
-  that macOS asks only once for it. Also `ssh` and `git` with a key of the vault, with a real prompt, and a website that asks for one of its client certificates. These need a person: [how to check it](vault-design.md#checking-the-prompt). The
+  that macOS asks only once for it. Also `ssh` and `git` with a key of the vault, with a real prompt, and a website that asks for one of its client certificates. These need a person: [the checklist](vault-checklist.md). The
   vault's menu items and locking when the Mac sleeps, the screen locks or the user switches need one too; tests
   send those events themselves.
 

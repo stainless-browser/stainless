@@ -185,7 +185,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
 
 ## Features
 
-**In published previews** (newest: 0.1.0-preview.17):
+**In published previews** (newest: 0.1.0-preview.18):
 
 - Everyday Chromium browsing: tabs and windows, bookmarks, history, find and zoom, downloads,
   print and PDF, settings, Incognito and DevTools.
@@ -200,7 +200,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
   that wait until you keep them.
 - [Spaces](docs/spaces.md), named windows to switch between, and an optional local
   [dashboard](docs/new-tab-dashboard.md) on new tabs.
-- In the source, not in a preview yet: an encrypted [vault](docs/vault.md) for passwords, passkeys,
+- An encrypted, optional [vault](docs/vault.md) for passwords, passkeys,
   one-time codes, cards, addresses, SSH keys and notes, opened with Touch ID, a passphrase or a recovery key.
 - Opt-in automatic updates with hash verification and failed-launch rollback.
 - A [command palette](docs/build-macos.md#browser-command-palette) (**Command+Shift+P**), a

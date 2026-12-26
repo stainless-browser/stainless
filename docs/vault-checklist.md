@@ -1,0 +1,48 @@
+# Check the vault in real windows
+
+Automated tests cannot answer a Touch ID prompt or use a real website, so a person checks these. Allow about
+20 minutes. Use an installed [preview](install-macos.md) with a **new vault, test accounts and made-up data**.
+
+Each row is independent after the first. If one fails, write down its number, what you saw and the version from
+**About Stainless**, and [open an issue](https://github.com/stainless-browser/stainless/issues/new). Never attach a
+password, a recovery key or a screenshot that shows one.
+
+## Passwords
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 1 | Create a vault with Touch ID at `chrome://vault`, lock it and unlock it | Unlocking asks once, and the prompt names Stainless |
+| 2 | Sign in to a website with a test account and accept the offer to save | The password is in the vault, not in Password Manager |
+| 3 | Sign out, go back and click the user name field | The account is offered. Choosing it fills both fields |
+| 4 | Lock the vault and click the field again | **Unlock vault** is offered, and after the prompt the account |
+| 5 | Import a CSV file with made-up passwords | A preview first. Nothing is saved before you agree |
+| 6 | Copy a password and wait one minute | A prompt before copying. Afterwards the clipboard is empty |
+
+## Passkeys
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 7 | Create a passkey on a test site such as [webauthn.io](https://webauthn.io), in the vault | One prompt, which names the site |
+| 8 | Sign in with it | One prompt, and the site accepts it |
+| 9 | Repeat both with a passkey that is only on this Mac | The same |
+
+## Cards and addresses
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 10 | Save the test card `4242 4242 4242 4242` and click the card field of a test checkout. Do not pay | Only the last digits are shown. A prompt names the site, then the card is filled |
+| 11 | Save a made-up address and fill it into a form | It is filled without a prompt |
+
+## SSH
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 12 | Make a key in the vault, add its public key to a test server or account and turn on **Answer programs on this Mac**, under **Use SSH keys in other programs**. Follow [the setup](vault.md#ssh-keys-in-other-programs) | `ssh` or `git fetch` asks once for each signature, and the prompt names the key |
+| 13 | Press **Cancel** in that prompt | `ssh` reports that the key was refused. Stainless keeps working |
+
+## Locking
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 14 | Unlock the vault, then lock the screen and come back | The vault is locked |
+| 15 | Unlock it, then let the Mac sleep and wake it | The vault is locked |
