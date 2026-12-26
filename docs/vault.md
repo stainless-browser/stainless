@@ -1,7 +1,7 @@
 # Vault
 
-*In the source, after preview.17. The first version keeps passwords, one-time codes, API tokens and notes, and
-saves and fills passwords on websites.*
+*In the source, after preview.17. The first version keeps passwords, passkeys, one-time codes, API tokens,
+cards, addresses and notes, and fills passwords on websites.*
 
 The vault is an encrypted store of its own in your profile. You open it with Touch ID, this Mac's password, or
 a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
@@ -31,6 +31,11 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
   shown again, so keep the site's recovery codes. If the password and the key are in the same vault, somebody who
   opens it has both. Codes that count uses instead of time are not supported, and codes are not filled in yet.
 - An **API token** can be shown and copied. Websites you note for it are only a reminder for now.
+- A **card** keeps the number, the name and the month it expires. The list shows the last four digits; showing or
+  copying the number asks every time. **The security code and the PIN are never saved**, also not from an import.
+- An **address** also has a name, company, email and phone. Make one for each side of your life, such as Home and Work.
+  Opening one does not ask while the vault is unlocked. Cards and addresses are not filled into forms yet.
+- **Note** shows the note that an item got from an import.
 - A password belongs to the websites you list, one per line. Each address counts exactly: `example.com` does not
   cover `login.example.com` or another port. Only HTTPS addresses and this Mac (`localhost`) are possible.
 - Leave the password empty while editing an item to keep the saved one.
@@ -102,8 +107,8 @@ back, and exports leave it out.
 - Titles, sites, user names, passwords, notes and keys for one-time codes are read. Column names of Chromium,
   Firefox, Apple Passwords, Bitwarden, LastPass, KeePassXC and Proton Pass are known; the first row must have them.
 - Items without a site are imported too. Those whose only site is plain HTTP or an app are not.
-- From CXF, API keys are read too, and custom fields go into the note. The list names what cannot be imported yet,
-  such as cards.
+- From CXF, API keys, cards, names and addresses are read too, and custom fields go into the note. The list names what
+  cannot be imported.
 - Passkeys are read from CXF too. Sign in with one before you remove it from the other password manager.
 - Folders, tags and files are not imported, nor custom fields and cards from CSV. Check before you delete anything
   in the other password manager.
