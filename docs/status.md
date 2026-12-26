@@ -179,7 +179,7 @@ Open for the current source:
   space prompts and menus.
 - The vault's Touch ID prompt, and with it opening a note, changing how the vault opens and deleting it in a
   real window. Also choosing one of its passwords in a login form, its other rows there (unlock, add
-  this site, lookalike warning), the save prompt and importing saved passwords. These need a person: [how to check it](vault-design.md#checking-the-prompt). The vault's menu items
+  this site, lookalike warning), the save prompt, and importing saved passwords and deleting them. These need a person: [how to check it](vault-design.md#checking-the-prompt). The vault's menu items
   and locking when the Mac sleeps, the screen locks or the user switches need one too; tests send those events
   themselves.
 

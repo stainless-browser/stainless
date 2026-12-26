@@ -72,8 +72,10 @@ what is new, what the vault already has and what cannot be imported. **Import** 
 - Nothing in the vault is replaced. If a password changed since the last import, you get a second item.
 - Only passwords for forms on HTTPS sites and this Mac can be imported. Those for plain HTTP sites, server prompts
   and Android apps stay where they are.
-- The saved passwords are not deleted. If both have the same user name, the vault's password is offered while it is
-  unlocked.
+- Importing deletes nothing. If both have the same user name, the vault's password is offered while it is unlocked.
+- **Delete saved passwords that the vault has** removes them from Chromium's password manager, after a second
+  question. It only takes those with the same site, user name, password and note as an item in the vault, and checks
+  that again right before. It cannot be undone: after that, only the vault has them.
 
 ## Change how it opens
 
@@ -114,4 +116,4 @@ stays in the Secure Enclave of the Mac that made it. Use the passphrase or the r
 
 ## Not there yet
 
-Deleting the old saved passwords after an import comes next. The [order of work](vault-design.md#order-of-work) has the rest.
+The [order of work](vault-design.md#order-of-work) has the rest.

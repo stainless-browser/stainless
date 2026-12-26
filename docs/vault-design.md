@@ -301,7 +301,7 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
    that a person still has to [check the prompt](#checking-the-prompt)
 4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium. *Still open:* the question for
-   frames of other sites and deleting imported passwords
+   frames of other sites
 6. One-time codes, API tokens, copy and reveal
 7. CSV and CXF import, encrypted export
 8. Passkeys
