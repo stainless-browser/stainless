@@ -74,6 +74,11 @@ cargo audit --deny warnings
 - Tests and fixtures use synthetic data only. Never use real credentials, tokens, browsing
   history or the user's profiles.
 - Keep the README short and put detail in `docs/`, linked from `docs/README.md`.
+- When a new feature is merged into `main`, update the website in a follow-up PR to
+  [stainless.synctune.it](https://github.com/stainless-browser/stainless.synctune.it): sync its docs and
+  add the feature to the home page, as its
+  [maintenance guide](https://github.com/stainless-browser/stainless.synctune.it/blob/main/docs/maintenance.md)
+  describes. Do not wait for a release.
 - Releases are maintainer-only through `scripts/release.sh` and release CI, documented in
   [docs/releasing.md](docs/releasing.md). Do not push tags or publish releases unless the
   maintainer explicitly asks.
