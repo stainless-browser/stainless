@@ -177,8 +177,10 @@ card, SSH and client certificate signing, changing a slot and deleting the vault
   the item's list adds the current site's origin with one click. Nothing is filled by that click alone.
 - Only over HTTPS with a valid certificate, or on this Mac (`localhost`). Never after you clicked through a
   certificate warning.
-- Only after you choose the item. Nothing is filled when a page loads.
-- A frame from another origin is not filled unless you confirm a prompt that names both sites.
+- Only after you choose the item. Nothing is filled when a page loads. The browser process reads the passwords for
+  that origin when the form appears, because Chromium compares them with what you type. The page's process gets
+  one only after the choice.
+- A frame from another origin is not filled. Later: unless you confirm a prompt that names both sites.
 - A site whose address looks like one of your saved sites gets a warning and no suggestion. The check reuses
   Chromium's lookalike code and runs in the worker, on this Mac.
 - If a site has a passkey, it is offered before the password.
@@ -297,8 +299,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 3. The Secure Enclave slot with a prototype of the prompt. *Done:* `components/stainless_vault/enclave`, except
    that a person still has to [check the prompt](#checking-the-prompt)
 4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`
-5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium. So far they can be kept on the
-   vault's page and imported
+5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium. *Still open:* **Unlock vault** in a
+   login form, the lookalike warning, the question for frames of other sites and deleting imported passwords
 6. One-time codes, API tokens, copy and reveal
 7. CSV and CXF import, encrypted export
 8. Passkeys

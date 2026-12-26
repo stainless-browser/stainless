@@ -200,7 +200,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
   that wait until you keep them.
 - [Spaces](docs/spaces.md), named windows to switch between, and an optional local
   [dashboard](docs/new-tab-dashboard.md) on new tabs.
-- In the source, not in a preview yet: an encrypted [vault](docs/vault.md) for notes, opened with Touch ID, a
+- In the source, not in a preview yet: an encrypted [vault](docs/vault.md) for passwords and notes, opened with Touch ID, a
   passphrase or a recovery key.
 - Opt-in automatic updates with hash verification and failed-launch rollback.
 - A [command palette](docs/build-macos.md#browser-command-palette) (**Command+Shift+P**), a
