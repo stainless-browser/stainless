@@ -34,7 +34,7 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 - A **card** keeps the number, the name and the month it expires. The list shows the last four digits; showing or
   copying the number asks every time. **The security code and the PIN are never saved**, also not from an import.
 - An **address** also has a name, company, email and phone. Make one for each side of your life, such as Home and Work.
-  Opening one does not ask while the vault is unlocked. Cards and addresses are not filled into forms yet.
+  Opening one does not ask while the vault is unlocked. Cards are not filled into forms yet.
 - **Note** shows the note that an item got from an import.
 - A password belongs to the websites you list, one per line. Each address counts exactly: `example.com` does not
   cover `login.example.com` or another port. Only HTTPS addresses and this Mac (`localhost`) are possible.
@@ -76,6 +76,17 @@ The passwords for the site of an open login form are in the browser's memory whi
 gets one only when you choose it. Locking the vault removes them, but not what was already filled.
 
 Chromium's password manager page, its export and **Delete browsing data** do not show or change the vault.
+
+## Addresses on websites
+
+While the vault is unlocked, address forms offer its addresses in the same list as Chromium's saved ones, on any website.
+Nothing is filled until you choose one. Private windows do not offer them.
+
+- If both have the same address, you see it once.
+- A form that you send with one of them does not make Chromium ask to save it. Other new addresses are still offered to
+  Chromium's own list, not to the vault.
+- **Save and fill addresses** in Chromium's settings turns off both.
+- While the vault is locked, its addresses are not in the list, and the list does not say so.
 
 ## Sign in with passkeys
 
