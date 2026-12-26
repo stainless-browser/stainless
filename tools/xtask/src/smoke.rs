@@ -1457,6 +1457,8 @@ fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
 }
 
 const VAULT_TITLE: &str = "Synthetic vault note";
+/// A number that payment providers publish for tests.
+const VAULT_CARD: &str = "4111111111111111";
 const VAULT_CODE_KEY: &str = "GEZDGNBVGY3TQOJQ";
 /// A CSV file with one synthetic password in an age file, made with another program.
 const VAULT_AGE_FILE: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCAyWDlaOFNvTklwQmNLOC9tWmgvcWFRIDEwCmVyaHhXMGU1bjZidlBkZEVYVnZXMkJWQWh1NE5MRU9XdlRRY1F2bnZPTE0KLS0tIE9aUVBtZEIxRVFTNjJmTUZVbG85MUV1dEJwSndmeEE5T2wyclk0b3RVSUEKiZs/hxLuvuZs7Q2myzpqWs3y544Xb6KagZU69nvgSY0C3ZdP96hgGkMfkJwUcUYeBap8yCV6DpWsL4ctEuvaYThF99AFlZ7y/g54+mt0iZcts3CZxxK1CvHgMa570sD+FIQynwnvnVRi9TCmeNJm9blYgQYy1Q==";
@@ -1478,7 +1480,7 @@ fn check_vault(
             "/execute/async",
             json!({
                 "script": format!(r#"
-                    const [title, text, passphrase, site, codeKey, ageFile, done] = arguments;
+                    const [title, text, passphrase, site, codeKey, ageFile, cardNumber, done] = arguments;
                     const $ = id => document.getElementById(id);
                     const deadline = Date.now() + 20000;
                     const state = () => document.body.dataset.state;
@@ -1491,7 +1493,7 @@ fn check_vault(
                     const submit = form => $(form).requestSubmit();
                     (async () => {{ {script} }})().then(done, error => done({{error: String(error)}}));
                 "#),
-                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, site, VAULT_CODE_KEY, VAULT_AGE_FILE]
+                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, site, VAULT_CODE_KEY, VAULT_AGE_FILE, VAULT_CARD]
             }),
         )?;
         ensure!(page["error"].is_null(), "Vault, {what}: {page}");
@@ -1607,6 +1609,40 @@ fn check_vault(
         if (!passkey.textContent.includes('Passkey for passkey.example.test, passkey-user') || passkey.querySelectorAll('button').length !== 1) {
           throw new Error('The passkey is shown as ' + passkey.textContent);
         }
+        $('new-card').click();
+        await until(() => !$('card-editor').hidden);
+        $('card-title').value = 'Synthetic card';
+        $('card-number').value = cardNumber.replace(/1$/, '2');
+        submit('card-editor');
+        await until(() => status().includes('not the number of a card'));
+        $('card-number').value = cardNumber;
+        $('card-name').value = 'Synthetic User';
+        $('card-expiry').value = '2030-01';
+        submit('card-editor');
+        await until(() => $('items').children.length === 6);
+        const card = [...$('items').children].find(item => item.textContent.includes('Synthetic card'));
+        if (!card.textContent.includes('ends in 1111') || card.textContent.includes(cardNumber)) {
+          throw new Error('The card is shown as ' + card.textContent);
+        }
+        // Only the number needs the user.
+        card.querySelector('button').click();
+        await until(() => $('card-name').value === 'Synthetic User' && $('card-expiry').value === '2030-01');
+        $('show-card-number').click();
+        await until(() => status().includes('could not confirm'));
+        $('new-address').click();
+        await until(() => !$('address-editor').hidden);
+        const countries = [...$('address-country').options].map(option => option.value);
+        if (countries.length < 200 || !countries.includes('IT') || countries.includes('SU')) {
+          throw new Error('There are ' + countries.length + ' countries');
+        }
+        $('address-title').value = 'Synthetic home';
+        $('address-street').value = text;
+        $('address-country').value = 'IT';
+        submit('address-editor');
+        await until(() => $('items').children.length === 7);
+        const home = [...$('items').children].find(item => item.textContent.includes('Synthetic home'));
+        home.querySelector('button').click();
+        await until(() => $('address-street').value === text && $('address-country').value === 'IT');
         const encoded = Uint8Array.fromBase64(ageFile);
         choose(encoded);
         await until(() => !$('open-file').hidden);
@@ -1626,10 +1662,10 @@ fn check_vault(
         link.href = URL.createObjectURL(new Blob([encoded], {type: 'application/octet-stream'}));
         link.download = 'synthetic vault.age';
         link.click();
-        const refused = $('editor').hidden && !$('password').value && !$('code-key').value && !document.body.innerText.includes(text);
+        const refused = $('editor').hidden && !$('password').value && !$('code-key').value && !$('card-number').value && !document.body.innerText.includes(text);
         $('lock').click();
         await until(() => state() === 'locked');
-        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value && !$('file').files.length && !$('export-passphrase').value && !$('file-list').children.length,
+        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value && !$('address-street').value && !$('file').files.length && !$('export-passphrase').value && !$('file-list').children.length,
             remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name))};
     "#,
     )?;
@@ -1690,7 +1726,7 @@ fn check_vault(
     let unlocked = run(
         "using it again",
         r#"
-        await until(() => state() === 'unlocked' && $('items').children.length === 5);
+        await until(() => state() === 'unlocked' && $('items').children.length === 7);
         $('lock-after').value = '60';
         $('lock-after').dispatchEvent(new Event('change'));
         $('new-recovery').click();
@@ -1706,7 +1742,7 @@ fn check_vault(
     )?;
     ensure!(
         unlocked
-            == json!({"titles": ["From a file", "Synthetic passkey", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
+            == json!({"titles": ["From a file", "Synthetic card", "Synthetic home", "Synthetic passkey", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
         "The vault lost an item or its lock time: {unlocked}"
     );
     Ok(())
@@ -1734,7 +1770,13 @@ fn check_vault_storage(profile: &Path) -> Result<()> {
                 // Both encodings are valid UTF-8, because the marks are ASCII.
                 let bytes = fs::read(entry.path())?;
                 let content = String::from_utf8_lossy(&bytes);
-                for marked in [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, VAULT_CODE_KEY] {
+                for marked in [
+                    VAULT_TITLE,
+                    VAULT_TEXT,
+                    VAULT_PASSPHRASE,
+                    VAULT_CODE_KEY,
+                    VAULT_CARD,
+                ] {
                     let utf16: String = marked.chars().flat_map(|letter| [letter, '\0']).collect();
                     ensure!(
                         !content.contains(marked) && !content.contains(&utf16),

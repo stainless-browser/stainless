@@ -1,0 +1,1396 @@
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 88d678dbd0279f7470167172255ba34a17897c37..33755c9e34b3de34c17cdf58bd63cc3831cc93f7 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -89,6 +89,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   <p><button id="lock" type="button">Lock vault</button>
+   <button id="new-password" type="button">New password</button>
+   <button id="new-token" type="button">New API token</button>
++  <button id="new-card" type="button">New card</button>
++  <button id="new-address" type="button">New address</button>
+   <button id="new-note" type="button">New note</button></p>
+   <p id="empty">The vault is empty.</p>
+   <ul id="items" aria-label="Items"></ul>
+@@ -132,6 +134,51 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <button id="show-token" type="button">Show token</button>
+     <button id="close-token" type="button">Close</button>
+   </form>
++  <form id="card-editor" hidden>
++    <label for="card-title">Title</label>
++    <input id="card-title" type="text" maxlength="200" required>
++    <label for="card-number">Card number</label>
++    <input id="card-number" type="password" autocomplete="off"
++        inputmode="numeric" spellcheck="false">
++    <p id="card-number-kept" hidden>Leave it empty to keep the saved number.</p>
++    <label for="card-name">Name on the card</label>
++    <input id="card-name" type="text" autocomplete="off">
++    <label for="card-expiry">Expires</label>
++    <input id="card-expiry" type="month" autocomplete="off">
++    <p>The security code and the PIN are never saved.</p>
++    <button>Save</button>
++    <button id="show-card-number" type="button">Show number</button>
++    <button id="close-card" type="button">Close</button>
++  </form>
++  <form id="address-editor" hidden>
++    <label for="address-title">Title, such as Home or Work</label>
++    <input id="address-title" type="text" maxlength="200" required>
++    <label for="address-name">Full name</label>
++    <input id="address-name" type="text" autocomplete="off">
++    <label for="address-company">Company</label>
++    <input id="address-company" type="text" autocomplete="off">
++    <label for="address-email">Email</label>
++    <input id="address-email" type="email" autocomplete="off">
++    <label for="address-phone">Phone</label>
++    <input id="address-phone" type="tel" autocomplete="off">
++    <label for="address-street">Street and number</label>
++    <textarea id="address-street" rows="2"></textarea>
++    <label for="address-postal-code">Postal code</label>
++    <input id="address-postal-code" type="text" autocomplete="off">
++    <label for="address-city">City</label>
++    <input id="address-city" type="text" autocomplete="off">
++    <label for="address-region">State or province</label>
++    <input id="address-region" type="text" autocomplete="off">
++    <label for="address-country">Country</label>
++    <select id="address-country"><option value=""></option></select>
++    <p><button>Save</button>
++    <button id="close-address" type="button">Close</button></p>
++  </form>
++  <div id="item-note" hidden>
++    <h2 id="item-note-title"></h2>
++    <p id="item-note-text"></p>
++    <button id="close-item-note" type="button">Close</button>
++  </div>
+   <form id="editor" hidden>
+     <label for="title">Title</label>
+     <input id="title" type="text" maxlength="200" required>
+@@ -271,7 +318,8 @@ h1 { font-size: 1.5rem; }
+ h2 { font-size: 1.1rem; margin-top: 1.5rem; }
+ label { display: block; margin-top: .75rem; }
+ input, textarea, select, button { font: inherit; padding: .4rem .6rem; }
+-input[type=text], input[type=password], textarea { width: 100%;
++input[type=text], input[type=password], input[type=email], input[type=tel],
++textarea { width: 100%;
+   box-sizing: border-box; }
+ button { margin-top: .75rem; }
+ #status { min-height: 1.5rem; font-weight: 600; }
+@@ -279,6 +327,7 @@ button { margin-top: .75rem; }
+   border-radius: .5rem; padding: .75rem 1rem; }
+ #groups { display: flex; gap: 1rem; }
+ #groups input { font-family: ui-monospace, monospace; }
++#item-note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+ ul { padding: 0; list-style: none; }
+ li { display: flex; gap: .5rem; align-items: center;
+   border-bottom: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+@@ -307,12 +356,17 @@ const failures = {
+       'passphrase.',
+   damaged: 'The vault file is damaged.',
+   newer: 'A newer version of Stainless wrote this vault.',
++  bad_card: 'That is not the number of a card.',
+   bad_key: 'That is not a key for one-time codes that change with time.',
+   bad_site: 'One of the websites cannot be used. They need HTTPS.',
+   wrong_file: 'Stainless cannot read passwords from that file.',
+   failed: 'That did not work. Nothing was changed.',
+ };
+ 
++const cardDetails = ['name', 'expiry'];
++const addressDetails = ['name', 'company', 'email', 'phone', 'street',
++                        'postal-code', 'city', 'region', 'country'];
++
+ let editing = '';
+ 
+ function say(text) {
+@@ -349,7 +403,10 @@ function closeEditor() {
+   $('text').value = '';
+   $('editor').hidden = true;
+   for (const id of ['password-title', 'sites', 'username', 'password', 'code-key',
+-                    'token-title', 'token-sites', 'token']) {
++                    'token-title', 'token-sites', 'token', 'card-title',
++                    'card-number', 'address-title',
++                    ...cardDetails.map(name => 'card-' + name),
++                    ...addressDetails.map(name => 'address-' + name)]) {
+     $(id).value = '';
+   }
+   $('remove-codes').checked = false;
+@@ -357,6 +414,12 @@ function closeEditor() {
+   $('token').type = 'password';
+   $('password-editor').hidden = true;
+   $('token-editor').hidden = true;
++  $('card-number').type = 'password';
++  $('card-editor').hidden = true;
++  $('address-editor').hidden = true;
++  $('item-note-title').textContent = '';
++  $('item-note-text').textContent = '';
++  $('item-note').hidden = true;
+ }
+ 
+ function openPassword(item) {
+@@ -476,6 +539,61 @@ function openToken(item) {
+   $('token-title').focus();
+ }
+ 
++// `kind` is card or address, and starts the names of the fields.
++async function openDetails(kind, names, item) {
++  const reply = item ? await ask('getDetails', item.id) : {details: {}};
++  if (!reply || document.body.dataset.state !== 'unlocked') return;
++  closeEditor();
++  editing = item ? item.id : '';
++  $(kind + '-title').value = item ? item.title : '';
++  for (const name of names) {
++    $(kind + '-' + name).value = reply.details[name] || '';
++  }
++  $(kind + '-editor').hidden = false;
++  $(kind + '-title').focus();
++}
++
++function openCard(item) {
++  $('card-number').required = !item;
++  $('card-number-kept').hidden = !item;
++  return openDetails('card', cardDetails, item);
++}
++
++function openAddress(item) {
++  // The names in the language of the page. Codes that are no country, or were
++  // replaced by another one, are left out.
++  if ($('address-country').options.length === 1) {
++    const names = new Intl.DisplayNames(undefined,
++                                        {type: 'region', fallback: 'none'});
++    const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
++    const countries =
++        letters.flatMap(first => letters.map(second => first + second))
++            .filter(code => !['EU', 'EZ', 'QO', 'UN', 'XA', 'XB', 'ZZ']
++                                 .includes(code) &&
++                        new Intl.Locale('und-' + code).region === code)
++            .map(code => [names.of(code), code])
++            .filter(([name]) => name)
++            .sort(([a], [b]) => a.localeCompare(b));
++    $('address-country').append(
++        ...countries.map(([name, code]) => new Option(name, code)));
++  }
++  return openDetails('address', addressDetails, item);
++}
++
++function readDetails(kind, names) {
++  return Object.fromEntries(
++      names.map(name => [name, $(kind + '-' + name).value]));
++}
++
++async function openNote(item) {
++  const reply = await ask('reveal', item.id, 'note');
++  if (!reply) return;
++  closeEditor();
++  $('item-note-title').textContent = 'Note of ' + item.title;
++  $('item-note-text').textContent = reply.text;
++  $('item-note').hidden = false;
++}
++
+ // What was typed is shown at once. The saved value needs the user.
+ async function show(field) {
+   const id = editing;
+@@ -537,6 +655,7 @@ function renderItem(item) {
+       item.id, item.title,
+       [item.kind === 'passkey' ? 'Passkey for ' + item.passkeySite : '',
+        item.onlyThisMac ? 'only on this Mac' : '',
++       item.kind === 'card' ? 'Card that ends in ' + item.hint : item.hint,
+        item.username || new Date(item.modified).toLocaleDateString()]
+           .filter(Boolean).join(', '),
+       ...(item.kind === 'passkey' ? [] :
+@@ -549,13 +668,24 @@ function renderItem(item) {
+           openToken(item);
+           return;
+         }
+-        const reply = !item.secret ? {text: ''} :
++        if (item.kind === 'card') {
++          openCard(item);
++          return;
++        }
++        if (item.kind === 'address') {
++          openAddress(item);
++          return;
++        }
++        const reply = !item.note ? {text: ''} :
+             await ask('reveal', item.id, 'note');
+         if (reply) openEditor(item.id, item.title, reply.text);
+       })]),
+-      ...(!['password', 'token'].includes(item.kind) || !item.secret ? [] :
++      ...(item.kind === 'note' || !item.note ? [] :
++          [button('Note', item.title, () => openNote(item))]),
++      ...(!item.secret ? [] :
+           [button('Copy', item.title, async () => {
+-            if (await ask('copy', item.id, item.kind)) {
++            if (await ask('copy', item.id,
++                          item.kind === 'card' ? 'card-number' : item.kind)) {
+               say('Copied. It leaves the clipboard after a minute.');
+             }
+           })]),
+@@ -780,6 +910,12 @@ $('delete-imported-now').addEventListener('click', async () => {
+ $('new-password').addEventListener('click', () => openPassword(null));
+ $('close-password').addEventListener('click', closeEditor);
+ $('show-password').addEventListener('click', () => show('password'));
++$('new-card').addEventListener('click', () => openCard(null));
++$('close-card').addEventListener('click', closeEditor);
++$('show-card-number').addEventListener('click', () => show('card-number'));
++$('new-address').addEventListener('click', () => openAddress(null));
++$('close-address').addEventListener('click', closeEditor);
++$('close-item-note').addEventListener('click', closeEditor);
+ $('new-token').addEventListener('click', () => openToken(null));
+ $('close-token').addEventListener('click', closeEditor);
+ $('show-token').addEventListener('click', () => show('token'));
+@@ -790,6 +926,20 @@ onSubmit('token-editor', async () => {
+     say('Saved.');
+   }
+ });
++onSubmit('card-editor', async () => {
++  if (await ask('saveCard', editing, $('card-title').value,
++                readDetails('card', cardDetails), $('card-number').value)) {
++    closeEditor();
++    say('Saved.');
++  }
++});
++onSubmit('address-editor', async () => {
++  if (await ask('saveAddress', editing, $('address-title').value,
++                readDetails('address', addressDetails))) {
++    closeEditor();
++    say('Saved.');
++  }
++});
+ onSubmit('password-editor', async () => {
+   if (await ask('savePassword', editing, $('password-title').value,
+                 $('sites').value, $('username').value, $('password').value,
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index f26782b79116e921252875d4c3659ad5333e39f7..830acc61642d9d6c49c1bd2f92e6ff0725ba4e2e 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -1222,6 +1222,18 @@ void VaultService::CopyCode(const ItemId& id, CodeCallback callback) {
+                          mojom::OneTimeCodePtr())));
+ }
+ 
++void VaultService::GetDetails(const ItemId& id, DetailsCallback callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(VaultResult::kNotNow, {});
++    return;
++  }
++  OnUsed();
++  worker_->GetDetails(id,
++                      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                          base::BindOnce(std::move(callback), VaultResult::kOk),
++                          base::flat_map<mojom::Field, std::string>()));
++}
++
+ void VaultService::OnCopyCodeAllowed(
+     const ItemId& id,
+     CodeCallback callback,
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 6ff5f2c210d80c8b34f0a0570ff629e0ead9b829..06715d7e24d615eab1ae6eb43a0cb0643e570fe3 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -10,6 +10,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/containers/flat_map.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+@@ -263,6 +264,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   using CodeCallback =
+       base::OnceCallback<void(VaultResult, mojom::OneTimeCodePtr)>;
+   void CopyCode(const ItemId& id, CodeCallback callback);
++  // Returns what a card or an address has apart from secrets.
++  using DetailsCallback = base::OnceCallback<
++      void(VaultResult, const base::flat_map<mojom::Field, std::string>&)>;
++  void GetDetails(const ItemId& id, DetailsCallback callback);
+   // The user filled something.
+   void OnFilled();
+   // Adds passwords that the vault does not have yet. Without `write` this only
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index c23c0e728e1d7fd645389013254d1ac611d8e2a9..efc65c85b994a9032d7466ce422b10fe7ff0e8e9 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -279,6 +279,36 @@ TEST_F(StainlessVaultServiceTest, ExportsAFileThatItCanImport) {
+   EXPECT_EQ(platform_->events.back(), VaultEvent::kImported);
+ }
+ 
++TEST_F(StainlessVaultServiceTest, AsksForTheNumberOfACardOnly) {
++  MakeVault();
++  auto item = mojom::ItemContent::New();
++  item->kind = mojom::ItemKind::kCard;
++  item->title = "Synthetic";
++  item->fields[mojom::Field::kCardNumber] = "4111111111111111";
++  item->fields[mojom::Field::kFullName] = "Synthetic User";
++  base::test::TestFuture<VaultResult> saved;
++  service_->Put(std::nullopt, std::move(item), saved.GetCallback());
++  EXPECT_EQ(saved.Get(), VaultResult::kOk);
++  const ItemId id = List()[0]->id;
++  const auto details = [&] {
++    base::test::TestFuture<VaultResult,
++                           const base::flat_map<mojom::Field, std::string>&>
++        done;
++    service_->GetDetails(id, done.GetCallback());
++    return std::pair(done.Get<0>(), done.Get<1>().size());
++  };
++
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_EQ(details(), std::pair(VaultResult::kOk, size_t{1}));
++  EXPECT_EQ(Copy(id, mojom::Field::kCardNumber), VaultResult::kCancelled);
++  EXPECT_EQ(platform_->copied, "");
++  platform_->answer = base::ok();
++  EXPECT_EQ(Copy(id, mojom::Field::kCardNumber), VaultResult::kOk);
++  EXPECT_EQ(platform_->copied, "4111111111111111");
++  service_->Lock();
++  EXPECT_EQ(details(), std::pair(VaultResult::kNotNow, size_t{0}));
++}
++
+ TEST_F(StainlessVaultServiceTest, CopiesAOneTimeCode) {
+   MakeVault();
+   auto item = mojom::ItemContent::New();
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 37b5da0b726a6fff2e7184583e203dc895261364..0a04d305fcf1d25515152accef5aba627ab1b895 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -3,6 +3,7 @@
+ #include "chrome/browser/stainless_vault/vault_ui.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -26,6 +27,7 @@
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_sites.h"
+ #include "components/keyed_service/core/service_access_type.h"
++#include "components/stainless_vault/public/cpp/card.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+@@ -99,9 +101,28 @@ const char* KindName(mojom::ItemKind kind) {
+       return "token";
+     case mojom::ItemKind::kPasskey:
+       return "passkey";
++    case mojom::ItemKind::kCard:
++      return "card";
++    case mojom::ItemKind::kAddress:
++      return "address";
+   }
+ }
+ 
++// As the page calls what a card or an address has apart from secrets.
++constexpr auto kDetails =
++    std::to_array<std::pair<std::string_view, mojom::Field>>({
++        {"name", mojom::Field::kFullName},
++        {"expiry", mojom::Field::kCardExpiry},
++        {"company", mojom::Field::kCompany},
++        {"email", mojom::Field::kEmail},
++        {"phone", mojom::Field::kPhone},
++        {"street", mojom::Field::kStreet},
++        {"postal-code", mojom::Field::kPostalCode},
++        {"city", mojom::Field::kCity},
++        {"region", mojom::Field::kRegion},
++        {"country", mojom::Field::kCountry},
++    });
++
+ const char* ImportResultName(mojom::ImportResult result) {
+   switch (result) {
+     case mojom::ImportResult::kNew:
+@@ -123,6 +144,9 @@ std::optional<mojom::Field> ParseField(std::string_view name) {
+   if (name == "token") {
+     return mojom::Field::kToken;
+   }
++  if (name == "card-number") {
++    return mojom::Field::kCardNumber;
++  }
+   return std::nullopt;
+ }
+ 
+@@ -155,6 +179,9 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("importFile", 4, &VaultHandler::ImportFile);
+     Register("importSaved", 2, &VaultHandler::ImportSaved);
+     Register("saveToken", 5, &VaultHandler::SaveToken);
++    Register("saveCard", 5, &VaultHandler::SaveCard);
++    Register("saveAddress", 4, &VaultHandler::SaveAddress);
++    Register("getDetails", 2, &VaultHandler::GetDetails);
+     Register("copy", 3, &VaultHandler::Copy);
+     Register("reveal", 3, &VaultHandler::Reveal);
+     Register("removeItem", 2, &VaultHandler::RemoveItem);
+@@ -256,11 +283,15 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               .Set("onlyThisMac", item->passkey && item->passkey->only_this_mac)
+               .Set("sites", std::move(sites))
+               .Set("title", item->title)
++              .Set("hint", item->hint)
+               .Set("secret", std::ranges::any_of(
+                                  item->secrets,
+                                  [](mojom::Field field) {
+-                                   return field != mojom::Field::kOneTimeKey;
++                                   return field != mojom::Field::kOneTimeKey &&
++                                          field != mojom::Field::kNote;
+                                  }))
++              .Set("note",
++                   std::ranges::contains(item->secrets, mojom::Field::kNote))
+               .Set("codes", std::ranges::contains(item->secrets,
+                                                   mojom::Field::kOneTimeKey))
+               .Set("modified", item->modified.InMillisecondsFSinceUnixEpoch()));
+@@ -513,6 +544,74 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               Reply(callback));
+   }
+ 
++  void SaveCard(VaultService& vault,
++                const base::Value& callback,
++                const base::ListValue& args) {
++    auto content = WithDetails(mojom::ItemKind::kCard, args);
++    // The page does not know the stored number unless it was shown.
++    if (const std::string& text = args[4].GetString(); !text.empty()) {
++      const std::optional<std::string> number = ReadCardNumber(text);
++      if (!number) {
++        ResolveJavascriptCallback(callback,
++                                  base::DictValue().Set("result", "bad_card"));
++        return;
++      }
++      content->fields[mojom::Field::kCardNumber] = *number;
++    }
++    vault.Put(ParseId(args[1].GetString()), std::move(content),
++              Reply(callback));
++  }
++
++  void SaveAddress(VaultService& vault,
++                   const base::Value& callback,
++                   const base::ListValue& args) {
++    vault.Put(ParseId(args[1].GetString()),
++              WithDetails(mojom::ItemKind::kAddress, args), Reply(callback));
++  }
++
++  // The title and the details that the page sent. Empty ones are removed.
++  static mojom::ItemContentPtr WithDetails(mojom::ItemKind kind,
++                                           const base::ListValue& args) {
++    auto content = mojom::ItemContent::New();
++    content->kind = kind;
++    content->title =
++        base::TrimWhitespaceASCII(args[2].GetString(), base::TRIM_ALL);
++    for (const auto& [name, field] : kDetails) {
++      if (const std::string* value = args[3].GetDict().FindString(name)) {
++        content->fields[field] =
++            base::TrimWhitespaceASCII(*value, base::TRIM_ALL);
++      }
++    }
++    return content;
++  }
++
++  void GetDetails(VaultService& vault,
++                  const base::Value& callback,
++                  const base::ListValue& args) {
++    const std::optional<ItemId> id = ParseId(args[1].GetString());
++    if (!id) {
++      Resolve(callback.Clone(), VaultResult::kFailed);
++      return;
++    }
++    vault.GetDetails(*id, base::BindOnce(&VaultHandler::SendDetails,
++                                         weak_.GetWeakPtr(), callback.Clone()));
++  }
++
++  void SendDetails(base::Value callback,
++                   VaultResult result,
++                   const base::flat_map<mojom::Field, std::string>& fields) {
++    base::DictValue details;
++    for (const auto& [name, field] : kDetails) {
++      if (const auto it = fields.find(field); it != fields.end()) {
++        details.Set(name, it->second);
++      }
++    }
++    ResolveJavascriptCallback(callback,
++                              base::DictValue()
++                                  .Set("result", ResultName(result))
++                                  .Set("details", std::move(details)));
++  }
++
+   void CopyCode(VaultService& vault,
+                 const base::Value& callback,
+                 const base::ListValue& args) {
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 316387bc79d09bc76e157e7bf4bb75c58d1c166c..cb8a108eb0f50ae859ea1a7a6429cd2189945f64 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -42,12 +42,12 @@ source_set("store") {
+ # Runs in the sandboxed vault process.
+ source_set("worker") {
+   sources = [
+-    "worker/handle_table.cc",
+-    "worker/handle_table.h",
+     "worker/age.cc",
+     "worker/age.h",
+     "worker/cxf.cc",
+     "worker/cxf.h",
++    "worker/handle_table.cc",
++    "worker/handle_table.h",
+     "worker/import_file.cc",
+     "worker/import_file.h",
+     "worker/import_helpers.cc",
+@@ -81,15 +81,16 @@ source_set("worker") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "public/cpp/card_unittest.cc",
+     "public/cpp/one_time_code_unittest.cc",
+     "recovery_key_unittest.cc",
+     "slot_unittest.cc",
+     "vault_fuzz_unittest.cc",
+     "vault_store_unittest.cc",
+     "vault_unittest.cc",
+-    "worker/handle_table_unittest.cc",
+     "worker/age_unittest.cc",
+     "worker/cxf_unittest.cc",
++    "worker/handle_table_unittest.cc",
+     "worker/import_file_unittest.cc",
+     "worker/item_unittest.cc",
+     "worker/passkey_unittest.cc",
+@@ -109,6 +110,7 @@ source_set("unit_tests") {
+     "//mojo/public/cpp/bindings",
+     "//sql",
+     "//sql:test_support",
++    "//testing/gmock",
+     "//testing/gtest",
+     "//third_party/fuzztest",
+     "//url",
+diff --git a/components/stainless_vault/DEPS b/components/stainless_vault/DEPS
+index db8b37faa50a2fd9b2f25c724da1f3ec470c72c0..9aa5759aea2e51a160103b3f3ec662fd29318e54 100644
+--- a/components/stainless_vault/DEPS
++++ b/components/stainless_vault/DEPS
+@@ -1,4 +1,5 @@
+ include_rules = [
++  "+components/autofill/core/common/credit_card_number_validation.h",
+   "+components/base32",
+   "+components/cbor",
+   "+components/lookalikes/core",
+diff --git a/components/stainless_vault/public/cpp/BUILD.gn b/components/stainless_vault/public/cpp/BUILD.gn
+index d893f6a99748e04545a37105839bc52b49c3e631..b084dc62bd6e5830858c3a558fb6e0dd299d7723 100644
+--- a/components/stainless_vault/public/cpp/BUILD.gn
++++ b/components/stainless_vault/public/cpp/BUILD.gn
+@@ -6,6 +6,8 @@ source_set("cpp") {
+   sources = [
+     "allowed_origin.cc",
+     "allowed_origin.h",
++    "card.cc",
++    "card.h",
+     "one_time_code.cc",
+     "one_time_code.h",
+   ]
+@@ -14,6 +16,7 @@ source_set("cpp") {
+     "//url",
+   ]
+   deps = [
++    "//components/autofill/core/common:credit_card_number_validation",
+     "//components/base32",
+     "//crypto",
+     "//net",
+diff --git a/components/stainless_vault/public/cpp/card.cc b/components/stainless_vault/public/cpp/card.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..05279d381c4edcfb33a6706fa5b7031f563768d2
+--- /dev/null
++++ b/components/stainless_vault/public/cpp/card.cc
+@@ -0,0 +1,32 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/public/cpp/card.h"
++
++#include <algorithm>
++
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "components/autofill/core/common/credit_card_number_validation.h"
++
++namespace stainless_vault {
++
++std::optional<std::string> ReadCardNumber(std::string_view text) {
++  const std::u16string number =
++      autofill::StripSeparatorsAndNormalizeDigits(base::UTF8ToUTF16(text));
++  if (!autofill::IsValidCreditCardNumber(number)) {
++    return std::nullopt;
++  }
++  return base::UTF16ToASCII(number);
++}
++
++bool IsYearAndMonth(std::string_view text) {
++  if (text.size() != 7 || text[4] != '-') {
++    return false;
++  }
++  const std::string_view month = text.substr(5);
++  return std::ranges::all_of(text.substr(0, 4), base::IsAsciiDigit<char>) &&
++         std::ranges::all_of(month, base::IsAsciiDigit<char>) &&
++         month >= "01" && month <= "12";
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/public/cpp/card.h b/components/stainless_vault/public/cpp/card.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8f3920b745e50a579ac9419526c5dac0cc304ae
+--- /dev/null
++++ b/components/stainless_vault/public/cpp/card.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_CARD_H_
++#define COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_CARD_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace stainless_vault {
++
++// The digits of a payment card's number, which may be written with spaces or
++// dashes. Returns nothing if no card has that number.
++std::optional<std::string> ReadCardNumber(std::string_view text);
++
++// Whether it is a month as in "2030-01".
++bool IsYearAndMonth(std::string_view text);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_CARD_H_
+diff --git a/components/stainless_vault/public/cpp/card_unittest.cc b/components/stainless_vault/public/cpp/card_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2b3656785e52c291b130680ec22e35f2984fde9
+--- /dev/null
++++ b/components/stainless_vault/public/cpp/card_unittest.cc
+@@ -0,0 +1,31 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/public/cpp/card.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++// The numbers are the ones that payment providers publish for tests.
++TEST(StainlessVaultCardTest, ReadsNumbers) {
++  EXPECT_EQ(ReadCardNumber("4111111111111111"), "4111111111111111");
++  EXPECT_EQ(ReadCardNumber(" 4111 1111-1111\u00a01111 "), "4111111111111111");
++  EXPECT_EQ(ReadCardNumber("3782 822463 10005"), "378282246310005");
++  for (const char* wrong : {"", "4111111111111112", "411111111111111", "0",
++                            "4111 1111 1111 1111 x", "\xff"}) {
++    EXPECT_FALSE(ReadCardNumber(wrong)) << wrong;
++  }
++}
++
++TEST(StainlessVaultCardTest, ReadsMonths) {
++  EXPECT_TRUE(IsYearAndMonth("2030-01"));
++  EXPECT_TRUE(IsYearAndMonth("2030-12"));
++  for (const char* wrong : {"", "2030-00", "2030-13", "2030-1", "01/2030",
++                            "2030-1a", "203a-01", "2030-01-01"}) {
++    EXPECT_FALSE(IsYearAndMonth(wrong)) << wrong;
++  }
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index 2c6278ace33bef515f83474fbb98d61e26b5c71b..f762fd3f945772973060aef894369feb7c5a8153 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -35,6 +35,9 @@ enum ItemKind {
+   kToken = 3,
+   // Only the worker makes one, or reads it from a file.
+   kPasskey = 4,
++  kCard = 5,
++  // Of a person: also the name, email address and phone number.
++  kAddress = 6,
+ };
+ 
+ enum Field {
+@@ -58,6 +61,26 @@ enum Field {
+   // Instead of kPasskeyKey: a key that only this Mac's Secure Enclave can use.
+   // The browser gets it to sign. It is never exported.
+   kPasskeyEnclaveKey = 12,
++
++  // Only the digits. The security code and the PIN of a card are never stored.
++  kCardNumber = 13,
++
++  // Of a card or an address. The lists do not have these, but they are no
++  // secrets either: GetDetails() returns them.
++  kFullName = 14,
++  // The last month, such as "2030-01".
++  kCardExpiry = 15,
++  kCompany = 16,
++  kEmail = 17,
++  kPhone = 18,
++  // Can have several lines.
++  kStreet = 19,
++  kPostalCode = 20,
++  kCity = 21,
++  // A state or province.
++  kRegion = 22,
++  // Two letters, as in ISO 3166-1.
++  kCountry = 23,
+ };
+ 
+ struct ItemContent {
+@@ -90,6 +113,8 @@ struct ItemSummary {
+   array<Field> secrets;
+   // Only for kPasskey.
+   PasskeyInfo? passkey;
++  // Tells cards and addresses apart: the last digits, or the name.
++  string hint;
+   mojo_base.mojom.Time created;
+   mojo_base.mojom.Time modified;
+ };
+@@ -328,6 +353,9 @@ interface VaultWorker {
+                   array<uint8, 32> client_data_hash,
+                   PrfValues? prf_salts) => (PasskeySignature? signature);
+ 
++  // What a card or an address has apart from secrets.
++  GetDetails(ItemId id) => (map<Field, string> details);
++
+   // The current code of an item that has a key for them.
+   GetOneTimeCode(ItemId id) => (OneTimeCode? code);
+ 
+diff --git a/components/stainless_vault/worker/cxf.cc b/components/stainless_vault/worker/cxf.cc
+index 78f9467e8603f1c34214065a96c7add5243878f5..4c86e21555c936b8a754141400f07e4ff794ba8b 100644
+--- a/components/stainless_vault/worker/cxf.cc
++++ b/components/stainless_vault/worker/cxf.cc
+@@ -2,17 +2,23 @@
+ 
+ #include "components/stainless_vault/worker/cxf.h"
+ 
++#include <algorithm>
++#include <initializer_list>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/base64url.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
++#include "base/memory/raw_ptr.h"
+ #include "base/strings/escape.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/public/cpp/card.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/vault.h"
+ #include "components/stainless_vault/worker/import_helpers.h"
+@@ -26,6 +32,9 @@ using base::ListValue;
+ using mojom::Field;
+ using mojom::ItemKind;
+ 
++// The label of a custom field.
++constexpr char kCompanyLabel[] = "Company";
++
+ std::string EncodeId(base::span<const uint8_t> id) {
+   return base::Base64UrlEncode(id, base::Base64UrlEncodePolicy::OMIT_PADDING);
+ }
+@@ -83,6 +92,18 @@ Fields PasskeyFields(const DictValue& passkey) {
+   return fields;
+ }
+ 
++// Several parts of an address or a name in one line.
++std::string Join(const DictValue& dict,
++                 std::initializer_list<std::string_view> names) {
++  std::vector<std::string> parts;
++  for (std::string_view name : names) {
++    if (std::string part = FieldText(dict, name); !part.empty()) {
++      parts.push_back(std::move(part));
++    }
++  }
++  return base::JoinString(parts, " ");
++}
++
+ // One item can have several credentials. The first password, the first key for
+ // codes and the notes belong together; everything else is an item of its own.
+ class ItemReader {
+@@ -117,7 +138,7 @@ class ItemReader {
+     } else if (type == "note") {
+       notes_.push_back(FieldText(credential, "content"));
+     } else if (type == "custom-fields") {
+-      ReadCustomFields(credential);
++      custom_fields_.push_back(&credential);
+     } else if (type == "api-key") {
+       auto token = New(ItemKind::kToken);
+       token->fields[Field::kUsername] = FieldText(credential, "username");
+@@ -138,6 +159,17 @@ class ItemReader {
+       auto passkey = New(ItemKind::kPasskey);
+       passkey->fields = PasskeyFields(credential);
+       Finish(std::move(passkey));
++    } else if (type == "credit-card") {
++      ReadCard(credential);
++    } else if (type == "address") {
++      ReadAddress(credential);
++    } else if (type == "person-name") {
++      if (Address().fields.contains(Field::kFullName)) {
++        Finish(std::move(address_));
++      }
++      Address().fields[Field::kFullName] = Join(
++          credential, {"title", "given", "given2", "surnamePrefix", "surname",
++                       "surname2", "generation", "credentials"});
+     } else {
+       auto unknown = New(ItemKind::kNote);
+       unknown->title = base::StrCat({title_, " (", type, ")"});
+@@ -146,9 +178,15 @@ class ItemReader {
+   }
+ 
+   std::vector<mojom::ItemContentPtr> TakeItems() {
+-    const bool only_other = !main_ && items_.size() == 1 &&
+-                            (items_.front()->kind == ItemKind::kToken ||
+-                             items_.front()->kind == ItemKind::kPasskey);
++    for (const auto& fields : custom_fields_) {
++      ReadCustomFields(*fields);
++    }
++    if (address_) {
++      Finish(std::move(address_));
++    }
++    // An unknown credential is a note.
++    const bool only_other =
++        !main_ && items_.size() == 1 && items_.front()->kind != ItemKind::kNote;
+     if (!main_ && !only_other && !notes_.empty()) {
+       main_ = New(ItemKind::kNote);
+     }
+@@ -178,6 +216,71 @@ class ItemReader {
+     return *main_;
+   }
+ 
++  mojom::ItemContent& Address() {
++    if (!address_) {
++      address_ = New(ItemKind::kAddress);
++    }
++    return *address_;
++  }
++
++  // Without the security code and the PIN, which are not stored.
++  void ReadCard(const DictValue& credential) {
++    auto card = New(ItemKind::kCard);
++    const std::string number = FieldText(credential, "number");
++    // The import refuses a number that cannot be right.
++    card->fields[Field::kCardNumber] = ReadCardNumber(number).value_or(number);
++    card->fields[Field::kFullName] = FieldText(credential, "fullName");
++    const std::string expiry = FieldText(credential, "expiryDate");
++    if (IsYearAndMonth(expiry)) {
++      card->fields[Field::kCardExpiry] = expiry;
++    } else if (!expiry.empty()) {
++      AddToNote(*card, base::StrCat({"Expires: ", expiry}));
++    }
++    if (const std::string start = FieldText(credential, "validFrom");
++        !start.empty()) {
++      AddToNote(*card, base::StrCat({"Valid from: ", start}));
++    }
++    Finish(std::move(card));
++  }
++
++  void ReadAddress(const DictValue& credential) {
++    if (address_ && has_place_) {
++      Finish(std::move(address_));
++    }
++    has_place_ = true;
++    mojom::ItemContent& address = Address();
++    address.fields[Field::kStreet] = FieldText(credential, "streetAddress");
++    address.fields[Field::kPostalCode] = FieldText(credential, "postalCode");
++    address.fields[Field::kCity] = FieldText(credential, "city");
++    address.fields[Field::kRegion] = FieldText(credential, "territory");
++    address.fields[Field::kPhone] = FieldText(credential, "tel");
++    const std::string country = FieldText(credential, "country");
++    if (country.size() == 2 &&
++        std::ranges::all_of(country, base::IsAsciiAlpha<char>)) {
++      address.fields[Field::kCountry] = base::ToUpperASCII(country);
++    } else if (!country.empty()) {
++      AddToNote(address, base::StrCat({"Country: ", country}));
++    }
++  }
++
++  // Exchange files have no place of their own for these two.
++  bool ReadAddressField(const DictValue& custom) {
++    if (!address_) {
++      return false;
++    }
++    const std::string value = Text(custom, "value");
++    const Field field =
++        Text(custom, "fieldType") == "email" ? Field::kEmail : Field::kCompany;
++    if (value.empty() || address_->fields.contains(field) ||
++        (field == Field::kCompany &&
++         !base::EqualsCaseInsensitiveASCII(Text(custom, "label"),
++                                           kCompanyLabel))) {
++      return false;
++    }
++    address_->fields[field] = value;
++    return true;
++  }
++
+   void Finish(mojom::ItemContentPtr item) {
+     SetTitle(*item, title_,
+              addresses_.empty() ? std::string_view() : addresses_.front());
+@@ -189,15 +292,20 @@ class ItemReader {
+     if (!fields) {
+       return;
+     }
+-    std::string text = Text(credential, "label");
++    std::vector<std::string> lines;
+     for (const base::Value& field : *fields) {
+-      if (field.is_dict()) {
+-        base::StrAppend(
+-            &text, {text.empty() ? "" : "\n", Text(field.GetDict(), "label"),
+-                    ": ", Text(field.GetDict(), "value")});
++      if (field.is_dict() && !ReadAddressField(field.GetDict())) {
++        lines.push_back(base::StrCat({Text(field.GetDict(), "label"), ": ",
++                                      Text(field.GetDict(), "value")}));
+       }
+     }
+-    notes_.push_back(std::move(text));
++    if (lines.empty()) {
++      return;
++    }
++    if (std::string label = Text(credential, "label"); !label.empty()) {
++      lines.insert(lines.begin(), std::move(label));
++    }
++    notes_.push_back(base::JoinString(lines, "\n"));
+   }
+ 
+   const std::string title_;
+@@ -205,6 +313,11 @@ class ItemReader {
+   std::vector<std::string_view> addresses_;
+   std::vector<url::Origin> sites_;
+   mojom::ItemContentPtr main_;
++  // A name and an address of one item belong together.
++  mojom::ItemContentPtr address_;
++  bool has_place_ = false;
++  // Points into the item. Read last, because some belong to the address.
++  std::vector<raw_ptr<const DictValue>> custom_fields_;
+   std::vector<std::string> notes_;
+   std::vector<mojom::ItemContentPtr> items_;
+ };
+@@ -257,6 +370,50 @@ DictValue WriteItem(const ExportItem& source) {
+     }
+     credentials.Append(std::move(key));
+   }
++  // Adds the fields that the item has.
++  const auto add = [&](DictValue& credential, std::string_view name,
++                       std::string_view type, Field source_field) {
++    if (const std::string* value = field(source_field)) {
++      credential.Set(name, EditableField(type, *value));
++    }
++  };
++  if (content.kind == ItemKind::kCard) {
++    auto card = DictValue().Set("type", "credit-card");
++    add(card, "number", "concealed-string", Field::kCardNumber);
++    add(card, "fullName", "string", Field::kFullName);
++    add(card, "expiryDate", "year-month", Field::kCardExpiry);
++    credentials.Append(std::move(card));
++  }
++  if (content.kind == ItemKind::kAddress) {
++    if (const std::string* name = field(Field::kFullName)) {
++      // Not split: that would only be a guess.
++      credentials.Append(DictValue()
++                             .Set("type", "person-name")
++                             .Set("given", EditableField("string", *name)));
++    }
++    auto address = DictValue().Set("type", "address");
++    add(address, "streetAddress", "string", Field::kStreet);
++    add(address, "postalCode", "string", Field::kPostalCode);
++    add(address, "city", "string", Field::kCity);
++    // Only a code of ISO 3166-2 would be a "subdivision-code".
++    add(address, "territory", "string", Field::kRegion);
++    add(address, "country", "country-code", Field::kCountry);
++    add(address, "tel", "string", Field::kPhone);
++    credentials.Append(std::move(address));
++    ListValue others;
++    if (const std::string* email = field(Field::kEmail)) {
++      others.Append(EditableField("email", *email).Set("label", "Email"));
++    }
++    if (const std::string* company = field(Field::kCompany)) {
++      others.Append(
++          EditableField("string", *company).Set("label", kCompanyLabel));
++    }
++    if (!others.empty()) {
++      credentials.Append(DictValue()
++                             .Set("type", "custom-fields")
++                             .Set("fields", std::move(others)));
++    }
++  }
+   if (const auto passkey = Passkey::FromFields(content.fields);
+       passkey && passkey->key) {
+     auto credential =
+diff --git a/components/stainless_vault/worker/cxf_unittest.cc b/components/stainless_vault/worker/cxf_unittest.cc
+index afe481f013bfc73cb5f8bf3b2652ddb9b9a65b87..70dc32da9693f44376476e0eb3352c78e5335b3e 100644
+--- a/components/stainless_vault/worker/cxf_unittest.cc
++++ b/components/stainless_vault/worker/cxf_unittest.cc
+@@ -69,7 +69,7 @@ TEST(StainlessVaultCxfTest, ReadsTheRestOnItsOwn) {
+          "url": {"value": "https://api.example.test/v1"}},
+         {"type": "api-key", "key": {"value": "other"},
+          "url": {"value": "not an address"}},
+-        {"type": "credit-card", "number": {"value": "0000"}}]},
++        {"type": "wifi", "ssid": {"value": "network"}}]},
+       {"id": "Ag", "title": "Only text", "credentials": [
+         {"type": "note", "content": {"value": "text"}}]},
+       {"id": "Aw", "title": "", "credentials": []})"));
+@@ -83,7 +83,7 @@ TEST(StainlessVaultCxfTest, ReadsTheRestOnItsOwn) {
+   EXPECT_TRUE(all[2]->origins.empty());
+   EXPECT_EQ(Value(*all[2], Field::kNote), "not an address");
+   // This one is refused, and says why.
+-  EXPECT_EQ(all[3]->title, "Two (credit-card)");
++  EXPECT_EQ(all[3]->title, "Two (wifi)");
+   EXPECT_TRUE(all[3]->fields.empty());
+   EXPECT_EQ(Value(*all[4], Field::kPassword), "second");
+   EXPECT_EQ(all[5]->kind, ItemKind::kNote);
+@@ -94,7 +94,7 @@ TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
+   const std::vector<url::Origin> sites = {
+       url::Origin::Create(GURL("https://example.test")),
+       url::Origin::Create(GURL("https://login.example.test:444"))};
+-  std::vector<ExportItem> items(4);
++  std::vector<ExportItem> items(7);
+   items[0].item.content = mojom::ItemContent::New(
+       ItemKind::kPassword, "Synthetic \u00e9", sites,
+       Fields{{Field::kUsername, "user"},
+@@ -115,6 +115,27 @@ TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
+   items[3].item.content =
+       mojom::ItemContent::New(ItemKind::kPasskey, "example.test",
+                               std::vector<url::Origin>(), passkey.ToFields());
++  items[4].item.content = mojom::ItemContent::New(
++      ItemKind::kCard, "Card", std::vector<url::Origin>(),
++      Fields{{Field::kCardNumber, "4111111111111111"},
++             {Field::kFullName, "Synthetic User"},
++             {Field::kCardExpiry, "2030-01"},
++             {Field::kNote, "text"}});
++  items[5].item.content = mojom::ItemContent::New(
++      ItemKind::kAddress, "Work", std::vector<url::Origin>(),
++      Fields{{Field::kFullName, "Synthetic User"},
++             {Field::kCompany, "Example"},
++             {Field::kEmail, "user@example.test"},
++             {Field::kPhone, "+00 000"},
++             {Field::kStreet, "Example street 1\nFloor 2"},
++             {Field::kPostalCode, "00000"},
++             {Field::kCity, "Example city"},
++             {Field::kRegion, "Example region"},
++             {Field::kCountry, "IT"},
++             {Field::kNote, "text"}});
++  items[6].item.content = mojom::ItemContent::New(
++      ItemKind::kAddress, "Only an email address", std::vector<url::Origin>(),
++      Fields{{Field::kEmail, "user@example.test"}});
+   const base::Time time = base::Time::UnixEpoch() + base::Seconds(1700000000);
+   for (ExportItem& item : items) {
+     item.item.created = time;
+@@ -134,6 +155,44 @@ TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
+   }
+ }
+ 
++TEST(StainlessVaultCxfTest, ReadsCardsAndAddresses) {
++  const auto items = ReadCxf(File(R"(
++      {"id": "AQ", "title": "Person", "credentials": [
++        {"type": "custom-fields", "label": "More", "fields": [
++          {"fieldType": "email", "label": "Mail", "value": "a@example.test"},
++          {"fieldType": "email", "label": "Other", "value": "b@example.test"}]},
++        {"type": "person-name", "title": {"value": "Dr"},
++         "given": {"value": "Synthetic"}, "surnamePrefix": {"value": "van"},
++         "surname": {"value": "User"}},
++        {"type": "address", "city": {"value": "One"},
++         "country": {"value": "it"}},
++        {"type": "address", "city": {"value": "Two"},
++         "country": {"value": "Italy"}}]},
++      {"id": "Ag", "title": "Card", "credentials": [
++        {"type": "credit-card", "number": {"value": "4111 1111 1111 1111"},
++         "expiryDate": {"value": "01/30"}, "validFrom": {"value": "2020-01"},
++         "verificationNumber": {"value": "marked-code"},
++         "pin": {"value": "marked-pin"}}]})"));
++  ASSERT_TRUE(items);
++  ASSERT_EQ(items->size(), 4u);
++  const auto& all = *items;
++  EXPECT_EQ(all[0]->kind, ItemKind::kAddress);
++  EXPECT_EQ(Value(*all[0], Field::kFullName), "Dr Synthetic van User");
++  EXPECT_EQ(Value(*all[0], Field::kCity), "One");
++  EXPECT_EQ(Value(*all[0], Field::kCountry), "IT");
++  EXPECT_EQ(Value(*all[1], Field::kCity), "Two");
++  EXPECT_EQ(Value(*all[1], Field::kNote), "Country: Italy");
++  EXPECT_EQ(Value(*all[1], Field::kEmail), "a@example.test");
++  EXPECT_EQ(Value(*all[2], Field::kNote), "More\nOther: b@example.test");
++  EXPECT_EQ(all[3]->kind, ItemKind::kCard);
++  EXPECT_EQ(Value(*all[3], Field::kCardNumber), "4111111111111111");
++  EXPECT_EQ(Value(*all[3], Field::kNote),
++            "Expires: 01/30\n\nValid from: 2020-01");
++  for (const auto& [field, value] : all[3]->fields) {
++    EXPECT_FALSE(value.contains("marked")) << field;
++  }
++}
++
+ TEST(StainlessVaultCxfTest, RefusesOtherFiles) {
+   for (const char* text :
+        {"", "{}", "[]", R"({"version": {"major": 2}, "accounts": []})",
+diff --git a/components/stainless_vault/worker/item.cc b/components/stainless_vault/worker/item.cc
+index d7f11f7cecf001b07f82e0e05626bd87345cfaff..0eca337ad5b93da5b33d5c0a0a4d4179444a64ee 100644
+--- a/components/stainless_vault/worker/item.cc
++++ b/components/stainless_vault/worker/item.cc
+@@ -12,6 +12,7 @@
+ #include "components/cbor/values.h"
+ #include "components/cbor/writer.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/public/cpp/card.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/worker/passkey.h"
+ #include "url/gurl.h"
+@@ -38,7 +39,9 @@ bool IsFieldAllowed(mojom::ItemKind kind, mojom::Field field) {
+     case mojom::Field::kNote:
+       return true;
+     case mojom::Field::kUsername:
+-      return kind != mojom::ItemKind::kNote;
++      return kind == mojom::ItemKind::kPassword ||
++             kind == mojom::ItemKind::kToken ||
++             kind == mojom::ItemKind::kPasskey;
+     case mojom::Field::kPassword:
+     case mojom::Field::kOneTimeKey:
+       return kind == mojom::ItemKind::kPassword;
+@@ -52,6 +55,39 @@ bool IsFieldAllowed(mojom::ItemKind kind, mojom::Field field) {
+     case mojom::Field::kPrfSecret:
+     case mojom::Field::kPasskeyEnclaveKey:
+       return kind == mojom::ItemKind::kPasskey;
++    case mojom::Field::kCardNumber:
++    case mojom::Field::kCardExpiry:
++      return kind == mojom::ItemKind::kCard;
++    case mojom::Field::kFullName:
++      return kind == mojom::ItemKind::kCard ||
++             kind == mojom::ItemKind::kAddress;
++    case mojom::Field::kCompany:
++    case mojom::Field::kEmail:
++    case mojom::Field::kPhone:
++    case mojom::Field::kStreet:
++    case mojom::Field::kPostalCode:
++    case mojom::Field::kCity:
++    case mojom::Field::kRegion:
++    case mojom::Field::kCountry:
++      return kind == mojom::ItemKind::kAddress;
++  }
++}
++
++bool IsValueAllowed(mojom::Field field, const std::string& value) {
++  switch (field) {
++    case mojom::Field::kUsername:
++      return value.size() <= kMaxUsername;
++    case mojom::Field::kOneTimeKey:
++      return MakeOneTimeCode(value, base::Time::UnixEpoch()).has_value();
++    case mojom::Field::kCardNumber:
++      return ReadCardNumber(value) == value;
++    case mojom::Field::kCardExpiry:
++      return IsYearAndMonth(value);
++    case mojom::Field::kCountry:
++      return value.size() == 2 &&
++             std::ranges::all_of(value, base::IsAsciiUpper<char>);
++    default:
++      return true;
+   }
+ }
+ 
+@@ -77,9 +113,10 @@ bool IsContentAllowed(const mojom::ItemContent& content) {
+   if (content.title.empty() || content.title.size() > kMaxTitle ||
+       !base::IsStringUTF8AllowingNoncharacters(content.title) ||
+       content.origins.size() > kMaxOrigins ||
+-      ((content.kind == mojom::ItemKind::kNote ||
+-        content.kind == mojom::ItemKind::kPasskey) &&
+-       !content.origins.empty()) ||
++      (content.kind != mojom::ItemKind::kPassword &&
++       content.kind != mojom::ItemKind::kToken && !content.origins.empty()) ||
++      (content.kind == mojom::ItemKind::kCard &&
++       !content.fields.contains(mojom::Field::kCardNumber)) ||
+       (content.kind == mojom::ItemKind::kPasskey &&
+        !Passkey::FromFields(content.fields)) ||
+       !std::ranges::all_of(content.origins, IsOriginAllowed)) {
+@@ -87,11 +124,8 @@ bool IsContentAllowed(const mojom::ItemContent& content) {
+   }
+   return std::ranges::all_of(content.fields, [&](const auto& field) {
+     return IsFieldAllowed(content.kind, field.first) &&
+-           (field.first != mojom::Field::kUsername ||
+-            field.second.size() <= kMaxUsername) &&
+-           (field.first != mojom::Field::kOneTimeKey ||
+-            MakeOneTimeCode(field.second, base::Time::UnixEpoch())) &&
+-           base::IsStringUTF8AllowingNoncharacters(field.second);
++           base::IsStringUTF8AllowingNoncharacters(field.second) &&
++           IsValueAllowed(field.first, field.second);
+   });
+ }
+ 
+diff --git a/components/stainless_vault/worker/item_unittest.cc b/components/stainless_vault/worker/item_unittest.cc
+index 6ea01a320ab8a5e2ab712775f3d062f518ed412d..46bea93900f5e158dbbe9cce8a2399044d62c747 100644
+--- a/components/stainless_vault/worker/item_unittest.cc
++++ b/components/stainless_vault/worker/item_unittest.cc
+@@ -84,6 +84,44 @@ TEST(StainlessVaultItemTest, AllowedContent) {
+   EXPECT_FALSE(allowed([](auto& item) { item.kind = mojom::ItemKind::kNote; }));
+ }
+ 
++TEST(StainlessVaultItemTest, AllowedCardsAndAddresses) {
++  using Fields = base::flat_map<mojom::Field, std::string>;
++  const auto allowed = [](mojom::ItemKind kind, Fields fields) {
++    return IsContentAllowed(*mojom::ItemContent::New(
++        kind, "Synthetic", std::vector<url::Origin>(), std::move(fields)));
++  };
++  constexpr char kNumber[] = "4111111111111111";
++  EXPECT_TRUE(allowed(mojom::ItemKind::kCard,
++                      {{mojom::Field::kCardNumber, kNumber},
++                       {mojom::Field::kFullName, "Synthetic User"},
++                       {mojom::Field::kCardExpiry, "2030-01"},
++                       {mojom::Field::kNote, "text"}}));
++  EXPECT_FALSE(allowed(mojom::ItemKind::kCard,
++                       {{mojom::Field::kFullName, "Synthetic User"}}));
++  EXPECT_FALSE(allowed(mojom::ItemKind::kCard,
++                       {{mojom::Field::kCardNumber, "4111 1111 1111 1111"}}));
++  EXPECT_FALSE(allowed(mojom::ItemKind::kCard,
++                       {{mojom::Field::kCardNumber, "4111111111111112"}}));
++  EXPECT_FALSE(
++      allowed(mojom::ItemKind::kCard, {{mojom::Field::kCardNumber, kNumber},
++                                       {mojom::Field::kCardExpiry, "01/30"}}));
++  EXPECT_FALSE(allowed(
++      mojom::ItemKind::kCard,
++      {{mojom::Field::kCardNumber, kNumber}, {mojom::Field::kCity, "a"}}));
++  EXPECT_TRUE(allowed(
++      mojom::ItemKind::kAddress,
++      {{mojom::Field::kCity, "Example"}, {mojom::Field::kCountry, "IT"}}));
++  EXPECT_FALSE(
++      allowed(mojom::ItemKind::kAddress, {{mojom::Field::kCountry, "Italy"}}));
++  EXPECT_FALSE(allowed(mojom::ItemKind::kAddress,
++                       {{mojom::Field::kCardNumber, kNumber}}));
++  EXPECT_FALSE(
++      allowed(mojom::ItemKind::kAddress, {{mojom::Field::kUsername, "user"}}));
++  EXPECT_FALSE(IsContentAllowed(*mojom::ItemContent::New(
++      mojom::ItemKind::kAddress, "Synthetic",
++      std::vector{Site("https://example.test")}, Fields())));
++}
++
+ TEST(StainlessVaultItemTest, RefusesOtherBytes) {
+   const SecretBytes bytes = EncodeItem(Password());
+   EXPECT_FALSE(DecodeItem({}));
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index bbde613739ca008db260ff0b8bb3a5575f4a396f..1c0dd6a8a7bc58241238491823ef69ca99a2a811 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -40,7 +40,12 @@ mojom::SealedItemPtr ToMojom(const SealedItem& item) {
+ // Secrets that the user can see and copy.
+ bool IsReadable(mojom::Field field) {
+   return field == mojom::Field::kPassword || field == mojom::Field::kNote ||
+-         field == mojom::Field::kToken;
++         field == mojom::Field::kToken || field == mojom::Field::kCardNumber;
++}
++
++// What GetDetails() returns.
++bool IsDetail(mojom::Field field) {
++  return field >= mojom::Field::kFullName && field <= mojom::Field::kCountry;
+ }
+ 
+ mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+@@ -54,8 +59,14 @@ mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+   for (const auto& [field, value] : item.content->fields) {
+     if (field == mojom::Field::kUsername) {
+       summary->username = value;
++    } else if (field == mojom::Field::kFullName &&
++               item.content->kind == mojom::ItemKind::kAddress) {
++      summary->hint = value;
+     } else if (IsReadable(field) || field == mojom::Field::kOneTimeKey) {
+       summary->secrets.push_back(field);
++      if (field == mojom::Field::kCardNumber) {
++        summary->hint = value.substr(value.size() - 4);
++      }
+     }
+   }
+   if (item.content->kind == mojom::ItemKind::kPasskey) {
+@@ -584,6 +595,10 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+           if (fields.contains(mojom::Field::kPasskeyKey)) {
+             return true;
+           }
++          if (items[i]->kind == mojom::ItemKind::kCard ||
++              items[i]->kind == mojom::ItemKind::kAddress) {
++            return other == fields;
++          }
+           const auto equal = [&](mojom::Field field) {
+             return value(other, field) == value(fields, field);
+           };
+@@ -874,6 +889,16 @@ void VaultWorker::SignWithPasskey(
+   std::move(callback).Run(std::move(result));
+ }
+ 
++void VaultWorker::GetDetails(const ItemId& id, GetDetailsCallback callback) {
++  Fields details;
++  if (std::optional<Item> item = OpenItem(id)) {
++    details = std::move(item->content->fields);
++    base::EraseIf(details,
++                  [](const auto& field) { return !IsDetail(field.first); });
++  }
++  std::move(callback).Run(std::move(details));
++}
++
+ void VaultWorker::GetOneTimeCode(const ItemId& id,
+                                  GetOneTimeCodeCallback callback) {
+   mojom::OneTimeCodePtr reply;
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 61b6e7bad9ada33616b232205964a0d28c2ba816..708173ce7ad93578478cefa020f5218f0eb42328 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -82,6 +82,7 @@ class VaultWorker : public mojom::VaultWorker {
+                        const std::vector<uint8_t>& client_data_hash,
+                        mojom::PrfValuesPtr prf_salts,
+                        SignWithPasskeyCallback callback) override;
++  void GetDetails(const ItemId& id, GetDetailsCallback callback) override;
+   void GetOneTimeCode(const ItemId& id,
+                       GetOneTimeCodeCallback callback) override;
+   void GetHandle(const ItemId& id,
+diff --git a/components/stainless_vault/worker/vault_worker_unittest.cc b/components/stainless_vault/worker/vault_worker_unittest.cc
+index c3b41934521e7c50325dad3603068ae4b5b8fe79..ecc0c5a67c9c9f01a8003d539692fdeb0d6bc03a 100644
+--- a/components/stainless_vault/worker/vault_worker_unittest.cc
++++ b/components/stainless_vault/worker/vault_worker_unittest.cc
+@@ -19,6 +19,7 @@
+ #include "crypto/sign.h"
+ #include "mojo/core/test/scoped_mojo_support.h"
+ #include "mojo/public/cpp/bindings/remote.h"
++#include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "url/gurl.h"
+ 
+@@ -545,6 +546,57 @@ TEST_F(StainlessVaultWorkerTest, GivesCodesButNotTheirKey) {
+   EXPECT_FALSE(code(id));
+ }
+ 
++TEST_F(StainlessVaultWorkerTest, KeepsCardsAndAddresses) {
++  const auto details = [&](const ItemId& id) {
++    base::test::TestFuture<const base::flat_map<Field, std::string>&> future;
++    client_.remote->GetDetails(id, future.GetCallback());
++    return future.Get();
++  };
++  constexpr char kNumber[] = "4111111111111111";
++  const auto card = mojom::ItemContent::New(
++      ItemKind::kCard, "Synthetic card", std::vector<url::Origin>(),
++      base::flat_map<Field, std::string>{{Field::kCardNumber, kNumber},
++                                         {Field::kFullName, "Synthetic User"},
++                                         {Field::kCardExpiry, "2030-01"},
++                                         {Field::kNote, "text"}});
++  const ItemId id = Add(card.Clone());
++  EXPECT_EQ(client_.List()[0]->hint, "1111");
++  EXPECT_THAT(
++      details(id),
++      testing::ElementsAre(testing::Pair(Field::kFullName, "Synthetic User"),
++                           testing::Pair(Field::kCardExpiry, "2030-01")));
++  EXPECT_EQ(client_.Reveal(id, Field::kCardNumber), kNumber);
++  EXPECT_FALSE(client_.GetHandle(id, Field::kFullName, Action::kReveal));
++
++  // Without the number, which stays.
++  auto changed = card.Clone();
++  changed->fields = {{Field::kCardExpiry, "2031-02"}};
++  EXPECT_TRUE(client_.Put(id, std::move(changed)));
++  EXPECT_EQ(client_.Reveal(id, Field::kCardNumber), kNumber);
++  EXPECT_EQ(details(id).at(Field::kCardExpiry), "2031-02");
++
++  const ItemId address = Add(mojom::ItemContent::New(
++      ItemKind::kAddress, "Work", std::vector<url::Origin>(),
++      base::flat_map<Field, std::string>{{Field::kFullName, "Synthetic User"},
++                                         {Field::kCity, "Example"}}));
++  EXPECT_EQ(details(address).size(), 2u);
++  EXPECT_TRUE(details(Add(Password("https://example.test"))).empty());
++  EXPECT_TRUE(details(ItemId{9}).empty());
++
++  // Another card with the same title is not the same card.
++  auto other = card.Clone();
++  other->fields[Field::kCardNumber] = "5555555555554444";
++  std::vector<mojom::ItemContentPtr> items;
++  items.push_back(other.Clone());
++  items.push_back(std::move(other));
++  base::test::TestFuture<mojom::ImportReportPtr> report;
++  client_.remote->Import(std::move(items), /*write=*/true,
++                         report.GetCallback());
++  EXPECT_THAT(report.Get()->results,
++              testing::ElementsAre(mojom::ImportResult::kNew,
++                                   mojom::ImportResult::kExisting));
++}
++
+ TEST_F(StainlessVaultWorkerTest, SignsInWithPasskeys) {
+   const auto create = [&](std::string rp_id, std::vector<uint8_t> user) {
+     base::test::TestFuture<mojom::NewPasskeyPtr> future;

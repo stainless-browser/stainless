@@ -233,7 +233,7 @@ read the clipboard until then. Universal Clipboard does not get the copy.
 | One-time code | Yes | Shown and copied; filling later |
 | Secure note, API token | Yes | Tokens can be injected once developer tools need them |
 | Passkey | Second | Portable by default: recovered and exported with the vault. When you create one you can tie it to this Mac instead; it is then lost with the Mac |
-| Card, address, persona | Third | Card security codes are never saved |
+| Card, address, persona | Third | Card security codes and PINs are never saved. An address has a name, email and phone too, so each one is a persona |
 | SSH key, client certificate | Later | Sign only. Needs an SSH agent and Chromium's client certificate store |
 
 Email aliases need a provider and come last. Password managers that are extensions keep working as they do in
@@ -340,7 +340,7 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 7. CSV and CXF import, encrypted export
 8. Passkeys: [websites can use them](#passkeys-on-websites), they can be imported and exported, and one can be tied
    to this Mac. *Done*
-9. Cards, addresses and personas
+9. Cards, addresses and personas. *Still open:* filling them into forms
 10. SSH keys and client certificates
 
 ## Decisions from the review
