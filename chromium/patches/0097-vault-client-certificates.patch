@@ -1,0 +1,1559 @@
+diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
+index ea000d57824b888c5bb27f05a31ff514101b5041..165fcb385b95fcd9bf6781cf40ed3f24773d4879 100644
+--- a/chrome/browser/net/BUILD.gn
++++ b/chrome/browser/net/BUILD.gn
+@@ -285,6 +285,11 @@ source_set("impl") {
+ 
+   if (is_mac) {
+     sources += [ "chrome_mojo_proxy_resolver_mac.cc" ]
++    deps += [
++      "//chrome/browser/stainless_vault:client_certs",
++      "//chrome/browser/stainless_vault:core",
++      "//chrome/browser/stainless_vault:factory",
++    ]
+   }
+ 
+   if (is_linux && use_dbus) {
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index 1368fc17538f5b91e73c4df538bf1848ba5fbe4e..a4cfc49087645c73eba52bdd999caf543b8aa83c 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -130,6 +130,9 @@
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_vault/vault_client_certs.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #include "net/ssl/client_cert_store_mac.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+@@ -1313,8 +1316,15 @@ ProfileNetworkContextService::CreateClientCertStore() {
+   return GetWrappedCertStore(profile_,
+                              std::make_unique<net::ClientCertStoreWin>());
+ #elif BUILDFLAG(IS_MAC)
+-  return GetWrappedCertStore(profile_,
+-                             std::make_unique<net::ClientCertStoreMac>());
++  std::unique_ptr<net::ClientCertStore> store = GetWrappedCertStore(
++      profile_, std::make_unique<net::ClientCertStoreMac>());
++  // Null in Incognito and Guest.
++  if (auto* vault =
++          stainless_vault::VaultServiceFactory::GetForProfile(profile_)) {
++    store = std::make_unique<stainless_vault::VaultClientCertStore>(
++        vault->AsWeakPtr(), std::move(store));
++  }
++  return store;
+ #elif BUILDFLAG(IS_ANDROID)
+   // On Android client we don't use a platform client cert store, but we still
+   // need to use Chrome profile and browser level stores, so we wrap the empty
+diff --git a/chrome/browser/net/profile_network_context_service_factory.cc b/chrome/browser/net/profile_network_context_service_factory.cc
+index e13601af4d6a366c88631a40151402de241a5beb..011840cc153502c34b5ce236647626c3eabc37ca 100644
+--- a/chrome/browser/net/profile_network_context_service_factory.cc
++++ b/chrome/browser/net/profile_network_context_service_factory.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/net/profile_network_context_service.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ssl/sct_reporting_service_factory.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #include "chrome/browser/webid/federated_identity_permission_context_factory.h"
+ #include "chrome/common/buildflags.h"
+ #include "components/signin/public/base/signin_buildflags.h"
+@@ -86,6 +87,9 @@ ProfileNetworkContextServiceFactory::ProfileNetworkContextServiceFactory()
+                 GetInstance());
+ #endif
+   DependsOn(CookieSettingsFactory::GetInstance());
++#if BUILDFLAG(IS_MAC)
++  DependsOn(stainless_vault::VaultServiceFactory::GetInstance());
++#endif
+   DependsOn(HostContentSettingsMapFactory::GetInstance());
+   DependsOn(FederatedIdentityPermissionContextFactory::GetInstance());
+   DependsOn(SCTReportingServiceFactory::GetInstance());
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index cd0377610c0f1334b9ed2aa449f762f6dab560c0..f9d2707b19ea7a1c1018390ce8d5a1544f9e547f 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -35,6 +35,20 @@ source_set("core") {
+   ]
+ }
+ 
++# The vault's certificates for servers that ask for one.
++source_set("client_certs") {
++  sources = [
++    "vault_client_certs.cc",
++    "vault_client_certs.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/stainless_vault/public/mojom",
++    "//net",
++  ]
++  deps = [ ":core" ]
++}
++
+ # Lets SSH programs use the vault's keys.
+ source_set("ssh_agent") {
+   sources = [
+@@ -157,6 +171,7 @@ source_set("stainless_vault") {
+     "vault_ui.h",
+   ]
+   public_deps = [
++    ":client_certs",
+     ":core",
+     ":factory",
+     ":password_backend",
+@@ -214,6 +229,7 @@ source_set("unit_tests") {
+   sources = [
+     "ssh_agent_service_unittest.cc",
+     "vault_authenticator_unittest.cc",
++    "vault_client_certs_unittest.cc",
+     "vault_clipboard_unittest.mm",
+     "vault_password_backend_unittest.cc",
+     "vault_service_unittest.cc",
+@@ -221,6 +237,7 @@ source_set("unit_tests") {
+   ]
+   deps = [
+     ":authenticator",
++    ":client_certs",
+     ":clipboard",
+     ":core",
+     ":password_backend",
+diff --git a/chrome/browser/stainless_vault/vault_client_certs.cc b/chrome/browser/stainless_vault/vault_client_certs.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..01e940370e807cb5fe4a5ffd6ba3359180ebe92c
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_client_certs.cc
+@@ -0,0 +1,151 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_client_certs.h"
++
++#include <algorithm>
++#include <iterator>
++#include <string>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "net/base/net_errors.h"
++#include "net/cert/x509_certificate.h"
++#include "net/ssl/client_cert_identity.h"
++#include "net/ssl/ssl_cert_request_info.h"
++#include "net/ssl/ssl_private_key.h"
++
++namespace stainless_vault {
++namespace {
++
++// The key stays in the vault, which asks the user before it signs.
++class VaultPrivateKey : public net::SSLPrivateKey {
++ public:
++  VaultPrivateKey(base::WeakPtr<VaultService> vault,
++                  const ItemId& id,
++                  const std::string& title,
++                  const std::string& site,
++                  std::vector<uint16_t> algorithms)
++      : vault_(std::move(vault)),
++        id_(id),
++        title_(title),
++        site_(site),
++        algorithms_(std::move(algorithms)) {}
++
++  // net::SSLPrivateKey:
++  std::string GetProviderName() override { return "Stainless vault"; }
++  std::vector<uint16_t> GetAlgorithmPreferences() override {
++    return algorithms_;
++  }
++  void Sign(uint16_t algorithm,
++            base::span<const uint8_t> input,
++            SignCallback callback) override {
++    if (!vault_) {
++      std::move(callback).Run(net::ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED, {});
++      return;
++    }
++    vault_->SignWithCertificate(
++        id_, title_, site_, algorithm,
++        std::vector<uint8_t>(input.begin(), input.end()),
++        base::BindOnce(
++            [](SignCallback callback, const std::vector<uint8_t>& signature) {
++              std::move(callback).Run(
++                  signature.empty() ? net::ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED
++                                    : net::OK,
++                  signature);
++            },
++            std::move(callback)));
++  }
++
++ private:
++  ~VaultPrivateKey() override = default;
++
++  const base::WeakPtr<VaultService> vault_;
++  const ItemId id_;
++  const std::string title_;
++  const std::string site_;
++  const std::vector<uint16_t> algorithms_;
++};
++
++class VaultCertIdentity : public net::ClientCertIdentity {
++ public:
++  VaultCertIdentity(scoped_refptr<net::X509Certificate> certificate,
++                    scoped_refptr<net::SSLPrivateKey> key)
++      : net::ClientCertIdentity(std::move(certificate)), key_(std::move(key)) {}
++
++  // net::ClientCertIdentity:
++  void AcquirePrivateKey(
++      base::OnceCallback<void(scoped_refptr<net::SSLPrivateKey>)> callback)
++      override {
++    std::move(callback).Run(key_);
++  }
++
++ private:
++  const scoped_refptr<net::SSLPrivateKey> key_;
++};
++
++}  // namespace
++
++VaultClientCertStore::VaultClientCertStore(
++    base::WeakPtr<VaultService> vault,
++    std::unique_ptr<net::ClientCertStore> other)
++    : vault_(std::move(vault)), other_(std::move(other)) {}
++
++VaultClientCertStore::~VaultClientCertStore() = default;
++
++void VaultClientCertStore::GetClientCerts(
++    scoped_refptr<const net::SSLCertRequestInfo> request,
++    ClientCertListCallback callback) {
++  other_->GetClientCerts(
++      request,
++      base::BindOnce(&VaultClientCertStore::OnOtherCerts, weak_.GetWeakPtr(),
++                     request, std::move(callback)));
++}
++
++void VaultClientCertStore::OnOtherCerts(
++    scoped_refptr<const net::SSLCertRequestInfo> request,
++    ClientCertListCallback callback,
++    net::ClientCertIdentityList others) {
++  if (!vault_) {
++    std::move(callback).Run(std::move(others));
++    return;
++  }
++  vault_->ListClientCertificates(
++      base::BindOnce(&VaultClientCertStore::OnVaultCerts, weak_.GetWeakPtr(),
++                     request, std::move(callback), std::move(others)));
++}
++
++void VaultClientCertStore::OnVaultCerts(
++    scoped_refptr<const net::SSLCertRequestInfo> request,
++    ClientCertListCallback callback,
++    net::ClientCertIdentityList others,
++    std::vector<mojom::ClientCertificateInfoPtr> certificates) {
++  net::ClientCertIdentityList found;
++  for (const mojom::ClientCertificateInfoPtr& info : certificates) {
++    std::vector<std::string_view> chain;
++    for (const std::vector<uint8_t>& der : info->chain) {
++      chain.push_back(base::as_string_view(der));
++    }
++    scoped_refptr<net::X509Certificate> certificate =
++        net::X509Certificate::CreateFromDERCertChain(chain);
++    if (!certificate || certificate->HasExpired() ||
++        (!request->cert_authorities.empty() &&
++         !certificate->IsIssuedByEncoded(request->cert_authorities))) {
++      continue;
++    }
++    // The vault's own copy, which asks before it is used.
++    std::erase_if(others, [&](const auto& other) {
++      return other->certificate()->EqualsExcludingChain(certificate.get());
++    });
++    found.push_back(std::make_unique<VaultCertIdentity>(
++        std::move(certificate),
++        base::MakeRefCounted<VaultPrivateKey>(vault_, info->id, info->title,
++                                              request->host_and_port.ToString(),
++                                              info->algorithms)));
++  }
++  std::ranges::move(others, std::back_inserter(found));
++  std::move(callback).Run(std::move(found));
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_client_certs.h b/chrome/browser/stainless_vault/vault_client_certs.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..59ae0be75f7a1601999c7b8bde524e1290fb7f0d
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_client_certs.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_CLIENT_CERTS_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_CLIENT_CERTS_H_
++
++#include <memory>
++#include <vector>
++
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "net/ssl/client_cert_store.h"
++
++namespace stainless_vault {
++
++class VaultService;
++
++// Offers the certificates of an open vault, and then those of another store.
++class VaultClientCertStore : public net::ClientCertStore {
++ public:
++  VaultClientCertStore(base::WeakPtr<VaultService> vault,
++                       std::unique_ptr<net::ClientCertStore> other);
++  ~VaultClientCertStore() override;
++
++  // net::ClientCertStore:
++  void GetClientCerts(scoped_refptr<const net::SSLCertRequestInfo> request,
++                      ClientCertListCallback callback) override;
++
++ private:
++  void OnOtherCerts(scoped_refptr<const net::SSLCertRequestInfo> request,
++                    ClientCertListCallback callback,
++                    net::ClientCertIdentityList others);
++  void OnVaultCerts(scoped_refptr<const net::SSLCertRequestInfo> request,
++                    ClientCertListCallback callback,
++                    net::ClientCertIdentityList others,
++                    std::vector<mojom::ClientCertificateInfoPtr> certificates);
++
++  const base::WeakPtr<VaultService> vault_;
++  const std::unique_ptr<net::ClientCertStore> other_;
++  base::WeakPtrFactory<VaultClientCertStore> weak_{this};
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_CLIENT_CERTS_H_
+diff --git a/chrome/browser/stainless_vault/vault_client_certs_unittest.cc b/chrome/browser/stainless_vault/vault_client_certs_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f75b5c20fe01d6098c6cf8185dc84372b9dcd93
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_client_certs_unittest.cc
+@@ -0,0 +1,133 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_client_certs.h"
++
++#include "base/files/file_util.h"
++#include "chrome/browser/stainless_vault/vault_service_test_base.h"
++#include "net/base/net_errors.h"
++#include "net/cert/x509_certificate.h"
++#include "net/ssl/client_cert_identity.h"
++#include "net/ssl/client_cert_store_empty.h"
++#include "net/ssl/ssl_cert_request_info.h"
++#include "net/ssl/ssl_private_key.h"
++#include "net/test/test_data_directory.h"
++
++namespace stainless_vault {
++namespace {
++
++class StainlessVaultClientCertsTest : public StainlessVaultServiceTest {
++ protected:
++  VaultResult Import(const std::string& passphrase) {
++    base::test::TestFuture<VaultResult, std::vector<mojom::FileEntryPtr>> done;
++    service_->ImportFile(
++        base::ReadFileToBytes(
++            net::GetTestCertsDirectory().AppendASCII("client_1.p12"))
++            .value(),
++        passphrase, /*write=*/true, done.GetCallback());
++    return done.Get<0>();
++  }
++
++  net::ClientCertIdentityList Find(
++      const std::string& host,
++      const std::vector<std::string>& authorities = {}) {
++    auto request = base::MakeRefCounted<net::SSLCertRequestInfo>();
++    request->host_and_port = net::HostPortPair(host, 443);
++    request->cert_authorities = authorities;
++    VaultClientCertStore store(service_->AsWeakPtr(),
++                               std::make_unique<net::ClientCertStoreEmpty>());
++    base::test::TestFuture<net::ClientCertIdentityList> found;
++    store.GetClientCerts(request, found.GetCallback());
++    return found.Take();
++  }
++
++  static scoped_refptr<net::SSLPrivateKey> Key(
++      net::ClientCertIdentity& identity) {
++    base::test::TestFuture<scoped_refptr<net::SSLPrivateKey>> key;
++    identity.AcquirePrivateKey(key.GetCallback());
++    return key.Take();
++  }
++
++  using Signature = base::test::TestFuture<net::Error, std::vector<uint8_t>>;
++
++  static void Sign(net::SSLPrivateKey& key, Signature& signature) {
++    key.Sign(key.GetAlgorithmPreferences().front(), {{1, 2, 3}},
++             signature.GetCallback<net::Error, const std::vector<uint8_t>&>());
++  }
++
++  static net::Error Sign(net::SSLPrivateKey& key) {
++    Signature signature;
++    Sign(key, signature);
++    return signature.Get<0>();
++  }
++};
++
++TEST_F(StainlessVaultClientCertsTest, OffersThemWhileUnlocked) {
++  MakeVault();
++  EXPECT_EQ(Import("wrong"), VaultResult::kWrongSecret);
++  EXPECT_TRUE(List().empty());
++  EXPECT_EQ(Import("chrome"), VaultResult::kOk);
++  EXPECT_EQ(Import("chrome"), VaultResult::kOk);
++  const auto items = List();
++  ASSERT_EQ(items.size(), 1u);
++  EXPECT_EQ(items[0]->kind, mojom::ItemKind::kClientCertificate);
++  // Nothing can show or copy the key.
++  EXPECT_TRUE(items[0]->secrets.empty());
++  EXPECT_NE(Copy(items[0]->id, mojom::Field::kClientKey), VaultResult::kOk);
++
++  const auto found = Find("example.test");
++  ASSERT_EQ(found.size(), 1u);
++  EXPECT_FALSE(found[0]->certificate()->intermediate_buffers().empty());
++  EXPECT_EQ(Find("example.test", {"another authority"}).size(), 0u);
++  service_->Lock();
++  EXPECT_TRUE(Find("example.test").empty());
++}
++
++TEST_F(StainlessVaultClientCertsTest, AsksForEachSite) {
++  MakeVault();
++  ASSERT_EQ(Import("chrome"), VaultResult::kOk);
++  const auto key = Key(*Find("example.test")[0]);
++  // The connections of one site wait for the same answer.
++  platform_->leave_open = true;
++  Signature first, second;
++  Sign(*key, first);
++  Sign(*key, second);
++  EXPECT_EQ(platform_->prompts, 1);
++  EXPECT_NE(platform_->reason.find(u"example.test"), std::u16string::npos);
++  std::move(platform_->pending).Run(base::ok());
++  EXPECT_EQ(first.Get<0>(), net::OK);
++  EXPECT_EQ(second.Get<0>(), net::OK);
++  platform_->leave_open = false;
++  EXPECT_EQ(Sign(*key), net::OK);
++  EXPECT_EQ(platform_->prompts, 1);
++
++  // Another site, and the same one later.
++  EXPECT_EQ(Sign(*Key(*Find("other.example.test")[0])), net::OK);
++  EXPECT_EQ(platform_->prompts, 2);
++  environment_.FastForwardBy(base::Minutes(6));
++  EXPECT_EQ(Sign(*key), net::OK);
++  EXPECT_EQ(platform_->prompts, 3);
++}
++
++TEST_F(StainlessVaultClientCertsTest, ForgetsTheAnswerWhenLocked) {
++  MakeVault();
++  ASSERT_EQ(Import("chrome"), VaultResult::kOk);
++  const auto key = Key(*Find("example.test")[0]);
++  EXPECT_EQ(Sign(*key), net::OK);
++  service_->Lock();
++  EXPECT_EQ(Sign(*key), net::ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED);
++  ASSERT_EQ(Unlock(), VaultResult::kOk);
++  const int prompts = platform_->prompts;
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_EQ(Sign(*key), net::ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED);
++  EXPECT_EQ(platform_->prompts, prompts + 1);
++
++  // Locking also ends what waits for an answer.
++  platform_->leave_open = true;
++  Signature waiting;
++  Sign(*key, waiting);
++  service_->Lock();
++  EXPECT_EQ(waiting.Get<0>(), net::ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED);
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 6d04ebbc8da87abcd92a8a33bd10cc32a66e4d47..4fb50641306bc483a961f3787579e766c9c28155 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -255,7 +255,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <p>Export your passwords there as CSV, or as an unencrypted CXF file, and
+     choose the file here. An export of a vault works too. You see what is in it
+     before anything is added. The file of an SSH key works too.</p>
+-    <label for="file">CSV, CXF or age file, or a private SSH key</label>
++    <label for="file">CSV, CXF or age file, a private SSH key, or a
++    certificate for signing in to websites with its key (.p12 or .pfx)</label>
+     <input id="file" type="file">
+     <form id="open-file" hidden>
+       <label for="file-passphrase">Passphrase of the file</label>
+@@ -511,9 +512,12 @@ async function importFile(write) {
+   return null;
+ }
+ 
+-async function isAgeFile(file) {
+-  const start = 'age-encryption.org/';
+-  return await file.slice(0, start.length).text() === start;
++// Exports of a vault, and certificates.
++async function needsPassphrase(file) {
++  const age = 'age-encryption.org/';
++  const start = new Uint8Array(await file.slice(0, 2).arrayBuffer());
++  return start[0] === 0x30 && start[1] >= 0x80 ||
++      await file.slice(0, age.length).text() === age;
+ }
+ 
+ function clearFile() {
+@@ -702,10 +706,11 @@ function renderItem(item) {
+       [item.kind === 'passkey' ? 'Passkey for ' + item.passkeySite : '',
+        item.onlyThisMac ? 'only on this Mac' : '',
+        item.kind === 'ssh-key' ? 'SSH key' : '',
++       item.kind === 'certificate' ? 'Client certificate' : '',
+        item.kind === 'card' ? 'Card that ends in ' + item.hint : item.hint,
+        item.username || new Date(item.modified).toLocaleDateString()]
+           .filter(Boolean).join(', '),
+-      ...(item.kind === 'passkey' ? [] :
++      ...(['passkey', 'certificate'].includes(item.kind) ? [] :
+           [button('Open', item.title, async () => {
+         if (item.kind === 'password') {
+           openPassword(item);
+@@ -913,7 +918,7 @@ $('file').addEventListener('change', async () => {
+   $('file-list').replaceChildren();
+   $('import-file-now').hidden = true;
+   $('delete-file').hidden = true;
+-  const encrypted = await isAgeFile(file).catch(() => false);
++  const encrypted = await needsPassphrase(file).catch(() => false);
+   if ($('file').files[0] !== file) return;
+   $('open-file').hidden = !encrypted;
+   if (encrypted) {
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 496a722d7a2ef6a2146c01ffea8d63158fb233d7..0ae3dc4a281d2c9dae322a36db911f5d7a620116 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -122,6 +122,9 @@ VaultResult ToResult(mojom::UnlockResult result) {
+   }
+ }
+ 
++// How long the answer to a question about a client certificate is valid.
++constexpr base::TimeDelta kCertificateAnswer = base::Minutes(5);
++
+ // The agent protocol's answer to what it does not do.
+ std::vector<uint8_t> SshFailure() {
+   return {5};
+@@ -263,9 +266,16 @@ void VaultService::EndSession() {
+   damaged_.clear();
+   busy_ = false;
+   passkey_prompt_ = false;
++  certificates_allowed_.clear();
++  auto asked = std::exchange(certificates_asked_, {});
+   file_.AsyncCall(&VaultFile::Close);
+   // Last, because callbacks that wait for the worker run now.
+   worker_.reset();
++  for (auto& [use, waiting] : asked) {
++    for (auto& answer : waiting) {
++      std::move(answer).Run(false);
++    }
++  }
+ }
+ 
+ int VaultService::lock_after_minutes() const {
+@@ -1002,6 +1012,86 @@ void VaultService::ReadCardToFill(const ItemId& id,
+        std::move(callback));
+ }
+ 
++void VaultService::ListClientCertificates(
++    base::OnceCallback<void(std::vector<mojom::ClientCertificateInfoPtr>)>
++        callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run({});
++    return;
++  }
++  worker_->ListClientCertificates(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++      std::move(callback), std::vector<mojom::ClientCertificateInfoPtr>()));
++}
++
++void VaultService::SignWithCertificate(const ItemId& id,
++                                       const std::string& title,
++                                       const std::string& site,
++                                       uint16_t algorithm,
++                                       const std::vector<uint8_t>& data,
++                                       CertificateSignCallback callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run({});
++    return;
++  }
++  const CertificateUse use(id, site);
++  auto sign = base::BindOnce(
++      [](VaultService* vault, const ItemId& id, uint16_t algorithm,
++         const std::vector<uint8_t>& data, CertificateSignCallback callback,
++         bool allowed) {
++        if (!allowed) {
++          std::move(callback).Run({});
++          return;
++        }
++        vault->OnUsed();
++        vault->worker_->SignWithCertificate(
++            id, algorithm, data,
++            base::BindOnce(
++                [](CertificateSignCallback callback,
++                   const std::optional<std::vector<uint8_t>>& signature) {
++                  std::move(callback).Run(
++                      signature.value_or(std::vector<uint8_t>()));
++                },
++                mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                    std::move(callback), std::vector<uint8_t>())));
++      },
++      // Owns the callback.
++      base::Unretained(this), id, algorithm, data, std::move(callback));
++  if (const auto allowed = certificates_allowed_.find(use);
++      allowed != certificates_allowed_.end() &&
++      allowed->second > base::TimeTicks::Now()) {
++    std::move(sign).Run(true);
++    return;
++  }
++  if (const auto asked = certificates_asked_.find(use);
++      asked != certificates_asked_.end()) {
++    asked->second.push_back(std::move(sign));
++    return;
++  }
++  if (!Begin({VaultState::kUnlocked})) {
++    std::move(sign).Run(false);
++    return;
++  }
++  certificates_asked_[use].push_back(std::move(sign));
++  platform_->AskForUser(base::StrCat({u"sign in to ", base::UTF8ToUTF16(site),
++                                      u" with the certificate “",
++                                      base::UTF8ToUTF16(title), u"”"}),
++                        base::BindOnce(&VaultService::OnCertificateAllowed,
++                                       session_factory_.GetWeakPtr(), use));
++}
++
++void VaultService::OnCertificateAllowed(
++    const CertificateUse& use,
++    base::expected<void, EnclaveError> allowed) {
++  busy_ = false;
++  auto asked = certificates_asked_.extract(use);
++  if (allowed.has_value()) {
++    certificates_allowed_[use] = base::TimeTicks::Now() + kCertificateAnswer;
++  }
++  for (auto& answer : asked.mapped()) {
++    std::move(answer).Run(allowed.has_value());
++  }
++}
++
+ void VaultService::Copy(const ItemId& id,
+                         mojom::Field field,
+                         ResultCallback callback) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index f930e00b24e97eee751a353853ce41495c38d8ef..6f3f499d88bee006ec6f9f2155ed00825be47dd0 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -309,6 +309,21 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+               bool write,
+               ImportCallback callback);
+ 
++  void ListClientCertificates(
++      base::OnceCallback<void(std::vector<mojom::ClientCertificateInfoPtr>)>
++          callback);
++  // Signs for a TLS connection to `site`. A browser opens several, so an answer
++  // of the user is valid for this certificate and site for a few minutes, until
++  // the vault is locked. The signature is empty if there is none.
++  using CertificateSignCallback =
++      base::OnceCallback<void(const std::vector<uint8_t>&)>;
++  void SignWithCertificate(const ItemId& id,
++                           const std::string& title,
++                           const std::string& site,
++                           uint16_t algorithm,
++                           const std::vector<uint8_t>& data,
++                           CertificateSignCallback callback);
++
+   // These ask for the user every time.
+   using RevealCallback =
+       base::OnceCallback<void(VaultResult, const std::string& value)>;
+@@ -400,6 +415,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                        base::expected<void, EnclaveError> allowed);
+   void OnExported(ExportCallback callback,
+                   const std::optional<std::vector<uint8_t>>& file);
++  // The certificate and the site.
++  using CertificateUse = std::pair<ItemId, std::string>;
++  void OnCertificateAllowed(const CertificateUse& use,
++                            base::expected<void, EnclaveError> allowed);
+   void OnSshRequest(const std::vector<uint8_t>& request,
+                     SshCallback callback,
+                     const std::optional<std::vector<uint8_t>>& answer,
+@@ -500,6 +519,11 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   bool busy_ = false;
+   // A question for a passkey is open, or its answer is used to sign.
+   bool passkey_prompt_ = false;
++  // Until when the user agreed.
++  std::map<CertificateUse, base::TimeTicks> certificates_allowed_;
++  // What waits for the answer. Runs with whether the user agreed.
++  std::map<CertificateUse, std::vector<base::OnceCallback<void(bool)>>>
++      certificates_asked_;
+   std::vector<base::OnceClosure> when_loaded_;
+   std::unique_ptr<UnconfirmedKey> unconfirmed_key_;
+   std::vector<ItemId> damaged_;
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 3957d6c79172d96ae8d6b394a1635ce302eaad84..0ace78afe0b6f176cbc1de37c3c1c3b0db3285e0 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -111,6 +111,8 @@ const char* KindName(mojom::ItemKind kind) {
+       return "address";
+     case mojom::ItemKind::kSshKey:
+       return "ssh-key";
++    case mojom::ItemKind::kClientCertificate:
++      return "certificate";
+   }
+ }
+ 
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 2b3e26bfc42a627714528e9e253cc0fe8a2024b2..962d9e2c278712630f61f29ba0943966602ac6b7 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -44,6 +44,8 @@ source_set("worker") {
+   sources = [
+     "worker/age.cc",
+     "worker/age.h",
++    "worker/client_certificate.cc",
++    "worker/client_certificate.h",
+     "worker/cxf.cc",
+     "worker/cxf.h",
+     "worker/handle_table.cc",
+@@ -93,6 +95,7 @@ source_set("unit_tests") {
+     "vault_store_unittest.cc",
+     "vault_unittest.cc",
+     "worker/age_unittest.cc",
++    "worker/client_certificate_unittest.cc",
+     "worker/cxf_unittest.cc",
+     "worker/handle_table_unittest.cc",
+     "worker/import_file_unittest.cc",
+@@ -114,10 +117,12 @@ source_set("unit_tests") {
+     "//crypto",
+     "//mojo/core/test:test_support",
+     "//mojo/public/cpp/bindings",
++    "//net:test_support",
+     "//sql",
+     "//sql:test_support",
+     "//testing/gmock",
+     "//testing/gtest",
++    "//third_party/boringssl",
+     "//third_party/fuzztest",
+     "//url",
+   ]
+diff --git a/components/stainless_vault/DEPS b/components/stainless_vault/DEPS
+index 9aa5759aea2e51a160103b3f3ec662fd29318e54..2f8fc613e4e5a7cff0a2f7f3624efb27d0087745 100644
+--- a/components/stainless_vault/DEPS
++++ b/components/stainless_vault/DEPS
+@@ -13,5 +13,6 @@ include_rules = [
+   "+mojo/public",
+   "+net/base/registry_controlled_domains",
+   "+net/base/url_util.h",
++  "+net/test",
+   "+url",
+ ]
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index 30ad9e5a81c9a79ec6dd593089ccdf01b195f904..6f34abed03461dcaa81be29b38bea09bcf657545 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -40,6 +40,8 @@ enum ItemKind {
+   kAddress = 6,
+   // Only the worker makes one, or reads it from a file.
+   kSshKey = 7,
++  // For signing in to servers with TLS. Only read from a file.
++  kClientCertificate = 8,
+ };
+ 
+ enum Field {
+@@ -86,6 +88,11 @@ enum Field {
+ 
+   // PKCS#8. Never leaves the worker, except in an encrypted export.
+   kSshKey = 24,
++
++  // PKCS#8, which stays in the worker like an SSH key.
++  kClientKey = 25,
++  // DER in base64url, the certificate itself first. Not secret.
++  kCertificates = 26,
+ };
+ 
+ struct ItemContent {
+@@ -141,6 +148,15 @@ struct ItemDetails {
+   CardHint? card;
+ };
+ 
++struct ClientCertificateInfo {
++  ItemId id;
++  string title;
++  // DER: the certificate itself, and then those that issued it.
++  array<array<uint8>> chain;
++  // The TLS signature schemes of its key, the best one first.
++  array<uint16> algorithms;
++};
++
+ // Ciphertext.
+ struct SealedItem {
+   ItemId id;
+@@ -384,6 +400,12 @@ interface VaultWorker {
+                   array<uint8, 32> client_data_hash,
+                   PrfValues? prf_salts) => (PasskeySignature? signature);
+ 
++  ListClientCertificates() => (array<ClientCertificateInfo> certificates);
++  // Signs for a TLS connection, after the user agreed. Returns nothing if there
++  // is no such certificate, or its key cannot do that.
++  SignWithCertificate(ItemId id, uint16 algorithm, array<uint8> data)
++      => (array<uint8>? signature);
++
+   // What a card or an address has apart from secrets.
+   GetDetails(ItemId id) => (map<Field, string> details);
+   // The same for all items of a kind.
+diff --git a/components/stainless_vault/worker/client_certificate.cc b/components/stainless_vault/worker/client_certificate.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfcb342190e6457158de201b71fe27fc2a95d2eb
+--- /dev/null
++++ b/components/stainless_vault/worker/client_certificate.cc
+@@ -0,0 +1,280 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/client_certificate.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/base64url.h"
++#include "base/check.h"
++#include "base/compiler_specific.h"
++#include "base/containers/to_vector.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "crypto/openssl_util.h"
++#include "third_party/boringssl/src/include/openssl/bytestring.h"
++#include "third_party/boringssl/src/include/openssl/ec.h"
++#include "third_party/boringssl/src/include/openssl/ec_key.h"
++#include "third_party/boringssl/src/include/openssl/err.h"
++#include "third_party/boringssl/src/include/openssl/evp.h"
++#include "third_party/boringssl/src/include/openssl/mem.h"
++#include "third_party/boringssl/src/include/openssl/nid.h"
++#include "third_party/boringssl/src/include/openssl/pkcs8.h"
++#include "third_party/boringssl/src/include/openssl/rsa.h"
++#include "third_party/boringssl/src/include/openssl/ssl.h"
++#include "third_party/boringssl/src/include/openssl/stack.h"
++#include "third_party/boringssl/src/include/openssl/x509.h"
++
++namespace stainless_vault {
++namespace {
++
++using Bytes = std::vector<uint8_t>;
++
++constexpr int kMinRsaBits = 2048;
++constexpr int kMaxRsaBits = 8192;
++constexpr size_t kMaxChain = 10;
++
++bssl::UniquePtr<X509> ParseCertificate(base::span<const uint8_t> der) {
++  const uint8_t* data = der.data();
++  bssl::UniquePtr<X509> certificate(
++      d2i_X509(nullptr, &data, static_cast<long>(der.size())));
++  if (!certificate || data != base::to_address(der.end())) {
++    return nullptr;
++  }
++  return certificate;
++}
++
++std::optional<Bytes> ToDer(X509* certificate) {
++  uint8_t* data = nullptr;
++  const int size = i2d_X509(certificate, &data);
++  if (size <= 0) {
++    return std::nullopt;
++  }
++  const bssl::UniquePtr<uint8_t> owned(data);
++  // SAFETY: BoringSSL returns the bytes and their number.
++  return base::ToVector(
++      UNSAFE_BUFFERS(base::span(data, static_cast<size_t>(size))));
++}
++
++bool IsUsable(const EVP_PKEY* key) {
++  switch (EVP_PKEY_id(key)) {
++    case EVP_PKEY_RSA:
++      return EVP_PKEY_bits(key) >= kMinRsaBits &&
++             EVP_PKEY_bits(key) <= kMaxRsaBits;
++    case EVP_PKEY_EC: {
++      const int curve = EVP_PKEY_get_ec_curve_nid(key);
++      return curve == NID_X9_62_prime256v1 || curve == NID_secp384r1 ||
++             curve == NID_secp521r1;
++    }
++    default:
++      return false;
++  }
++}
++
++std::string Encode(base::span<const uint8_t> bytes) {
++  return base::Base64UrlEncode(bytes,
++                               base::Base64UrlEncodePolicy::OMIT_PADDING);
++}
++
++std::optional<Bytes> Decode(std::string_view text) {
++  return base::Base64UrlDecode(text,
++                               base::Base64UrlDecodePolicy::IGNORE_PADDING);
++}
++
++}  // namespace
++
++ClientCertificate::ClientCertificate(bssl::UniquePtr<EVP_PKEY> key,
++                                     std::vector<Bytes> chain)
++    : key_(std::move(key)), chain_(std::move(chain)) {}
++ClientCertificate::ClientCertificate(ClientCertificate&&) = default;
++ClientCertificate& ClientCertificate::operator=(ClientCertificate&&) = default;
++ClientCertificate::~ClientCertificate() = default;
++
++std::optional<ClientCertificate> ClientCertificate::FromFields(
++    const Fields& fields) {
++  crypto::OpenSSLErrStackTracer tracer(FROM_HERE);
++  const auto key_text = fields.find(mojom::Field::kClientKey);
++  const auto chain_text = fields.find(mojom::Field::kCertificates);
++  if (key_text == fields.end() || chain_text == fields.end()) {
++    return std::nullopt;
++  }
++  std::optional<Bytes> info = Decode(key_text->second);
++  if (!info) {
++    return std::nullopt;
++  }
++  CBS cbs(*info);
++  bssl::UniquePtr<EVP_PKEY> key(EVP_parse_private_key(&cbs));
++  const bool read = key && CBS_len(&cbs) == 0;
++  OPENSSL_cleanse(info->data(), info->size());
++  if (!read || !IsUsable(key.get())) {
++    return std::nullopt;
++  }
++  std::vector<Bytes> chain;
++  for (std::string_view part :
++       base::SplitStringPiece(chain_text->second, " ", base::KEEP_WHITESPACE,
++                              base::SPLIT_WANT_ALL)) {
++    std::optional<Bytes> der = Decode(part);
++    const auto certificate = der ? ParseCertificate(*der) : nullptr;
++    if (!certificate || chain.size() == kMaxChain ||
++        (chain.empty() &&
++         !X509_check_private_key(certificate.get(), key.get()))) {
++      return std::nullopt;
++    }
++    chain.push_back(*std::move(der));
++  }
++  return ClientCertificate(std::move(key), std::move(chain));
++}
++
++// static
++bool ClientCertificate::IsPkcs12(base::span<const uint8_t> file) {
++  // A sequence, which no text file starts with: '0' and a byte above ASCII.
++  return file.size() > 2 && file[0] == 0x30 && file[1] >= 0x80;
++}
++
++// static
++base::expected<ClientCertificate, ClientCertificateError>
++ClientCertificate::FromPkcs12(base::span<const uint8_t> file,
++                              const std::string& passphrase) {
++  crypto::OpenSSLErrStackTracer tracer(FROM_HERE);
++  ERR_clear_error();
++  CBS cbs(file);
++  EVP_PKEY* raw_key = nullptr;
++  const bssl::UniquePtr<STACK_OF(X509)> certificates(sk_X509_new_null());
++  if (!PKCS12_get_key_and_certs(&raw_key, certificates.get(), &cbs,
++                                passphrase.c_str())) {
++    const uint32_t error = ERR_peek_last_error();
++    return base::unexpected(ERR_GET_LIB(error) == ERR_LIB_PKCS8 &&
++                                    ERR_GET_REASON(error) ==
++                                        PKCS8_R_INCORRECT_PASSWORD
++                                ? ClientCertificateError::kWrongPassphrase
++                                : ClientCertificateError::kUnusable);
++  }
++  bssl::UniquePtr<EVP_PKEY> key(raw_key);
++  if (!key || !IsUsable(key.get())) {
++    return base::unexpected(ClientCertificateError::kUnusable);
++  }
++  // The file has them in any order.
++  std::vector<bssl::UniquePtr<X509>> rest;
++  bssl::UniquePtr<X509> next;
++  for (X509* certificate : certificates.get()) {
++    if (!next && X509_check_private_key(certificate, key.get())) {
++      next = bssl::UpRef(certificate);
++    } else {
++      rest.push_back(bssl::UpRef(certificate));
++    }
++  }
++  std::vector<Bytes> chain;
++  while (next && chain.size() < kMaxChain) {
++    std::optional<Bytes> der = ToDer(next.get());
++    if (!der) {
++      return base::unexpected(ClientCertificateError::kUnusable);
++    }
++    chain.push_back(*std::move(der));
++    const auto issuer =
++        std::ranges::find_if(rest, [&](const bssl::UniquePtr<X509>& other) {
++          return X509_NAME_cmp(X509_get_issuer_name(next.get()),
++                               X509_get_subject_name(other.get())) == 0;
++        });
++    if (issuer == rest.end()) {
++      break;
++    }
++    next = std::move(*issuer);
++    rest.erase(issuer);
++  }
++  if (chain.empty()) {
++    return base::unexpected(ClientCertificateError::kUnusable);
++  }
++  return ClientCertificate(std::move(key), std::move(chain));
++}
++
++Fields ClientCertificate::ToFields() const {
++  bssl::ScopedCBB cbb;
++  CHECK(CBB_init(cbb.get(), 0) &&
++        EVP_marshal_private_key(cbb.get(), key_.get()) && CBB_flush(cbb.get()));
++  std::string chain;
++  for (const Bytes& der : chain_) {
++    if (!chain.empty()) {
++      chain += ' ';
++    }
++    chain += Encode(der);
++  }
++  return {{mojom::Field::kClientKey,
++           // SAFETY: BoringSSL returns the bytes and their number.
++           Encode(UNSAFE_BUFFERS(
++               base::span(CBB_data(cbb.get()), CBB_len(cbb.get()))))},
++          {mojom::Field::kCertificates, std::move(chain)}};
++}
++
++std::string ClientCertificate::Name() const {
++  crypto::OpenSSLErrStackTracer tracer(FROM_HERE);
++  const auto certificate = ParseCertificate(chain_.front());
++  CHECK(certificate);
++  const X509_NAME* subject = X509_get_subject_name(certificate.get());
++  const int index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
++  if (index < 0) {
++    return std::string();
++  }
++  uint8_t* text = nullptr;
++  const int size = ASN1_STRING_to_UTF8(
++      &text, X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, index)));
++  if (size < 0) {
++    return std::string();
++  }
++  const bssl::UniquePtr<uint8_t> owned(text);
++  // SAFETY: BoringSSL returns the bytes and their number.
++  return std::string(base::as_string_view(
++      UNSAFE_BUFFERS(base::span(text, static_cast<size_t>(size)))));
++}
++
++std::vector<uint16_t> ClientCertificate::Algorithms() const {
++  if (EVP_PKEY_id(key_.get()) == EVP_PKEY_RSA) {
++    return {SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA384,
++            SSL_SIGN_RSA_PSS_RSAE_SHA512, SSL_SIGN_RSA_PKCS1_SHA256,
++            SSL_SIGN_RSA_PKCS1_SHA384,    SSL_SIGN_RSA_PKCS1_SHA512};
++  }
++  // TLS 1.3 ties the hash to the curve.
++  switch (EVP_PKEY_get_ec_curve_nid(key_.get())) {
++    case NID_secp384r1:
++      return {SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_ECDSA_SECP256R1_SHA256,
++              SSL_SIGN_ECDSA_SECP521R1_SHA512};
++    case NID_secp521r1:
++      return {SSL_SIGN_ECDSA_SECP521R1_SHA512, SSL_SIGN_ECDSA_SECP384R1_SHA384,
++              SSL_SIGN_ECDSA_SECP256R1_SHA256};
++    default:
++      return {SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_ECDSA_SECP384R1_SHA384,
++              SSL_SIGN_ECDSA_SECP521R1_SHA512};
++  }
++}
++
++std::optional<Bytes> ClientCertificate::Sign(
++    uint16_t algorithm,
++    base::span<const uint8_t> data) const {
++  crypto::OpenSSLErrStackTracer tracer(FROM_HERE);
++  if (!std::ranges::contains(Algorithms(), algorithm)) {
++    return std::nullopt;
++  }
++  bssl::ScopedEVP_MD_CTX context;
++  EVP_PKEY_CTX* key_context;
++  if (!EVP_DigestSignInit(context.get(), &key_context,
++                          SSL_get_signature_algorithm_digest(algorithm),
++                          nullptr, key_.get()) ||
++      (SSL_is_signature_algorithm_rsa_pss(algorithm) &&
++       (!EVP_PKEY_CTX_set_rsa_padding(key_context, RSA_PKCS1_PSS_PADDING) ||
++        !EVP_PKEY_CTX_set_rsa_pss_saltlen(key_context, -1)))) {
++    return std::nullopt;
++  }
++  size_t size = 0;
++  if (!EVP_DigestSign(context.get(), nullptr, &size, data.data(),
++                      data.size())) {
++    return std::nullopt;
++  }
++  Bytes signature(size);
++  if (!EVP_DigestSign(context.get(), signature.data(), &size, data.data(),
++                      data.size())) {
++    return std::nullopt;
++  }
++  signature.resize(size);
++  return signature;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/client_certificate.h b/components/stainless_vault/worker/client_certificate.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6215d3f6845e8b941f924fe839ccc385f5a29f75
+--- /dev/null
++++ b/components/stainless_vault/worker/client_certificate.h
+@@ -0,0 +1,67 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_CLIENT_CERTIFICATE_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_CLIENT_CERTIFICATE_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/flat_map.h"
++#include "base/containers/span.h"
++#include "base/types/expected.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "third_party/boringssl/src/include/openssl/base.h"
++
++namespace stainless_vault {
++
++using Fields = base::flat_map<mojom::Field, std::string>;
++
++enum class ClientCertificateError {
++  kWrongPassphrase,
++  // Damaged, without a key, or with one that the vault cannot use.
++  kUnusable,
++};
++
++// The fields of an item of the kind kClientCertificate: a certificate with its
++// key, which is RSA with 2048 to 8192 bits, P-256, P-384 or P-521.
++class ClientCertificate {
++ public:
++  // Returns nothing if something is missing or does not belong together.
++  static std::optional<ClientCertificate> FromFields(const Fields& fields);
++  // Whether it can be a PKCS#12 file, also called .p12 or .pfx.
++  static bool IsPkcs12(base::span<const uint8_t> file);
++  static base::expected<ClientCertificate, ClientCertificateError> FromPkcs12(
++      base::span<const uint8_t> file,
++      const std::string& passphrase);
++
++  ClientCertificate(ClientCertificate&&);
++  ClientCertificate& operator=(ClientCertificate&&);
++  ~ClientCertificate();
++
++  Fields ToFields() const;
++
++  // As DER: the certificate itself, and then those that issued it.
++  const std::vector<std::vector<uint8_t>>& chain() const { return chain_; }
++  // The common name of the owner, or nothing.
++  std::string Name() const;
++  // The TLS signature schemes that the key can do, the best one first.
++  std::vector<uint16_t> Algorithms() const;
++  // Returns nothing for a scheme that is not in Algorithms().
++  std::optional<std::vector<uint8_t>> Sign(
++      uint16_t algorithm,
++      base::span<const uint8_t> data) const;
++
++ private:
++  ClientCertificate(bssl::UniquePtr<EVP_PKEY> key,
++                    std::vector<std::vector<uint8_t>> chain);
++
++  bssl::UniquePtr<EVP_PKEY> key_;
++  std::vector<std::vector<uint8_t>> chain_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_CLIENT_CERTIFICATE_H_
+diff --git a/components/stainless_vault/worker/client_certificate_unittest.cc b/components/stainless_vault/worker/client_certificate_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d0940647cc4a830695d586b8899a2feefaa08c3
+--- /dev/null
++++ b/components/stainless_vault/worker/client_certificate_unittest.cc
+@@ -0,0 +1,105 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/client_certificate.h"
++
++#include "base/files/file_util.h"
++#include "crypto/openssl_util.h"
++#include "net/test/test_data_directory.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/boringssl/src/include/openssl/evp.h"
++#include "third_party/boringssl/src/include/openssl/rsa.h"
++#include "third_party/boringssl/src/include/openssl/ssl.h"
++#include "third_party/boringssl/src/include/openssl/x509.h"
++
++namespace stainless_vault {
++namespace {
++
++std::vector<uint8_t> ReadTestFile(std::string_view name) {
++  return base::ReadFileToBytes(net::GetTestCertsDirectory().AppendASCII(name))
++      .value();
++}
++
++// Checks as a server does.
++bool IsSignature(const ClientCertificate& certificate,
++                 uint16_t algorithm,
++                 base::span<const uint8_t> data,
++                 base::span<const uint8_t> signature) {
++  const crypto::OpenSSLErrStackTracer tracer(FROM_HERE);
++  const std::vector<uint8_t>& der = certificate.chain().front();
++  const uint8_t* bytes = der.data();
++  const bssl::UniquePtr<X509> parsed(
++      d2i_X509(nullptr, &bytes, static_cast<long>(der.size())));
++  const bssl::UniquePtr<EVP_PKEY> key(X509_get_pubkey(parsed.get()));
++  bssl::ScopedEVP_MD_CTX context;
++  EVP_PKEY_CTX* key_context;
++  CHECK(EVP_DigestVerifyInit(context.get(), &key_context,
++                             SSL_get_signature_algorithm_digest(algorithm),
++                             nullptr, key.get()));
++  if (SSL_is_signature_algorithm_rsa_pss(algorithm)) {
++    CHECK(EVP_PKEY_CTX_set_rsa_padding(key_context, RSA_PKCS1_PSS_PADDING));
++    CHECK(EVP_PKEY_CTX_set_rsa_pss_saltlen(key_context, -1));
++  }
++  return EVP_DigestVerify(context.get(), signature.data(), signature.size(),
++                          data.data(), data.size()) == 1;
++}
++
++TEST(StainlessVaultClientCertificateTest, ReadsFilesAndSigns) {
++  const std::vector<uint8_t> data = {1, 2, 3};
++  for (const char* name : {"client_1.p12", "client_p256.p12", "client_p384.p12",
++                           "client_p521.p12"}) {
++    SCOPED_TRACE(name);
++    const std::vector<uint8_t> file = ReadTestFile(name);
++    EXPECT_TRUE(ClientCertificate::IsPkcs12(file));
++    const auto read = ClientCertificate::FromPkcs12(file, "chrome");
++    ASSERT_TRUE(read.has_value());
++    EXPECT_NE(read->Name(), "");
++    const auto certificate = ClientCertificate::FromFields(read->ToFields());
++    ASSERT_TRUE(certificate);
++    EXPECT_EQ(certificate->chain(), read->chain());
++    for (uint16_t algorithm : certificate->Algorithms()) {
++      const auto signature = certificate->Sign(algorithm, data);
++      ASSERT_TRUE(signature);
++      EXPECT_TRUE(IsSignature(*certificate, algorithm, data, *signature));
++    }
++    EXPECT_FALSE(certificate->Sign(SSL_SIGN_RSA_PKCS1_SHA1, data));
++  }
++}
++
++TEST(StainlessVaultClientCertificateTest, PutsTheChainInOrder) {
++  const auto certificate =
++      ClientCertificate::FromPkcs12(ReadTestFile("client_1.p12"), "chrome");
++  ASSERT_TRUE(certificate.has_value());
++  EXPECT_GT(certificate->chain().size(), 1u);
++}
++
++TEST(StainlessVaultClientCertificateTest, SaysWhyItCannotReadAFile) {
++  const auto error = [](std::string_view name, const std::string& passphrase) {
++    return ClientCertificate::FromPkcs12(ReadTestFile(name), passphrase)
++        .error();
++  };
++  using enum ClientCertificateError;
++  EXPECT_EQ(error("client_1.p12", "wrong"), kWrongPassphrase);
++  EXPECT_EQ(error("client_1.p12", ""), kWrongPassphrase);
++  EXPECT_EQ(error("client_rsa1024.p12", "chrome"), kUnusable);
++  EXPECT_EQ(error("client_ed25519.p12", "chrome"), kUnusable);
++  std::vector<uint8_t> cut = ReadTestFile("client_1.p12");
++  cut.resize(cut.size() / 2);
++  EXPECT_EQ(ClientCertificate::FromPkcs12(cut, "chrome").error(), kUnusable);
++  EXPECT_FALSE(ClientCertificate::IsPkcs12(ReadTestFile("client_1.pem")));
++}
++
++TEST(StainlessVaultClientCertificateTest, RefusesFieldsThatDoNotMatch) {
++  Fields fields =
++      ClientCertificate::FromPkcs12(ReadTestFile("client_1.p12"), "chrome")
++          ->ToFields();
++  const Fields other =
++      ClientCertificate::FromPkcs12(ReadTestFile("client_p256.p12"), "chrome")
++          ->ToFields();
++  fields[mojom::Field::kCertificates] = other.at(mojom::Field::kCertificates);
++  EXPECT_FALSE(ClientCertificate::FromFields(fields));
++  fields.erase(mojom::Field::kCertificates);
++  EXPECT_FALSE(ClientCertificate::FromFields(fields));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/cxf.cc b/components/stainless_vault/worker/cxf.cc
+index b0a97d03eb0aea4cfb6dd7a40e74de0dc683a020..440e6a8ed0f21f1e6719b4ba4423c9422d3937fb 100644
+--- a/components/stainless_vault/worker/cxf.cc
++++ b/components/stainless_vault/worker/cxf.cc
+@@ -21,6 +21,7 @@
+ #include "components/stainless_vault/public/cpp/card.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/vault.h"
++#include "components/stainless_vault/worker/client_certificate.h"
+ #include "components/stainless_vault/worker/import_helpers.h"
+ #include "components/stainless_vault/worker/passkey.h"
+ #include "components/stainless_vault/worker/ssh_key.h"
+@@ -28,6 +29,9 @@
+ namespace stainless_vault {
+ namespace {
+ 
++// CXF has nothing for certificates. Other programs skip types they do not know.
++constexpr char kCertificateType[] = "stainless-client-certificate";
++
+ using base::DictValue;
+ using base::ListValue;
+ using mojom::Field;
+@@ -166,6 +170,12 @@ class ItemReader {
+       key->fields[Field::kSshKey] = Text(credential, "privateKey");
+       key->fields[Field::kUsername] = Text(credential, "keyComment");
+       Finish(std::move(key));
++    } else if (type == kCertificateType) {
++      auto certificate = New(ItemKind::kClientCertificate);
++      certificate->fields[Field::kClientKey] = Text(credential, "privateKey");
++      certificate->fields[Field::kCertificates] =
++          Text(credential, "certificates");
++      Finish(std::move(certificate));
+     } else if (type == "credit-card") {
+       ReadCard(credential);
+     } else if (type == "address") {
+@@ -455,6 +465,12 @@ DictValue WriteItem(const ExportItem& source) {
+     }
+     credentials.Append(std::move(credential));
+   }
++  if (content.kind == ItemKind::kClientCertificate) {
++    credentials.Append(DictValue()
++                           .Set("type", kCertificateType)
++                           .Set("privateKey", *field(Field::kClientKey))
++                           .Set("certificates", *field(Field::kCertificates)));
++  }
+   if (const std::string* text = field(Field::kOneTimeKey)) {
+     if (const std::optional<OneTimeKey> key = ReadOneTimeKey(*text)) {
+       credentials.Append(DictValue()
+diff --git a/components/stainless_vault/worker/cxf_unittest.cc b/components/stainless_vault/worker/cxf_unittest.cc
+index fde2fd006ba14df5d207eb64d948cc6f5776a3cb..7a584b0bbf01aeb46f1f298c23c5f5dbbb4ba905 100644
+--- a/components/stainless_vault/worker/cxf_unittest.cc
++++ b/components/stainless_vault/worker/cxf_unittest.cc
+@@ -95,7 +95,7 @@ TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
+   const std::vector<url::Origin> sites = {
+       url::Origin::Create(GURL("https://example.test")),
+       url::Origin::Create(GURL("https://login.example.test:444"))};
+-  std::vector<ExportItem> items(8);
++  std::vector<ExportItem> items(9);
+   items[0].item.content = mojom::ItemContent::New(
+       ItemKind::kPassword, "Synthetic \u00e9", sites,
+       Fields{{Field::kUsername, "user"},
+@@ -141,6 +141,9 @@ TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
+   key.comment = "synthetic@example.test";
+   items[7].item.content = mojom::ItemContent::New(
+       ItemKind::kSshKey, "Server", std::vector<url::Origin>(), key.ToFields());
++  items[8].item.content = mojom::ItemContent::New(
++      ItemKind::kClientCertificate, "Certificate", std::vector<url::Origin>(),
++      Fields{{Field::kClientKey, "AAAA"}, {Field::kCertificates, "AAAA AAAA"}});
+   const base::Time time = base::Time::UnixEpoch() + base::Seconds(1700000000);
+   for (ExportItem& item : items) {
+     item.item.created = time;
+diff --git a/components/stainless_vault/worker/item.cc b/components/stainless_vault/worker/item.cc
+index 23209c6d94d79ec3673bb9ddbf3e86d456a5723b..1de4778b420ae1222bf659df00065869a42e70da 100644
+--- a/components/stainless_vault/worker/item.cc
++++ b/components/stainless_vault/worker/item.cc
+@@ -14,6 +14,7 @@
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
+ #include "components/stainless_vault/public/cpp/card.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
++#include "components/stainless_vault/worker/client_certificate.h"
+ #include "components/stainless_vault/worker/passkey.h"
+ #include "components/stainless_vault/worker/ssh_key.h"
+ #include "url/gurl.h"
+@@ -74,6 +75,9 @@ bool IsFieldAllowed(mojom::ItemKind kind, mojom::Field field) {
+       return kind == mojom::ItemKind::kAddress;
+     case mojom::Field::kSshKey:
+       return kind == mojom::ItemKind::kSshKey;
++    case mojom::Field::kClientKey:
++    case mojom::Field::kCertificates:
++      return kind == mojom::ItemKind::kClientCertificate;
+   }
+ }
+ 
+@@ -125,6 +129,8 @@ bool IsContentAllowed(const mojom::ItemContent& content) {
+        !Passkey::FromFields(content.fields)) ||
+       (content.kind == mojom::ItemKind::kSshKey &&
+        !SshKey::FromFields(content.fields)) ||
++      (content.kind == mojom::ItemKind::kClientCertificate &&
++       !ClientCertificate::FromFields(content.fields)) ||
+       !std::ranges::all_of(content.origins, IsOriginAllowed)) {
+     return false;
+   }
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index f8041ffbc1cfdd83c04d3c55a7b3df17df5ef5de..e56709530838bf5575d686d4680e7852a6920a0e 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -18,8 +18,10 @@
+ #include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/slot.h"
+ #include "components/stainless_vault/worker/age.h"
++#include "components/stainless_vault/worker/client_certificate.h"
+ #include "components/stainless_vault/worker/cxf.h"
+ #include "components/stainless_vault/worker/import_file.h"
++#include "components/stainless_vault/worker/import_helpers.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
+ #include "components/stainless_vault/worker/ssh_agent.h"
+ #include "components/stainless_vault/worker/ssh_key.h"
+@@ -333,8 +335,10 @@ void VaultWorker::Put(const std::optional<ItemId>& id,
+ 
+ mojom::ChangePtr VaultWorker::DoPut(const std::optional<ItemId>& id,
+                                     mojom::ItemContentPtr content) {
+-  // Sites get passkeys from the worker only. It also makes the SSH keys.
++  // Sites get passkeys from the worker only. It also makes the SSH keys, and
++  // reads certificates from files.
+   if (!loaded_ || content->kind == mojom::ItemKind::kPasskey ||
++      content->kind == mojom::ItemKind::kClientCertificate ||
+       (content->kind == mojom::ItemKind::kSshKey &&
+        (!id || content->fields.contains(mojom::Field::kSshKey)))) {
+     return nullptr;
+@@ -462,6 +466,23 @@ void VaultWorker::ImportFile(const std::vector<uint8_t>& file,
+     opened.emplace(*std::move(decrypted));
+     data = *opened;
+   }
++  if (loaded_ && ClientCertificate::IsPkcs12(data)) {
++    const auto certificate = ClientCertificate::FromPkcs12(data, passphrase);
++    if (!certificate.has_value()) {
++      refuse(certificate.error() == ClientCertificateError::kWrongPassphrase
++                 ? mojom::ReadFileResult::kWrongPassphrase
++                 : mojom::ReadFileResult::kWrongFile);
++      return;
++    }
++    auto item = mojom::ItemContent::New();
++    item->kind = mojom::ItemKind::kClientCertificate;
++    item->fields = certificate->ToFields();
++    SetTitle(*item, certificate->Name(), "Client certificate");
++    std::vector<mojom::ItemContentPtr> items;
++    items.push_back(std::move(item));
++    SendImported(std::move(items), write, std::move(callback));
++    return;
++  }
+   std::string_view text = base::as_string_view(data);
+   if (text.starts_with(base::kUtf8ByteOrderMark)) {
+     text.remove_prefix(std::string_view(base::kUtf8ByteOrderMark).size());
+@@ -476,17 +497,23 @@ void VaultWorker::ImportFile(const std::vector<uint8_t>& file,
+     refuse(items.error());
+     return;
+   }
++  SendImported(*std::move(items), write, std::move(callback));
++}
++
++void VaultWorker::SendImported(std::vector<mojom::ItemContentPtr> items,
++                               bool write,
++                               ImportFileCallback callback) {
+   std::vector<mojom::FileEntryPtr> entries;
+-  for (const mojom::ItemContentPtr& item : *items) {
++  for (const mojom::ItemContentPtr& item : items) {
+     const auto username = item->fields.find(mojom::Field::kUsername);
+     entries.push_back(mojom::FileEntry::New(
+         item->title,
+         username == item->fields.end() ? std::string() : username->second,
+         mojom::ImportResult::kRefused));
+   }
+-  mojom::ImportReportPtr report = DoImport(*std::move(items), write);
++  mojom::ImportReportPtr report = DoImport(std::move(items), write);
+   if (!report) {
+-    refuse(mojom::ReadFileResult::kWrongFile);
++    std::move(callback).Run(mojom::ReadFileResult::kWrongFile, {}, nullptr);
+     return;
+   }
+   for (size_t i = 0; i < entries.size(); ++i) {
+@@ -599,7 +626,8 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+                               : std::string_view(it->second);
+   };
+   // The kind, the site, and the user name, or the title without a site. For a
+-  // passkey its site and credential ID, and for an SSH key the key itself.
++  // passkey its site and credential ID, for an SSH key the key itself, and for
++  // a certificate the certificates.
+   using Name = std::tuple<mojom::ItemKind, std::string, std::string>;
+   const auto name = [](mojom::ItemKind kind, const url::Origin* origin,
+                        std::string_view username, const std::string& title) {
+@@ -618,6 +646,11 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+     if (const auto key = SshKey::FromFields(content.fields)) {
+       return Name(content.kind, "", base::HexEncode(key->PublicKey()));
+     }
++    if (content.kind == mojom::ItemKind::kClientCertificate) {
++      return Name(
++          content.kind, "",
++          std::string(value(content.fields, mojom::Field::kCertificates)));
++    }
+     return name(content.kind,
+                 content.origins.empty() ? nullptr : &content.origins.front(),
+                 value(content.fields, mojom::Field::kUsername), content.title);
+@@ -641,7 +674,8 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+     const mojom::ItemSummary& summary = *entry.summary;
+     std::optional<Item> item;
+     std::vector<Name> names;
+-    if (summary.kind == mojom::ItemKind::kSshKey) {
++    if (summary.kind == mojom::ItemKind::kSshKey ||
++        summary.kind == mojom::ItemKind::kClientCertificate) {
+       item = OpenItem(entry.sealed);
+       if (item) {
+         names.push_back(name_of(*item->content));
+@@ -681,9 +715,10 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+     const Fields& fields = items[i]->fields;
+     std::vector<Fields>& same = known.at(name_of(*items[i]));
+     if (std::ranges::any_of(same, [&](const Fields& other) {
+-          // They were compared by the credential ID and the key.
++          // They were compared by what cannot be the same by chance.
+           if (fields.contains(mojom::Field::kPasskeyKey) ||
+-              fields.contains(mojom::Field::kSshKey)) {
++              fields.contains(mojom::Field::kSshKey) ||
++              fields.contains(mojom::Field::kClientKey)) {
+             return true;
+           }
+           if (items[i]->kind == mojom::ItemKind::kCard ||
+@@ -1023,6 +1058,40 @@ void VaultWorker::GetOneTimeCode(const ItemId& id,
+   std::move(callback).Run(std::move(reply));
+ }
+ 
++void VaultWorker::ListClientCertificates(
++    ListClientCertificatesCallback callback) {
++  std::vector<mojom::ClientCertificateInfoPtr> certificates;
++  if (loaded_) {
++    for (const auto& [id, entry] : entries_) {
++      if (entry.summary->kind != mojom::ItemKind::kClientCertificate) {
++        continue;
++      }
++      const std::optional<Item> item = OpenItem(entry.sealed);
++      const auto certificate =
++          item ? ClientCertificate::FromFields(item->content->fields)
++               : std::nullopt;
++      if (certificate) {
++        certificates.push_back(mojom::ClientCertificateInfo::New(
++            id, entry.summary->title, certificate->chain(),
++            certificate->Algorithms()));
++      }
++    }
++  }
++  std::move(callback).Run(std::move(certificates));
++}
++
++void VaultWorker::SignWithCertificate(const ItemId& id,
++                                      uint16_t algorithm,
++                                      const std::vector<uint8_t>& data,
++                                      SignWithCertificateCallback callback) {
++  const std::optional<Item> item = OpenItem(id);
++  const auto certificate =
++      item ? ClientCertificate::FromFields(item->content->fields)
++           : std::nullopt;
++  std::move(callback).Run(certificate ? certificate->Sign(algorithm, data)
++                                      : std::nullopt);
++}
++
+ void VaultWorker::GetHandle(const ItemId& id,
+                             mojom::Field field,
+                             mojom::Action action,
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 73e9dc7dfc21bf8616ad5d3dd31f9b0cfdce8da2..f7d81b0296550574b4c067008041dd395d072e3d 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -88,6 +88,11 @@ class VaultWorker : public mojom::VaultWorker {
+                        const std::vector<uint8_t>& client_data_hash,
+                        mojom::PrfValuesPtr prf_salts,
+                        SignWithPasskeyCallback callback) override;
++  void ListClientCertificates(ListClientCertificatesCallback callback) override;
++  void SignWithCertificate(const ItemId& id,
++                           uint16_t algorithm,
++                           const std::vector<uint8_t>& data,
++                           SignWithCertificateCallback callback) override;
+   void GetDetails(const ItemId& id, GetDetailsCallback callback) override;
+   void GetAllDetails(mojom::ItemKind kind,
+                      GetAllDetailsCallback callback) override;
+@@ -118,6 +123,9 @@ class VaultWorker : public mojom::VaultWorker {
+                                        const mojom::PrfValues* prf_salts);
+   mojom::ChangePtr DoPut(const std::optional<ItemId>& id,
+                          mojom::ItemContentPtr content);
++  void SendImported(std::vector<mojom::ItemContentPtr> items,
++                    bool write,
++                    ImportFileCallback callback);
+   mojom::ImportReportPtr DoImport(std::vector<mojom::ItemContentPtr> items,
+                                   bool write);
+   // Seals and keeps the item, whose content must be allowed. The index still

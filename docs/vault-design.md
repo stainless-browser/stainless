@@ -89,6 +89,8 @@ network service cannot get it.
 | `CreatePasskey(site, user)` | A public key and ciphertext to write |
 | `CreateSshKey(title)` | Ciphertext to write. The list has the public keys |
 | `AnswerSshRequest(message, agreed)` | The public keys, or a signature after the user agreed |
+| `ListClientCertificates()` | The certificates, without keys |
+| `SignWithCertificate(item, algorithm, data)` | A signature for a TLS connection |
 | `FindPasskeys(site, allowed)` | The passkeys for exactly this site, without keys |
 | `SignWithPasskey(item, data, hash)` | A signature, if the data is for the passkey's site |
 | `Export(passphrase)` | An encrypted file |
@@ -177,7 +179,10 @@ site, because the browser does not know. Browsing, history, bookmarks and downlo
 already filled stays in the page.
 
 These always ask for Touch ID or the password again, also while unlocked: reveal, copy, export, filling a
-card, SSH and client certificate signing, changing a slot and deleting the vault.
+card, SSH signing, changing a slot and deleting the vault.
+
+Signing with a client certificate asks too, but the answer counts for that certificate and site for five minutes
+or until the vault locks, because a browser opens several connections to one site.
 
 ## Filling
 
@@ -237,7 +242,7 @@ read the clipboard until then. Universal Clipboard does not get the copy.
 | Passkey | Second | Portable by default: recovered and exported with the vault. When you create one you can tie it to this Mac instead; it is then lost with the Mac |
 | Card, address, persona | Third | Card security codes and PINs are never saved. An address has a name, email and phone too, so each one is a persona |
 | SSH key | Fourth | Sign only, through an SSH agent that is off by default. New ones are Ed25519 |
-| Client certificate | Later | Sign only. Needs Chromium's client certificate store |
+| Client certificate | Fourth | Sign only, next to those of the macOS keychain. Imported from a PKCS#12 file |
 
 Email aliases need a provider and come last. Password managers that are extensions keep working as they do in
 Chromium; the vault then stays off for passwords.
@@ -345,7 +350,7 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
    to this Mac. *Done*
 9. Cards, addresses and personas. Both are filled into forms, a card only after the prompt. *Still open:* email aliases
 10. SSH keys and client certificates. The vault makes, imports and exports SSH keys. Its SSH agent answers
-    programs on this Mac over a Unix socket. *Still open:* client certificates
+    programs on this Mac over a Unix socket. Client certificates are imported and sign in to websites. *Done*
 
 ## Decisions from the review
 
