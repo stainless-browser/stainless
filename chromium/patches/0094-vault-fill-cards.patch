@@ -1,0 +1,1076 @@
+diff --git a/chrome/browser/autofill/BUILD.gn b/chrome/browser/autofill/BUILD.gn
+index 23e5950aac999cad0c74387fca377cb5a8e9533a..84ebe06cc8566f74bed13e465ae79415fef00961 100644
+--- a/chrome/browser/autofill/BUILD.gn
++++ b/chrome/browser/autofill/BUILD.gn
+@@ -195,7 +195,7 @@ static_library("autofill") {
+   }
+   if (is_mac) {
+     deps += [
+-      "//chrome/browser/stainless_vault:addresses",
++      "//chrome/browser/stainless_vault:autofill",
+       "//chrome/browser/stainless_vault:factory",
+     ]
+   }
+diff --git a/chrome/browser/autofill/personal_data_manager_factory.cc b/chrome/browser/autofill/personal_data_manager_factory.cc
+index 84eea8bd920b5ddea250730edd0b5bf864a93aeb..a87efa021824670bff73205f71b5cd6cd7d2ceb9 100644
+--- a/chrome/browser/autofill/personal_data_manager_factory.cc
++++ b/chrome/browser/autofill/personal_data_manager_factory.cc
+@@ -25,6 +25,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/stainless_vault/vault_addresses.h"
++#include "chrome/browser/stainless_vault/vault_cards.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #endif
+ 
+@@ -120,6 +121,8 @@ PersonalDataManagerFactory::BuildServiceInstanceForBrowserContext(
+     addresses.SetVaultAddresses(
+         std::make_unique<stainless_vault::VaultAddresses>(
+             *vault, addresses.app_locale()));
++    manager->payments_data_manager().SetVaultCards(
++        std::make_unique<stainless_vault::VaultCards>(*vault));
+   }
+ #endif
+   return manager;
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index 23f0dff12c1f20c3ccf5724262a784db160c37a1..3210edce5164ba4d5299ad2b91d42ebe317ce43f 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -91,11 +91,15 @@ source_set("password_backend") {
+   ]
+ }
+ 
+-# The vault's addresses for Chromium's autofill.
+-source_set("addresses") {
++# The vault's addresses and cards for Chromium's autofill.
++source_set("autofill") {
+   sources = [
+     "vault_addresses.cc",
+     "vault_addresses.h",
++    "vault_cards.cc",
++    "vault_cards.h",
++    "vault_details.cc",
++    "vault_details.h",
+   ]
+   public_deps = [
+     ":core",
+@@ -165,15 +169,19 @@ source_set("test_support") {
+ }
+ 
+ # Needs the browser's resources.
+-source_set("addresses_unit_tests") {
++source_set("autofill_unit_tests") {
+   testonly = true
+-  sources = [ "vault_addresses_unittest.cc" ]
++  sources = [
++    "vault_addresses_unittest.cc",
++    "vault_cards_unittest.cc",
++  ]
+   deps = [
+-    ":addresses",
++    ":autofill",
+     ":test_support",
+     "//components/autofill/core/browser",
+     "//components/autofill/core/browser:test_support",
+     "//components/autofill/core/common",
++    "//components/autofill/core/common:credit_card_number_validation",
+     "//testing/gmock",
+     "//testing/gtest",
+   ]
+diff --git a/chrome/browser/stainless_vault/vault_addresses.cc b/chrome/browser/stainless_vault/vault_addresses.cc
+index b6f929d01bb0ecf9e7f911cc7900f642eabfdea9..13415173c4728eafef5ae1a34d5202fa0d15917b 100644
+--- a/chrome/browser/stainless_vault/vault_addresses.cc
++++ b/chrome/browser/stainless_vault/vault_addresses.cc
+@@ -49,10 +49,13 @@ autofill::AutofillProfile ToProfile(const mojom::ItemDetails& item,
+ 
+ VaultAddresses::VaultAddresses(VaultService& vault,
+                                const base::i18n::LanguageTag& locale)
+-    : vault_(vault), locale_(locale) {
+-  observation_.Observe(&vault);
+-  OnVaultChanged();
+-}
++    : vault_(vault),
++      locale_(locale),
++      // It is gone before this is.
++      details_(vault,
++               mojom::ItemKind::kAddress,
++               base::BindRepeating(&VaultAddresses::OnDetails,
++                                   base::Unretained(this))) {}
+ 
+ VaultAddresses::~VaultAddresses() = default;
+ 
+@@ -65,18 +68,6 @@ void VaultAddresses::OnFilled() {
+   vault_->OnFilled();
+ }
+ 
+-void VaultAddresses::OnVaultChanged() {
+-  // An answer from before the change may be wrong now.
+-  weak_.InvalidateWeakPtrs();
+-  if (vault_->state() != VaultState::kUnlocked) {
+-    profiles_.clear();
+-    return;
+-  }
+-  vault_->GetAllDetails(
+-      mojom::ItemKind::kAddress,
+-      base::BindOnce(&VaultAddresses::OnDetails, weak_.GetWeakPtr()));
+-}
+-
+ void VaultAddresses::OnDetails(std::vector<mojom::ItemDetailsPtr> items) {
+   profiles_.clear();
+   for (const mojom::ItemDetailsPtr& item : items) {
+diff --git a/chrome/browser/stainless_vault/vault_addresses.h b/chrome/browser/stainless_vault/vault_addresses.h
+index f32bc102f13311edfb9ab4d7a131a393b8a40543..3e1028abf2dbc66e1900acc78f0db76b2eb5e18f 100644
+--- a/chrome/browser/stainless_vault/vault_addresses.h
++++ b/chrome/browser/stainless_vault/vault_addresses.h
+@@ -7,8 +7,7 @@
+ 
+ #include "base/i18n/language_tag.h"
+ #include "base/memory/raw_ref.h"
+-#include "base/memory/weak_ptr.h"
+-#include "base/scoped_observation.h"
++#include "chrome/browser/stainless_vault/vault_details.h"
+ #include "chrome/browser/stainless_vault/vault_service.h"
+ #include "components/autofill/core/browser/data_manager/addresses/address_data_manager.h"
+ 
+@@ -16,8 +15,7 @@ namespace stainless_vault {
+ 
+ // The vault's addresses, for Chromium's autofill. Holds them only while the
+ // vault is unlocked.
+-class VaultAddresses final : public autofill::VaultAddresses,
+-                             public VaultService::Observer {
++class VaultAddresses final : public autofill::VaultAddresses {
+  public:
+   // `vault` must outlive this.
+   VaultAddresses(VaultService& vault, const base::i18n::LanguageTag& locale);
+@@ -27,18 +25,13 @@ class VaultAddresses final : public autofill::VaultAddresses,
+   const std::vector<autofill::AutofillProfile>& GetProfiles() const override;
+   void OnFilled() override;
+ 
+-  // VaultService::Observer:
+-  void OnVaultChanged() override;
+-
+  private:
+   void OnDetails(std::vector<mojom::ItemDetailsPtr> items);
+ 
+   const raw_ref<VaultService> vault_;
+   const base::i18n::LanguageTag locale_;
+   std::vector<autofill::AutofillProfile> profiles_;
+-  base::ScopedObservation<VaultService, VaultService::Observer> observation_{
+-      this};
+-  base::WeakPtrFactory<VaultAddresses> weak_{this};
++  VaultDetails details_;
+ };
+ 
+ }  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_cards.cc b/chrome/browser/stainless_vault/vault_cards.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..989433a8dd93335d7eacb8b3249488ea3c4a8f0c
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_cards.cc
+@@ -0,0 +1,95 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_cards.h"
++
++#include <optional>
++#include <utility>
++
++#include "base/check.h"
++#include "base/functional/bind.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "components/autofill/core/browser/field_types.h"
++
++namespace stainless_vault {
++
++namespace {
++
++using autofill::CreditCard;
++
++CreditCard ToCard(const mojom::ItemDetails& item) {
++  // Not a UUID like the ones in the database, which must not have it.
++  CreditCard card(base::HexEncode(item.id));
++  // The logo cannot be told from the last digits. Only the cards of a server
++  // can have both.
++  card.set_record_type(CreditCard::RecordType::kMaskedServerCard);
++  card.SetNumber(base::ASCIIToUTF16(item.card->last_digits));
++  card.SetNetworkForMaskedCard(item.card->network);
++  card.set_record_type(CreditCard::RecordType::kLocalCard);
++  if (const auto name = item.fields.find(mojom::Field::kFullName);
++      name != item.fields.end()) {
++    card.SetRawInfo(autofill::CREDIT_CARD_NAME_FULL,
++                    base::UTF8ToUTF16(name->second));
++  }
++  if (const auto expiry = item.fields.find(mojom::Field::kCardExpiry);
++      expiry != item.fields.end()) {
++    // Such as "2030-01".
++    int year = 0;
++    int month = 0;
++    if (base::StringToInt(expiry->second.substr(0, 4), &year) &&
++        base::StringToInt(expiry->second.substr(5), &month)) {
++      card.SetExpirationYear(year);
++      card.SetExpirationMonth(month);
++    }
++  }
++  return card;
++}
++
++void OnNumber(CreditCard card,
++              VaultCards::ReadCallback callback,
++              VaultResult result,
++              const std::string& number) {
++  if (result != VaultResult::kOk) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  card.SetNumber(base::ASCIIToUTF16(number));
++  std::move(callback).Run(std::move(card));
++}
++
++}  // namespace
++
++VaultCards::VaultCards(VaultService& vault)
++    : vault_(vault),
++      // It is gone before this is.
++      details_(
++          vault,
++          mojom::ItemKind::kCard,
++          base::BindRepeating(&VaultCards::OnDetails, base::Unretained(this))) {
++}
++
++VaultCards::~VaultCards() = default;
++
++const std::vector<CreditCard>& VaultCards::GetCards() const {
++  return cards_;
++}
++
++void VaultCards::ReadCard(const CreditCard& card,
++                          const std::string& host,
++                          ReadCallback callback) {
++  ItemId id;
++  CHECK(base::HexStringToSpan(card.guid(), id));
++  vault_->ReadCardToFill(id, host,
++                         base::BindOnce(&OnNumber, card, std::move(callback)));
++}
++
++void VaultCards::OnDetails(std::vector<mojom::ItemDetailsPtr> items) {
++  cards_.clear();
++  for (const mojom::ItemDetailsPtr& item : items) {
++    if (item->card) {
++      cards_.push_back(ToCard(*item));
++    }
++  }
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_cards.h b/chrome/browser/stainless_vault/vault_cards.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..661abb85b79133e2ffc3511a2b87ab4b07fa731c
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_cards.h
+@@ -0,0 +1,40 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_CARDS_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_CARDS_H_
++
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ref.h"
++#include "chrome/browser/stainless_vault/vault_details.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "components/autofill/core/browser/data_manager/payments/payments_data_manager.h"
++
++namespace stainless_vault {
++
++// The vault's cards, for Chromium's autofill. Holds them only while the vault
++// is unlocked, and only the last digits of their numbers.
++class VaultCards final : public autofill::VaultCards {
++ public:
++  // `vault` must outlive this.
++  explicit VaultCards(VaultService& vault);
++  ~VaultCards() override;
++
++  // autofill::VaultCards:
++  const std::vector<autofill::CreditCard>& GetCards() const override;
++  void ReadCard(const autofill::CreditCard& card,
++                const std::string& host,
++                ReadCallback callback) override;
++
++ private:
++  void OnDetails(std::vector<mojom::ItemDetailsPtr> items);
++
++  const raw_ref<VaultService> vault_;
++  std::vector<autofill::CreditCard> cards_;
++  VaultDetails details_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_CARDS_H_
+diff --git a/chrome/browser/stainless_vault/vault_cards_unittest.cc b/chrome/browser/stainless_vault/vault_cards_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9ed87d9622e1e4be4eed4dde4b84abbe4b07c1a
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_cards_unittest.cc
+@@ -0,0 +1,188 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_cards.h"
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/test/test_future.h"
++#include "chrome/browser/stainless_vault/vault_service_test_base.h"
++#include "components/autofill/core/browser/data_manager/test_personal_data_manager.h"
++#include "components/autofill/core/browser/foundations/test_autofill_client.h"
++#include "components/autofill/core/browser/foundations/test_autofill_driver.h"
++#include "components/autofill/core/browser/foundations/test_browser_autofill_manager.h"
++#include "components/autofill/core/browser/foundations/with_test_autofill_client_driver_manager.h"
++#include "components/autofill/core/browser/payments/credit_card_access_manager.h"
++#include "components/autofill/core/browser/payments/test/mock_multiple_request_payments_network_interface.h"
++#include "components/autofill/core/browser/suggestions/payments/payments_suggestion_generator_util.h"
++#include "components/autofill/core/common/credit_card_network_identifiers.h"
++#include "components/autofill/core/common/form_field_data.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++using autofill::CreditCard;
++
++// Public test number.
++constexpr char kNumber[] = "4111111111111111";
++
++class StainlessVaultCardsTest
++    : public StainlessVaultServiceTest,
++      public autofill::WithTestAutofillClientDriverManager<> {
++ protected:
++  StainlessVaultCardsTest() : StainlessVaultServiceTest(/*start_mojo=*/false) {}
++
++  void SetUp() override {
++    StainlessVaultServiceTest::SetUp();
++    InitAutofillClient();
++    // The code that fetches a card wants one, but must not use it.
++    autofill_client()
++        .GetPaymentsAutofillClient()
++        ->set_multiple_request_payments_network_interface(
++            std::make_unique<testing::StrictMock<
++                autofill::payments::
++                    MockMultipleRequestPaymentsNetworkInterface>>(
++                autofill_client().GetURLLoaderFactory(),
++                *autofill_client().GetIdentityManager()));
++    CreateAndActivateAutofillDriver();
++    payments().SetAutofillPaymentMethodsEnabled(true);
++    payments().SetVaultCards(std::make_unique<VaultCards>(*service_));
++    MakeVault();
++  }
++
++  void TearDown() override {
++    payments().SetVaultCards(nullptr);
++    DestroyAutofillClient();
++    StainlessVaultServiceTest::TearDown();
++  }
++
++  autofill::TestPaymentsDataManager& payments() {
++    return autofill_client()
++        .GetPersonalDataManager()
++        .test_payments_data_manager();
++  }
++
++  void Add(const std::string& expiry) {
++    auto item = mojom::ItemContent::New();
++    item->kind = mojom::ItemKind::kCard;
++    item->title = "Synthetic";
++    item->fields = {{mojom::Field::kCardNumber, kNumber},
++                    {mojom::Field::kFullName, "Synthetic User"},
++                    {mojom::Field::kCardExpiry, expiry}};
++    base::test::TestFuture<VaultResult> saved;
++    service_->Put(std::nullopt, std::move(item), saved.GetCallback());
++    EXPECT_EQ(saved.Get(), VaultResult::kOk);
++    // The list of the manager follows on its own.
++    base::test::TestFuture<std::vector<mojom::ItemSummaryPtr>> listed;
++    service_->List(listed.GetCallback());
++    EXPECT_TRUE(listed.Wait());
++  }
++
++  std::vector<CreditCard> Suggested() {
++    return autofill::GetOrderedCardsToSuggestForTest(
++        autofill_client(), autofill::FormFieldData(),
++        autofill::CREDIT_CARD_NUMBER,
++        /*suppress_disused_cards=*/true, /*prefix_match=*/true,
++        /*require_non_empty_value_on_trigger_field=*/true,
++        /*include_virtual_cards=*/true);
++  }
++
++  // What reaches the form.
++  std::vector<CreditCard> Choose(const CreditCard& card) {
++    std::vector<CreditCard> filled;
++    autofill_manager().GetCreditCardAccessManager()->FetchCreditCard(
++        &card, /*require_user_confirmation=*/false,
++        base::BindOnce([](std::vector<CreditCard>* filled,
++                          const CreditCard& card) { filled->push_back(card); },
++                       &filled));
++    base::test::TestFuture<std::vector<mojom::ItemSummaryPtr>> listed;
++    service_->List(listed.GetCallback());
++    EXPECT_TRUE(listed.Wait());
++    environment_.RunUntilIdle();
++    return filled;
++  }
++};
++
++TEST_F(StainlessVaultCardsTest, OffersOnlyTheLastDigits) {
++  EXPECT_TRUE(Suggested().empty());
++  Add("2090-01");
++  const auto suggested = Suggested();
++  ASSERT_EQ(suggested.size(), 1u);
++  EXPECT_EQ(suggested[0].number(), u"1111");
++  EXPECT_EQ(suggested[0].network(), autofill::kVisaCard);
++  EXPECT_EQ(suggested[0].expiration_year(), 2090);
++  EXPECT_EQ(suggested[0].expiration_month(), 1);
++  EXPECT_TRUE(suggested[0].cvc().empty());
++
++  // Nothing that writes, syncs or lists them knows them.
++  EXPECT_TRUE(payments().GetCreditCards().empty());
++  EXPECT_FALSE(payments().GetCreditCardByGUID(suggested[0].guid()));
++
++  payments().SetAutofillPaymentMethodsEnabled(false);
++  EXPECT_TRUE(Suggested().empty());
++  payments().SetAutofillPaymentMethodsEnabled(true);
++
++  autofill_client().set_is_off_the_record(true);
++  EXPECT_TRUE(Suggested().empty());
++  autofill_client().set_is_off_the_record(false);
++
++  service_->Lock();
++  EXPECT_TRUE(Suggested().empty());
++}
++
++TEST_F(StainlessVaultCardsTest, ReplacesTheSameSavedCard) {
++  CreditCard saved;
++  saved.SetNumber(base::ASCIIToUTF16(std::string(kNumber)));
++  saved.SetExpirationYear(2090);
++  saved.SetExpirationMonth(1);
++  payments().AddCreditCard(saved);
++  EXPECT_EQ(Suggested().size(), 1u);
++  Add("2090-02");
++  EXPECT_EQ(Suggested().size(), 2u);
++  Add("2090-01");
++  const auto suggested = Suggested();
++  ASSERT_EQ(suggested.size(), 2u);
++  EXPECT_EQ(suggested[0].number(), u"1111");
++  EXPECT_EQ(suggested[1].number(), u"1111");
++}
++
++TEST_F(StainlessVaultCardsTest, AsksEveryTimeBeforeItFills) {
++  Add("2090-01");
++  const CreditCard card = Suggested()[0];
++  const int prompts = platform_->prompts;
++  auto filled = Choose(card);
++  ASSERT_EQ(filled.size(), 1u);
++  EXPECT_EQ(filled[0].number(), base::ASCIIToUTF16(std::string(kNumber)));
++  EXPECT_EQ(filled[0].GetRawInfo(autofill::CREDIT_CARD_NAME_FULL),
++            u"Synthetic User");
++  EXPECT_EQ(platform_->prompts, prompts + 1);
++  EXPECT_NE(platform_->reason.find(u"example.test"), std::u16string::npos);
++
++  EXPECT_EQ(Choose(card).size(), 1u);
++  EXPECT_EQ(platform_->prompts, prompts + 2);
++
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_TRUE(Choose(card).empty());
++  // It can be tried again.
++  platform_->answer = base::ok();
++  EXPECT_EQ(Choose(card).size(), 1u);
++}
++
++TEST_F(StainlessVaultCardsTest, KnowsACardFromAForm) {
++  Add("2090-01");
++  CreditCard typed;
++  typed.SetNumber(base::ASCIIToUTF16(std::string(kNumber)));
++  EXPECT_TRUE(payments().FindVaultCardLike(typed));
++  typed.SetExpirationYear(2090);
++  typed.SetExpirationMonth(1);
++  EXPECT_TRUE(payments().FindVaultCardLike(typed));
++  typed.SetExpirationMonth(2);
++  EXPECT_FALSE(payments().FindVaultCardLike(typed));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_details.cc b/chrome/browser/stainless_vault/vault_details.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ea1411ff5ccc10a343254855e5a7a440e3787f7
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_details.cc
+@@ -0,0 +1,39 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_details.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++
++namespace stainless_vault {
++
++VaultDetails::VaultDetails(VaultService& vault,
++                           mojom::ItemKind kind,
++                           Callback on_change)
++    : vault_(vault), kind_(kind), on_change_(std::move(on_change)) {
++  observation_.Observe(&vault);
++  OnVaultChanged();
++}
++
++VaultDetails::~VaultDetails() = default;
++
++void VaultDetails::OnVaultChanged() {
++  // An answer from before the change may be wrong now.
++  weak_.InvalidateWeakPtrs();
++  if (vault_->state() != VaultState::kUnlocked) {
++    on_change_.Run({});
++    return;
++  }
++  vault_->GetAllDetails(kind_,
++                        base::BindOnce(
++                            [](base::WeakPtr<VaultDetails> self,
++                               std::vector<mojom::ItemDetailsPtr> items) {
++                              if (self) {
++                                self->on_change_.Run(std::move(items));
++                              }
++                            },
++                            weak_.GetWeakPtr()));
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_details.h b/chrome/browser/stainless_vault/vault_details.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a64611aaf588e13579edd296fed7138f9acc159d
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_details.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_DETAILS_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_DETAILS_H_
++
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++
++namespace stainless_vault {
++
++// Follows what all items of one kind have apart from secrets. There are none
++// while the vault is locked.
++class VaultDetails final : public VaultService::Observer {
++ public:
++  using Callback =
++      base::RepeatingCallback<void(std::vector<mojom::ItemDetailsPtr>)>;
++
++  // `vault` must outlive this.
++  VaultDetails(VaultService& vault, mojom::ItemKind kind, Callback on_change);
++  ~VaultDetails() override;
++
++  // VaultService::Observer:
++  void OnVaultChanged() override;
++
++ private:
++  const raw_ref<VaultService> vault_;
++  const mojom::ItemKind kind_;
++  const Callback on_change_;
++  base::ScopedObservation<VaultService, VaultService::Observer> observation_{
++      this};
++  base::WeakPtrFactory<VaultDetails> weak_{this};
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_DETAILS_H_
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 9307887b38cf67daf89a9c5d7664e9bf1dc3b33d..64ef99c9fce432cc91f6e92d3fc83b300fdf6df7 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -917,6 +917,14 @@ void VaultService::Reveal(const ItemId& id,
+        std::move(callback));
+ }
+ 
++void VaultService::ReadCardToFill(const ItemId& id,
++                                  const std::string& host,
++                                  RevealCallback callback) {
++  Read(id, mojom::Field::kCardNumber, mojom::Action::kReveal,
++       u"fill a card of your vault on " + base::UTF8ToUTF16(host),
++       std::move(callback));
++}
++
+ void VaultService::Copy(const ItemId& id,
+                         mojom::Field field,
+                         ResultCallback callback) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 1bc7e757fabcc5fbadb5f43dd318e13b7f685c43..377b1dc5aa3c9a671fdacd2a4132f378624e30fc 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -299,6 +299,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   using RevealCallback =
+       base::OnceCallback<void(VaultResult, const std::string& value)>;
+   void Reveal(const ItemId& id, mojom::Field field, RevealCallback callback);
++  // The number of a card, for a form on a page of `host`.
++  void ReadCardToFill(const ItemId& id,
++                      const std::string& host,
++                      RevealCallback callback);
+   // The same, but onto the clipboard, from where it is removed after a minute.
+   void Copy(const ItemId& id, mojom::Field field, ResultCallback callback);
+   // A new recovery key is used once ConfirmRecoveryKey() worked. Locking before
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.cc b/chrome/browser/stainless_vault/vault_service_test_base.cc
+index 3fb32e62c74d32692c4d3e62316a486a57e7a2a5..fdaf8215b35703004d44e641a57bb1d5783aa28c 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.cc
++++ b/chrome/browser/stainless_vault/vault_service_test_base.cc
+@@ -53,9 +53,10 @@ void FakePlatform::Record(VaultEvent event) {
+   events.push_back(event);
+ }
+ 
+-void FakePlatform::AskForUser(const std::u16string&,
++void FakePlatform::AskForUser(const std::u16string& reason_shown,
+                               EnclavePrompt::ConfirmCallback callback) {
+   ++prompts;
++  reason = reason_shown;
+   if (leave_open) {
+     pending = std::move(callback);
+     return;
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.h b/chrome/browser/stainless_vault/vault_service_test_base.h
+index 79b1ed1f3c0f85fe538c00fb1fa7ab995520cee7..118c528c04977c97ec76ac917b1899648dee3ad1 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.h
++++ b/chrome/browser/stainless_vault/vault_service_test_base.h
+@@ -48,7 +48,7 @@ class FakePlatform : public VaultPlatform {
+   void AskForSlotSecret(const Slot& slot,
+                         EnclavePrompt::Callback callback) override;
+   void Record(VaultEvent event) override;
+-  void AskForUser(const std::u16string&,
++  void AskForUser(const std::u16string& reason,
+                   EnclavePrompt::ConfirmCallback callback) override;
+   void ClosePrompt() override;
+   bool CopyForAMinute(const std::string& secret) override;
+@@ -63,6 +63,8 @@ class FakePlatform : public VaultPlatform {
+   std::vector<crypto::keypair::PrivateKey> signing_keys;
+   EnclavePrompt::ConfirmCallback pending;
+   std::string copied;
++  // What the last prompt said.
++  std::u16string reason;
+   int prompts = 0;
+   int workers = 0;
+   std::vector<VaultEvent> events;
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index b214194e5cfe3b0f878bff79459e83e81138abf3..f49002a72a61483deda659bae7219bcd1084a1aa 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1454,7 +1454,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_dashboard:unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
+         "//chrome/browser/download:target_determiner_unit_tests",
+-        "//chrome/browser/stainless_vault:addresses_unit_tests",
++        "//chrome/browser/stainless_vault:autofill_unit_tests",
+         "//chrome/browser/webauthn:stainless_unit_tests",
+       ]
+     }
+diff --git a/components/autofill/core/browser/data_manager/payments/payments_data_manager.cc b/components/autofill/core/browser/data_manager/payments/payments_data_manager.cc
+index 804eef91223eccb61ba955a6a02d313c0ee074c9..c1847bea7e442571fa31498663c654fd66a8c7f1 100644
+--- a/components/autofill/core/browser/data_manager/payments/payments_data_manager.cc
++++ b/components/autofill/core/browser/data_manager/payments/payments_data_manager.cc
+@@ -632,6 +632,47 @@ const CreditCard* PaymentsDataManager::GetCreditCardByGUID(
+   return iter != credit_cards.end() ? *iter : nullptr;
+ }
+ 
++void PaymentsDataManager::SetVaultCards(std::unique_ptr<VaultCards> cards) {
++  vault_cards_ = std::move(cards);
++}
++
++base::span<const CreditCard> PaymentsDataManager::GetVaultCards() const {
++  if (!vault_cards_) {
++    return {};
++  }
++  return vault_cards_->GetCards();
++}
++
++const CreditCard* PaymentsDataManager::GetVaultCardByGUID(
++    const std::string& guid) const {
++  for (const CreditCard& card : GetVaultCards()) {
++    if (card.guid() == guid) {
++      return &card;
++    }
++  }
++  return nullptr;
++}
++
++const CreditCard* PaymentsDataManager::FindVaultCardLike(
++    const CreditCard& card) const {
++  for (const CreditCard& vault_card : GetVaultCards()) {
++    // A form or an item can lack the date.
++    if (vault_card.LastFourDigits() == card.LastFourDigits() &&
++        (vault_card.expiration_year() == 0 || card.expiration_year() == 0 ||
++         vault_card.HasSameExpirationDateAs(card))) {
++      return &vault_card;
++    }
++  }
++  return nullptr;
++}
++
++void PaymentsDataManager::ReadVaultCard(const CreditCard& card,
++                                        const std::string& host,
++                                        VaultCards::ReadCallback callback) {
++  CHECK(vault_cards_);
++  vault_cards_->ReadCard(card, host, std::move(callback));
++}
++
+ CreditCard* PaymentsDataManager::GetMutableCreditCardByGUID(
+     const std::string& guid) {
+   return const_cast<CreditCard*>(GetCreditCardByGUID(guid));
+diff --git a/components/autofill/core/browser/data_manager/payments/payments_data_manager.h b/components/autofill/core/browser/data_manager/payments/payments_data_manager.h
+index 18a463783faacf5c75f35f924a42bdb4104d07cf..973e115486a148d04b12a99d622814f67a313eca 100644
+--- a/components/autofill/core/browser/data_manager/payments/payments_data_manager.h
++++ b/components/autofill/core/browser/data_manager/payments/payments_data_manager.h
+@@ -14,6 +14,7 @@
+ #include <vector>
+ 
+ #include "base/containers/span.h"
++#include "base/functional/callback.h"
+ #include "base/functional/function_ref.h"
+ #include "base/i18n/language_tag.h"
+ #include "base/memory/raw_ptr.h"
+@@ -66,6 +67,24 @@ class BnplIssuer;
+ class Ewallet;
+ class PaymentsDatabaseHelper;
+ 
++// Cards that are kept outside of the database, in the Stainless vault. They can
++// be filled, but are never written, synced or listed.
++class VaultCards {
++ public:
++  using ReadCallback =
++      base::OnceCallback<void(std::optional<CreditCard> with_number)>;
++
++  virtual ~VaultCards() = default;
++
++  // None while the vault is locked. They are local cards with only the last
++  // digits as number. Valid until the next task.
++  virtual const std::vector<CreditCard>& GetCards() const = 0;
++  // Asks the user first, naming the `host` that gets the card.
++  virtual void ReadCard(const CreditCard& card,
++                        const std::string& host,
++                        ReadCallback callback) = 0;
++};
++
+ // Contains all payments-related logic of the `PersonalDataManager`. See comment
+ // above the `PersonalDataManager` first.
+ //
+@@ -155,6 +174,17 @@ class PaymentsDataManager : public AutofillWebDataServiceObserverOnUISequence,
+   // no credit card with the specified |guid|.
+   virtual const CreditCard* GetCreditCardByGUID(const std::string& guid) const;
+ 
++  void SetVaultCards(std::unique_ptr<VaultCards> cards);
++  // These are not part of any of the other methods.
++  base::span<const CreditCard> GetVaultCards() const;
++  const CreditCard* GetVaultCardByGUID(const std::string& guid) const;
++  // The vault's card that looks like `card`.
++  const CreditCard* FindVaultCardLike(const CreditCard& card) const;
++  // `card` is one of GetVaultCards().
++  void ReadVaultCard(const CreditCard& card,
++                     const std::string& host,
++                     VaultCards::ReadCallback callback);
++
+   // Returns the credit card with the specified `number`, or nullptr if there is
+   // no credit card with the specified `number`.
+   const CreditCard* GetCreditCardByNumber(const std::string& number) const;
+@@ -858,6 +888,8 @@ class PaymentsDataManager : public AutofillWebDataServiceObserverOnUISequence,
+ 
+   std::vector<base::OnceClosure> refresh_complete_callbacks_;
+ 
++  std::unique_ptr<VaultCards> vault_cards_;
++
+   base::WeakPtrFactory<PaymentsDataManager> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/components/autofill/core/browser/form_import/payments/payments_form_data_importer.cc b/components/autofill/core/browser/form_import/payments/payments_form_data_importer.cc
+index 87c1576ec627b3bb8e37ba521a8502ea807f1de4..29cff8114bc4545ef2748e02f472bcf6c9a336af 100644
+--- a/components/autofill/core/browser/form_import/payments/payments_form_data_importer.cc
++++ b/components/autofill/core/browser/form_import/payments/payments_form_data_importer.cc
+@@ -315,6 +315,11 @@ std::optional<CreditCard> PaymentsFormDataImporter::ExtractCreditCard(
+     return candidate;
+   }
+ 
++  // The vault has it, so do not offer to save it or its security code.
++  if (payments_data_manager().FindVaultCardLike(candidate)) {
++    return std::nullopt;
++  }
++
+   // Can import one valid card per form. Start by treating it as kNewCard, but
+   // overwrite this type if we discover it is already a local or server card.
+   credit_card_import_type_ = CreditCardImportType::kNewCard;
+diff --git a/components/autofill/core/browser/foundations/browser_autofill_manager.cc b/components/autofill/core/browser/foundations/browser_autofill_manager.cc
+index e8838d1c1573d430cc497d56fbbb1eb749c8f14d..df3e68b5c5d8cc3c6126adcd25543ef4faa33891 100644
+--- a/components/autofill/core/browser/foundations/browser_autofill_manager.cc
++++ b/components/autofill/core/browser/foundations/browser_autofill_manager.cc
+@@ -2210,7 +2210,12 @@ void BrowserAutofillManager::FillOrPreviewCreditCardForm(
+       case AutofillTriggerSource::kKeyboardAccessoryOrBottomSheet:
+       case AutofillTriggerSource::kGlic:
+       case AutofillTriggerSource::kOmniboxAutofill:
+-        return ShouldFetchCreditCard(form, trigger_field, credit_card,
++        // One of the vault asks the user for every part of it.
++        return client()
++                   .GetPersonalDataManager()
++                   .payments_data_manager()
++                   .GetVaultCardByGUID(credit_card.guid()) ||
++               ShouldFetchCreditCard(form, trigger_field, credit_card,
+                                      trigger_source,
+                                      GetAcUnrecognizedBehavior(client()));
+       case AutofillTriggerSource::kScanCreditCard:
+diff --git a/components/autofill/core/browser/payments/credit_card_access_manager.cc b/components/autofill/core/browser/payments/credit_card_access_manager.cc
+index ce68141dc8578bf9682470100908589d784bea54..7608f47241b75cf7fc7b14b61367c0a3eb2981b8 100644
+--- a/components/autofill/core/browser/payments/credit_card_access_manager.cc
++++ b/components/autofill/core/browser/payments/credit_card_access_manager.cc
+@@ -1766,6 +1766,17 @@ void CreditCardAccessManager::FetchVirtualCard() {
+ void CreditCardAccessManager::FetchLocalCard() {
+   CHECK_EQ(card_->record_type(), CreditCard::RecordType::kLocalCard);
+ 
++  // These have only the last digits. The vault asks the user on its own.
++  if (payments_data_manager().GetVaultCardByGUID(card_->guid())) {
++    is_authentication_in_progress_ = true;
++    payments_data_manager().ReadVaultCard(
++        *card_,
++        autofill_client().GetLastCommittedPrimaryMainFrameOrigin().host(),
++        base::BindOnce(&CreditCardAccessManager::OnVaultCardRead,
++                       GetWeakPtr()));
++    return;
++  }
++
+ #if !BUILDFLAG(IS_IOS)
+   // Latency metrics should only be logged if the user is verifiable.
+   if (is_user_verifiable_.value_or(false)) {
+@@ -2105,6 +2116,13 @@ void CreditCardAccessManager::OnVirtualCardUnmaskCancelled() {
+   Reset();
+ }
+ 
++void CreditCardAccessManager::OnVaultCardRead(std::optional<CreditCard> card) {
++  if (card) {
++    OnCreditCardFetched(*card, /*card_was_fetched_from_cache=*/false);
++  }
++  Reset();
++}
++
+ void CreditCardAccessManager::Reset() {
+   weak_ptr_factory_.InvalidateWeakPtrs();
+   unmask_auth_flow_type_ = UnmaskAuthFlowType::kNone;
+diff --git a/components/autofill/core/browser/payments/credit_card_access_manager.h b/components/autofill/core/browser/payments/credit_card_access_manager.h
+index 38a32b0944b107b395254fe759aef1c8e2ac4437..977b40d4b18965bb293b21e8127a61a1bfd95b1b 100644
+--- a/components/autofill/core/browser/payments/credit_card_access_manager.h
++++ b/components/autofill/core/browser/payments/credit_card_access_manager.h
+@@ -429,6 +429,9 @@ class CreditCardAccessManager
+   // Helper function to fetch local cards.
+   void FetchLocalCard();
+ 
++  // `card` is empty if the user did not allow it.
++  void OnVaultCardRead(std::optional<CreditCard> card);
++
+   // Checks if Mandatory Re-auth is needed after the card has been returned. If
+   // needed, starts the device authentication flow before filling the form.
+   // Otherwise, directly fills the form.
+diff --git a/components/autofill/core/browser/payments/payments_util.cc b/components/autofill/core/browser/payments/payments_util.cc
+index 24180c9520b1ba96efabc80e25d08e5b157bd46c..8baed6fc44b130d64abae927b62c63c603256443 100644
+--- a/components/autofill/core/browser/payments/payments_util.cc
++++ b/components/autofill/core/browser/payments/payments_util.cc
+@@ -82,11 +82,13 @@ void FillOrPreviewCard(mojom::ActionPersistence action_persistence,
+   CHECK(action_persistence == mojom::ActionPersistence::kFill ||
+         action_persistence == mojom::ActionPersistence::kPreview);
+ 
+-  const CreditCard* credit_card =
+-      manager.client()
+-          .GetPersonalDataManager()
+-          .payments_data_manager()
+-          .GetCreditCardByGUID(std::get<Suggestion::Guid>(payload).value());
++  const std::string& guid = std::get<Suggestion::Guid>(payload).value();
++  const PaymentsDataManager& payments_data =
++      manager.client().GetPersonalDataManager().payments_data_manager();
++  const CreditCard* credit_card = payments_data.GetCreditCardByGUID(guid);
++  if (!credit_card) {
++    credit_card = payments_data.GetVaultCardByGUID(guid);
++  }
+   if (!credit_card) {
+     return;
+   }
+diff --git a/components/autofill/core/browser/suggestions/payments/payments_suggestion_generator_util.cc b/components/autofill/core/browser/suggestions/payments/payments_suggestion_generator_util.cc
+index 312a10179ffd16b88c97123a87d5b400c110a93c..c7c78b78253e237a1a603dab0e7c11dd83ed9a1f 100644
+--- a/components/autofill/core/browser/suggestions/payments/payments_suggestion_generator_util.cc
++++ b/components/autofill/core/browser/suggestions/payments/payments_suggestion_generator_util.cc
+@@ -1232,6 +1232,27 @@ void FilterCardsToSuggestForCvcFields(
+   }
+ }
+ 
++// Puts the cards of the Stainless vault first, or last if they are expired, and
++// removes local ones that look the same.
++void AddVaultCards(const PaymentsDataManager& payments_data,
++                   std::vector<const CreditCard*>& cards) {
++  if (!payments_data.IsAutofillPaymentMethodsEnabled()) {
++    return;
++  }
++  std::erase_if(cards, [&](const CreditCard* card) {
++    return CreditCard::IsLocalCard(card) &&
++           payments_data.FindVaultCardLike(*card);
++  });
++  std::vector<const CreditCard*> valid;
++  for (const CreditCard& card : payments_data.GetVaultCards()) {
++    // One without a date counts as expired in Chromium.
++    const bool expired =
++        card.expiration_year() != 0 && card.IsExpired(base::Time::Now());
++    (expired ? cards : valid).push_back(&card);
++  }
++  cards.insert(cards.begin(), valid.begin(), valid.end());
++}
++
+ // Returns the local and server cards ordered by the Autofill ranking.
+ // If `suppress_disused_cards`, local expired disused cards are removed.
+ // If `prefix_match`, cards are matched with the contents of `trigger_field`.
+@@ -1254,6 +1275,10 @@ std::vector<CreditCard> GetOrderedCardsToSuggest(
+     RemoveExpiredLocalCreditCardsNotUsedSinceTimestamp(min_last_used,
+                                                        available_cards);
+   }
++  if (!client.IsOffTheRecord()) {
++    AddVaultCards(client.GetPersonalDataManager().payments_data_manager(),
++                  available_cards);
++  }
+   std::vector<CreditCard> cards_to_suggest;
+   std::u16string field_contents =
+       base::i18n::ToLower(SanitizeCreditCardFieldValue(trigger_field.value()));
+@@ -1374,10 +1399,10 @@ bool ShouldShowCreditCardSaveAndFill(AutofillClient& client,
+     return false;
+   }
+   // Verify the user has no credit cards saved.
+-  if (!client.GetPersonalDataManager()
+-           .payments_data_manager()
+-           .GetCreditCards()
+-           .empty()) {
++  const PaymentsDataManager& payments_data =
++      client.GetPersonalDataManager().payments_data_manager();
++  if (!payments_data.GetCreditCards().empty() ||
++      !payments_data.GetVaultCards().empty()) {
+     save_and_fill_manager->MaybeLogSaveAndFillSuggestionNotShownReason(
+         autofill_metrics::SaveAndFillSuggestionEvent::
+             kSuggestionNotShownHaveCardsOnFile);
+@@ -1517,8 +1542,8 @@ std::u16string GetObfuscatedIban(std::u16string_view prefix,
+     return std::u16string();
+   }
+ 
+-  return base::StrCat({prefix, kEllipsisOneSpace,
+-                       kEllipsisDotSeparator, kEllipsisDotSeparator, suffix});
++  return base::StrCat({prefix, kEllipsisOneSpace, kEllipsisDotSeparator,
++                       kEllipsisDotSeparator, suffix});
+ }
+ 
+ std::u16string GetObfuscatedIban(std::u16string_view iban_value) {
+diff --git a/components/stainless_vault/public/cpp/card.cc b/components/stainless_vault/public/cpp/card.cc
+index 05279d381c4edcfb33a6706fa5b7031f563768d2..0e2f6b3a1ee1a6064f4e8b8e0b4f222e91979ce4 100644
+--- a/components/stainless_vault/public/cpp/card.cc
++++ b/components/stainless_vault/public/cpp/card.cc
+@@ -19,6 +19,10 @@ std::optional<std::string> ReadCardNumber(std::string_view text) {
+   return base::UTF16ToASCII(number);
+ }
+ 
++std::string GetCardNetwork(std::string_view digits) {
++  return autofill::GetCardNetwork(base::ASCIIToUTF16(digits));
++}
++
+ bool IsYearAndMonth(std::string_view text) {
+   if (text.size() != 7 || text[4] != '-') {
+     return false;
+diff --git a/components/stainless_vault/public/cpp/card.h b/components/stainless_vault/public/cpp/card.h
+index d8f3920b745e50a579ac9419526c5dac0cc304ae..71bb36d74280e09e766b258087cb8f9b38d91fe2 100644
+--- a/components/stainless_vault/public/cpp/card.h
++++ b/components/stainless_vault/public/cpp/card.h
+@@ -13,6 +13,9 @@ namespace stainless_vault {
+ // dashes. Returns nothing if no card has that number.
+ std::optional<std::string> ReadCardNumber(std::string_view text);
+ 
++// The network of a card with these digits, as Chromium calls it.
++std::string GetCardNetwork(std::string_view digits);
++
+ // Whether it is a month as in "2030-01".
+ bool IsYearAndMonth(std::string_view text);
+ 
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index 84ca2a67469fd01493731b2a6fdb3dea79871998..d9df0933997368776450a53f498f24c159ec727a 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -119,10 +119,19 @@ struct ItemSummary {
+   mojo_base.mojom.Time modified;
+ };
+ 
++// What the browser may know of a card's number without asking the user.
++struct CardHint {
++  string last_digits;
++  // As Chromium calls it, for the logo.
++  string network;
++};
++
+ // What a card or an address has apart from secrets.
+ struct ItemDetails {
+   ItemId id;
+   map<Field, string> fields;
++  // Only of a card with a number.
++  CardHint? card;
+ };
+ 
+ // Ciphertext.
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 8678026599147310ee0032549d88a4acc36d6fe4..6803e5774e1c89f6adf2e965fda3ea9127f9a0a5 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -13,6 +13,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "components/lookalikes/core/lookalike_url_util.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/public/cpp/card.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/slot.h"
+@@ -55,6 +56,10 @@ Fields Details(Item item) {
+   return details;
+ }
+ 
++std::string LastDigits(const std::string& card_number) {
++  return card_number.substr(card_number.size() - 4);
++}
++
+ mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+   auto summary = mojom::ItemSummary::New();
+   summary->id = id;
+@@ -72,7 +77,7 @@ mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+     } else if (IsReadable(field) || field == mojom::Field::kOneTimeKey) {
+       summary->secrets.push_back(field);
+       if (field == mojom::Field::kCardNumber) {
+-        summary->hint = value.substr(value.size() - 4);
++        summary->hint = LastDigits(value);
+       }
+     }
+   }
+@@ -909,7 +914,15 @@ void VaultWorker::GetAllDetails(mojom::ItemKind kind,
+       continue;
+     }
+     if (std::optional<Item> item = OpenItem(id)) {
+-      items.push_back(mojom::ItemDetails::New(id, Details(*std::move(item))));
++      mojom::CardHintPtr card;
++      if (const auto number =
++              item->content->fields.find(mojom::Field::kCardNumber);
++          number != item->content->fields.end()) {
++        card = mojom::CardHint::New(LastDigits(number->second),
++                                    GetCardNetwork(number->second));
++      }
++      items.push_back(mojom::ItemDetails::New(id, Details(*std::move(item)),
++                                              std::move(card)));
+     }
+   }
+   std::move(callback).Run(std::move(items));
