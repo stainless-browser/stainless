@@ -56,7 +56,10 @@ While the vault is unlocked, a login form offers its passwords in the same list 
 filled until you choose one.
 
 - **Exact address only.** No subdomains, related sites or apps, unlike Chromium's own saved passwords.
-- **Not inside another site.** A login form that another site embeds gets no suggestion from the vault.
+- **Inside another site, it asks.** If a page embeds the login form of another site, the list has a row such as "Fill
+  user for login.example, inside shop.example". Choosing it asks for Touch ID or your password every time and names both
+  sites. There is no row if a page around the form is plain HTTP. A user name field has room for one account; click the
+  password field to see all of them.
 - **Not after a certificate warning,** and not in Incognito.
 - **New passwords go only to the vault** once you have one. If it is locked, saving asks for Touch ID or your
   password first. Without Touch ID, saving is offered only while the vault is unlocked. For plain HTTP sites and

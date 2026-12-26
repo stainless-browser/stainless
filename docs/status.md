@@ -179,7 +179,7 @@ Open for the current source:
   in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
   space prompts and menus.
 - The vault's Touch ID prompt, and with it opening a note, changing how the vault opens and deleting it in a
-  real window. Also choosing one of its passwords in a login form, its other rows there (unlock, add this site,
+  real window. Also choosing one of its passwords in a login form, also one inside another site's page, its other rows there (unlock, add this site,
   lookalike warning), the save prompt, one of its addresses or cards in a form, importing saved passwords and deleting them, choosing a file to import,
   exporting, and copying or showing a value, such as a card's number. Making and using a passkey in the dialog of a real website too, also one that is only on this Mac, and
   that macOS asks only once for it. Also `ssh` and `git` with a key of the vault, with a real prompt, and a website that asks for one of its client certificates. These need a person: [how to check it](vault-design.md#checking-the-prompt). The
