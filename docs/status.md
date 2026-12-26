@@ -179,6 +179,7 @@ Open for the current source:
   question before an unencrypted site in private modes, the list of allowed permissions with a real device
   in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
   space prompts and menus.
+- A breach check of the vault's passwords against the real Have I Been Pwned service.
 - The vault's Touch ID prompt, and with it opening a note, changing how the vault opens and deleting it in a
   real window. Also choosing one of its passwords in a login form, also one inside another site's page, its other rows there (unlock, add this site,
   lookalike warning), the save prompt, one of its addresses, also with an email alias, or cards in a form, importing saved passwords and deleting them, choosing a file to import,

@@ -265,8 +265,8 @@ N = 2^20 are refused.
   is not built. Managed Incognito profiles, Guest and Hardened Onion never have a vault.
 - **Audit log:** records that a vault was created, a slot changed, or an export or import happened. By default it
   records no use of an item, because that would reveal browsing. Never a site, title or value.
-- **Breach checks:** the existing opt-in check should also run on unlocked items, and send the same five characters
-  of a hash. Not built: Checkup looks only at Chromium's own passwords.
+- **Breach checks:** the existing opt-in check can also run on unlocked items, and sends the same five characters
+  of a hash. The browser process loads the lists, and the worker compares them.
 - **Sync (#12):** would copy the encrypted items. The format is ready for it: random IDs, versions and no
   plaintext. No code for it now.
 - **Agents (#21):** will get handles with a purpose, an origin and an expiry. `reveal`, `copy` and `export` do not

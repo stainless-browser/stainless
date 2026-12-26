@@ -228,6 +228,22 @@ what is new, what the vault already has and what cannot be imported. **Import** 
   question. It only takes those with the same site, user name, password and note as an item in the vault, and checks
   that again right before. It cannot be undone: after that, only the vault has them.
 
+## Check your passwords
+
+**Check passwords** finds passwords of the vault that you should change. It runs only when you press **Check now**.
+
+- **Easy to guess:** short ones, and patterns such as repeated letters, rows of keys and dates. There is no list of
+  words, so a common word is only found by the breach check.
+- **Used more than once:** another item has the same password. One user name on several addresses of the same
+  domain counts as one account.
+- **Known from a breach:** only if [breach checks](threat-protection.md#password-breach-checks) are on in the
+  password manager's settings; they are off by default. Stainless then sends the first five characters of a hash of
+  each password to Have I Been Pwned, and nothing else. The vault's own process compares the answers, so neither
+  the passwords nor their full hashes leave it.
+
+If the breach check fails, the page says so instead of showing a clean result. The check does not ask for Touch ID,
+because it shows no password.
+
 ## Change how it opens
 
 Unlock the vault and open **Ways to unlock**. You can renew or turn off Touch ID, set, change or remove the passphrase,
@@ -267,8 +283,8 @@ stays in the Secure Enclave of the Mac that made it. Use the passphrase or the r
 
 ## Not there yet
 
-- Checkup, with its [breach checks](threat-protection.md#password-breach-checks) and weak and reused passwords, looks
-  only at Chromium's own passwords, not at the vault's.
+- Checkup in the password manager looks only at Chromium's own passwords, and the vault's check only at its own. A
+  password that is in both is not reported as used twice.
 - Incognito cannot use the vault of its profile.
 - One-time codes are copied by hand; the vault does not fill them into pages.
 - Sync between devices, and handles for agents. Both wait until Stainless has sync and agents.
