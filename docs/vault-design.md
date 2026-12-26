@@ -340,7 +340,7 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 7. CSV and CXF import, encrypted export
 8. Passkeys: [websites can use them](#passkeys-on-websites), they can be imported and exported, and one can be tied
    to this Mac. *Done*
-9. Cards, addresses and personas. Addresses are filled into forms too. *Still open:* filling cards
+9. Cards, addresses and personas. Both are filled into forms, a card only after the prompt. *Still open:* email aliases
 10. SSH keys and client certificates
 
 ## Decisions from the review
