@@ -1,0 +1,1313 @@
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 33755c9e34b3de34c17cdf58bd63cc3831cc93f7..7c13efd9b7856e3fdbeeeb80e44f4f2fe8dd3379 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -91,6 +91,7 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   <button id="new-token" type="button">New API token</button>
+   <button id="new-card" type="button">New card</button>
+   <button id="new-address" type="button">New address</button>
++  <button id="new-ssh-key" type="button">New SSH key</button>
+   <button id="new-note" type="button">New note</button></p>
+   <p id="empty">The vault is empty.</p>
+   <ul id="items" aria-label="Items"></ul>
+@@ -174,6 +175,23 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <p><button>Save</button>
+     <button id="close-address" type="button">Close</button></p>
+   </form>
++  <form id="ssh-key-editor" hidden>
++    <label for="ssh-key-title">Title, such as the server or website</label>
++    <input id="ssh-key-title" type="text" maxlength="200" required>
++    <label for="ssh-key-comment">Comment at the end of the public key, if you
++    want one</label>
++    <input id="ssh-key-comment" type="text" maxlength="200" autocomplete="off"
++        spellcheck="false">
++    <div id="ssh-key-public-row">
++      <label for="ssh-key-public">Public key. It is no secret: give it to the
++      server or website.</label>
++      <textarea id="ssh-key-public" rows="4" readonly spellcheck="false">
++</textarea>
++      <button id="copy-ssh-key" type="button">Copy public key</button>
++    </div>
++    <p><button>Save</button>
++    <button id="close-ssh-key" type="button">Close</button></p>
++  </form>
+   <div id="item-note" hidden>
+     <h2 id="item-note-title"></h2>
+     <p id="item-note-text"></p>
+@@ -224,9 +242,9 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <summary>Import a file</summary>
+     <p>Export your passwords there as CSV, or as an unencrypted CXF file, and
+     choose the file here. An export of a vault works too. You see what is in it
+-    before anything is added.</p>
+-    <label for="file">CSV, CXF or age file</label>
+-    <input id="file" type="file" accept=".csv,.json,.cxf,.age">
++    before anything is added. The file of an SSH key works too.</p>
++    <label for="file">CSV, CXF or age file, or a private SSH key</label>
++    <input id="file" type="file">
+     <form id="open-file" hidden>
+       <label for="file-passphrase">Passphrase of the file</label>
+       <input id="file-passphrase" type="password" autocomplete="off">
+@@ -359,7 +377,10 @@ const failures = {
+   bad_card: 'That is not the number of a card.',
+   bad_key: 'That is not a key for one-time codes that change with time.',
+   bad_site: 'One of the websites cannot be used. They need HTTPS.',
+-  wrong_file: 'Stainless cannot read passwords from that file.',
++  wrong_file: 'Stainless cannot read that file.',
++  encrypted_ssh_key: 'That key has a passphrase, which Stainless cannot ' +
++      'open. Copy the file, remove the passphrase of the copy with ' +
++      'ssh-keygen -p, and choose the copy.',
+   failed: 'That did not work. Nothing was changed.',
+ };
+ 
+@@ -404,7 +425,8 @@ function closeEditor() {
+   $('editor').hidden = true;
+   for (const id of ['password-title', 'sites', 'username', 'password', 'code-key',
+                     'token-title', 'token-sites', 'token', 'card-title',
+-                    'card-number', 'address-title',
++                    'card-number', 'address-title', 'ssh-key-title',
++                    'ssh-key-comment', 'ssh-key-public',
+                     ...cardDetails.map(name => 'card-' + name),
+                     ...addressDetails.map(name => 'address-' + name)]) {
+     $(id).value = '';
+@@ -417,6 +439,7 @@ function closeEditor() {
+   $('card-number').type = 'password';
+   $('card-editor').hidden = true;
+   $('address-editor').hidden = true;
++  $('ssh-key-editor').hidden = true;
+   $('item-note-title').textContent = '';
+   $('item-note-text').textContent = '';
+   $('item-note').hidden = true;
+@@ -580,6 +603,17 @@ function openAddress(item) {
+   return openDetails('address', addressDetails, item);
+ }
+ 
++function openSshKey(item) {
++  closeEditor();
++  editing = item ? item.id : '';
++  $('ssh-key-title').value = item ? item.title : '';
++  $('ssh-key-comment').value = item ? item.username : '';
++  $('ssh-key-public').value = item ? item.publicKey : '';
++  $('ssh-key-public-row').hidden = !item;
++  $('ssh-key-editor').hidden = false;
++  $('ssh-key-title').focus();
++}
++
+ function readDetails(kind, names) {
+   return Object.fromEntries(
+       names.map(name => [name, $(kind + '-' + name).value]));
+@@ -655,6 +689,7 @@ function renderItem(item) {
+       item.id, item.title,
+       [item.kind === 'passkey' ? 'Passkey for ' + item.passkeySite : '',
+        item.onlyThisMac ? 'only on this Mac' : '',
++       item.kind === 'ssh-key' ? 'SSH key' : '',
+        item.kind === 'card' ? 'Card that ends in ' + item.hint : item.hint,
+        item.username || new Date(item.modified).toLocaleDateString()]
+           .filter(Boolean).join(', '),
+@@ -676,6 +711,10 @@ function renderItem(item) {
+           openAddress(item);
+           return;
+         }
++        if (item.kind === 'ssh-key') {
++          openSshKey(item);
++          return;
++        }
+         const reply = !item.note ? {text: ''} :
+             await ask('reveal', item.id, 'note');
+         if (reply) openEditor(item.id, item.title, reply.text);
+@@ -913,6 +952,18 @@ $('show-password').addEventListener('click', () => show('password'));
+ $('new-card').addEventListener('click', () => openCard(null));
+ $('close-card').addEventListener('click', closeEditor);
+ $('show-card-number').addEventListener('click', () => show('card-number'));
++$('new-ssh-key').addEventListener('click', () => openSshKey(null));
++$('close-ssh-key').addEventListener('click', closeEditor);
++$('copy-ssh-key').addEventListener('click', async () => {
++  try {
++    await navigator.clipboard.writeText($('ssh-key-public').value);
++    say('The public key is copied.');
++  } catch (error) {
++    console.error(error);
++    $('ssh-key-public').select();
++    say('Copy the selected text.');
++  }
++});
+ $('new-address').addEventListener('click', () => openAddress(null));
+ $('close-address').addEventListener('click', closeEditor);
+ $('close-item-note').addEventListener('click', closeEditor);
+@@ -940,6 +991,14 @@ onSubmit('address-editor', async () => {
+     say('Saved.');
+   }
+ });
++onSubmit('ssh-key-editor', async () => {
++  const isNew = !editing;
++  if (await ask('saveSshKey', editing, $('ssh-key-title').value,
++                $('ssh-key-comment').value)) {
++    closeEditor();
++    say(isNew ? 'Saved. Open it to see the public key.' : 'Saved.');
++  }
++});
+ onSubmit('password-editor', async () => {
+   if (await ask('savePassword', editing, $('password-title').value,
+                 $('sites').value, $('username').value, $('password').value,
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 64ef99c9fce432cc91f6e92d3fc83b300fdf6df7..40d6b7517c168c88c6b8126316545deac421c10e 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -581,6 +581,20 @@ void VaultService::List(
+       std::move(callback), std::vector<mojom::ItemSummaryPtr>()));
+ }
+ 
++void VaultService::CreateSshKey(const std::string& title,
++                                const std::string& comment,
++                                ResultCallback callback) {
++  if (busy_ || state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  OnUsed();
++  worker_->CreateSshKey(
++      title, comment,
++      base::BindOnce(&VaultService::OnChange, session_factory_.GetWeakPtr(),
++                     AlwaysRun(std::move(callback))));
++}
++
+ void VaultService::Put(const std::optional<ItemId>& id,
+                        mojom::ItemContentPtr content,
+                        ResultCallback callback) {
+@@ -835,6 +849,8 @@ void VaultService::OnFileImported(ImportFileCallback callback,
+   if (result != mojom::ReadFileResult::kOk) {
+     std::move(callback).Run(result == mojom::ReadFileResult::kWrongPassphrase
+                                 ? VaultResult::kWrongSecret
++                            : result == mojom::ReadFileResult::kEncryptedSshKey
++                                ? VaultResult::kEncryptedSshKey
+                                 : VaultResult::kWrongFile,
+                             {});
+     return;
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 377b1dc5aa3c9a671fdacd2a4132f378624e30fc..86c3ad39a71c9e69f2e67b4fbeab9c719602356f 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -70,6 +70,8 @@ enum class VaultResult {
+   kNewerFormat,
+   // Not a file that can be imported.
+   kWrongFile,
++  // The file of an SSH key with a passphrase.
++  kEncryptedSshKey,
+   kFailed,
+ };
+ 
+@@ -180,6 +182,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void List(
+       base::OnceCallback<void(std::vector<mojom::ItemSummaryPtr>)> callback);
+   // Adds an item, or changes the one with `id`.
++  // A new key. Put() can change its title, comment and note.
++  void CreateSshKey(const std::string& title,
++                    const std::string& comment,
++                    ResultCallback callback);
+   void Put(const std::optional<ItemId>& id,
+            mojom::ItemContentPtr content,
+            ResultCallback callback);
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index efc65c85b994a9032d7466ce422b10fe7ff0e8e9..867cee679f5552fd7f4c0cecd3baae585ed76257 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -219,6 +219,44 @@ TEST_F(StainlessVaultServiceTest, ImportsAFile) {
+   EXPECT_EQ(List().size(), 5u);
+ }
+ 
++TEST_F(StainlessVaultServiceTest, MakesSshKeys) {
++  const auto create = [&](const std::string& title) {
++    base::test::TestFuture<VaultResult> done;
++    service_->CreateSshKey(title, "synthetic@example.test", done.GetCallback());
++    return done.Get();
++  };
++  EXPECT_EQ(create("Server"), VaultResult::kNotNow);
++  MakeVault();
++  EXPECT_NE(create(""), VaultResult::kOk);
++  EXPECT_EQ(create("Server"), VaultResult::kOk);
++  EXPECT_EQ(create("Server"), VaultResult::kOk);
++  auto items = List();
++  ASSERT_EQ(items.size(), 2u);
++  EXPECT_NE(items[0]->public_key, items[1]->public_key);
++  EXPECT_TRUE(items[0]->public_key.starts_with("ssh-ed25519 AAAA"));
++  EXPECT_TRUE(items[0]->public_key.ends_with(" synthetic@example.test"));
++  // Nothing can show or copy the key.
++  EXPECT_TRUE(items[0]->secrets.empty());
++  EXPECT_NE(Copy(items[0]->id, mojom::Field::kSshKey), VaultResult::kOk);
++
++  const auto put = [&](mojom::Field field, const std::string& value) {
++    auto content = mojom::ItemContent::New();
++    content->kind = mojom::ItemKind::kSshKey;
++    content->title = "Renamed";
++    content->fields[field] = value;
++    base::test::TestFuture<VaultResult> done;
++    service_->Put(items[0]->id, std::move(content), done.GetCallback());
++    return done.Get();
++  };
++  EXPECT_NE(put(mojom::Field::kSshKey, "AAAA"), VaultResult::kOk);
++  EXPECT_EQ(put(mojom::Field::kUsername, "other"), VaultResult::kOk);
++  const std::string line = items[0]->public_key;
++  const std::string changed = line.substr(0, line.rfind(' ')) + " other";
++  EXPECT_TRUE(std::ranges::contains(
++      List(), changed,
++      [](const mojom::ItemSummaryPtr& item) { return item->public_key; }));
++}
++
+ TEST_F(StainlessVaultServiceTest, ExportsAFileThatItCanImport) {
+   constexpr char kFilePassphrase[] = "synthetic file passphrase";
+   const auto export_file = [&](const std::string& passphrase) {
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 0a04d305fcf1d25515152accef5aba627ab1b895..218b404e5429aa078714f7c8018fad7775baf32d 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -86,6 +86,8 @@ const char* ResultName(VaultResult result) {
+       return "newer";
+     case VaultResult::kWrongFile:
+       return "wrong_file";
++    case VaultResult::kEncryptedSshKey:
++      return "encrypted_ssh_key";
+     case VaultResult::kFailed:
+       return "failed";
+   }
+@@ -105,6 +107,8 @@ const char* KindName(mojom::ItemKind kind) {
+       return "card";
+     case mojom::ItemKind::kAddress:
+       return "address";
++    case mojom::ItemKind::kSshKey:
++      return "ssh-key";
+   }
+ }
+ 
+@@ -181,6 +185,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("saveToken", 5, &VaultHandler::SaveToken);
+     Register("saveCard", 5, &VaultHandler::SaveCard);
+     Register("saveAddress", 4, &VaultHandler::SaveAddress);
++    Register("saveSshKey", 4, &VaultHandler::SaveSshKey);
+     Register("getDetails", 2, &VaultHandler::GetDetails);
+     Register("copy", 3, &VaultHandler::Copy);
+     Register("reveal", 3, &VaultHandler::Reveal);
+@@ -284,6 +289,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               .Set("sites", std::move(sites))
+               .Set("title", item->title)
+               .Set("hint", item->hint)
++              .Set("publicKey", item->public_key)
+               .Set("secret", std::ranges::any_of(
+                                  item->secrets,
+                                  [](mojom::Field field) {
+@@ -569,6 +575,26 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               WithDetails(mojom::ItemKind::kAddress, args), Reply(callback));
+   }
+ 
++  // Makes a new key if there is no ID.
++  void SaveSshKey(VaultService& vault,
++                  const base::Value& callback,
++                  const base::ListValue& args) {
++    const std::optional<ItemId> id = ParseId(args[1].GetString());
++    const std::string title(
++        base::TrimWhitespaceASCII(args[2].GetString(), base::TRIM_ALL));
++    const std::string comment(
++        base::TrimWhitespaceASCII(args[3].GetString(), base::TRIM_ALL));
++    if (!id) {
++      vault.CreateSshKey(title, comment, Reply(callback));
++      return;
++    }
++    auto content = mojom::ItemContent::New();
++    content->kind = mojom::ItemKind::kSshKey;
++    content->title = title;
++    content->fields[mojom::Field::kUsername] = comment;
++    vault.Put(id, std::move(content), Reply(callback));
++  }
++
+   // The title and the details that the page sent. Empty ones are removed.
+   static mojom::ItemContentPtr WithDetails(mojom::ItemKind kind,
+                                            const base::ListValue& args) {
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index cb8a108eb0f50ae859ea1a7a6429cd2189945f64..7dde9e0f267406182c203a253a65ef633fb32c89 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -58,6 +58,8 @@ source_set("worker") {
+     "worker/passkey.h",
+     "worker/process_hardening.h",
+     "worker/process_hardening_mac.cc",
++    "worker/ssh_key.cc",
++    "worker/ssh_key.h",
+     "worker/vault_worker.cc",
+     "worker/vault_worker.h",
+   ]
+@@ -94,6 +96,7 @@ source_set("unit_tests") {
+     "worker/import_file_unittest.cc",
+     "worker/item_unittest.cc",
+     "worker/passkey_unittest.cc",
++    "worker/ssh_key_unittest.cc",
+     "worker/vault_worker_unittest.cc",
+   ]
+   deps = [
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index d9df0933997368776450a53f498f24c159ec727a..dbdbea2cbc9b8e6409fe8a6ff4a63477039bc293 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -38,6 +38,8 @@ enum ItemKind {
+   kCard = 5,
+   // Of a person: also the name, email address and phone number.
+   kAddress = 6,
++  // Only the worker makes one, or reads it from a file.
++  kSshKey = 7,
+ };
+ 
+ enum Field {
+@@ -81,6 +83,9 @@ enum Field {
+   kRegion = 22,
+   // Two letters, as in ISO 3166-1.
+   kCountry = 23,
++
++  // PKCS#8. Never leaves the worker, except in an encrypted export.
++  kSshKey = 24,
+ };
+ 
+ struct ItemContent {
+@@ -113,6 +118,8 @@ struct ItemSummary {
+   array<Field> secrets;
+   // Only for kPasskey.
+   PasskeyInfo? passkey;
++  // Only for kSshKey: a line for authorized_keys.
++  string public_key;
+   // Tells cards and addresses apart: the last digits, or the name.
+   string hint;
+   mojo_base.mojom.Time created;
+@@ -193,6 +200,8 @@ enum ReadFileResult {
+   kWrongFile,
+   // Also if none was given.
+   kWrongPassphrase,
++  // An SSH key with a passphrase of its own.
++  kEncryptedSshKey,
+ };
+ 
+ enum UnlockResult {
+@@ -326,6 +335,8 @@ interface VaultWorker {
+   // All items as an encrypted file: CXF in an age file. Returns nothing if they
+   // do not fit.
+   Export(string passphrase) => (array<uint8>? file);
++  // Adds a new key. Put() can only change its title, comment and note.
++  CreateSshKey(string title, string comment) => (Change? change);
+   // Adds items from somewhere else. Without `write` it only says what would
+   // happen. Returns nothing if they do not fit.
+   Import(array<ItemContent> items, bool write) => (ImportReport? report);
+diff --git a/components/stainless_vault/vault_fuzz_unittest.cc b/components/stainless_vault/vault_fuzz_unittest.cc
+index 8855d566e3c0fc3b0a25c28c8cad4fba6b1ac82a..836b435f141bcdb53b8a0f90bd444792da6a70f2 100644
+--- a/components/stainless_vault/vault_fuzz_unittest.cc
++++ b/components/stainless_vault/vault_fuzz_unittest.cc
+@@ -95,7 +95,10 @@ FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyImportFile)
+                  "a,https://a.test,\"b\",\"c\"\"\",d,e\n"},
+                 {R"({"version":{"major":1},"accounts":[{"items":[{"title":"a",)"
+                  R"("credentials":[{"type":"note","content":{"value":"b"}},)"
+-                 R"({"type":"totp","secret":"GEZDGNBV"}]}]}]})"}});
++                 R"({"type":"totp","secret":"GEZDGNBV"}]}]}]})"},
++                {"-----BEGIN OPENSSH PRIVATE KEY-----\n"
++                 "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAA\n"
++                 "-----END OPENSSH PRIVATE KEY-----\n"}});
+ 
+ }  // namespace
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/cxf.cc b/components/stainless_vault/worker/cxf.cc
+index 4c86e21555c936b8a754141400f07e4ff794ba8b..b0a97d03eb0aea4cfb6dd7a40e74de0dc683a020 100644
+--- a/components/stainless_vault/worker/cxf.cc
++++ b/components/stainless_vault/worker/cxf.cc
+@@ -23,6 +23,7 @@
+ #include "components/stainless_vault/vault.h"
+ #include "components/stainless_vault/worker/import_helpers.h"
+ #include "components/stainless_vault/worker/passkey.h"
++#include "components/stainless_vault/worker/ssh_key.h"
+ 
+ namespace stainless_vault {
+ namespace {
+@@ -159,6 +160,12 @@ class ItemReader {
+       auto passkey = New(ItemKind::kPasskey);
+       passkey->fields = PasskeyFields(credential);
+       Finish(std::move(passkey));
++    } else if (type == "ssh-key") {
++      auto key = New(ItemKind::kSshKey);
++      // Not checked, like a passkey.
++      key->fields[Field::kSshKey] = Text(credential, "privateKey");
++      key->fields[Field::kUsername] = Text(credential, "keyComment");
++      Finish(std::move(key));
+     } else if (type == "credit-card") {
+       ReadCard(credential);
+     } else if (type == "address") {
+@@ -438,6 +445,16 @@ DictValue WriteItem(const ExportItem& source) {
+     }
+     credentials.Append(std::move(credential));
+   }
++  if (const auto key = SshKey::FromFields(content.fields)) {
++    auto credential = DictValue()
++                          .Set("type", "ssh-key")
++                          .Set("keyType", key->type())
++                          .Set("privateKey", *field(Field::kSshKey));
++    if (username) {
++      credential.Set("keyComment", *username);
++    }
++    credentials.Append(std::move(credential));
++  }
+   if (const std::string* text = field(Field::kOneTimeKey)) {
+     if (const std::optional<OneTimeKey> key = ReadOneTimeKey(*text)) {
+       credentials.Append(DictValue()
+diff --git a/components/stainless_vault/worker/cxf_unittest.cc b/components/stainless_vault/worker/cxf_unittest.cc
+index 70dc32da9693f44376476e0eb3352c78e5335b3e..fde2fd006ba14df5d207eb64d948cc6f5776a3cb 100644
+--- a/components/stainless_vault/worker/cxf_unittest.cc
++++ b/components/stainless_vault/worker/cxf_unittest.cc
+@@ -7,6 +7,7 @@
+ #include "base/strings/strcat.h"
+ #include "components/stainless_vault/worker/import_file.h"
+ #include "components/stainless_vault/worker/passkey.h"
++#include "components/stainless_vault/worker/ssh_key.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "url/gurl.h"
+ 
+@@ -94,7 +95,7 @@ TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
+   const std::vector<url::Origin> sites = {
+       url::Origin::Create(GURL("https://example.test")),
+       url::Origin::Create(GURL("https://login.example.test:444"))};
+-  std::vector<ExportItem> items(7);
++  std::vector<ExportItem> items(8);
+   items[0].item.content = mojom::ItemContent::New(
+       ItemKind::kPassword, "Synthetic \u00e9", sites,
+       Fields{{Field::kUsername, "user"},
+@@ -136,6 +137,10 @@ TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
+   items[6].item.content = mojom::ItemContent::New(
+       ItemKind::kAddress, "Only an email address", std::vector<url::Origin>(),
+       Fields{{Field::kEmail, "user@example.test"}});
++  SshKey key = SshKey::Create();
++  key.comment = "synthetic@example.test";
++  items[7].item.content = mojom::ItemContent::New(
++      ItemKind::kSshKey, "Server", std::vector<url::Origin>(), key.ToFields());
+   const base::Time time = base::Time::UnixEpoch() + base::Seconds(1700000000);
+   for (ExportItem& item : items) {
+     item.item.created = time;
+diff --git a/components/stainless_vault/worker/import_file.cc b/components/stainless_vault/worker/import_file.cc
+index 9e19abbda65cb310bebd6047f19abe98bbed02e3..bdcf24bf744fdf392afcedef22815b222847e9b3 100644
+--- a/components/stainless_vault/worker/import_file.cc
++++ b/components/stainless_vault/worker/import_file.cc
+@@ -14,6 +14,7 @@
+ #include "components/stainless_vault/vault.h"
+ #include "components/stainless_vault/worker/cxf.h"
+ #include "components/stainless_vault/worker/import_helpers.h"
++#include "components/stainless_vault/worker/ssh_key.h"
+ 
+ namespace stainless_vault {
+ namespace {
+@@ -182,17 +183,33 @@ class Reader {
+ 
+ }  // namespace
+ 
+-std::optional<std::vector<mojom::ItemContentPtr>> ReadImportFile(
+-    std::string_view text) {
++base::expected<std::vector<mojom::ItemContentPtr>, mojom::ReadFileResult>
++ReadImportFile(std::string_view text) {
++  std::vector<mojom::ItemContentPtr> items;
+   if (base::TrimWhitespaceASCII(text, base::TRIM_LEADING).starts_with('{')) {
+-    return ReadCxf(text);
++    auto read = ReadCxf(text);
++    if (!read) {
++      return base::unexpected(mojom::ReadFileResult::kWrongFile);
++    }
++    return *std::move(read);
++  }
++  if (const auto key = SshKey::FromFile(text); key.has_value()) {
++    auto item = mojom::ItemContent::New();
++    item->kind = mojom::ItemKind::kSshKey;
++    item->fields = key->ToFields();
++    SetTitle(*item, key->comment, "SSH key");
++    items.push_back(std::move(item));
++    return items;
++  } else if (key.error() != SshKeyError::kNotAKey) {
++    return base::unexpected(key.error() == SshKeyError::kEncrypted
++                                ? mojom::ReadFileResult::kEncryptedSshKey
++                                : mojom::ReadFileResult::kWrongFile);
+   }
+   const std::optional<std::vector<Row>> rows = ReadCsv(text);
+   Reader reader;
+   if (!rows || rows->empty() || !reader.ReadHeader(rows->front())) {
+-    return std::nullopt;
++    return base::unexpected(mojom::ReadFileResult::kWrongFile);
+   }
+-  std::vector<mojom::ItemContentPtr> items;
+   for (const Row& row : base::span(*rows).subspan<1u>()) {
+     items.push_back(reader.ReadItem(row));
+   }
+diff --git a/components/stainless_vault/worker/import_file.h b/components/stainless_vault/worker/import_file.h
+index 456af37996573f994883c50b18cf3a7c4197b919..c4993d0f94336dc0d3fab03aa5fe3da9d5e81bed 100644
+--- a/components/stainless_vault/worker/import_file.h
++++ b/components/stainless_vault/worker/import_file.h
+@@ -3,19 +3,19 @@
+ #ifndef COMPONENTS_STAINLESS_VAULT_WORKER_IMPORT_FILE_H_
+ #define COMPONENTS_STAINLESS_VAULT_WORKER_IMPORT_FILE_H_
+ 
+-#include <optional>
+ #include <string_view>
+ #include <vector>
+ 
++#include "base/types/expected.h"
+ #include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
+ 
+ namespace stainless_vault {
+ 
+-// Reads a CSV or CXF file that another password manager wrote.
+-// What the vault cannot keep is in the result too, for the import to refuse.
+-// Returns nothing if it is not such a file.
+-std::optional<std::vector<mojom::ItemContentPtr>> ReadImportFile(
+-    std::string_view text);
++// Reads a CSV or CXF file that another password manager wrote, or the file of
++// an SSH key. What the vault cannot keep is in the result too, for the import
++// to refuse.
++base::expected<std::vector<mojom::ItemContentPtr>, mojom::ReadFileResult>
++ReadImportFile(std::string_view text);
+ 
+ }  // namespace stainless_vault
+ 
+diff --git a/components/stainless_vault/worker/item.cc b/components/stainless_vault/worker/item.cc
+index 0eca337ad5b93da5b33d5c0a0a4d4179444a64ee..23209c6d94d79ec3673bb9ddbf3e86d456a5723b 100644
+--- a/components/stainless_vault/worker/item.cc
++++ b/components/stainless_vault/worker/item.cc
+@@ -15,6 +15,7 @@
+ #include "components/stainless_vault/public/cpp/card.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/worker/passkey.h"
++#include "components/stainless_vault/worker/ssh_key.h"
+ #include "url/gurl.h"
+ 
+ namespace stainless_vault {
+@@ -41,7 +42,8 @@ bool IsFieldAllowed(mojom::ItemKind kind, mojom::Field field) {
+     case mojom::Field::kUsername:
+       return kind == mojom::ItemKind::kPassword ||
+              kind == mojom::ItemKind::kToken ||
+-             kind == mojom::ItemKind::kPasskey;
++             kind == mojom::ItemKind::kPasskey ||
++             kind == mojom::ItemKind::kSshKey;
+     case mojom::Field::kPassword:
+     case mojom::Field::kOneTimeKey:
+       return kind == mojom::ItemKind::kPassword;
+@@ -70,6 +72,8 @@ bool IsFieldAllowed(mojom::ItemKind kind, mojom::Field field) {
+     case mojom::Field::kRegion:
+     case mojom::Field::kCountry:
+       return kind == mojom::ItemKind::kAddress;
++    case mojom::Field::kSshKey:
++      return kind == mojom::ItemKind::kSshKey;
+   }
+ }
+ 
+@@ -119,6 +123,8 @@ bool IsContentAllowed(const mojom::ItemContent& content) {
+        !content.fields.contains(mojom::Field::kCardNumber)) ||
+       (content.kind == mojom::ItemKind::kPasskey &&
+        !Passkey::FromFields(content.fields)) ||
++      (content.kind == mojom::ItemKind::kSshKey &&
++       !SshKey::FromFields(content.fields)) ||
+       !std::ranges::all_of(content.origins, IsOriginAllowed)) {
+     return false;
+   }
+diff --git a/components/stainless_vault/worker/ssh_key.cc b/components/stainless_vault/worker/ssh_key.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..352056e4f678c10b1dd5cff797ebe459d61bd19a
+--- /dev/null
++++ b/components/stainless_vault/worker/ssh_key.cc
+@@ -0,0 +1,346 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/ssh_key.h"
++
++#include <algorithm>
++#include <array>
++#include <iterator>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/base64url.h"
++#include "base/check.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/containers/to_vector.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "crypto/openssl_util.h"
++#include "third_party/boringssl/src/include/openssl/base.h"
++#include "third_party/boringssl/src/include/openssl/bn.h"
++#include "third_party/boringssl/src/include/openssl/bytestring.h"
++#include "third_party/boringssl/src/include/openssl/evp.h"
++#include "third_party/boringssl/src/include/openssl/mem.h"
++#include "third_party/boringssl/src/include/openssl/rsa.h"
++
++namespace stainless_vault {
++namespace {
++
++using crypto::keypair::PrivateKey;
++
++constexpr std::string_view kEd25519 = "ssh-ed25519";
++constexpr std::string_view kEcdsa = "ecdsa-sha2-nistp256";
++constexpr std::string_view kCurve = "nistp256";
++constexpr std::string_view kRsa = "ssh-rsa";
++constexpr std::string_view kMagic("openssh-key-v1\0", 15);
++constexpr size_t kMinRsaBits = 2048;
++constexpr size_t kMaxRsaBits = 8192;
++
++base::span<const uint8_t> Bytes(const CBS& cbs) {
++  // SAFETY: BoringSSL has a pointer and the number of bytes.
++  return UNSAFE_BUFFERS(base::span(CBS_data(&cbs), CBS_len(&cbs)));
++}
++
++// Reads a string of the SSH protocol: its size and its bytes.
++bool GetString(CBS& from, CBS& string) {
++  uint32_t size;
++  return CBS_get_u32(&from, &size) && CBS_get_bytes(&from, &string, size);
++}
++
++bool GetText(CBS& from, std::string& text) {
++  CBS string;
++  if (!GetString(from, string)) {
++    return false;
++  }
++  text = std::string(base::as_string_view(Bytes(string)));
++  return true;
++}
++
++// A number that is not negative.
++bssl::UniquePtr<BIGNUM> GetNumber(CBS& from) {
++  CBS bytes;
++  if (!GetString(from, bytes) || CBS_len(&bytes) == 0 ||
++      (Bytes(bytes).front() & 0x80)) {
++    return nullptr;
++  }
++  return bssl::UniquePtr<BIGNUM>(
++      BN_bin2bn(CBS_data(&bytes), CBS_len(&bytes), nullptr));
++}
++
++void AddString(CBB& to, base::span<const uint8_t> bytes) {
++  CHECK(CBB_add_u32(&to, static_cast<uint32_t>(bytes.size())));
++  CHECK(CBB_add_bytes(&to, bytes.data(), bytes.size()));
++}
++
++void AddNumber(CBB& to, const BIGNUM* number) {
++  std::vector<uint8_t> bytes(BN_num_bytes(number) + 1);
++  CHECK(BN_bn2bin_padded(bytes.data(), bytes.size(), number));
++  // The first byte is only there if the number would look negative without.
++  AddString(to, bytes[1] & 0x80 ? base::span(bytes)
++                                : base::span(bytes).subspan<1u>());
++}
++
++std::vector<uint8_t> Finish(CBB& cbb) {
++  CHECK(CBB_flush(&cbb));
++  // SAFETY: BoringSSL returns the bytes and their number.
++  return base::ToVector(
++      UNSAFE_BUFFERS(base::span(CBB_data(&cbb), CBB_len(&cbb))));
++}
++
++bssl::UniquePtr<EVP_PKEY> ParsePublicKey(const PrivateKey& key) {
++  const std::vector<uint8_t> info = key.ToSubjectPublicKeyInfo();
++  CBS cbs(info);
++  bssl::UniquePtr<EVP_PKEY> parsed(EVP_parse_public_key(&cbs));
++  CHECK(parsed);
++  return parsed;
++}
++
++bool IsUsable(const PrivateKey& key) {
++  if (key.IsRsa()) {
++    const size_t bits = EVP_PKEY_bits(ParsePublicKey(key).get());
++    return bits >= kMinRsaBits && bits <= kMaxRsaBits;
++  }
++  return key.IsEd25519() || key.IsEcP256();
++}
++
++std::optional<PrivateKey> ReadEd25519(CBS& from) {
++  CBS public_key, both;
++  if (!GetString(from, public_key) || !GetString(from, both) ||
++      CBS_len(&public_key) != 32 || CBS_len(&both) != 64) {
++    return std::nullopt;
++  }
++  const PrivateKey key =
++      PrivateKey::FromEd25519PrivateKey(Bytes(both).first<32u>());
++  // The file has it twice.
++  if (base::span(key.ToEd25519PublicKey()) != Bytes(public_key) ||
++      Bytes(both).last(32u) != Bytes(public_key)) {
++    return std::nullopt;
++  }
++  return key;
++}
++
++std::optional<PrivateKey> ReadEcdsa(CBS& from) {
++  std::string curve;
++  CBS point;
++  if (!GetText(from, curve) || curve != kCurve || !GetString(from, point)) {
++    return std::nullopt;
++  }
++  const bssl::UniquePtr<BIGNUM> scalar = GetNumber(from);
++  std::array<uint8_t, 32> bytes;
++  if (!scalar || !BN_bn2bin_padded(bytes.data(), bytes.size(), scalar.get())) {
++    return std::nullopt;
++  }
++  std::optional<PrivateKey> key = PrivateKey::FromEcP256PrivateScalar(bytes);
++  OPENSSL_cleanse(bytes.data(), bytes.size());
++  if (!key || base::span(key->ToUncompressedX962Point()) != Bytes(point)) {
++    return std::nullopt;
++  }
++  return key;
++}
++
++std::optional<PrivateKey> ReadRsa(CBS& from) {
++  const bssl::UniquePtr<BIGNUM> n = GetNumber(from);
++  const bssl::UniquePtr<BIGNUM> e = GetNumber(from);
++  const bssl::UniquePtr<BIGNUM> d = GetNumber(from);
++  const bssl::UniquePtr<BIGNUM> iqmp = GetNumber(from);
++  const bssl::UniquePtr<BIGNUM> p = GetNumber(from);
++  const bssl::UniquePtr<BIGNUM> q = GetNumber(from);
++  if (!n || !e || !d || !iqmp || !p || !q ||
++      BN_num_bits(n.get()) > kMaxRsaBits || BN_cmp(d.get(), n.get()) >= 0 ||
++      BN_cmp(p.get(), n.get()) >= 0 || BN_cmp(q.get(), n.get()) >= 0) {
++    return std::nullopt;
++  }
++  // SSH leaves out two numbers that others want.
++  const bssl::UniquePtr<BN_CTX> context(BN_CTX_new());
++  const auto exponent = [&](const BIGNUM* prime) {
++    bssl::UniquePtr<BIGNUM> less(BN_dup(prime));
++    bssl::UniquePtr<BIGNUM> result(BN_new());
++    if (!less || !result || !BN_sub_word(less.get(), 1) ||
++        BN_is_zero(less.get()) ||
++        !BN_mod(result.get(), d.get(), less.get(), context.get())) {
++      result.reset();
++    }
++    return result;
++  };
++  const bssl::UniquePtr<BIGNUM> dmp1 = exponent(p.get());
++  const bssl::UniquePtr<BIGNUM> dmq1 = exponent(q.get());
++  if (!dmp1 || !dmq1) {
++    return std::nullopt;
++  }
++  // This checks that the numbers belong together.
++  const bssl::UniquePtr<RSA> rsa(
++      RSA_new_private_key(n.get(), e.get(), d.get(), p.get(), q.get(),
++                          dmp1.get(), dmq1.get(), iqmp.get()));
++  const bssl::UniquePtr<EVP_PKEY> key(EVP_PKEY_new());
++  bssl::ScopedCBB cbb;
++  if (!rsa || !EVP_PKEY_set1_RSA(key.get(), rsa.get()) ||
++      !CBB_init(cbb.get(), 0) ||
++      !EVP_marshal_private_key(cbb.get(), key.get())) {
++    return std::nullopt;
++  }
++  std::vector<uint8_t> info = Finish(*cbb.get());
++  std::optional<PrivateKey> result = PrivateKey::FromPrivateKeyInfo(info);
++  OPENSSL_cleanse(info.data(), info.size());
++  return result;
++}
++
++// The bytes between the lines of a PEM file.
++std::optional<std::vector<uint8_t>> ReadPem(std::string_view text,
++                                            std::string_view name) {
++  const std::string begin = base::StrCat({"-----BEGIN ", name, "-----"});
++  const std::string end = base::StrCat({"-----END ", name, "-----"});
++  if (!text.starts_with(begin) || !text.ends_with(end) ||
++      text.size() < begin.size() + end.size()) {
++    return std::nullopt;
++  }
++  text.remove_prefix(begin.size());
++  text.remove_suffix(end.size());
++  std::string body;
++  base::RemoveChars(text, base::kWhitespaceASCII, &body);
++  return base::Base64Decode(body);
++}
++
++}  // namespace
++
++SshKey::SshKey(PrivateKey key) : key_(std::move(key)) {}
++SshKey::SshKey(SshKey&&) = default;
++SshKey& SshKey::operator=(SshKey&&) = default;
++SshKey::~SshKey() = default;
++
++SshKey SshKey::Create() {
++  return SshKey(PrivateKey::GenerateEd25519());
++}
++
++std::optional<SshKey> SshKey::FromFields(const Fields& fields) {
++  crypto::OpenSSLErrStackTracer tracer(FROM_HERE);
++  const auto text = fields.find(mojom::Field::kSshKey);
++  const auto info =
++      text == fields.end()
++          ? std::nullopt
++          : base::Base64UrlDecode(text->second,
++                                  base::Base64UrlDecodePolicy::IGNORE_PADDING);
++  auto key = info ? PrivateKey::FromPrivateKeyInfo(*info) : std::nullopt;
++  if (!key || !IsUsable(*key)) {
++    return std::nullopt;
++  }
++  SshKey result(*std::move(key));
++  if (const auto comment = fields.find(mojom::Field::kUsername);
++      comment != fields.end()) {
++    result.comment = comment->second;
++  }
++  return result;
++}
++
++base::expected<SshKey, SshKeyError> SshKey::FromFile(std::string_view text) {
++  crypto::OpenSSLErrStackTracer tracer(FROM_HERE);
++  text = base::TrimWhitespaceASCII(text, base::TRIM_ALL);
++  if (!text.starts_with("-----BEGIN ") ||
++      text.substr(0, text.find('\n')).find("PRIVATE KEY-----") ==
++          std::string_view::npos) {
++    return base::unexpected(SshKeyError::kNotAKey);
++  }
++  if (text.starts_with("-----BEGIN ENCRYPTED") ||
++      text.find("Proc-Type: 4,ENCRYPTED") != std::string_view::npos) {
++    return base::unexpected(SshKeyError::kEncrypted);
++  }
++  const base::unexpected<SshKeyError> unusable(SshKeyError::kUnusable);
++  if (const auto info = ReadPem(text, "PRIVATE KEY")) {
++    auto key = PrivateKey::FromPrivateKeyInfo(*info);
++    if (!key || !IsUsable(*key)) {
++      return unusable;
++    }
++    return SshKey(*std::move(key));
++  }
++
++  // https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.key
++  const auto file = ReadPem(text, "OPENSSH PRIVATE KEY");
++  if (!file) {
++    return unusable;
++  }
++  CBS cbs(*file);
++  CBS magic, options, public_key, secrets;
++  std::string cipher, kdf;
++  uint32_t keys;
++  if (!CBS_get_bytes(&cbs, &magic, kMagic.size()) ||
++      base::as_string_view(Bytes(magic)) != kMagic || !GetText(cbs, cipher) ||
++      !GetText(cbs, kdf) || !GetString(cbs, options) ||
++      !CBS_get_u32(&cbs, &keys) || keys != 1 || !GetString(cbs, public_key)) {
++    return unusable;
++  }
++  if (cipher != "none" || kdf != "none") {
++    return base::unexpected(SshKeyError::kEncrypted);
++  }
++  uint32_t check, check_again;
++  std::string type;
++  if (!GetString(cbs, secrets) || CBS_len(&cbs) != 0 ||
++      !CBS_get_u32(&secrets, &check) || !CBS_get_u32(&secrets, &check_again) ||
++      check != check_again || !GetText(secrets, type)) {
++    return unusable;
++  }
++  std::optional<PrivateKey> key = type == kEd25519 ? ReadEd25519(secrets)
++                                  : type == kEcdsa ? ReadEcdsa(secrets)
++                                  : type == kRsa   ? ReadRsa(secrets)
++                                                   : std::nullopt;
++  std::string comment;
++  if (!key || !IsUsable(*key) || !GetText(secrets, comment)) {
++    return unusable;
++  }
++  SshKey result(*std::move(key));
++  if (base::IsStringUTF8(comment)) {
++    result.comment = std::move(comment);
++  }
++  if (base::span(result.PublicKey()) != Bytes(public_key)) {
++    return unusable;
++  }
++  return result;
++}
++
++Fields SshKey::ToFields() const {
++  std::vector<uint8_t> info = key_.ToPrivateKeyInfo();
++  Fields fields = {
++      {mojom::Field::kSshKey,
++       base::Base64UrlEncode(info, base::Base64UrlEncodePolicy::OMIT_PADDING)}};
++  OPENSSL_cleanse(info.data(), info.size());
++  if (!comment.empty()) {
++    fields[mojom::Field::kUsername] = comment;
++  }
++  return fields;
++}
++
++std::string_view SshKey::type() const {
++  return key_.IsEd25519() ? kEd25519 : key_.IsEcP256() ? kEcdsa : kRsa;
++}
++
++std::vector<uint8_t> SshKey::PublicKey() const {
++  bssl::ScopedCBB cbb;
++  CHECK(CBB_init(cbb.get(), 512));
++  AddString(*cbb.get(), base::as_byte_span(type()));
++  if (key_.IsEd25519()) {
++    AddString(*cbb.get(), key_.ToEd25519PublicKey());
++  } else if (key_.IsEcP256()) {
++    AddString(*cbb.get(), base::as_byte_span(kCurve));
++    AddString(*cbb.get(), key_.ToUncompressedX962Point());
++  } else {
++    const bssl::UniquePtr<EVP_PKEY> parsed = ParsePublicKey(key_);
++    const RSA* rsa = EVP_PKEY_get0_RSA(parsed.get());
++    AddNumber(*cbb.get(), RSA_get0_e(rsa));
++    AddNumber(*cbb.get(), RSA_get0_n(rsa));
++  }
++  return Finish(*cbb.get());
++}
++
++std::string SshKey::PublicKeyLine() const {
++  std::string line =
++      base::StrCat({type(), " ", base::Base64Encode(PublicKey())});
++  // A comment with a line break could add a line of its own.
++  std::string shown;
++  std::ranges::copy_if(comment, std::back_inserter(shown), [](char c) {
++    return !base::IsAsciiControl(static_cast<unsigned char>(c));
++  });
++  if (!shown.empty()) {
++    base::StrAppend(&line, {" ", shown});
++  }
++  return line;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/ssh_key.h b/components/stainless_vault/worker/ssh_key.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..32845bbf1a4a2915028db76657ded2daef8185bf
+--- /dev/null
++++ b/components/stainless_vault/worker/ssh_key.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_SSH_KEY_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_SSH_KEY_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/flat_map.h"
++#include "base/types/expected.h"
++#include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "crypto/keypair.h"
++
++namespace stainless_vault {
++
++using Fields = base::flat_map<mojom::Field, std::string>;
++
++enum class SshKeyError {
++  // Not the file of a private key.
++  kNotAKey,
++  // The file has a passphrase.
++  kEncrypted,
++  // Of a type that the vault cannot use, or damaged.
++  kUnusable,
++};
++
++// The fields of an item of the kind kSshKey: Ed25519, ECDSA with P-256, or RSA
++// with 2048 to 8192 bits.
++class SshKey {
++ public:
++  // A new Ed25519 key.
++  static SshKey Create();
++  // Returns nothing if the key is missing or cannot be used.
++  static std::optional<SshKey> FromFields(const Fields& fields);
++  // Reads what ssh-keygen writes, or PKCS#8. Both as PEM.
++  static base::expected<SshKey, SshKeyError> FromFile(std::string_view text);
++
++  SshKey(SshKey&&);
++  SshKey& operator=(SshKey&&);
++  ~SshKey();
++
++  Fields ToFields() const;
++
++  // Such as "ssh-ed25519".
++  std::string_view type() const;
++  // As RFC 4253 and its successors encode it.
++  std::vector<uint8_t> PublicKey() const;
++  // A line for authorized_keys, or for a website.
++  std::string PublicKeyLine() const;
++
++  // Usually says whose key it is.
++  std::string comment;
++
++ private:
++  explicit SshKey(crypto::keypair::PrivateKey key);
++
++  crypto::keypair::PrivateKey key_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_SSH_KEY_H_
+diff --git a/components/stainless_vault/worker/ssh_key_unittest.cc b/components/stainless_vault/worker/ssh_key_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a5e55a8836e0563f64057fa4ec9e5f3ab5c2a98
+--- /dev/null
++++ b/components/stainless_vault/worker/ssh_key_unittest.cc
+@@ -0,0 +1,148 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/ssh_key.h"
++
++#include "base/strings/strcat.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++// Made with ssh-keygen for these tests, and used nowhere else.
++constexpr char kEd25519File[] =
++    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n"
++    "QyNTUxOQAAACAAO22DlmBuxo5jyqEW7Mg2zgJGueOyV1XHEdAW8wdNUQAAAKDwo09p8KNP\n"
++    "aQAAAAtzc2gtZWQyNTUxOQAAACAAO22DlmBuxo5jyqEW7Mg2zgJGueOyV1XHEdAW8wdNUQ\n"
++    "AAAEAnoMhkfv5Nl3Mn1i47CZ7nTuj6QcLUMTByw1bTO1ugMgA7bYOWYG7GjmPKoRbsyDbO\n"
++    "Aka547JXVccR0BbzB01RAAAAFnN5bnRoZXRpY0BleGFtcGxlLnRlc3QBAgMEBQYH\n";
++constexpr char kEd25519Line[] =
++    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAA7bYOWYG7GjmPKoRbsyDbOAka547JXVc"
++    "cR0BbzB01R synthetic@example.test";
++constexpr char kEcdsaFile[] =
++    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS\n"
++    "1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQRg2PtZydMH1r6cDSQox/703ghHFCHd\n"
++    "D1tL1xwVPu1i/8QkL3XWDre1+C13OHMHiUFgkZpfXt0XvXkMbDYtfNlZAAAAsLNzMFyzcz\n"
++    "BcAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGDY+1nJ0wfWvpwN\n"
++    "JCjH/vTeCEcUId0PW0vXHBU+7WL/xCQvddYOt7X4LXc4cweJQWCRml9e3Re9eQxsNi182V\n"
++    "kAAAAgF6mBscC1GBSR2aZsjFo0af/GAR09TMeJrH1zrM15DFYAAAAWc3ludGhldGljQGV4\n"
++    "YW1wbGUudGVzdAEC\n";
++constexpr char kEcdsaLine[] =
++    "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAA"
++    "BBBGDY+1nJ0wfWvpwNJCjH/vTeCEcUId0PW0vXHBU+7WL/xCQvddYOt7X4LXc4cweJQWCR"
++    "ml9e3Re9eQxsNi182Vk= synthetic@example.test";
++constexpr char kRsaFile[] =
++    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn\n"
++    "NhAAAAAwEAAQAAAQEArqsXnW3kcy+J8gmfkg5C4vVvHN8W/Ga2nI0vuZ4zLn0oDbOND5vF\n"
++    "E/vQLI+iFnhspTLd5g1LqEP+ou7o8RfdGBbabzEYGvG+XDGyUi5lWf+5pTVeHfSfmxySkW\n"
++    "JaygKoXDs63NgVJ9lVm5mcyyg0VY2Bj9yj6wEOZY7zHBr1JE0jndEJvVHmlJ4ydjxHd/m8\n"
++    "rPIgH/0UNNBV4/c99S9sI3o4P4x019LdEXGkz296Dg7egYM5q3CsgD+Z+XD4iwxf6k3sO1\n"
++    "6vEFrRotFrRuOYmhanbpWrXob66UYEorTpwBqRqk8I8Zh/X4snnTwKawQw3xGF+jFcyee3\n"
++    "MoE3TpNG1QAAA9AU0S+AFNEvgAAAAAdzc2gtcnNhAAABAQCuqxedbeRzL4nyCZ+SDkLi9W\n"
++    "8c3xb8ZracjS+5njMufSgNs40Pm8UT+9Asj6IWeGylMt3mDUuoQ/6i7ujxF90YFtpvMRga\n"
++    "8b5cMbJSLmVZ/7mlNV4d9J+bHJKRYlrKAqhcOzrc2BUn2VWbmZzLKDRVjYGP3KPrAQ5ljv\n"
++    "McGvUkTSOd0Qm9UeaUnjJ2PEd3+bys8iAf/RQ00FXj9z31L2wjejg/jHTX0t0RcaTPb3oO\n"
++    "Dt6BgzmrcKyAP5n5cPiLDF/qTew7Xq8QWtGi0WtG45iaFqdulatehvrpRgSitOnAGpGqTw\n"
++    "jxmH9fiyedPAprBDDfEYX6MVzJ57cygTdOk0bVAAAAAwEAAQAAAQARPxWC1uHyuaPuQSL/\n"
++    "Yecaz88b069KVr37MTmgI028bmExESSBgQjxkzCX5crEWzmnCiG84F0zDRusbNiVTZzoDw\n"
++    "GcbwWJS4tXQRTxZmFdhJGJDX7wiEHmJ+kU79g1EBQdnz+NpMxZ9eytA3rm2F5qgCFl2gxZ\n"
++    "XO5V+spoYQUJg2aRqjZ76jktFR0j+WdiZh5ejfdg3Kdlusy+HXpCXxUwMdr6yCMf0WQCPm\n"
++    "4PmIZa6UuJUbv9uQdN0zjBKnRGI1vkS3tdehsKWduomJvcrTxf9Mk5OdS+FNKpOsX1x/uD\n"
++    "plRSoA+DKXvMTD1xB8HJKzH+T5uYk4FqJ1GqOpanNqFhAAAAgB6y0Y8ynHCc7/geOiA3ci\n"
++    "26nKhJirKUMkZchxmWCS7o4UppsIOqKkoQysBl8Wp/Xx75z7VyNXSd76TiiAc8GVRH43gT\n"
++    "14MrvK63OrVpxjc4yLggXO+gESdWAm6O25ZImPTgtOH8ZYTUxUhHKBq8hpehV9Ffx3vRXG\n"
++    "p47Qtv/jgQAAAAgQDbxybXcXAE4DvnB/EPV2gp84plEWbg/XE5lmetGbpinZcmZCRJJBAc\n"
++    "SLmrgJGX5ltXZips5M7TeDSF2rM6HrmdpvfihPDwNb/43KXwbr+ODM/2jnoxFC2UILpj/X\n"
++    "kWu2l7Yl9QZjfT1MlUphLNw+EBzOHXOv+b5iM9iSKIkakCWQAAAIEAy3SuOc7XWtQj278O\n"
++    "XCzaLU1t++eJ4uRdT8Z9jPx6KHLlW36hqB+pwd3d0mEAinhreCDf7aw0YZAImlXrsktDw5\n"
++    "UN+JWTB/v/m8rd9iUfczkVbiKloFoIWdhGCDHL7wrKU/+GPth7fn2U7roIA0rNctG3qGjo\n"
++    "VBIQhNXx+SkGQN0AAAAWc3ludGhldGljQGV4YW1wbGUudGVzdAECAwQF\n";
++constexpr char kRsaLine[] =
++    "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCuqxedbeRzL4nyCZ+SDkLi9W8c3xb8Zr"
++    "acjS+5njMufSgNs40Pm8UT+9Asj6IWeGylMt3mDUuoQ/6i7ujxF90YFtpvMRga8b5cMbJS"
++    "LmVZ/7mlNV4d9J+bHJKRYlrKAqhcOzrc2BUn2VWbmZzLKDRVjYGP3KPrAQ5ljvMcGvUkTS"
++    "Od0Qm9UeaUnjJ2PEd3+bys8iAf/RQ00FXj9z31L2wjejg/jHTX0t0RcaTPb3oODt6Bgzmr"
++    "cKyAP5n5cPiLDF/qTew7Xq8QWtGi0WtG45iaFqdulatehvrpRgSitOnAGpGqTwjxmH9fiy"
++    "edPAprBDDfEYX6MVzJ57cygTdOk0bV synthetic@example.test";
++// With a passphrase.
++constexpr char kEncryptedFile[] =
++    "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABD1fR6Dtx\n"
++    "3IADi148KDlMzGAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIKRO1QfQA5qqSVJt\n"
++    "yPIBsNXboWUKJ7cKLVwDTessob1EAAAAoF2q+F+aQunwed2uPAZuxzG6nCc4l5Udt7Qb43\n"
++    "/ktu0r0GJ56kJwkbCmy5P/rhF/7LtZC8LG2FqTvuHNmfVrSH+vhhYIF0IETCptCQpidM1n\n"
++    "kBtUq/JT6qR6d4ty5kQl64eLDytfcyRq4k77MxradOoBU4oA8ZbbMvLpzjlMEBN8qdOyp7\n"
++    "r1jfWKYoQ+WvicJFD3XnYyitzq2MrMbvMV1ZA=\n";
++// With a curve that the vault cannot use.
++constexpr char kP384File[] =
++    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAiAAAABNlY2RzYS\n"
++    "1zaGEyLW5pc3RwMzg0AAAACG5pc3RwMzg0AAAAYQQ5toILokYF9js/D+NLgCAhuElMSiLY\n"
++    "1iZwpXqXg9k6SSbE1QUV6gSRdV4Z4+jeb0tDhGlYYOAbtsWylUVXpuk0G3S2WAuMiUtY+I\n"
++    "gxDyTTXD4CGLVqRelq1saxMoEaI6YAAADgXBlTPlwZUz4AAAATZWNkc2Etc2hhMi1uaXN0\n"
++    "cDM4NAAAAAhuaXN0cDM4NAAAAGEEObaCC6JGBfY7Pw/jS4AgIbhJTEoi2NYmcKV6l4PZOk\n"
++    "kmxNUFFeoEkXVeGePo3m9LQ4RpWGDgG7bFspVFV6bpNBt0tlgLjIlLWPiIMQ8k01w+Ahi1\n"
++    "akXpatbGsTKBGiOmAAAAMGtpeCyP1E+InsWEhz/od2Mc94cNGX3Z3uEYx40tXmPlQZa0At\n"
++    "o1Im1eLwLNS+/XHAAAABZzeW50aGV0aWNAZXhhbXBsZS50ZXN0AQI=\n";
++
++std::string Pem(std::string_view body,
++                std::string_view name = "OPENSSH PRIVATE KEY") {
++  return base::StrCat(
++      {"-----BEGIN ", name, "-----\n", body, "-----END ", name, "-----\n"});
++}
++
++TEST(StainlessVaultSshKeyTest, ReadsWhatSshKeygenWrites) {
++  const struct {
++    const char* file;
++    const char* line;
++    const char* type;
++  } kCases[] = {{kEd25519File, kEd25519Line, "ssh-ed25519"},
++                {kEcdsaFile, kEcdsaLine, "ecdsa-sha2-nistp256"},
++                {kRsaFile, kRsaLine, "ssh-rsa"}};
++  for (const auto& test : kCases) {
++    SCOPED_TRACE(test.type);
++    const auto key = SshKey::FromFile(Pem(test.file));
++    ASSERT_TRUE(key.has_value());
++    EXPECT_EQ(key->type(), test.type);
++    EXPECT_EQ(key->comment, "synthetic@example.test");
++    EXPECT_EQ(key->PublicKeyLine(), test.line);
++
++    const auto copy = SshKey::FromFields(key->ToFields());
++    ASSERT_TRUE(copy);
++    EXPECT_EQ(copy->PublicKeyLine(), test.line);
++  }
++}
++
++TEST(StainlessVaultSshKeyTest, SaysWhyItCannotReadAFile) {
++  const auto error = [](const std::string& text) {
++    return SshKey::FromFile(text).error();
++  };
++  EXPECT_EQ(error("name,url\n"), SshKeyError::kNotAKey);
++  EXPECT_EQ(error(kEd25519Line), SshKeyError::kNotAKey);
++  EXPECT_EQ(error(Pem("AAAA", "CERTIFICATE")), SshKeyError::kNotAKey);
++  EXPECT_EQ(error(Pem(kEncryptedFile)), SshKeyError::kEncrypted);
++  EXPECT_EQ(error(Pem("AAAA", "ENCRYPTED PRIVATE KEY")),
++            SshKeyError::kEncrypted);
++  EXPECT_EQ(error(Pem(kP384File)), SshKeyError::kUnusable);
++  EXPECT_EQ(error(Pem("AAAA")), SshKeyError::kUnusable);
++  EXPECT_EQ(error(Pem("AAAA", "RSA PRIVATE KEY")), SshKeyError::kUnusable);
++  std::string cut = Pem(kEd25519File);
++  cut.erase(100, 4);
++  EXPECT_EQ(error(cut), SshKeyError::kUnusable);
++}
++
++TEST(StainlessVaultSshKeyTest, MakesANewKey) {
++  SshKey key = SshKey::Create();
++  EXPECT_EQ(key.type(), "ssh-ed25519");
++  EXPECT_NE(key.PublicKey(), SshKey::Create().PublicKey());
++  const std::string line = key.PublicKeyLine();
++  EXPECT_EQ(line.find(' '), line.rfind(' '));
++  // It must stay one line.
++  key.comment = "a\nssh-ed25519 b";
++  EXPECT_EQ(key.PublicKeyLine(), line + " assh-ed25519 b");
++}
++
++TEST(StainlessVaultSshKeyTest, RefusesOtherFields) {
++  EXPECT_FALSE(SshKey::FromFields({}));
++  EXPECT_FALSE(SshKey::FromFields({{mojom::Field::kSshKey, "AAAA"}}));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 6803e5774e1c89f6adf2e965fda3ea9127f9a0a5..80d5f9f2edcb7ef7041e25e8fe0914a6116cbb50 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -21,6 +21,7 @@
+ #include "components/stainless_vault/worker/cxf.h"
+ #include "components/stainless_vault/worker/import_file.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
++#include "components/stainless_vault/worker/ssh_key.h"
+ #include "crypto/keypair.h"
+ #include "crypto/random.h"
+ #include "crypto/secure_util.h"
+@@ -89,6 +90,10 @@ mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+         std::move(passkey.user_handle), std::move(passkey.display_name),
+         /*only_this_mac=*/!passkey.key);
+   }
++  if (item.content->kind == mojom::ItemKind::kSshKey) {
++    summary->public_key =
++        SshKey::FromFields(item.content->fields).value().PublicKeyLine();
++  }
+   return summary;
+ }
+ 
+@@ -327,8 +332,10 @@ void VaultWorker::Put(const std::optional<ItemId>& id,
+ 
+ mojom::ChangePtr VaultWorker::DoPut(const std::optional<ItemId>& id,
+                                     mojom::ItemContentPtr content) {
+-  // Sites get passkeys from the worker only.
+-  if (!loaded_ || content->kind == mojom::ItemKind::kPasskey) {
++  // Sites get passkeys from the worker only. It also makes the SSH keys.
++  if (!loaded_ || content->kind == mojom::ItemKind::kPasskey ||
++      (content->kind == mojom::ItemKind::kSshKey &&
++       (!id || content->fields.contains(mojom::Field::kSshKey)))) {
+     return nullptr;
+   }
+   Item item;
+@@ -459,12 +466,13 @@ void VaultWorker::ImportFile(const std::vector<uint8_t>& file,
+     text.remove_prefix(std::string_view(base::kUtf8ByteOrderMark).size());
+   }
+   // Another encoding would change passwords without a sign.
+-  std::optional<std::vector<mojom::ItemContentPtr>> items;
++  base::expected<std::vector<mojom::ItemContentPtr>, mojom::ReadFileResult>
++      items = base::unexpected(mojom::ReadFileResult::kWrongFile);
+   if (loaded_ && base::IsStringUTF8AllowingNoncharacters(text)) {
+     items = ReadImportFile(text);
+   }
+-  if (!items) {
+-    refuse(mojom::ReadFileResult::kWrongFile);
++  if (!items.has_value()) {
++    refuse(items.error());
+     return;
+   }
+   std::vector<mojom::FileEntryPtr> entries;
+@@ -512,6 +520,20 @@ void VaultWorker::Export(const std::string& passphrase,
+   std::move(callback).Run(std::move(file));
+ }
+ 
++void VaultWorker::CreateSshKey(const std::string& title,
++                               const std::string& comment,
++                               CreateSshKeyCallback callback) {
++  SshKey key = SshKey::Create();
++  key.comment = comment;
++  std::vector<mojom::ItemContentPtr> items;
++  items.push_back(mojom::ItemContent::New(mojom::ItemKind::kSshKey, title,
++                                          std::vector<url::Origin>(),
++                                          key.ToFields()));
++  const mojom::ImportReportPtr report =
++      DoImport(std::move(items), /*write=*/true);
++  std::move(callback).Run(report ? std::move(report->change) : nullptr);
++}
++
+ void VaultWorker::Import(std::vector<mojom::ItemContentPtr> items,
+                          bool write,
+                          ImportCallback callback) {
+@@ -530,7 +552,7 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+                               : std::string_view(it->second);
+   };
+   // The kind, the site, and the user name, or the title without a site. For a
+-  // passkey its site and credential ID.
++  // passkey its site and credential ID, and for an SSH key the key itself.
+   using Name = std::tuple<mojom::ItemKind, std::string, std::string>;
+   const auto name = [](mojom::ItemKind kind, const url::Origin* origin,
+                        std::string_view username, const std::string& title) {
+@@ -546,6 +568,9 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+     if (const auto passkey = Passkey::FromFields(content.fields)) {
+       return passkey_name(passkey->rp_id, passkey->credential_id);
+     }
++    if (const auto key = SshKey::FromFields(content.fields)) {
++      return Name(content.kind, "", base::HexEncode(key->PublicKey()));
++    }
+     return name(content.kind,
+                 content.origins.empty() ? nullptr : &content.origins.front(),
+                 value(content.fields, mojom::Field::kUsername), content.title);
+@@ -569,6 +594,12 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+     const mojom::ItemSummary& summary = *entry.summary;
+     std::optional<Item> item;
+     std::vector<Name> names;
++    if (summary.kind == mojom::ItemKind::kSshKey) {
++      item = OpenItem(entry.sealed);
++      if (item) {
++        names.push_back(name_of(*item->content));
++      }
++    }
+     for (const url::Origin& origin : summary.origins) {
+       names.push_back(
+           name(summary.kind, &origin, summary.username, summary.title));
+@@ -603,8 +634,9 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+     const Fields& fields = items[i]->fields;
+     std::vector<Fields>& same = known.at(name_of(*items[i]));
+     if (std::ranges::any_of(same, [&](const Fields& other) {
+-          // It was compared by its credential ID.
+-          if (fields.contains(mojom::Field::kPasskeyKey)) {
++          // They were compared by the credential ID and the key.
++          if (fields.contains(mojom::Field::kPasskeyKey) ||
++              fields.contains(mojom::Field::kSshKey)) {
+             return true;
+           }
+           if (items[i]->kind == mojom::ItemKind::kCard ||
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 1a4916c26473da59e6f269f7032c52aefd46bb52..e73a8d87553f74a4b4b90d4ea12a09cd4eb56227 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -52,6 +52,9 @@ class VaultWorker : public mojom::VaultWorker {
+                   const std::string& passphrase,
+                   bool write,
+                   ImportFileCallback callback) override;
++  void CreateSshKey(const std::string& title,
++                    const std::string& comment,
++                    CreateSshKeyCallback callback) override;
+   void Import(std::vector<mojom::ItemContentPtr> items,
+               bool write,
+               ImportCallback callback) override;

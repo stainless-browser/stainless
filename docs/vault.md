@@ -1,7 +1,7 @@
 # Vault
 
 *In the source, after preview.17. The first version keeps passwords, passkeys, one-time codes, API tokens,
-cards, addresses and notes, and fills passwords on websites.*
+cards, addresses, SSH keys and notes, and fills passwords, cards and addresses on websites.*
 
 The vault is an encrypted store of its own in your profile. You open it with Touch ID, this Mac's password, or
 a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
@@ -35,6 +35,9 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
   copying the number asks every time. **The security code and the PIN are never saved**, also not from an import.
 - An **address** also has a name, company, email and phone. Make one for each side of your life, such as Home and Work.
   Opening one does not ask while the vault is unlocked.
+- For an **SSH key**, the vault makes a new Ed25519 key, or imports the file of one that you have. Open it to copy the
+  public key. Nothing shows or copies the private key; it leaves the vault only in an encrypted export. Programs such as
+  `ssh` cannot use the keys yet.
 - **Note** shows the note that an item got from an import.
 - A password belongs to the websites you list, one per line. Each address counts exactly: `example.com` does not
   cover `login.example.com` or another port. Only HTTPS addresses and this Mac (`localhost`) are possible.
@@ -128,7 +131,10 @@ back, and exports leave it out.
 - Titles, sites, user names, passwords, notes and keys for one-time codes are read. Column names of Chromium,
   Firefox, Apple Passwords, Bitwarden, LastPass, KeePassXC and Proton Pass are known; the first row must have them.
 - Items without a site are imported too. Those whose only site is plain HTTP or an app are not.
-- From CXF, API keys, cards, names and addresses are read too, and custom fields go into the note. The list names what
+- The file of a private SSH key works too: Ed25519, ECDSA P-256, or RSA from 2048 bits, as `ssh-keygen` writes it or as
+  PKCS#8. One with a passphrase is refused. Copy the file, remove the passphrase of the copy with `ssh-keygen -p`, import
+  the copy and delete it.
+- From CXF, API keys, SSH keys, cards, names and addresses are read too, and custom fields go into the note. The list names what
   cannot be imported.
 - Passkeys are read from CXF too. Sign in with one before you remove it from the other password manager.
 - Folders, tags and files are not imported, nor custom fields and cards from CSV. Check before you delete anything
