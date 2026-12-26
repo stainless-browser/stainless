@@ -245,7 +245,8 @@ read the clipboard until then. Universal Clipboard does not get the copy.
 | SSH key | Fourth | Sign only, through an SSH agent that is off by default. New ones are Ed25519 |
 | Client certificate | Fourth | Sign only, next to those of the macOS keychain. Imported from a PKCS#12 file |
 
-Email aliases need a provider and come last. Password managers that are extensions keep working as they do in
+Email aliases work with any provider that delivers all addresses of a pattern to one mailbox. The vault makes them from
+the site and the item, and contacts nobody. Making or blocking them at a provider is not planned. Password managers that are extensions keep working as they do in
 Chromium; the vault then stays off for passwords.
 
 **Import** is always started by you: this profile's saved passwords, a CSV file or a
@@ -349,7 +350,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 7. CSV and CXF import, encrypted export
 8. Passkeys: [websites can use them](#passkeys-on-websites), they can be imported and exported, and one can be tied
    to this Mac. *Done*
-9. Cards, addresses and personas. Both are filled into forms, a card only after the prompt. *Still open:* email aliases
+9. Cards, addresses and personas. Both are filled into forms, a card only after the prompt. Each site can
+   get an email alias of its own. *Done*
 10. SSH keys and client certificates. The vault makes, imports and exports SSH keys. Its SSH agent answers
     programs on this Mac over a Unix socket. Client certificates are imported and sign in to websites. *Done*
 

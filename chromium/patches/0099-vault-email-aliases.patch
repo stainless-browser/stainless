@@ -1,0 +1,666 @@
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index f9d2707b19ea7a1c1018390ce8d5a1544f9e547f..0c5b5c9c5da80eb9c5fad171ef6776e5a3d2aaab 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -143,6 +143,7 @@ source_set("autofill") {
+     "//base:i18n",
+     "//components/autofill/core/browser",
+   ]
++  deps = [ "//components/stainless_vault/public/cpp" ]
+ }
+ 
+ # The vault as a provider of passkeys for websites.
+diff --git a/chrome/browser/stainless_vault/vault_addresses.cc b/chrome/browser/stainless_vault/vault_addresses.cc
+index 13415173c4728eafef5ae1a34d5202fa0d15917b..df904e3411c14a9834bf6be24491ecb358778f6a 100644
+--- a/chrome/browser/stainless_vault/vault_addresses.cc
++++ b/chrome/browser/stainless_vault/vault_addresses.cc
+@@ -2,13 +2,17 @@
+ 
+ #include "chrome/browser/stainless_vault/vault_addresses.h"
+ 
++#include <algorithm>
++#include <string>
+ #include <utility>
+ 
++#include "base/containers/to_vector.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "components/autofill/core/browser/country_type.h"
+ #include "components/autofill/core/browser/field_types.h"
++#include "components/stainless_vault/public/cpp/email_alias.h"
+ 
+ namespace stainless_vault {
+ 
+@@ -26,7 +30,8 @@ constexpr std::pair<mojom::Field, autofill::FieldType> kTypes[] = {
+ };
+ 
+ autofill::AutofillProfile ToProfile(const mojom::ItemDetails& item,
+-                                    const base::i18n::LanguageTag& locale) {
++                                    const base::i18n::LanguageTag& locale,
++                                    const GURL& site) {
+   const auto country = item.fields.find(mojom::Field::kCountry);
+   autofill::AutofillProfile profile(
+       // Not a UUID like the ones in the database, which must not have it. The
+@@ -37,7 +42,11 @@ autofill::AutofillProfile ToProfile(const mojom::ItemDetails& item,
+           country == item.fields.end() ? "" : country->second));
+   for (const auto& [field, type] : kTypes) {
+     if (const auto it = item.fields.find(field); it != item.fields.end()) {
+-      profile.SetInfo(type, base::UTF8ToUTF16(it->second), locale);
++      const std::string value =
++          field == mojom::Field::kEmail
++              ? GetEmailForSite(it->second, item.id, site).value_or("")
++              : it->second;
++      profile.SetInfo(type, base::UTF8ToUTF16(value), locale);
+     }
+   }
+   // Also splits the name and the street into their parts.
+@@ -59,9 +68,18 @@ VaultAddresses::VaultAddresses(VaultService& vault,
+ 
+ VaultAddresses::~VaultAddresses() = default;
+ 
+-const std::vector<autofill::AutofillProfile>& VaultAddresses::GetProfiles()
+-    const {
+-  return profiles_;
++std::vector<autofill::AutofillProfile> VaultAddresses::GetProfiles(
++    const GURL& site) const {
++  return base::ToVector(items_, [&](const mojom::ItemDetailsPtr& item) {
++    return ToProfile(*item, locale_, site);
++  });
++}
++
++bool VaultAddresses::HasProfile(const std::string& guid) const {
++  return std::ranges::contains(items_, guid,
++                               [](const mojom::ItemDetailsPtr& item) {
++                                 return base::HexEncode(item->id);
++                               });
+ }
+ 
+ void VaultAddresses::OnFilled() {
+@@ -69,10 +87,7 @@ void VaultAddresses::OnFilled() {
+ }
+ 
+ void VaultAddresses::OnDetails(std::vector<mojom::ItemDetailsPtr> items) {
+-  profiles_.clear();
+-  for (const mojom::ItemDetailsPtr& item : items) {
+-    profiles_.push_back(ToProfile(*item, locale_));
+-  }
++  items_ = std::move(items);
+ }
+ 
+ }  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_addresses.h b/chrome/browser/stainless_vault/vault_addresses.h
+index 3e1028abf2dbc66e1900acc78f0db76b2eb5e18f..4a999575d7710396fc14bb9c7b67c4357c1a1086 100644
+--- a/chrome/browser/stainless_vault/vault_addresses.h
++++ b/chrome/browser/stainless_vault/vault_addresses.h
+@@ -22,7 +22,9 @@ class VaultAddresses final : public autofill::VaultAddresses {
+   ~VaultAddresses() override;
+ 
+   // autofill::VaultAddresses:
+-  const std::vector<autofill::AutofillProfile>& GetProfiles() const override;
++  std::vector<autofill::AutofillProfile> GetProfiles(
++      const GURL& site) const override;
++  bool HasProfile(const std::string& guid) const override;
+   void OnFilled() override;
+ 
+  private:
+@@ -30,7 +32,7 @@ class VaultAddresses final : public autofill::VaultAddresses {
+ 
+   const raw_ref<VaultService> vault_;
+   const base::i18n::LanguageTag locale_;
+-  std::vector<autofill::AutofillProfile> profiles_;
++  std::vector<mojom::ItemDetailsPtr> items_;
+   VaultDetails details_;
+ };
+ 
+diff --git a/chrome/browser/stainless_vault/vault_addresses_unittest.cc b/chrome/browser/stainless_vault/vault_addresses_unittest.cc
+index 8ceb51e85a6ed8da1767896f1453d3a097af86b2..7d9b9b95d385a45eee83ebf8f331308c9c7d6c5f 100644
+--- a/chrome/browser/stainless_vault/vault_addresses_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_addresses_unittest.cc
+@@ -5,6 +5,7 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "base/strings/utf_string_conversions.h"
+ #include "base/test/test_future.h"
+ #include "chrome/browser/stainless_vault/vault_service_test_base.h"
+ #include "components/autofill/core/browser/data_manager/addresses/test_address_data_manager.h"
+@@ -38,12 +39,13 @@ class StainlessVaultAddressesTest : public StainlessVaultServiceTest {
+     StainlessVaultServiceTest::TearDown();
+   }
+ 
+-  void Add(const std::string& city) {
++  void Add(const std::string& city,
++           const std::string& email = "user@example.test") {
+     auto item = mojom::ItemContent::New();
+     item->kind = mojom::ItemKind::kAddress;
+     item->title = "Synthetic";
+     item->fields = {{mojom::Field::kFullName, "Synthetic User"},
+-                    {mojom::Field::kEmail, "user@example.test"},
++                    {mojom::Field::kEmail, email},
+                     {mojom::Field::kStreet, "Example street 1"},
+                     {mojom::Field::kPostalCode, "00100"},
+                     {mojom::Field::kCity, city},
+@@ -57,10 +59,11 @@ class StainlessVaultAddressesTest : public StainlessVaultServiceTest {
+     EXPECT_TRUE(listed.Wait());
+   }
+ 
+-  std::vector<autofill::AutofillProfile> Suggested() {
++  std::vector<autofill::AutofillProfile> Suggested(
++      const GURL& site = GURL("https://example.test")) {
+     return autofill::GetProfilesToSuggestForTest(
+         *addresses_, autofill::FormFieldData(), autofill::ADDRESS_HOME_CITY,
+-        {autofill::NAME_FULL, autofill::ADDRESS_HOME_CITY});
++        {autofill::NAME_FULL, autofill::ADDRESS_HOME_CITY}, site);
+   }
+ 
+   autofill::AutofillProfileImportType Submit(
+@@ -85,7 +88,7 @@ TEST_F(StainlessVaultAddressesTest, OffersThemWhileUnlocked) {
+   EXPECT_EQ(suggested[0].GetInfo(autofill::ADDRESS_HOME_CITY, kLocale),
+             u"Example city");
+   EXPECT_EQ(suggested[0].GetRawInfo(autofill::ADDRESS_HOME_COUNTRY), u"IT");
+-  EXPECT_TRUE(addresses_->GetVaultProfileByGUID(suggested[0].guid()));
++  EXPECT_TRUE(addresses_->GetVaultProfileByGUID(suggested[0].guid(), GURL()));
+ 
+   // Nothing that writes, syncs or lists them knows them.
+   EXPECT_TRUE(addresses_->GetProfiles().empty());
+@@ -97,7 +100,7 @@ TEST_F(StainlessVaultAddressesTest, OffersThemWhileUnlocked) {
+ 
+   service_->Lock();
+   EXPECT_TRUE(Suggested().empty());
+-  EXPECT_FALSE(addresses_->GetVaultProfileByGUID(suggested[0].guid()));
++  EXPECT_FALSE(addresses_->GetVaultProfileByGUID(suggested[0].guid(), GURL()));
+ 
+   ASSERT_EQ(Unlock(), VaultResult::kOk);
+   base::test::TestFuture<std::vector<mojom::ItemSummaryPtr>> listed;
+@@ -116,6 +119,33 @@ TEST_F(StainlessVaultAddressesTest, DoesNotAskToSaveThemAgain) {
+   EXPECT_EQ(Submit(profile), autofill::AutofillProfileImportType::kNewProfile);
+ }
+ 
++TEST_F(StainlessVaultAddressesTest, GivesEachSiteItsOwnEmail) {
++  MakeVault();
++  Add("Example city", "*@me.test");
++  const auto email = [&](const GURL& site) {
++    const auto suggested = Suggested(site);
++    return suggested.size() == 1 ? base::UTF16ToUTF8(suggested[0].GetRawInfo(
++                                       autofill::EMAIL_ADDRESS))
++                                 : "none";
++  };
++  const GURL site("https://example.test");
++  const std::string alias = email(site);
++  EXPECT_TRUE(alias.starts_with("example-test-"));
++  EXPECT_TRUE(alias.ends_with("@me.test"));
++  EXPECT_TRUE(email(GURL("https://other.test")).starts_with("other-test-"));
++  // Without a site there is no email.
++  EXPECT_EQ(email(GURL()), "");
++
++  // What is filled is what the list shows, and is not saved again.
++  const auto profile =
++      addresses_->GetVaultProfileByGUID(Suggested(site)[0].guid(), site);
++  ASSERT_TRUE(profile);
++  EXPECT_EQ(profile->GetRawInfo(autofill::EMAIL_ADDRESS),
++            base::UTF8ToUTF16(alias));
++  EXPECT_EQ(Submit(*profile),
++            autofill::AutofillProfileImportType::kDuplicateImport);
++}
++
+ TEST_F(StainlessVaultAddressesTest, FillingCountsAsUse) {
+   MakeVault();
+   Add("Example city");
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 4fb50641306bc483a961f3787579e766c9c28155..a085db745062e1e2f0a445816e3e4aa0f12cf5be 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -158,8 +158,11 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <input id="address-name" type="text" autocomplete="off">
+     <label for="address-company">Company</label>
+     <input id="address-company" type="text" autocomplete="off">
+-    <label for="address-email">Email</label>
+-    <input id="address-email" type="email" autocomplete="off">
++    <label for="address-email">Email. With * in it, such as *@you.example, each
++    website gets an address of its own</label>
++    <input id="address-email" type="email" autocomplete="off"
++        pattern="[^*@]*[*]?[^*@]*@[^*@]+"
++        title="One * before the @, such as *@you.example">
+     <label for="address-phone">Phone</label>
+     <input id="address-phone" type="tel" autocomplete="off">
+     <label for="address-street">Street and number</label>
+diff --git a/components/autofill/core/browser/actor/actor_form_filling_service_impl.cc b/components/autofill/core/browser/actor/actor_form_filling_service_impl.cc
+index 91783313c06ece4324dc67aa9f19b532d5f531eb..de65afa50a627a5acb7787b98f94038409cd398b 100644
+--- a/components/autofill/core/browser/actor/actor_form_filling_service_impl.cc
++++ b/components/autofill/core/browser/actor/actor_form_filling_service_impl.cc
+@@ -147,7 +147,8 @@ std::optional<ActorSuggestionWithFillData> GetActorAddressSuggestion(
+           ? base::UTF16ToUTF8(suggestion.labels[0][0].value)
+           : "";
+   std::optional<AutofillProfile> profile =
+-      GetProfileFromPayload(adm, *profile_payload);
++      // Without the site, an email alias of the vault is left out.
++      GetProfileFromPayload(adm, *profile_payload, GURL());
+   if (!profile) {
+     return std::nullopt;
+   }
+diff --git a/components/autofill/core/browser/data_manager/addresses/address_data_manager.cc b/components/autofill/core/browser/data_manager/addresses/address_data_manager.cc
+index 7f6f988411b479a4cf30570e82ecf1bc3b95a014..ec9f1add3e1d5c67f5a720f26df32700380a1f19 100644
+--- a/components/autofill/core/browser/data_manager/addresses/address_data_manager.cc
++++ b/components/autofill/core/browser/data_manager/addresses/address_data_manager.cc
+@@ -375,22 +375,27 @@ void AddressDataManager::SetVaultAddresses(
+   vault_addresses_ = std::move(addresses);
+ }
+ 
+-base::span<const AutofillProfile> AddressDataManager::GetVaultProfiles() const {
++std::vector<AutofillProfile> AddressDataManager::GetVaultProfiles(
++    const GURL& site) const {
+   if (!vault_addresses_) {
+     return {};
+   }
+-  return vault_addresses_->GetProfiles();
++  return vault_addresses_->GetProfiles(site);
+ }
+ 
+-const AutofillProfile* AddressDataManager::GetVaultProfileByGUID(
+-    const std::string& guid) const {
+-  const base::span<const AutofillProfile> profiles = GetVaultProfiles();
+-  const auto it = std::ranges::find(profiles, guid, &AutofillProfile::guid);
+-  return it == profiles.end() ? nullptr : &*it;
++std::optional<AutofillProfile> AddressDataManager::GetVaultProfileByGUID(
++    const std::string& guid,
++    const GURL& site) const {
++  for (AutofillProfile& profile : GetVaultProfiles(site)) {
++    if (profile.guid() == guid) {
++      return std::move(profile);
++    }
++  }
++  return std::nullopt;
+ }
+ 
+ void AddressDataManager::RecordUseOf(const AutofillProfile& profile) {
+-  if (GetVaultProfileByGUID(profile.guid())) {
++  if (vault_addresses_ && vault_addresses_->HasProfile(profile.guid())) {
+     vault_addresses_->OnFilled();
+     return;
+   }
+diff --git a/components/autofill/core/browser/data_manager/addresses/address_data_manager.h b/components/autofill/core/browser/data_manager/addresses/address_data_manager.h
+index 6275e20f98219a5604d5e3f4b274732a68bcf1cb..6d60c649853b94408780c8998c395170b273ad48 100644
+--- a/components/autofill/core/browser/data_manager/addresses/address_data_manager.h
++++ b/components/autofill/core/browser/data_manager/addresses/address_data_manager.h
+@@ -12,7 +12,6 @@
+ #include <utility>
+ #include <vector>
+ 
+-#include "base/containers/span.h"
+ #include "base/i18n/language_tag.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -42,6 +41,7 @@
+ #include "components/sync/service/sync_service.h"
+ #include "components/webdata/common/web_data_results.h"
+ #include "components/webdata/common/web_data_service_base.h"
++#include "url/gurl.h"
+ 
+ namespace signin {
+ class IdentityManager;
+@@ -62,8 +62,10 @@ class VaultAddresses {
+  public:
+   virtual ~VaultAddresses() = default;
+ 
+-  // None while the vault is locked. Valid until the next task.
+-  virtual const std::vector<AutofillProfile>& GetProfiles() const = 0;
++  // None while the vault is locked. `site` is the page that they are for: each
++  // can get an email alias of its own.
++  virtual std::vector<AutofillProfile> GetProfiles(const GURL& site) const = 0;
++  virtual bool HasProfile(const std::string& guid) const = 0;
+   // The user filled one of them.
+   virtual void OnFilled() = 0;
+ };
+@@ -167,8 +169,9 @@ class AddressDataManager : public AutofillWebDataServiceObserverOnUISequence {
+ 
+   void SetVaultAddresses(std::unique_ptr<VaultAddresses> addresses);
+   // These are not part of any of the methods above.
+-  base::span<const AutofillProfile> GetVaultProfiles() const;
+-  const AutofillProfile* GetVaultProfileByGUID(const std::string& guid) const;
++  std::vector<AutofillProfile> GetVaultProfiles(const GURL& site) const;
++  std::optional<AutofillProfile> GetVaultProfileByGUID(const std::string& guid,
++                                                       const GURL& site) const;
+ 
+   // Adds |profile| to the web database.
+   virtual void AddProfile(const AutofillProfile& profile);
+diff --git a/components/autofill/core/browser/form_import/addresses/autofill_profile_import_process.cc b/components/autofill/core/browser/form_import/addresses/autofill_profile_import_process.cc
+index 28d76d9ee2278694885853aed6ae78d5ddb07da6..83f0b0ab4beff836f9406eb2b7f041cbe4a45f9d 100644
+--- a/components/autofill/core/browser/form_import/addresses/autofill_profile_import_process.cc
++++ b/components/autofill/core/browser/form_import/addresses/autofill_profile_import_process.cc
+@@ -168,7 +168,7 @@ bool ProfileImportProcess::UserAccepted() const {
+ void ProfileImportProcess::DetermineProfileImportType() {
+   // The vault has it already, so there is nothing to ask. This also keeps an
+   // address that was filled from the vault out of the database.
+-  if (std::ranges::any_of(address_data_manager_->GetVaultProfiles(),
++  if (std::ranges::any_of(address_data_manager_->GetVaultProfiles(form_source_url_),
+                           [&](const AutofillProfile& profile) {
+                             return observed_profile_.IsSubsetOf(
+                                 AutofillProfileComparator(app_locale_),
+diff --git a/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc b/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc
+index 5da09e313204c1c40628c45ffbf2aac725f85990..b2cea494401c7776c09362b9a738bc10989b5e2c 100644
+--- a/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc
++++ b/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc
+@@ -456,11 +456,13 @@ std::vector<AutofillProfile> GetProfilesToSuggest(
+     const FormFieldData& trigger_field,
+     FieldType trigger_field_type,
+     const FieldTypeSet& field_types,
+-    bool include_vault) {
++    const std::optional<GURL>& vault_site) {
+   std::vector<const AutofillProfile*> profiles;
+-  if (include_vault && address_data.IsAutofillProfileEnabled()) {
++  std::vector<AutofillProfile> vault_profiles;
++  if (vault_site && address_data.IsAutofillProfileEnabled()) {
++    vault_profiles = address_data.GetVaultProfiles(*vault_site);
+     // First, so that they stay if there is an equal one.
+-    for (const AutofillProfile& profile : address_data.GetVaultProfiles()) {
++    for (const AutofillProfile& profile : vault_profiles) {
+       profiles.push_back(&profile);
+     }
+   }
+@@ -952,7 +954,9 @@ std::vector<AutofillProfile> MaybeFetchRegularAddressSuggestionData(
+       client.GetPersonalDataManager().address_data_manager(), trigger_field,
+       trigger_autofill_field->Type().GetAddressType(), field_types,
+       // Private windows do not use the vault, but share the data manager.
+-      /*include_vault=*/!client.IsOffTheRecord());
++      client.IsOffTheRecord()
++          ? std::nullopt
++          : std::optional(client.GetLastCommittedPrimaryMainFrameURL()));
+ 
+   // Add devtools test addresses if it exists. A test addresses will
+   // exist if devtools is open and therefore test addresses were set.
+@@ -998,9 +1002,10 @@ std::vector<AutofillProfile> GetProfilesToSuggestForTest(
+     const AddressDataManager& address_data,
+     const FormFieldData& trigger_field,
+     FieldType trigger_field_type,
+-    const FieldTypeSet& field_types) {
++    const FieldTypeSet& field_types,
++    const GURL& vault_site) {
+   return GetProfilesToSuggest(address_data, trigger_field, trigger_field_type,
+-                              field_types, /*include_vault=*/true);
++                              field_types, vault_site);
+ }
+ 
+ std::vector<Suggestion> CreateSuggestionsFromProfilesForTest(
+diff --git a/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.h b/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.h
+index 382869f2561da7f78d40028087abfb0b17e354e4..eaf77c61bc18d6a5236792429c58244f93fe935c 100644
+--- a/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.h
++++ b/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.h
+@@ -22,6 +22,7 @@
+ #include "components/autofill/core/browser/suggestions/suggestion_type.h"
+ #include "components/autofill/core/common/aliases.h"
+ #include "components/autofill/core/common/form_data.h"
++#include "url/gurl.h"
+ 
+ namespace autofill {
+ 
+@@ -50,7 +51,8 @@ std::vector<AutofillProfile> GetProfilesToSuggestForTest(
+     const AddressDataManager& address_data,
+     const FormFieldData& trigger_field,
+     FieldType trigger_field_type,
+-    const FieldTypeSet& field_types);
++    const FieldTypeSet& field_types,
++    const GURL& vault_site = GURL());
+ 
+ // Exposes `CreateSuggestionsFromProfiles` in tests.
+ std::vector<Suggestion> CreateSuggestionsFromProfilesForTest(
+diff --git a/components/autofill/core/browser/ui/autofill_external_delegate.cc b/components/autofill/core/browser/ui/autofill_external_delegate.cc
+index de50b0e825b7b6e517614904d5a6db5731ef46b8..92fd8b593a4a17ca2cc45f6d0f5dc2e1f1aa3f51 100644
+--- a/components/autofill/core/browser/ui/autofill_external_delegate.cc
++++ b/components/autofill/core/browser/ui/autofill_external_delegate.cc
+@@ -368,16 +368,13 @@ bool HasAutofillSuggestionsForA11y(SuggestionType type) {
+ // non-empty email override, it applies it to the profile before returning it.
+ std::optional<AutofillProfile> GetProfileFromPayload(
+     const AddressDataManager& adm,
+-    const Suggestion::AutofillProfilePayload& payload) {
++    const Suggestion::AutofillProfilePayload& payload,
++    const GURL& site) {
+   if (const AutofillProfile* profile =
+           adm.GetProfileByGUID(payload.guid.value())) {
+     return *profile;
+   }
+-  if (const AutofillProfile* profile =
+-          adm.GetVaultProfileByGUID(payload.guid.value())) {
+-    return *profile;
+-  }
+-  return std::nullopt;
++  return adm.GetVaultProfileByGUID(payload.guid.value(), site);
+ }
+ 
+ AutofillExternalDelegate::AutofillExternalDelegate(
+@@ -520,7 +517,8 @@ AutofillExternalDelegate::GetProfileFromAddressSuggestion(
+     const Suggestion& suggestion) const {
+   return GetProfileFromPayload(
+       manager_->client().GetPersonalDataManager().address_data_manager(),
+-      std::get<Suggestion::AutofillProfilePayload>(suggestion.payload));
++      std::get<Suggestion::AutofillProfilePayload>(suggestion.payload),
++      manager_->client().GetLastCommittedPrimaryMainFrameURL());
+ }
+ 
+ base::optional_ref<const EntityInstance>
+@@ -1535,7 +1533,9 @@ void AutofillExternalDelegate::AutofillForm(
+             ? GetTestAddressByGUID(manager_->client().GetTestAddresses(),
+                                    profile_payload->guid.value())
+             : GetProfileFromPayload(pdm.address_data_manager(),
+-                                    *profile_payload);
++                                    *profile_payload,
++                                    manager_->client()
++                                        .GetLastCommittedPrimaryMainFrameURL());
+     if (profile) {
+       manager_->FillOrPreviewForm(
+           action_persistence, form_id, field_id, FillingProduct::kAddress,
+diff --git a/components/autofill/core/browser/ui/autofill_external_delegate.h b/components/autofill/core/browser/ui/autofill_external_delegate.h
+index b2ba61631353ec670fb187f08acd94b714aec4cf..18a3fb3683d4fe90dc79dc8e17a0a072b9e1ba19 100644
+--- a/components/autofill/core/browser/ui/autofill_external_delegate.h
++++ b/components/autofill/core/browser/ui/autofill_external_delegate.h
+@@ -35,6 +35,7 @@
+ #include "components/autofill/core/common/form_field_data.h"
+ #include "components/autofill/core/common/mojom/autofill_types.mojom-shared.h"
+ #include "components/autofill/core/common/unique_ids.h"
++#include "url/gurl.h"
+ 
+ class GURL;
+ 
+@@ -51,10 +52,12 @@ class AutofillField;
+ class BrowserAutofillManager;
+ class FormStructure;
+ 
+-// Retrieves a copy of the profile that the `payload` refers to.
++// Retrieves a copy of the profile that the `payload` refers to. `site` is the
++// page, for which one of the vault can have an email alias.
+ std::optional<AutofillProfile> GetProfileFromPayload(
+     const AddressDataManager& adm,
+-    const Suggestion::AutofillProfilePayload& payload);
++    const Suggestion::AutofillProfilePayload& payload,
++    const GURL& site);
+ 
+ // Delegate for in-browser Autocomplete and Autofill display and selection.
+ class AutofillExternalDelegate : public AutofillSuggestionDelegate {
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 962d9e2c278712630f61f29ba0943966602ac6b7..43c5b952e50617d2dd154634d0984c1811fd2dc7 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -88,6 +88,7 @@ source_set("unit_tests") {
+   testonly = true
+   sources = [
+     "public/cpp/card_unittest.cc",
++    "public/cpp/email_alias_unittest.cc",
+     "public/cpp/one_time_code_unittest.cc",
+     "recovery_key_unittest.cc",
+     "slot_unittest.cc",
+diff --git a/components/stainless_vault/public/cpp/BUILD.gn b/components/stainless_vault/public/cpp/BUILD.gn
+index b084dc62bd6e5830858c3a558fb6e0dd299d7723..f5d129c3bb0a3ffe792de2a15554930117f3a43a 100644
+--- a/components/stainless_vault/public/cpp/BUILD.gn
++++ b/components/stainless_vault/public/cpp/BUILD.gn
+@@ -8,6 +8,8 @@ source_set("cpp") {
+     "allowed_origin.h",
+     "card.cc",
+     "card.h",
++    "email_alias.cc",
++    "email_alias.h",
+     "one_time_code.cc",
+     "one_time_code.h",
+   ]
+diff --git a/components/stainless_vault/public/cpp/email_alias.cc b/components/stainless_vault/public/cpp/email_alias.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f23ef77777a8451701aab69c9cc90dbc261f5d8d
+--- /dev/null
++++ b/components/stainless_vault/public/cpp/email_alias.cc
+@@ -0,0 +1,60 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/public/cpp/email_alias.h"
++
++#include <algorithm>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "components/base32/base32.h"
++#include "crypto/hmac.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++
++namespace stainless_vault {
++namespace {
++
++// Mail servers take 64 characters before the "@".
++constexpr size_t kMaxLocalPart = 64;
++constexpr size_t kMaxName = 30;
++constexpr size_t kEnding = 6;
++
++}  // namespace
++
++bool IsEmailAlias(std::string_view email) {
++  return email.contains('*');
++}
++
++std::optional<std::string> GetEmailForSite(std::string_view email,
++                                           base::span<const uint8_t> key,
++                                           const GURL& site) {
++  if (!IsEmailAlias(email)) {
++    return std::string(email);
++  }
++  const size_t star = email.find('*');
++  const size_t at = email.find('@');
++  if (at == std::string_view::npos || star > at || email.rfind('*') != star ||
++      !site.SchemeIsHTTPOrHTTPS()) {
++    return std::nullopt;
++  }
++  std::string domain = net::registry_controlled_domains::GetDomainAndRegistry(
++      site, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
++  if (domain.empty()) {
++    domain = site.GetHost();
++  }
++  const std::string ending =
++      base::ToLowerASCII(base32::Base32Encode(crypto::hmac::SignSha256(
++                             key, base::as_byte_span(domain))))
++          .substr(0, kEnding);
++  std::string name = domain.substr(0, kMaxName);
++  std::ranges::replace_if(
++      name, [](char c) { return !base::IsAsciiAlphaNumeric(c); }, '-');
++  const std::string local = base::StrCat(
++      {email.substr(0, star), base::TrimString(name, "-", base::TRIM_ALL), "-",
++       ending, email.substr(star + 1, at - star - 1)});
++  if (local.size() > kMaxLocalPart) {
++    return std::nullopt;
++  }
++  return base::StrCat({local, email.substr(at)});
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/public/cpp/email_alias.h b/components/stainless_vault/public/cpp/email_alias.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..042dbe0443650d14eaf3e716edefdd4676d99f57
+--- /dev/null
++++ b/components/stainless_vault/public/cpp/email_alias.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_EMAIL_ALIAS_H_
++#define COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_EMAIL_ALIAS_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/containers/span.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++
++// Whether each site gets its own address, as with "*@example.test" or
++// "me+*@example.test".
++bool IsEmailAlias(std::string_view email);
++
++// The address for `site`. It has the site's name in place of the asterisk and
++// an ending that others cannot guess without `key`, and is always the same.
++// Subdomains share one. Returns nothing without a site, or if an alias cannot
++// be made like that. Other addresses are returned as they are.
++std::optional<std::string> GetEmailForSite(std::string_view email,
++                                           base::span<const uint8_t> key,
++                                           const GURL& site);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_PUBLIC_CPP_EMAIL_ALIAS_H_
+diff --git a/components/stainless_vault/public/cpp/email_alias_unittest.cc b/components/stainless_vault/public/cpp/email_alias_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e344acb7dc7d8c1e089474efcdafe56b0bf4403
+--- /dev/null
++++ b/components/stainless_vault/public/cpp/email_alias_unittest.cc
+@@ -0,0 +1,55 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/public/cpp/email_alias.h"
++
++#include <array>
++
++#include "base/strings/string_util.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr std::array<uint8_t, 16> kKey = {1};
++constexpr std::array<uint8_t, 16> kOtherKey = {2};
++
++std::string Alias(std::string_view email,
++                  std::string_view site,
++                  base::span<const uint8_t> key = kKey) {
++  return GetEmailForSite(email, key, GURL(site)).value_or("");
++}
++
++TEST(StainlessVaultEmailAliasTest, GivesEachSiteItsOwn) {
++  const std::string alias = Alias("*@me.test", "https://shop.example.co.uk/a");
++  EXPECT_TRUE(alias.starts_with("example-co-uk-"));
++  EXPECT_TRUE(alias.ends_with("@me.test"));
++  EXPECT_EQ(alias.size(), std::string("example-co-uk-123456@me.test").size());
++  EXPECT_EQ(base::ToLowerASCII(alias), alias);
++
++  EXPECT_EQ(Alias("*@me.test", "https://example.co.uk"), alias);
++  EXPECT_NE(Alias("*@me.test", "https://other.co.uk"), alias);
++  EXPECT_NE(Alias("*@me.test", "https://example.co.uk", kOtherKey), alias);
++  EXPECT_TRUE(Alias("user+*@me.test", "https://example.com")
++                  .starts_with("user+example-com-"));
++  EXPECT_TRUE(
++      Alias("*@me.test", "http://127.0.0.1:80").starts_with("127-0-0-1-"));
++}
++
++TEST(StainlessVaultEmailAliasTest, KeepsOtherAddresses) {
++  EXPECT_EQ(Alias("user@me.test", "https://example.com"), "user@me.test");
++  EXPECT_EQ(Alias("user@me.test", ""), "user@me.test");
++}
++
++TEST(StainlessVaultEmailAliasTest, NeverReturnsTheAsterisk) {
++  for (const char* email : {"*", "*me.test", "**@me.test", "a*b*@me.test",
++                            "user@*.test", "*@*.test"}) {
++    EXPECT_EQ(Alias(email, "https://example.com"), "") << email;
++  }
++  EXPECT_EQ(Alias("*@me.test", ""), "");
++  EXPECT_EQ(Alias("*@me.test", "data:text/html,a"), "");
++  EXPECT_EQ(Alias(std::string(60, 'a') + "*@me.test", "https://example.com"),
++            "");
++}
++
++}  // namespace
++}  // namespace stainless_vault

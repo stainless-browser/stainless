@@ -96,6 +96,20 @@ Nothing is filled until you choose one. Private windows do not offer them.
 - **Save and fill addresses** in Chromium's settings turns off both.
 - While the vault is locked, its addresses are not in the list, and the list does not say so.
 
+## An email address for each website
+
+Write a `*` into the email of an address in the vault, such as `*@you.example` or `you+*@mail.example`. Forms then get an
+address for the website they are on, such as `shop-example-k7x2qa@you.example`. If one of them gets spam, you know who
+passed it on, and can block only that one.
+
+- **Your mail provider must deliver them to you.** That works with a catch-all for your own domain, with alias services
+  that make an address when the first mail arrives, and often with a `+`. Send yourself a mail to such an address first.
+  Stainless does not contact any provider and cannot block or delete an alias.
+- A website and its subdomains always get the same address. Nobody can guess the ending from the name of the website.
+- An address with a `+` still shows your real one, and some websites refuse it.
+- The ending depends on the item. If you make the item again, or import it from an export, new addresses end differently.
+  Your saved passwords keep the old ones, and those still work.
+
 ## Cards on websites
 
 While the vault is unlocked, card forms offer its cards in the same list as Chromium's saved ones. Only the last digits

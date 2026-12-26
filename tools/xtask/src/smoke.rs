@@ -1666,13 +1666,17 @@ fn check_vault(
           throw new Error('There are ' + countries.length + ' countries');
         }
         $('address-title').value = 'Synthetic home';
+        $('address-email').value = '**@you.example';
+        if ($('address-email').checkValidity()) throw new Error('An email alias has two asterisks');
+        $('address-email').value = '*@you.example';
+        if (!$('address-email').checkValidity()) throw new Error('The page refuses an email alias');
         $('address-street').value = text;
         $('address-country').value = 'IT';
         submit('address-editor');
         await until(() => $('items').children.length === 7);
         const home = [...$('items').children].find(item => item.textContent.includes('Synthetic home'));
         home.querySelector('button').click();
-        await until(() => $('address-street').value === text && $('address-country').value === 'IT');
+        await until(() => $('address-street').value === text && $('address-country').value === 'IT' && $('address-email').value === '*@you.example');
         $('new-ssh-key').click();
         $('ssh-key-title').value = 'Synthetic server';
         $('ssh-key-comment').value = 'synthetic@example.test';
