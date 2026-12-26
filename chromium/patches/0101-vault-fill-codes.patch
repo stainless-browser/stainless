@@ -1,0 +1,1195 @@
+diff --git a/chrome/browser/password_manager/chrome_password_manager_client.cc b/chrome/browser/password_manager/chrome_password_manager_client.cc
+index d7c49160dc7f73a01684b765294249a24dab939a..88cd69f35fa26315d505dd11168b1c0238488156 100644
+--- a/chrome/browser/password_manager/chrome_password_manager_client.cc
++++ b/chrome/browser/password_manager/chrome_password_manager_client.cc
+@@ -216,9 +216,9 @@
+ #endif  // BUILDFLAG(ENTERPRISE_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_vault/open_vault_page.h"
+ #include "chrome/browser/stainless_vault/vault_hints.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+-#include "chrome/browser/stainless_vault/vault_url.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+ #if BUILDFLAG(ENABLE_DICE_SUPPORT)
+@@ -1540,19 +1540,7 @@ void ChromePasswordManagerClient::AcceptStainlessVaultHint(
+   }
+   stainless_vault::AcceptHint(
+       *vault, driver->GetLastCommittedOrigin(), OtherSitesAround(*driver), id,
+-      base::BindOnce(
+-          [](base::WeakPtr<content::WebContents> tab) {
+-            if (tab) {
+-              tab->OpenURL(
+-                  content::OpenURLParams(
+-                      GURL(stainless_vault::kVaultUrl), content::Referrer(),
+-                      WindowOpenDisposition::kNewForegroundTab,
+-                      ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
+-                      /*is_renderer_initiated=*/false),
+-                  {});
+-            }
+-          },
+-          web_contents()->GetWeakPtr()),
++      stainless_vault::OpenVaultPageFrom(*web_contents()),
+       base::BindOnce(&ChromePasswordManagerClient::FillFromStainlessVault,
+                      weak_ptr_factory_.GetWeakPtr(), driver->AsWeakPtr(),
+                      driver->GetLastCommittedOrigin(),
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index 0349cbfe9f952d6ae0e120d7230be14ba3a2e730..ffdf2c9b67f2aab1a7e66ef122259d8cf7a6e04f 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -14,6 +14,7 @@ source_set("core") {
+     "vault_service.h",
+     "vault_sites.cc",
+     "vault_sites.h",
++    "vault_url.h",
+   ]
+   public_deps = [
+     "//base",
+@@ -95,6 +96,8 @@ source_set("factory") {
+   sources = [
+     "lock_triggers.h",
+     "lock_triggers.mm",
++    "open_vault_page.cc",
++    "open_vault_page.h",
+     "ssh_agent_service_factory.cc",
+     "ssh_agent_service_factory.h",
+     "vault_platform.mm",
+@@ -111,7 +114,10 @@ source_set("factory") {
+     ":clipboard",
+     "//chrome/browser/stainless_audit",
+     "//content/public/browser",
++    "//content/public/common",
++    "//ui/base",
+     "//ui/base/idle",
++    "//url",
+   ]
+   frameworks = [ "AppKit.framework" ]
+ }
+@@ -123,7 +129,6 @@ source_set("password_backend") {
+     "vault_hints.h",
+     "vault_password_backend.cc",
+     "vault_password_backend.h",
+-    "vault_url.h",
+   ]
+   public_deps = [
+     ":core",
+@@ -141,13 +146,15 @@ source_set("password_backend") {
+   ]
+ }
+ 
+-# The vault's addresses and cards for Chromium's autofill.
++# The vault's addresses, cards and one-time codes for Chromium's autofill.
+ source_set("autofill") {
+   sources = [
+     "vault_addresses.cc",
+     "vault_addresses.h",
+     "vault_cards.cc",
+     "vault_cards.h",
++    "vault_codes.cc",
++    "vault_codes.h",
+     "vault_details.cc",
+     "vault_details.h",
+   ]
+@@ -157,7 +164,12 @@ source_set("autofill") {
+     "//base:i18n",
+     "//components/autofill/core/browser",
+   ]
+-  deps = [ "//components/stainless_vault/public/cpp" ]
++  deps = [
++    ":password_backend",
++    "//components/autofill/core/common",
++    "//components/stainless_vault/public/cpp",
++    "//url",
++  ]
+ }
+ 
+ # The vault as a provider of passkeys for websites.
+@@ -230,16 +242,20 @@ source_set("autofill_unit_tests") {
+   sources = [
+     "vault_addresses_unittest.cc",
+     "vault_cards_unittest.cc",
++    "vault_codes_unittest.cc",
+   ]
+   deps = [
+     ":autofill",
+     ":test_support",
++    "//base/test:test_support",
+     "//components/autofill/core/browser",
+     "//components/autofill/core/browser:test_support",
+     "//components/autofill/core/common",
+     "//components/autofill/core/common:credit_card_number_validation",
+     "//testing/gmock",
+     "//testing/gtest",
++    "//ui/gfx/geometry",
++    "//url",
+   ]
+ }
+ 
+diff --git a/chrome/browser/stainless_vault/open_vault_page.cc b/chrome/browser/stainless_vault/open_vault_page.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..77d58caa3cb972276e9be8082fd78477a30d8874
+--- /dev/null
++++ b/chrome/browser/stainless_vault/open_vault_page.cc
+@@ -0,0 +1,32 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/open_vault_page.h"
++
++#include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/stainless_vault/vault_url.h"
++#include "content/public/browser/page_navigator.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/referrer.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++
++base::RepeatingClosure OpenVaultPageFrom(content::WebContents& tab) {
++  return base::BindRepeating(
++      [](base::WeakPtr<content::WebContents> tab) {
++        if (tab) {
++          tab->OpenURL(
++              content::OpenURLParams(GURL(kVaultUrl), content::Referrer(),
++                                     WindowOpenDisposition::kNewForegroundTab,
++                                     ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
++                                     /*is_renderer_initiated=*/false),
++              {});
++        }
++      },
++      tab.GetWeakPtr());
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/open_vault_page.h b/chrome/browser/stainless_vault/open_vault_page.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa23553d32715521d2d3396e9784e814db09aec9
+--- /dev/null
++++ b/chrome/browser/stainless_vault/open_vault_page.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_OPEN_VAULT_PAGE_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_OPEN_VAULT_PAGE_H_
++
++#include "base/functional/callback.h"
++
++namespace content {
++class WebContents;
++}
++
++namespace stainless_vault {
++
++// Opens the vault's page in a new tab next to `tab`, if that still exists.
++base::RepeatingClosure OpenVaultPageFrom(content::WebContents& tab);
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_OPEN_VAULT_PAGE_H_
+diff --git a/chrome/browser/stainless_vault/vault_codes.cc b/chrome/browser/stainless_vault/vault_codes.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..926aeeb61c82bdc93a4ec452ec93cc6511d6103c
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_codes.cc
+@@ -0,0 +1,101 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_codes.h"
++
++#include <algorithm>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/stainless_vault/vault_hints.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "components/autofill/core/browser/suggestions/suggestion.h"
++#include "components/autofill/core/browser/suggestions/suggestion_type.h"
++#include "components/autofill/core/common/form_field_data.h"
++#include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "url/origin.h"
++
++namespace stainless_vault {
++namespace {
++
++using autofill::Suggestion;
++
++Suggestion MakeRow(std::u16string_view text, std::string id) {
++  Suggestion row(autofill::SuggestionType::kOneTimePasswordEntry);
++  row.main_text =
++      Suggestion::Text(std::u16string(text), Suggestion::Text::IsPrimary(true));
++  row.icon = Suggestion::Icon::kKey;
++  row.filtration_policy = Suggestion::FiltrationPolicy::kStatic;
++  row.payload = Suggestion::Guid(std::move(id));
++  return row;
++}
++
++std::vector<Suggestion> MakeRows(const url::Origin& site,
++                                 std::vector<mojom::ItemSummaryPtr> items) {
++  std::vector<Suggestion> rows;
++  for (const mojom::ItemSummaryPtr& item : items) {
++    if (!std::ranges::contains(item->secrets, mojom::Field::kOneTimeKey) ||
++        !std::ranges::contains(item->origins, site)) {
++      continue;
++    }
++    Suggestion& row = rows.emplace_back(
++        MakeRow(u"Fill one-time code", base::HexEncode(item->id)));
++    row.labels = {{Suggestion::Text(base::UTF8ToUTF16(
++        item->username.empty() ? item->title : item->username))}};
++  }
++  return rows;
++}
++
++}  // namespace
++
++VaultCodes::VaultCodes(VaultService& vault, base::RepeatingClosure open_page)
++    : vault_(vault), open_page_(std::move(open_page)) {}
++
++VaultCodes::~VaultCodes() = default;
++
++void VaultCodes::GetSuggestions(const autofill::FormFieldData& field,
++                                SuggestionsCallback callback) {
++  // Who types a code does not want another one. A filled one can be too old.
++  if (!IsOriginAllowed(field.origin()) ||
++      (!field.value().empty() &&
++       !field.is_autofilled_according_to_renderer())) {
++    std::move(callback).Run({});
++    return;
++  }
++  if (vault_->state() == VaultState::kLocked) {
++    std::move(callback).Run({MakeRow(kUnlockText, kUnlockHint)});
++    return;
++  }
++  vault_->List(
++      base::BindOnce(&MakeRows, field.origin()).Then(std::move(callback)));
++}
++
++void VaultCodes::Accept(const autofill::FormFieldData& field,
++                        const std::string& id,
++                        CodeCallback fill) {
++  if (id == kUnlockHint) {
++    UnlockFromPage(*vault_, open_page_);
++    return;
++  }
++  ItemId item;
++  if (!base::HexStringToSpan(id, item)) {
++    return;
++  }
++  vault_->ReadCodeToFill(
++      item, field.origin(),
++      base::BindOnce(
++          [](CodeCallback fill, mojom::OneTimeCodePtr code) {
++            if (!code) {
++              LOG(ERROR) << "The vault has no one-time code for this site";
++              return;
++            }
++            std::move(fill).Run(base::ASCIIToUTF16(code->digits));
++          },
++          std::move(fill)));
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_codes.h b/chrome/browser/stainless_vault/vault_codes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c51e0761ea8a7de9682d40a827123be709c0901
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_codes.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_CODES_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_CODES_H_
++
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "components/autofill/core/browser/integrators/one_time_tokens/vault_codes.h"
++
++namespace stainless_vault {
++
++class VaultService;
++
++// The vault's one-time codes, for Chromium's autofill. A code is made once the
++// user chose it, and only for the exact site of its item.
++class VaultCodes final : public autofill::VaultCodes {
++ public:
++  // `vault` must outlive this. `open_page` shows the vault's page, for what
++  // cannot be asked for here.
++  VaultCodes(VaultService& vault, base::RepeatingClosure open_page);
++  ~VaultCodes() override;
++
++  // autofill::VaultCodes:
++  void GetSuggestions(const autofill::FormFieldData& field,
++                      SuggestionsCallback callback) override;
++  void Accept(const autofill::FormFieldData& field,
++              const std::string& id,
++              CodeCallback fill) override;
++
++ private:
++  const raw_ref<VaultService> vault_;
++  const base::RepeatingClosure open_page_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_CODES_H_
+diff --git a/chrome/browser/stainless_vault/vault_codes_unittest.cc b/chrome/browser/stainless_vault/vault_codes_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed5e7be725529c9008d5b271c846a593811d4b1b
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_codes_unittest.cc
+@@ -0,0 +1,274 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_codes.h"
++
++#include <algorithm>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/test/bind.h"
++#include "base/test/test_future.h"
++#include "chrome/browser/stainless_vault/vault_service_test_base.h"
++#include "components/autofill/core/browser/foundations/autofill_manager_test_api.h"
++#include "components/autofill/core/browser/foundations/browser_autofill_manager_test_api.h"
++#include "components/autofill/core/browser/foundations/test_autofill_client.h"
++#include "components/autofill/core/browser/foundations/test_autofill_driver.h"
++#include "components/autofill/core/browser/foundations/test_browser_autofill_manager.h"
++#include "components/autofill/core/browser/foundations/with_test_autofill_client_driver_manager.h"
++#include "components/autofill/core/browser/suggestions/suggestion.h"
++#include "components/autofill/core/browser/test_utils/autofill_form_test_util.h"
++#include "components/autofill/core/common/autofill_test_util.h"
++#include "components/autofill/core/common/form_data.h"
++#include "components/autofill/core/common/form_field_data.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/gfx/geometry/rect.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++using autofill::FormData;
++using autofill::FormFieldData;
++using autofill::Suggestion;
++
++constexpr char kSite[] = "https://login.example.test";
++
++class Client : public autofill::TestAutofillClient {
++ public:
++  autofill::VaultCodes* GetVaultCodes(const FormFieldData& field) override {
++    return codes.get();
++  }
++  SuggestionUiSessionId ShowAutofillSuggestions(
++      const PopupOpenArgs& args,
++      base::WeakPtr<autofill::AutofillSuggestionDelegate> delegate) override {
++    shown = args.suggestions;
++    return TestAutofillClient::ShowAutofillSuggestions(args,
++                                                       std::move(delegate));
++  }
++
++  std::unique_ptr<VaultCodes> codes;
++  std::vector<Suggestion> shown;
++};
++
++class Driver : public autofill::TestAutofillDriver {
++ public:
++  using TestAutofillDriver::TestAutofillDriver;
++
++  base::flat_set<autofill::FieldGlobalId> ApplyFormAction(
++      autofill::mojom::FormActionType action_type,
++      autofill::mojom::ActionPersistence persistence,
++      base::span<const FormFieldData> fields,
++      const autofill::FillId& fill_id,
++      bool supports_refill,
++      const url::Origin& triggered_origin,
++      const absl::flat_hash_map<autofill::FieldGlobalId, autofill::FieldType>&
++          types) override {
++    for (const FormFieldData& field : fields) {
++      filled.push_back(field.value());
++    }
++    return TestAutofillDriver::ApplyFormAction(action_type, persistence, fields,
++                                               fill_id, supports_refill,
++                                               triggered_origin, types);
++  }
++
++  std::vector<std::u16string> filled;
++};
++
++class StainlessVaultCodesTest
++    : public StainlessVaultServiceTest,
++      public autofill::WithTestAutofillClientDriverManager<Client, Driver> {
++ protected:
++  StainlessVaultCodesTest() : StainlessVaultServiceTest(/*start_mojo=*/false) {}
++
++  void SetUp() override {
++    StainlessVaultServiceTest::SetUp();
++    InitAutofillClient();
++    autofill_client().set_last_committed_primary_main_frame_url(GURL(kSite));
++    autofill_client().codes = std::make_unique<VaultCodes>(
++        *service_, base::BindLambdaForTesting([&] { ++pages_opened_; }));
++    CreateAndActivateAutofillDriver();
++  }
++
++  void TearDown() override {
++    DestroyAutofillClient();
++    StainlessVaultServiceTest::TearDown();
++  }
++
++  void Add(const std::string& username,
++           const std::string& site,
++           const std::string& key = "GEZDGNBVGY3TQOJQ") {
++    auto item = mojom::ItemContent::New();
++    item->kind = mojom::ItemKind::kPassword;
++    item->title = "Synthetic";
++    item->origins = {url::Origin::Create(GURL(site))};
++    item->fields[mojom::Field::kUsername] = username;
++    item->fields[mojom::Field::kPassword] = "synthetic password";
++    if (!key.empty()) {
++      item->fields[mojom::Field::kOneTimeKey] = key;
++    }
++    base::test::TestFuture<VaultResult> saved;
++    service_->Put(std::nullopt, std::move(item), saved.GetCallback());
++    EXPECT_EQ(saved.Get(), VaultResult::kOk);
++  }
++
++  static FormFieldData Field(const std::string& site) {
++    FormFieldData field;
++    field.set_origin(url::Origin::Create(GURL(site)));
++    return field;
++  }
++
++  std::vector<Suggestion> Rows(const FormFieldData& field) {
++    base::test::TestFuture<std::vector<Suggestion>> rows;
++    autofill_client().codes->GetSuggestions(field, rows.GetCallback());
++    return rows.Take();
++  }
++
++  static std::string Id(const Suggestion& row) {
++    return row.GetPayload<Suggestion::Guid>().value();
++  }
++
++  // Empty if nothing is filled.
++  std::u16string Choose(const FormFieldData& field, const std::string& id) {
++    std::u16string filled;
++    autofill_client().codes->Accept(
++        field, id, base::BindLambdaForTesting([&](const std::u16string& code) {
++          filled = code;
++        }));
++    List();
++    environment_.RunUntilIdle();
++    return filled;
++  }
++
++  // Clicks the first field of a page with these fields, and chooses the first
++  // row. Returns what is filled.
++  std::vector<std::u16string> FillOnPage(
++      std::vector<autofill::test::FieldDescription> fields) {
++    const FormData form = autofill::test::GetFormData(
++        {.fields = std::move(fields),
++         .url = kSite,
++         .main_frame_origin = url::Origin::Create(GURL(kSite))});
++    autofill_manager().OnFormsSeen(
++        {form}, {}, autofill::AutofillManagerTestApi::pass_key());
++    environment_.RunUntilIdle();
++    autofill_client().shown.clear();
++    autofill_driver().filled.clear();
++    autofill_manager().OnAskForValuesToFill(
++        form, form.fields()[0].global_id(), gfx::Rect(),
++        autofill::AutofillSuggestionTriggerSource::kFormControlElementClicked,
++        std::nullopt, autofill::AutofillManagerTestApi::pass_key());
++    List();
++    environment_.RunUntilIdle();
++    if (autofill_client().shown.empty()) {
++      return {};
++    }
++    test_api(autofill_manager())
++        .external_delegate()
++        ->DidAcceptSuggestion(autofill_client().shown[0], {.multi_index = {0}},
++                              form.global_id(), form.fields()[0].global_id());
++    List();
++    environment_.RunUntilIdle();
++    return autofill_driver().filled;
++  }
++
++  autofill::test::AutofillUnitTestEnvironment autofill_environment_;
++  int pages_opened_ = 0;
++};
++
++TEST_F(StainlessVaultCodesTest, OffersCodesForTheExactSite) {
++  MakeVault();
++  Add("ada", kSite);
++  Add("without", kSite, "");
++  Add("elsewhere", "https://example.test");
++  Add("", kSite);
++
++  const auto rows = Rows(Field(kSite));
++  ASSERT_EQ(rows.size(), 2u);
++  std::vector<std::u16string> labels;
++  for (const Suggestion& row : rows) {
++    EXPECT_EQ(row.main_text.value, u"Fill one-time code");
++    labels.push_back(row.labels[0][0].value);
++  }
++  EXPECT_THAT(labels, testing::UnorderedElementsAre(u"ada", u"Synthetic"));
++  EXPECT_TRUE(Rows(Field("https://other.example.test")).empty());
++  EXPECT_TRUE(Rows(Field("http://login.example.test")).empty());
++}
++
++TEST_F(StainlessVaultCodesTest, StaysAwayFromTypedCodes) {
++  MakeVault();
++  Add("ada", kSite);
++  FormFieldData field = Field(kSite);
++  field.set_value(u"12");
++  EXPECT_TRUE(Rows(field).empty());
++  // A code that was filled can be replaced by the next one.
++  field.set_is_autofilled_according_to_renderer(true);
++  EXPECT_EQ(Rows(field).size(), 1u);
++}
++
++TEST_F(StainlessVaultCodesTest, MakesACodeOnlyForItsSite) {
++  MakeVault();
++  Add("ada", kSite);
++  const std::string id = Id(Rows(Field(kSite))[0]);
++  const int prompts = platform_->prompts;
++  EXPECT_EQ(Choose(Field(kSite), id).size(), 6u);
++  // Like a password on its own site.
++  EXPECT_EQ(platform_->prompts, prompts);
++  EXPECT_EQ(Choose(Field("https://other.example.test"), id), u"");
++  EXPECT_EQ(Choose(Field(kSite), "not an item"), u"");
++  service_->Lock();
++  EXPECT_EQ(Choose(Field(kSite), id), u"");
++}
++
++TEST_F(StainlessVaultCodesTest, OffersToUnlock) {
++  EXPECT_TRUE(Rows(Field(kSite)).empty());
++  MakeVault(/*use_enclave=*/true);
++  service_->Lock();
++  const auto rows = Rows(Field(kSite));
++  ASSERT_EQ(rows.size(), 1u);
++  EXPECT_EQ(rows[0].main_text.value, u"Unlock vault");
++  EXPECT_TRUE(Rows(Field("http://login.example.test")).empty());
++  EXPECT_EQ(Choose(Field(kSite), Id(rows[0])), u"");
++  // Not RunUntil(): it moves the clock, and the vault locks again.
++  EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++  EXPECT_EQ(pages_opened_, 0);
++}
++
++TEST_F(StainlessVaultCodesTest, OpensThePageToUnlockWithAPassphrase) {
++  MakeVault();
++  service_->Lock();
++  EXPECT_EQ(Choose(Field(kSite), Id(Rows(Field(kSite))[0])), u"");
++  EXPECT_EQ(pages_opened_, 1);
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++}
++
++TEST_F(StainlessVaultCodesTest, FillsAPage) {
++  const autofill::test::FieldDescription marked = {.autocomplete_attribute =
++                                                       "one-time-code"};
++  MakeVault();
++  EXPECT_TRUE(FillOnPage({marked}).empty());
++  Add("ada", kSite);
++  const auto one = FillOnPage({marked});
++  ASSERT_EQ(one.size(), 1u);
++  EXPECT_EQ(one[0].size(), 6u);
++
++  // One field for each digit.
++  const auto six =
++      FillOnPage(std::vector<autofill::test::FieldDescription>(6, marked));
++  ASSERT_EQ(six.size(), 6u);
++  EXPECT_TRUE(std::ranges::all_of(
++      six, [](const std::u16string& digit) { return digit.size() == 1; }));
++}
++
++TEST_F(StainlessVaultCodesTest, FindsAFieldThatThePageDoesNotMark) {
++  MakeVault();
++  Add("ada", kSite);
++  EXPECT_EQ(
++      FillOnPage({{.label = u"Verification code", .name = u"field"}}).size(),
++      1u);
++  EXPECT_TRUE(FillOnPage({{.label = u"Search", .name = u"q"}}).empty());
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_hints.cc b/chrome/browser/stainless_vault/vault_hints.cc
+index 6a904439c56072b2f5589561a18b250c5fd21290..b25b31358a13a68138b4b69436b4f6b2ad9c5588 100644
+--- a/chrome/browser/stainless_vault/vault_hints.cc
++++ b/chrome/browser/stainless_vault/vault_hints.cc
+@@ -20,7 +20,6 @@
+ namespace stainless_vault {
+ namespace {
+ 
+-constexpr char kUnlock[] = "unlock";
+ constexpr char kWarning[] = "warning";
+ constexpr std::string_view kAdd = "add:";
+ constexpr std::string_view kFill = "fill:";
+@@ -37,7 +36,7 @@ GetHints(const VaultService& vault,
+     return {};
+   }
+   if (vault.state() == VaultState::kLocked) {
+-    return {{kUnlock, u"Unlock vault"}};
++    return {{kUnlockHint, kUnlockText}};
+   }
+   std::vector<password_manager::PasswordManagerClient::StainlessVaultHint> rows;
+   if (!ancestors.empty()) {
+@@ -78,24 +77,28 @@ GetHints(const VaultService& vault,
+   return rows;
+ }
+ 
++void UnlockFromPage(VaultService& vault, base::OnceClosure open_page) {
++  if (!vault.HasSlot(SlotType::kEnclave)) {
++    std::move(open_page).Run();
++    return;
++  }
++  vault.UnlockWithEnclave(base::BindOnce(
++      [](base::OnceClosure open_page, VaultResult result) {
++        if (result != VaultResult::kOk && result != VaultResult::kCancelled) {
++          std::move(open_page).Run();
++        }
++      },
++      std::move(open_page)));
++}
++
+ void AcceptHint(VaultService& vault,
+                 const url::Origin& site,
+                 const std::vector<url::Origin>& ancestors,
+                 const std::string& id,
+                 base::OnceClosure open_page,
+                 base::OnceCallback<void(const VaultService::Login&)> fill) {
+-  if (id == kUnlock) {
+-    if (!vault.HasSlot(SlotType::kEnclave)) {
+-      std::move(open_page).Run();
+-      return;
+-    }
+-    vault.UnlockWithEnclave(base::BindOnce(
+-        [](base::OnceClosure open_page, VaultResult result) {
+-          if (result != VaultResult::kOk && result != VaultResult::kCancelled) {
+-            std::move(open_page).Run();
+-          }
+-        },
+-        std::move(open_page)));
++  if (id == kUnlockHint) {
++    UnlockFromPage(vault, std::move(open_page));
+     return;
+   }
+   if (const auto username = base::RemovePrefix(id, kFill)) {
+diff --git a/chrome/browser/stainless_vault/vault_hints.h b/chrome/browser/stainless_vault/vault_hints.h
+index ed4399b17e66c5b86e4500bc4a0f5b3fb7be16a5..d8aa5b60254f2f01300d5259e9cc7da64e4d77c9 100644
+--- a/chrome/browser/stainless_vault/vault_hints.h
++++ b/chrome/browser/stainless_vault/vault_hints.h
+@@ -13,6 +13,10 @@
+ 
+ namespace stainless_vault {
+ 
++// The row that offers to unlock the vault.
++inline constexpr char kUnlockHint[] = "unlock";
++inline constexpr char16_t kUnlockText[] = u"Unlock vault";
++
+ // The rows that the vault adds to the list of a login field on `site`: to
+ // unlock it, to use the password of a related address, or a warning that the
+ // address looks like another one.
+@@ -24,6 +28,10 @@ GetHints(const VaultService& vault,
+          const url::Origin& site,
+          const std::vector<url::Origin>& ancestors);
+ 
++// The user chose kUnlockHint. `open_page` shows the vault's page if a prompt is
++// not enough.
++void UnlockFromPage(VaultService& vault, base::OnceClosure open_page);
++
+ // The user chose the row with this id. `open_page` shows the vault's page, for
+ // what cannot be asked for here. `fill` gets a password that the user agreed to
+ // fill.
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 6d8e73150cb950bc6c8a74526598a16e80da0314..594e530bff12efe6e0a92270b05a2c5d1a86a7cb 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -1459,6 +1459,20 @@ void VaultService::CopyCode(const ItemId& id, CodeCallback callback) {
+                          mojom::OneTimeCodePtr())));
+ }
+ 
++void VaultService::ReadCodeToFill(
++    const ItemId& id,
++    const url::Origin& origin,
++    base::OnceCallback<void(mojom::OneTimeCodePtr)> callback) {
++  if (state_ != VaultState::kUnlocked || !IsOriginAllowed(origin)) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  OnUsed();
++  worker_->GetOneTimeCode(id, origin,
++                          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                              std::move(callback), mojom::OneTimeCodePtr()));
++}
++
+ void VaultService::CheckPasswords(CheckCallback callback) {
+   if (state_ != VaultState::kUnlocked) {
+     std::move(callback).Run(VaultResult::kNotNow, {});
+@@ -1529,8 +1543,9 @@ void VaultService::OnCopyCodeAllowed(
+     return;
+   }
+   worker_->GetOneTimeCode(
+-      id, base::BindOnce(&VaultService::OnCodeToCopy,
+-                         session_factory_.GetWeakPtr(), std::move(callback)));
++      id, /*site=*/std::nullopt,
++      base::BindOnce(&VaultService::OnCodeToCopy, session_factory_.GetWeakPtr(),
++                     std::move(callback)));
+ }
+ 
+ void VaultService::OnCodeToCopy(CodeCallback callback,
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 0a795aabe342afff53016b4d2932585796120f4b..1bbc977b01d3bbfe905ae56f68bf95e0ca34fd96 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -299,6 +299,11 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   using CodeCallback =
+       base::OnceCallback<void(VaultResult, mojom::OneTimeCodePtr)>;
+   void CopyCode(const ItemId& id, CodeCallback callback);
++  // The current code, for a field that the user chose on a page of `origin`.
++  // Null if the item is not for exactly this origin.
++  void ReadCodeToFill(const ItemId& id,
++                      const url::Origin& origin,
++                      base::OnceCallback<void(mojom::OneTimeCodePtr)> callback);
+   // Returns what a card or an address has apart from secrets.
+   using DetailsCallback = base::OnceCallback<
+       void(VaultResult, const base::flat_map<mojom::Field, std::string>&)>;
+diff --git a/chrome/browser/ui/autofill/BUILD.gn b/chrome/browser/ui/autofill/BUILD.gn
+index 7a6c51298a5e8442aa59c696c77c5999a197f98e..7280f95cfea486e797430b0aa903b3f876f03bfe 100644
+--- a/chrome/browser/ui/autofill/BUILD.gn
++++ b/chrome/browser/ui/autofill/BUILD.gn
+@@ -288,7 +288,11 @@ source_set("impl") {
+ 
+   if (is_mac) {
+     sources += [ "autofill_popup_controller_impl_mac.mm" ]
+-    deps += [ "//chrome/browser/ui/cocoa" ]
++    deps += [
++      "//chrome/browser/stainless_vault:autofill",
++      "//chrome/browser/stainless_vault:factory",
++      "//chrome/browser/ui/cocoa",
++    ]
+   }
+ 
+   if (enable_compose) {
+diff --git a/chrome/browser/ui/autofill/chrome_autofill_client.cc b/chrome/browser/ui/autofill/chrome_autofill_client.cc
+index 94e1bfb832ea60cb779029a4a1c17f519a607114..699dc05ecbf215ce4fbadd666f5f5304e421380a 100644
+--- a/chrome/browser/ui/autofill/chrome_autofill_client.cc
++++ b/chrome/browser/ui/autofill/chrome_autofill_client.cc
+@@ -206,6 +206,12 @@
+ #include "url/gurl.h"
+ #include "url/origin.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_vault/open_vault_page.h"
++#include "chrome/browser/stainless_vault/vault_codes.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
++#endif
++
+ #if BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/android/preferences/autofill/settings_navigation_helper.h"
+ #include "chrome/browser/android/tab_android.h"
+@@ -1622,6 +1628,27 @@ one_time_tokens::SmsOtpService* ChromeAutofillClient::GetSmsOtpService() const {
+   return SmsOtpServiceFactory::GetForProfile(profile);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++VaultCodes* ChromeAutofillClient::GetVaultCodes(const FormFieldData& field) {
++  // Another site could show a frame to trick the user.
++  if (field.host_frame() !=
++      LocalFrameToken(
++          GetWebContents().GetPrimaryMainFrame()->GetFrameToken().value())) {
++    return nullptr;
++  }
++  if (!vault_codes_) {
++    auto* vault =
++        stainless_vault::VaultServiceFactory::GetForProfile(GetProfile());
++    if (!vault) {
++      return nullptr;
++    }
++    vault_codes_ = std::make_unique<stainless_vault::VaultCodes>(
++        *vault, stainless_vault::OpenVaultPageFrom(GetWebContents()));
++  }
++  return vault_codes_.get();
++}
++#endif
++
+ one_time_tokens::GmailOtpService* ChromeAutofillClient::GetGmailOtpService() {
+   return GmailOtpServiceFactory::GetForProfile(GetProfile());
+ }
+diff --git a/chrome/browser/ui/autofill/chrome_autofill_client.h b/chrome/browser/ui/autofill/chrome_autofill_client.h
+index bc3bbfed77755ecac822ed8a14acc51a1ee530ba..d387e9970128b60243cd515510349a603e3d05b8 100644
+--- a/chrome/browser/ui/autofill/chrome_autofill_client.h
++++ b/chrome/browser/ui/autofill/chrome_autofill_client.h
+@@ -350,6 +350,9 @@ class ChromeAutofillClient : public ContentAutofillClient {
+   FormPredictionsTracker* GetFormPredictionsTracker() override;
+ 
+   one_time_tokens::SmsOtpService* GetSmsOtpService() const final;
++#if BUILDFLAG(IS_MAC)
++  VaultCodes* GetVaultCodes(const FormFieldData& field) override;
++#endif
+   one_time_tokens::GmailOtpService* GetGmailOtpService() override;
+   one_time_tokens::GmailOtpBackend* GetGmailOtpBackend() const final;
+ 
+@@ -407,6 +410,9 @@ class ChromeAutofillClient : public ContentAutofillClient {
+       this};
+ 
+   std::unique_ptr<AutofillAiManager> autofill_ai_manager_;
++#if BUILDFLAG(IS_MAC)
++  std::unique_ptr<VaultCodes> vault_codes_;
++#endif
+ 
+   // These members are initialized lazily in their respective getters.
+   // Therefore, do not access the members directly.
+diff --git a/components/autofill/core/browser/BUILD.gn b/components/autofill/core/browser/BUILD.gn
+index 2031f6aa95fb99b61591da3549e0ba0e005d3c22..57e1b74892e7e0fdb5c51194d1c0447b16ea7091 100644
+--- a/components/autofill/core/browser/BUILD.gn
++++ b/components/autofill/core/browser/BUILD.gn
+@@ -870,6 +870,7 @@ static_library("browser") {
+     "integrators/one_time_tokens/otp_manager_legacy_impl.h",
+     "integrators/one_time_tokens/otp_metrics_tracker.cc",
+     "integrators/one_time_tokens/otp_metrics_tracker.h",
++    "integrators/one_time_tokens/vault_codes.h",
+     "integrators/one_time_tokens/otp_phish_guard_delegate.h",
+     "integrators/one_time_tokens/otp_phish_guard_gateway.cc",
+     "integrators/one_time_tokens/otp_phish_guard_gateway.h",
+diff --git a/components/autofill/core/browser/form_parsing/standalone_cvc_field_parser.cc b/components/autofill/core/browser/form_parsing/standalone_cvc_field_parser.cc
+index 568290599552cb3e41a8cdb152a4656fa17cf4fa..f655e93d0b118adda64901b37f2e67791266f6e8 100644
+--- a/components/autofill/core/browser/form_parsing/standalone_cvc_field_parser.cc
++++ b/components/autofill/core/browser/form_parsing/standalone_cvc_field_parser.cc
+@@ -8,10 +8,12 @@
+ #include <optional>
+ #include <utility>
+ 
++#include "base/feature_list.h"
+ #include "components/autofill/core/browser/field_types.h"
+ #include "components/autofill/core/browser/form_parsing/autofill_scanner.h"
+ #include "components/autofill/core/browser/form_parsing/field_candidates.h"
+ #include "components/autofill/core/browser/form_parsing/form_field_parser.h"
++#include "components/autofill/core/common/autofill_features.h"
+ 
+ namespace autofill {
+ 
+@@ -26,6 +28,19 @@ std::unique_ptr<FormFieldParser> StandaloneCvcFieldParser::Parse(
+     return nullptr;
+   }
+ 
++  // "Verification code" matches both. A field on its own is for a one-time code
++  // much more often.
++  if (base::FeatureList::IsEnabled(
++          features::kAutofillEnableOneTimeCodeHeuristics)) {
++    const AutofillScanner::Position start = scanner.GetPosition();
++    const bool is_one_time_code =
++        !scanner.IsEnd() && ParseField(context, scanner, "ONE_TIME_CODE");
++    scanner.Restore(start);
++    if (is_one_time_code) {
++      return nullptr;
++    }
++  }
++
+   std::optional<FieldAndMatchInfo> match;
+   if (ParseField(context, scanner, "CREDIT_CARD_VERIFICATION_CODE", &match)) {
+     return std::make_unique<StandaloneCvcFieldParser>(std::move(*match));
+diff --git a/components/autofill/core/browser/foundations/autofill_client.cc b/components/autofill/core/browser/foundations/autofill_client.cc
+index 1c964be6ee5ef4ce1ab0ab34fab0c2bde1cd4e72..526f20bc5418efd3b4108b8718bda5a939cd69ef 100644
+--- a/components/autofill/core/browser/foundations/autofill_client.cc
++++ b/components/autofill/core/browser/foundations/autofill_client.cc
+@@ -537,6 +537,10 @@ one_time_tokens::SmsOtpService* AutofillClient::GetSmsOtpService() const {
+   return nullptr;
+ }
+ 
++VaultCodes* AutofillClient::GetVaultCodes(const FormFieldData& field) {
++  return nullptr;
++}
++
+ one_time_tokens::GmailOtpService* AutofillClient::GetGmailOtpService() {
+   return nullptr;
+ }
+diff --git a/components/autofill/core/browser/foundations/autofill_client.h b/components/autofill/core/browser/foundations/autofill_client.h
+index 56ee444271ac2259eaedee993b1823d93b68d1cd..7236ba700b5e8a4359d5205322f8d05fa96803da 100644
+--- a/components/autofill/core/browser/foundations/autofill_client.h
++++ b/components/autofill/core/browser/foundations/autofill_client.h
+@@ -171,6 +171,7 @@ enum class SuggestionType;
+ class SingleFieldFillRouter;
+ class TouchToFillAutofillDelegate;
+ class ValuablesDataManager;
++class VaultCodes;
+ class AutofillAiPersonalContextAccessManager;
+ class PersonalContextEntityMetadataManager;
+ class VotesUploader;
+@@ -1085,6 +1086,10 @@ class AutofillClient {
+   // May return null on platforms where no SmsOtpService is supported.
+   virtual one_time_tokens::SmsOtpService* GetSmsOtpService() const;
+ 
++  // The Stainless vault's one-time codes, or null if none may be filled into
++  // `field`.
++  virtual VaultCodes* GetVaultCodes(const FormFieldData& field);
++
+   // May return null on platforms where no GmailOtpService is supported.
+   virtual one_time_tokens::GmailOtpService* GetGmailOtpService();
+ 
+diff --git a/components/autofill/core/browser/integrators/one_time_tokens/vault_codes.h b/components/autofill/core/browser/integrators/one_time_tokens/vault_codes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..beaee22d9e45701a066f04c2f20a01e29394fe03
+--- /dev/null
++++ b/components/autofill/core/browser/integrators/one_time_tokens/vault_codes.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_AUTOFILL_CORE_BROWSER_INTEGRATORS_ONE_TIME_TOKENS_VAULT_CODES_H_
++#define COMPONENTS_AUTOFILL_CORE_BROWSER_INTEGRATORS_ONE_TIME_TOKENS_VAULT_CODES_H_
++
++#include <string>
++#include <vector>
++
++#include "base/functional/callback_forward.h"
++
++namespace autofill {
++
++class FormFieldData;
++struct Suggestion;
++
++// One-time codes that the Stainless vault makes.
++class VaultCodes {
++ public:
++  using SuggestionsCallback = base::OnceCallback<void(std::vector<Suggestion>)>;
++  using CodeCallback = base::OnceCallback<void(const std::u16string& code)>;
++
++  virtual ~VaultCodes() = default;
++
++  // The rows for `field`. They contain no code. Their payload is a
++  // Suggestion::Guid.
++  virtual void GetSuggestions(const FormFieldData& field,
++                              SuggestionsCallback callback) = 0;
++  // The user chose the row with this payload for `field`. `fill` only runs if
++  // there is a code to fill.
++  virtual void Accept(const FormFieldData& field,
++                      const std::string& id,
++                      CodeCallback fill) = 0;
++};
++
++}  // namespace autofill
++
++#endif  // COMPONENTS_AUTOFILL_CORE_BROWSER_INTEGRATORS_ONE_TIME_TOKENS_VAULT_CODES_H_
+diff --git a/components/autofill/core/browser/suggestions/one_time_passwords/otp_suggestion_generator.cc b/components/autofill/core/browser/suggestions/one_time_passwords/otp_suggestion_generator.cc
+index 94d99d7cd360bb0d0471c3b2546a1c02db547683..3ccfbedd165bc699174075bc5684fb085ce86d4c 100644
+--- a/components/autofill/core/browser/suggestions/one_time_passwords/otp_suggestion_generator.cc
++++ b/components/autofill/core/browser/suggestions/one_time_passwords/otp_suggestion_generator.cc
+@@ -21,6 +21,7 @@
+ #include "components/autofill/core/browser/field_types.h"
+ #include "components/autofill/core/browser/foundations/autofill_client.h"
+ #include "components/autofill/core/browser/integrators/one_time_tokens/otp_manager.h"
++#include "components/autofill/core/browser/integrators/one_time_tokens/vault_codes.h"
+ #include "components/autofill/core/browser/suggestions/suggestion.h"
+ #include "components/autofill/core/browser/suggestions/suggestion_generator.h"
+ #include "components/autofill/core/browser/suggestions/suggestion_type.h"
+@@ -161,6 +162,16 @@ void OtpSuggestionGenerator::GenerateSuggestions(
+     return;
+   }
+ 
++  if (VaultCodes* codes = client.GetVaultCodes(trigger_field)) {
++    codes->GetSuggestions(
++        trigger_field, base::BindOnce([](std::vector<Suggestion> suggestions) {
++                         return ReturnedSuggestions(
++                             SuggestionDataSource::kOneTimePassword,
++                             std::move(suggestions));
++                       }).Then(std::move(callback)));
++    return;
++  }
++
+   otp_manager_->GetOtpSuggestions(
+       *form_structure, trigger_field,
+       base::BindOnce(&OtpSuggestionGenerator::OnOtpReturned,
+diff --git a/components/autofill/core/browser/ui/autofill_external_delegate.cc b/components/autofill/core/browser/ui/autofill_external_delegate.cc
+index 92fd8b593a4a17ca2cc45f6d0f5dc2e1f1aa3f51..8ad80568a720dc2c560a13b23574668731788149 100644
+--- a/components/autofill/core/browser/ui/autofill_external_delegate.cc
++++ b/components/autofill/core/browser/ui/autofill_external_delegate.cc
+@@ -65,6 +65,7 @@
+ #include "components/autofill/core/browser/integrators/compose/autofill_compose_delegate.h"
+ #include "components/autofill/core/browser/integrators/identity_credential/identity_credential_delegate.h"
+ #include "components/autofill/core/browser/integrators/one_time_tokens/otp_suggestion.h"
++#include "components/autofill/core/browser/integrators/one_time_tokens/vault_codes.h"
+ #include "components/autofill/core/browser/metrics/autofill_in_devtools_metrics.h"
+ #include "components/autofill/core/browser/metrics/autofill_metrics.h"
+ #include "components/autofill/core/browser/metrics/autofill_metrics_util.h"
+@@ -491,6 +492,27 @@ FieldGlobalId AutofillExternalDelegate::GetQueriedFieldId() const {
+   return last_query_.field_id;
+ }
+ 
++void AutofillExternalDelegate::FillOneTimePassword(
++    const FormGlobalId& form_id,
++    const FieldGlobalId& field_id,
++    AutofillTriggerSource trigger_source,
++    const std::u16string& code) {
++  // The form may have changed while the vault made the code.
++  const auto [form_structure, autofill_field] =
++      manager_->FindFormAndField(form_id, field_id);
++  if (!form_structure || !autofill_field) {
++    return;
++  }
++  OtpFillData otp_fill_data =
++      CreateFillDataForOtpSuggestion(*form_structure, *autofill_field, code);
++  // TODO(crbug.com/561395976): Figure out if OTPs require additional
++  // protection for security reasons.
++  manager_->FillOrPreviewForm(
++      mojom::ActionPersistence::kFill, form_id, field_id,
++      FillingProduct::kOneTimePassword, &otp_fill_data, trigger_source,
++      /*require_user_confirmation=*/false, /*blocked_fields=*/{});
++}
++
+ AutofillTriggerSource AutofillExternalDelegate::GetTriggerSource() const {
+   return TriggerSourceFromSuggestionTriggerSource(trigger_source_);
+ }
+@@ -1187,15 +1209,19 @@ void AutofillExternalDelegate::DidAcceptSuggestion(
+       if (!form_structure || !autofill_field) {
+         break;
+       }
+-      OtpFillData otp_fill_data = CreateFillDataForOtpSuggestion(
+-          *form_structure, *autofill_field, suggestion.main_text.value);
+-      // TODO(crbug.com/561395976): Figure out if OTPs require additional
+-      // protection for security reasons.
+-      manager_->FillOrPreviewForm(
+-          mojom::ActionPersistence::kFill, effective_form_id,
+-          effective_field_id, FillingProduct::kOneTimePassword, &otp_fill_data,
+-          GetTriggerSource(),
+-          /*require_user_confirmation=*/false, /*blocked_fields=*/{});
++      auto fill =
++          base::BindOnce(&AutofillExternalDelegate::FillOneTimePassword,
++                         weak_ptr_factory_.GetWeakPtr(), effective_form_id,
++                         effective_field_id, GetTriggerSource());
++      if (const auto* row =
++              std::get_if<Suggestion::Guid>(&suggestion.payload)) {
++        if (VaultCodes* codes =
++                manager_->client().GetVaultCodes(*autofill_field)) {
++          codes->Accept(*autofill_field, row->value(), std::move(fill));
++        }
++        break;
++      }
++      std::move(fill).Run(suggestion.main_text.value);
+       break;
+     }
+     case SuggestionType::kWebauthnPasskeyQrCode:
+@@ -1532,10 +1558,9 @@ void AutofillExternalDelegate::AutofillForm(
+         type == SuggestionType::kDevtoolsTestAddressEntry
+             ? GetTestAddressByGUID(manager_->client().GetTestAddresses(),
+                                    profile_payload->guid.value())
+-            : GetProfileFromPayload(pdm.address_data_manager(),
+-                                    *profile_payload,
+-                                    manager_->client()
+-                                        .GetLastCommittedPrimaryMainFrameURL());
++            : GetProfileFromPayload(
++                  pdm.address_data_manager(), *profile_payload,
++                  manager_->client().GetLastCommittedPrimaryMainFrameURL());
+     if (profile) {
+       manager_->FillOrPreviewForm(
+           action_persistence, form_id, field_id, FillingProduct::kAddress,
+diff --git a/components/autofill/core/browser/ui/autofill_external_delegate.h b/components/autofill/core/browser/ui/autofill_external_delegate.h
+index 18a3fb3683d4fe90dc79dc8e17a0a072b9e1ba19..700e3b8e03c5369261c3ef7be0c5b25a5828b465 100644
+--- a/components/autofill/core/browser/ui/autofill_external_delegate.h
++++ b/components/autofill/core/browser/ui/autofill_external_delegate.h
+@@ -203,6 +203,12 @@ class AutofillExternalDelegate : public AutofillSuggestionDelegate {
+                                     const FormStructure* form_structure,
+                                     const AutofillField* autofill_field) const;
+ 
++  // Fills `code` into the fields for it, one digit each if there are as many.
++  void FillOneTimePassword(const FormGlobalId& form_id,
++                           const FieldGlobalId& field_id,
++                           AutofillTriggerSource trigger_source,
++                           const std::u16string& code);
++
+   AutofillTriggerSource GetTriggerSource() const;
+ 
+   // Fills the form with the Autofill data corresponding to `guid`.
+diff --git a/components/autofill/core/common/autofill_features.cc b/components/autofill/core/common/autofill_features.cc
+index 17a97fa95f33dae99ec035bcddcb0e4e90ce49fe..d7b7f59227d6a43d40b6e5820edbfd1fcfc18eca 100644
+--- a/components/autofill/core/common/autofill_features.cc
++++ b/components/autofill/core/common/autofill_features.cc
+@@ -761,8 +761,9 @@ BASE_FEATURE(kAutofillEnableNonAffiliatedLoyaltyCardsFilling,
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ // When enabled, Autofill will use heuristics to identify OTP fields.
++// Stainless fills codes of its vault there. The heuristics are local.
+ BASE_FEATURE(kAutofillEnableOneTimeCodeHeuristics,
+-             base::FEATURE_DISABLED_BY_DEFAULT);
++             base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ #if BUILDFLAG(IS_ANDROID)
+ // Controls if Chrome Autofill UI surfaces ignore touch events if something is
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index f2dab05e2935ded5516617a7ae077d5686d0de36..df3e419c3dcc10c2f86631f4948dc4bf086d724f 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -431,8 +431,9 @@ interface VaultWorker {
+   // The same for all items of a kind.
+   GetAllDetails(ItemKind kind) => (array<ItemDetails> items);
+ 
+-  // The current code of an item that has a key for them.
+-  GetOneTimeCode(ItemId id) => (OneTimeCode? code);
++  // The current code of an item that has a key for them. With `site`, only if
++  // the item is for exactly this origin.
++  GetOneTimeCode(ItemId id, url.mojom.Origin? site) => (OneTimeCode? code);
+ 
+   // A handle for one field and kReveal or kCopy.
+   GetHandle(ItemId id, Field field, Action action)
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 41484753483fda01a165df7c24e1b92be8247159..253fa237eab8763f1b9d4aaa89c300420ae36f9e 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -1109,10 +1109,11 @@ void VaultWorker::GetAllDetails(mojom::ItemKind kind,
+ }
+ 
+ void VaultWorker::GetOneTimeCode(const ItemId& id,
++                                 const std::optional<url::Origin>& site,
+                                  GetOneTimeCodeCallback callback) {
+   mojom::OneTimeCodePtr reply;
+   const std::optional<Item> item = OpenItem(id);
+-  if (item) {
++  if (item && (!site || std::ranges::contains(item->content->origins, *site))) {
+     const auto& fields = item->content->fields;
+     if (const auto key = fields.find(mojom::Field::kOneTimeKey);
+         key != fields.end()) {
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index e54ef3b65dfbd9bb6605b55762252c4357b839a5..0ced3d1c189de0ad8ab2e5d2099eae8b1cb19069 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -101,6 +101,7 @@ class VaultWorker : public mojom::VaultWorker {
+   void GetAllDetails(mojom::ItemKind kind,
+                      GetAllDetailsCallback callback) override;
+   void GetOneTimeCode(const ItemId& id,
++                      const std::optional<url::Origin>& site,
+                       GetOneTimeCodeCallback callback) override;
+   void GetHandle(const ItemId& id,
+                  mojom::Field field,
+diff --git a/components/stainless_vault/worker/vault_worker_unittest.cc b/components/stainless_vault/worker/vault_worker_unittest.cc
+index a24c38034ac4c3195d45824508f53a20118350e8..349b914715a6a87875f1cb93e41833abf070c257 100644
+--- a/components/stainless_vault/worker/vault_worker_unittest.cc
++++ b/components/stainless_vault/worker/vault_worker_unittest.cc
+@@ -509,9 +509,10 @@ TEST_F(StainlessVaultWorkerTest, WarnsAboutLookalikes) {
+ }
+ 
+ TEST_F(StainlessVaultWorkerTest, GivesCodesButNotTheirKey) {
+-  const auto code = [&](const ItemId& id) {
++  const auto code = [&](const ItemId& id,
++                        std::optional<url::Origin> site = std::nullopt) {
+     base::test::TestFuture<mojom::OneTimeCodePtr> future;
+-    client_.remote->GetOneTimeCode(id, future.GetCallback());
++    client_.remote->GetOneTimeCode(id, site, future.GetCallback());
+     return future.Take();
+   };
+   auto content = Password("https://login.example.test");
+@@ -523,6 +524,8 @@ TEST_F(StainlessVaultWorkerTest, GivesCodesButNotTheirKey) {
+   EXPECT_EQ(now->digits.size(), 6u);
+   EXPECT_GT(now->left, base::TimeDelta());
+   EXPECT_LE(now->left, base::Seconds(30));
++  EXPECT_TRUE(code(id, Site("https://login.example.test")));
++  EXPECT_FALSE(code(id, Site("https://example.test")));
+   for (const Action action : {Action::kReveal, Action::kCopy, Action::kFill}) {
+     EXPECT_FALSE(client_.GetHandle(id, Field::kOneTimeKey, action));
+   }

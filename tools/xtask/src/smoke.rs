@@ -1794,13 +1794,13 @@ fn check_vault(
         json!({"script": r#"
             const done = arguments[0];
             const form = document.createElement('form');
-            form.innerHTML = '<input autocomplete="username"><input type="password" autocomplete="current-password">';
+            form.innerHTML = '<input autocomplete="username"><input type="password" autocomplete="current-password"><input autocomplete="one-time-code">';
             document.body.append(form);
             setTimeout(() => done([...form.elements].map(field => field.value || field.matches(':autofill'))), 2000);
         "#, "args": []}),
     )?;
     ensure!(
-        form == json!([false, false]),
+        form == json!([false, false, false]),
         "The vault filled a form without the user: {form}"
     );
     driver.post(session, "/url", json!({"url": "chrome://vault/"}))?;

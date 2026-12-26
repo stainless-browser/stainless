@@ -148,10 +148,12 @@ The default branch is versioned **0.1.0-preview.18, build 18**
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 
-New since preview.18: nothing that shows in the app.
+New since preview.18:
+
+- The vault [fills one-time codes](vault.md#one-time-codes-on-websites) into the pages of the item's exact address.
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
-26 December 2026, and unlocking the vault with Touch ID was checked by hand. What was not run is
+27 December 2026, and unlocking the vault with Touch ID was checked by hand. What was not run is
 listed under [tests not run](#tests-not-run).
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
@@ -182,7 +184,7 @@ Open for the current source:
 - A breach check of the vault's passwords against the real Have I Been Pwned service.
 - With the vault's Touch ID prompt: opening a note, changing how the vault opens and deleting it in a
   real window. Also choosing one of its passwords in a login form, also one inside another site's page, its other rows there (unlock, add this site,
-  lookalike warning), the save prompt, one of its addresses, also with an email alias, or cards in a form, importing saved passwords and deleting them, choosing a file to import,
+  lookalike warning), the save prompt, a one-time code, one of its addresses, also with an email alias, or cards in a form, importing saved passwords and deleting them, choosing a file to import,
   exporting, and copying or showing a value, such as a card's number. Making and using a passkey in the dialog of a real website too, also one that is only on this Mac, and
   that macOS asks only once for it. Also `ssh` and `git` with a key of the vault, with a real prompt, and a website that asks for one of its client certificates. These need a person: [the checklist](vault-checklist.md). The
   vault's menu items and locking when the Mac sleeps, the screen locks or the user switches need one too; tests
