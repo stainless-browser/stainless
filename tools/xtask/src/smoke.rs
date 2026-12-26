@@ -1552,6 +1552,15 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
         const sites = $('sites').value.split('\n');
         $('show-password').click();
         await until(() => status().includes('could not confirm'));
+        $('new-token').click();
+        $('token-title').value = 'Synthetic token';
+        $('token').value = text;
+        submit('token-editor');
+        await until(() => $('items').children.length === 3);
+        const token = [...$('items').children].find(item => item.textContent.includes('Synthetic token'));
+        // Without the user nothing gets onto the clipboard.
+        [...token.querySelectorAll('button')].find(button => button.textContent === 'Copy').click();
+        await until(() => status().includes('could not confirm'));
         $('import').open = true;
         await until(() => $('import-summary').textContent.includes('no saved passwords'));
         if (!$('import-now').hidden || !$('delete-imported').hidden) {
@@ -1617,7 +1626,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
     let unlocked = run(
         "using it again",
         r#"
-        await until(() => state() === 'unlocked' && $('items').children.length === 2);
+        await until(() => state() === 'unlocked' && $('items').children.length === 3);
         $('lock-after').value = '60';
         $('lock-after').dispatchEvent(new Event('change'));
         $('new-recovery').click();
@@ -1632,7 +1641,8 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
     "#,
     )?;
     ensure!(
-        unlocked == json!({"titles": [VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
+        unlocked
+            == json!({"titles": ["Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
         "The vault lost an item or its lock time: {unlocked}"
     );
     Ok(())

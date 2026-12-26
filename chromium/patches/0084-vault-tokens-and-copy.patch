@@ -1,0 +1,771 @@
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index b070ff9337e8320aac9aebb9e097aa764a15c740..6d407a876c15a0eb8f7ac7d79db477b028cc268d 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -35,11 +35,20 @@ source_set("core") {
+   ]
+ }
+ 
++source_set("clipboard") {
++  sources = [
++    "vault_clipboard.h",
++    "vault_clipboard.mm",
++  ]
++  deps = [ "//base" ]
++  frameworks = [ "AppKit.framework" ]
++}
++
+ source_set("factory") {
+   sources = [
+     "lock_triggers.h",
+     "lock_triggers.mm",
+-    "vault_platform.cc",
++    "vault_platform.mm",
+     "vault_service_factory.cc",
+     "vault_service_factory.h",
+   ]
+@@ -49,6 +58,7 @@ source_set("factory") {
+     "//chrome/browser/profiles:profile",
+   ]
+   deps = [
++    ":clipboard",
+     "//chrome/browser/stainless_audit",
+     "//content/public/browser",
+     "//ui/base/idle",
+@@ -105,6 +115,7 @@ source_set("stainless_vault") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "vault_clipboard_unittest.mm",
+     "vault_password_backend_unittest.cc",
+     "vault_service_test_base.cc",
+     "vault_service_test_base.h",
+@@ -112,6 +123,7 @@ source_set("unit_tests") {
+     "vault_sites_unittest.cc",
+   ]
+   deps = [
++    ":clipboard",
+     ":core",
+     ":password_backend",
+     "//base",
+@@ -129,4 +141,5 @@ source_set("unit_tests") {
+     "//testing/gmock",
+     "//testing/gtest",
+   ]
++  frameworks = [ "AppKit.framework" ]
+ }
+diff --git a/chrome/browser/stainless_vault/vault_clipboard.h b/chrome/browser/stainless_vault/vault_clipboard.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..69509e6ad2318b7b6c7399347a4b6357c6b729a2
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_clipboard.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_CLIPBOARD_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_CLIPBOARD_H_
++
++#include <memory>
++#include <string>
++
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++
++@class NSPasteboard;
++
++namespace stainless_vault {
++
++// Puts a secret on the clipboard for a short time. It stays on this Mac, and is
++// marked so that clipboard managers can skip it.
++class VaultClipboard {
++ public:
++  static constexpr base::TimeDelta kKeepFor = base::Minutes(1);
++
++  // The clipboard that all apps share.
++  VaultClipboard();
++  // Tests use one of their own.
++  explicit VaultClipboard(NSPasteboard* pasteboard);
++  VaultClipboard(const VaultClipboard&) = delete;
++  VaultClipboard& operator=(const VaultClipboard&) = delete;
++  // Also removes the secret.
++  ~VaultClipboard();
++
++  // Returns false if the text is not there.
++  bool Copy(const std::string& text);
++
++ private:
++  // Unless something else was copied since.
++  void Clear();
++
++  NSPasteboard* __strong pasteboard_;
++  // 0 if nothing has to be removed.
++  long change_ = 0;
++  base::OneShotTimer timer_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_CLIPBOARD_H_
+diff --git a/chrome/browser/stainless_vault/vault_clipboard.mm b/chrome/browser/stainless_vault/vault_clipboard.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..2349e36143a2230639284fa33501a047ec132628
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_clipboard.mm
+@@ -0,0 +1,52 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_clipboard.h"
++
++#import <AppKit/AppKit.h>
++
++#include "base/strings/sys_string_conversions.h"
++
++namespace stainless_vault {
++namespace {
++
++// From nspasteboard.org.
++NSString* const kConcealed = @"org.nspasteboard.ConcealedType";
++NSString* const kTransient = @"org.nspasteboard.TransientType";
++
++}  // namespace
++
++VaultClipboard::VaultClipboard()
++    : VaultClipboard(NSPasteboard.generalPasteboard) {}
++
++VaultClipboard::VaultClipboard(NSPasteboard* pasteboard)
++    : pasteboard_(pasteboard) {}
++
++VaultClipboard::~VaultClipboard() {
++  Clear();
++}
++
++bool VaultClipboard::Copy(const std::string& text) {
++  // Not for Universal Clipboard.
++  change_ = [pasteboard_
++      prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
++  // The marks go first, for programs that look in between.
++  [pasteboard_ setString:@"" forType:kConcealed];
++  [pasteboard_ setString:@"" forType:kTransient];
++  if (![pasteboard_ setString:base::SysUTF8ToNSString(text)
++                      forType:NSPasteboardTypeString]) {
++    Clear();
++    return false;
++  }
++  timer_.Start(FROM_HERE, kKeepFor, this, &VaultClipboard::Clear);
++  return true;
++}
++
++void VaultClipboard::Clear() {
++  timer_.Stop();
++  if (change_ != 0 && pasteboard_.changeCount == change_) {
++    [pasteboard_ clearContents];
++  }
++  change_ = 0;
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_clipboard_unittest.mm b/chrome/browser/stainless_vault/vault_clipboard_unittest.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2a512c3f8a0ce29e29365472732c6344cd85c39
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_clipboard_unittest.mm
+@@ -0,0 +1,65 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_clipboard.h"
++
++#import <AppKit/AppKit.h>
++
++#include <memory>
++
++#include "base/test/task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "testing/gtest_mac.h"
++
++namespace stainless_vault {
++namespace {
++
++// Never the clipboard of the person who runs the tests.
++class StainlessVaultClipboardTest : public testing::Test {
++ protected:
++  void TearDown() override {
++    clipboard_.reset();
++    [pasteboard_ releaseGlobally];
++  }
++
++  NSString* Text() {
++    return [pasteboard_ stringForType:NSPasteboardTypeString];
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  NSPasteboard* __strong pasteboard_ = [NSPasteboard pasteboardWithUniqueName];
++  std::unique_ptr<VaultClipboard> clipboard_ =
++      std::make_unique<VaultClipboard>(pasteboard_);
++};
++
++TEST_F(StainlessVaultClipboardTest, RemovesItAfterAMinute) {
++  EXPECT_TRUE(clipboard_->Copy("first"));
++  environment_.FastForwardBy(base::Seconds(50));
++  EXPECT_TRUE(clipboard_->Copy("sécond"));
++  EXPECT_NSEQ(Text(), @"sécond");
++  EXPECT_TRUE(
++      [pasteboard_.types containsObject:@"org.nspasteboard.ConcealedType"]);
++  EXPECT_TRUE(
++      [pasteboard_.types containsObject:@"org.nspasteboard.TransientType"]);
++  environment_.FastForwardBy(base::Seconds(50));
++  EXPECT_NSEQ(Text(), @"sécond");
++  environment_.FastForwardBy(base::Seconds(10));
++  EXPECT_NSEQ(Text(), nil);
++}
++
++TEST_F(StainlessVaultClipboardTest, LeavesWhatWasCopiedLater) {
++  EXPECT_TRUE(clipboard_->Copy("secret"));
++  [pasteboard_ clearContents];
++  [pasteboard_ setString:@"something else" forType:NSPasteboardTypeString];
++  environment_.FastForwardBy(base::Minutes(2));
++  EXPECT_NSEQ(Text(), @"something else");
++}
++
++TEST_F(StainlessVaultClipboardTest, RemovesItWhenTheBrowserQuits) {
++  EXPECT_TRUE(clipboard_->Copy("secret"));
++  clipboard_.reset();
++  EXPECT_NSEQ(Text(), nil);
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 46ec7791ca427ceff8f1c29f5d7ef51f92b38a7b..4b12437541c1eb8230552fb512d1b8d1be547c87 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -88,6 +88,7 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ <section data-state="unlocked" hidden>
+   <p><button id="lock" type="button">Lock vault</button>
+   <button id="new-password" type="button">New password</button>
++  <button id="new-token" type="button">New API token</button>
+   <button id="new-note" type="button">New note</button></p>
+   <p id="empty">The vault is empty.</p>
+   <ul id="items" aria-label="Items"></ul>
+@@ -110,6 +111,19 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <button id="show-password" type="button">Show password</button>
+     <button id="close-password" type="button">Close</button>
+   </form>
++  <form id="token-editor" hidden>
++    <label for="token-title">Title</label>
++    <input id="token-title" type="text" maxlength="200" required>
++    <label for="token-sites">Websites, one per line, if you want to note
++    them</label>
++    <textarea id="token-sites" rows="1" spellcheck="false"></textarea>
++    <label for="token">Token</label>
++    <input id="token" type="password" autocomplete="off" spellcheck="false">
++    <p id="token-kept" hidden>Leave it empty to keep the saved token.</p>
++    <button>Save</button>
++    <button id="show-token" type="button">Show token</button>
++    <button id="close-token" type="button">Close</button>
++  </form>
+   <form id="editor" hidden>
+     <label for="title">Title</label>
+     <input id="title" type="text" maxlength="200" required>
+@@ -286,11 +300,14 @@ function closeEditor() {
+   $('title').value = '';
+   $('text').value = '';
+   $('editor').hidden = true;
+-  for (const id of ['password-title', 'sites', 'username', 'password']) {
++  for (const id of ['password-title', 'sites', 'username', 'password',
++                    'token-title', 'token-sites', 'token']) {
+     $(id).value = '';
+   }
+   $('password').type = 'password';
++  $('token').type = 'password';
+   $('password-editor').hidden = true;
++  $('token-editor').hidden = true;
+ }
+ 
+ function openPassword(item) {
+@@ -343,6 +360,28 @@ async function previewImport() {
+   if (reply && $('import').open) showImport(reply.passwords);
+ }
+ 
++function openToken(item) {
++  closeEditor();
++  editing = item ? item.id : '';
++  $('token-title').value = item ? item.title : '';
++  $('token-sites').value = item ? item.sites.join('\n') : '';
++  $('token').required = !item;
++  $('token-kept').hidden = !item || item.empty;
++  $('token-editor').hidden = false;
++  $('token-title').focus();
++}
++
++// What was typed is shown at once. The saved value needs the user.
++async function show(field) {
++  const id = editing;
++  if (!$(field).value && !$(field + '-kept').hidden) {
++    const reply = await ask('reveal', id, field);
++    if (!reply || editing !== id) return;
++    $(field).value = reply.text;
++  }
++  $(field).type = 'text';
++}
++
+ function openEditor(id, title, text) {
+   closeEditor();
+   editing = id;
+@@ -393,13 +432,23 @@ function renderItem(item) {
+       item.id, item.title,
+       item.username || new Date(item.modified).toLocaleDateString(),
+       button('Open', item.title, async () => {
+-        if (item.password) {
++        if (item.kind === 'password') {
+           openPassword(item);
+           return;
+         }
++        if (item.kind === 'token') {
++          openToken(item);
++          return;
++        }
+         const reply = item.empty ? {text: ''} : await ask('reveal', item.id, 'note');
+         if (reply) openEditor(item.id, item.title, reply.text);
+       }),
++      ...(item.kind === 'note' || item.empty ? [] :
++          [button('Copy', item.title, async () => {
++            if (await ask('copy', item.id, item.kind)) {
++              say('Copied. It leaves the clipboard after a minute.');
++            }
++          })]),
+       removeButton(item.id, item.title));
+ }
+ 
+@@ -559,15 +608,16 @@ $('delete-imported-now').addEventListener('click', async () => {
+ });
+ $('new-password').addEventListener('click', () => openPassword(null));
+ $('close-password').addEventListener('click', closeEditor);
+-// What was typed is shown at once. The saved password needs the user.
+-$('show-password').addEventListener('click', async () => {
+-  const id = editing;
+-  if (!$('password').value && !$('password-kept').hidden) {
+-    const reply = await ask('reveal', id, 'password');
+-    if (!reply || editing !== id) return;
+-    $('password').value = reply.text;
++$('show-password').addEventListener('click', () => show('password'));
++$('new-token').addEventListener('click', () => openToken(null));
++$('close-token').addEventListener('click', closeEditor);
++$('show-token').addEventListener('click', () => show('token'));
++onSubmit('token-editor', async () => {
++  if (await ask('saveToken', editing, $('token-title').value,
++                $('token-sites').value, $('token').value)) {
++    closeEditor();
++    say('Saved.');
+   }
+-  $('password').type = 'text';
+ });
+ onSubmit('password-editor', async () => {
+   if (await ask('savePassword', editing, $('password-title').value,
+diff --git a/chrome/browser/stainless_vault/vault_platform.h b/chrome/browser/stainless_vault/vault_platform.h
+index d3ad8f48646813f4fc50d75d37d165e4f1abff96..0442531fe0dc7709763dc0ae838dd83e661d3ec6 100644
+--- a/chrome/browser/stainless_vault/vault_platform.h
++++ b/chrome/browser/stainless_vault/vault_platform.h
+@@ -48,6 +48,9 @@ class VaultPlatform {
+   virtual void AskForUser(const std::u16string& reason,
+                           EnclavePrompt::ConfirmCallback callback) = 0;
+   virtual void ClosePrompt() = 0;
++
++  // Copies it for a minute. Returns false if that did not work.
++  virtual bool CopyForAMinute(const std::string& secret) = 0;
+ };
+ 
+ std::unique_ptr<VaultPlatform> CreateVaultPlatform();
+diff --git a/chrome/browser/stainless_vault/vault_platform.cc b/chrome/browser/stainless_vault/vault_platform.mm
+similarity index 93%
+rename from chrome/browser/stainless_vault/vault_platform.cc
+rename to chrome/browser/stainless_vault/vault_platform.mm
+index ae634f0518dad6665698f835a82b1b66fc2ccff3..2da92216bab6c7c8a8d9621721e24970c9990c20 100644
+--- a/chrome/browser/stainless_vault/vault_platform.cc
++++ b/chrome/browser/stainless_vault/vault_platform.mm
+@@ -7,6 +7,7 @@
+ #include "base/command_line.h"
+ #include "chrome/browser/stainless_audit/privacy_change_recorder.h"
+ #include "chrome/browser/stainless_vault/lock_triggers.h"
++#include "chrome/browser/stainless_vault/vault_clipboard.h"
+ #include "content/public/browser/service_process_host.h"
+ 
+ namespace stainless_vault {
+@@ -70,6 +71,10 @@ class MacVaultPlatform final : public VaultPlatform {
+ 
+   void ClosePrompt() override { prompt_.reset(); }
+ 
++  bool CopyForAMinute(const std::string& secret) override {
++    return clipboard_.Copy(secret);
++  }
++
+  private:
+   void MakePrompt(const std::u16string& reason) {
+     prompt_ = std::make_unique<EnclavePrompt>(reason);
+@@ -81,6 +86,7 @@ class MacVaultPlatform final : public VaultPlatform {
+ 
+   std::unique_ptr<EnclavePrompt> prompt_;
+   std::unique_ptr<LockTriggers> triggers_;
++  VaultClipboard clipboard_;
+ };
+ 
+ }  // namespace
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 058c98c70541f89475ef5c075fc450be06da004c..652b0bf04b7ef4eb8bbbdbc22aef57d876fc2d81 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -808,37 +808,66 @@ void VaultService::OnWritten(ResultCallback callback, bool written) {
+ void VaultService::Reveal(const ItemId& id,
+                           mojom::Field field,
+                           RevealCallback callback) {
++  Read(id, field, mojom::Action::kReveal, u"show an item of your vault",
++       std::move(callback));
++}
++
++void VaultService::Copy(const ItemId& id,
++                        mojom::Field field,
++                        ResultCallback callback) {
++  // Not a method of the session: it also has to answer when that ends.
++  Read(id, field, mojom::Action::kCopy, u"copy an item of your vault",
++       base::BindOnce(&VaultService::OnReadToCopy, weak_factory_.GetWeakPtr(),
++                      std::move(callback)));
++}
++
++void VaultService::OnReadToCopy(ResultCallback callback,
++                                VaultResult result,
++                                const std::string& value) {
++  if (result == VaultResult::kOk && !platform_->CopyForAMinute(value)) {
++    LOG(ERROR) << "Cannot write to the clipboard";
++    result = VaultResult::kFailed;
++  }
++  std::move(callback).Run(result);
++}
++
++void VaultService::Read(const ItemId& id,
++                        mojom::Field field,
++                        mojom::Action action,
++                        const std::u16string& reason,
++                        RevealCallback callback) {
+   if (!Begin({VaultState::kUnlocked})) {
+     std::move(callback).Run(VaultResult::kNotNow, std::string());
+     return;
+   }
+   OnUsed();
+   platform_->AskForUser(
+-      u"show an item of your vault",
+-      base::BindOnce(
+-          &VaultService::OnRevealAllowed, session_factory_.GetWeakPtr(), id,
+-          field,
+-          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+-              std::move(callback), VaultResult::kCancelled, std::string())));
++      reason, base::BindOnce(&VaultService::OnReadAllowed,
++                             session_factory_.GetWeakPtr(), id, field, action,
++                             mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                                 std::move(callback), VaultResult::kCancelled,
++                                 std::string())));
+ }
+ 
+-void VaultService::OnRevealAllowed(const ItemId& id,
+-                                   mojom::Field field,
+-                                   RevealCallback callback,
+-                                   base::expected<void, EnclaveError> allowed) {
++void VaultService::OnReadAllowed(const ItemId& id,
++                                 mojom::Field field,
++                                 mojom::Action action,
++                                 RevealCallback callback,
++                                 base::expected<void, EnclaveError> allowed) {
+   busy_ = false;
+   if (!allowed.has_value()) {
+     std::move(callback).Run(ToResult(allowed.error()), std::string());
+     return;
+   }
+-  worker_->GetHandle(id, field, mojom::Action::kReveal,
+-                     base::BindOnce(&VaultService::OnRevealHandle,
+-                                    session_factory_.GetWeakPtr(), field,
+-                                    std::move(callback)));
++  worker_->GetHandle(
++      id, field, action,
++      base::BindOnce(&VaultService::OnReadHandle, session_factory_.GetWeakPtr(),
++                     field, action, std::move(callback)));
+ }
+ 
+-void VaultService::OnRevealHandle(
++void VaultService::OnReadHandle(
+     mojom::Field field,
++    mojom::Action action,
+     RevealCallback callback,
+     const std::optional<base::UnguessableToken>& handle) {
+   if (!handle) {
+@@ -846,12 +875,12 @@ void VaultService::OnRevealHandle(
+     return;
+   }
+   worker_->Use(
+-      *handle, mojom::Action::kReveal, std::nullopt,
+-      base::BindOnce(&VaultService::OnRevealed, session_factory_.GetWeakPtr(),
++      *handle, action, std::nullopt,
++      base::BindOnce(&VaultService::OnRead, session_factory_.GetWeakPtr(),
+                      field, std::move(callback)));
+ }
+ 
+-void VaultService::OnRevealed(
++void VaultService::OnRead(
+     mojom::Field field,
+     RevealCallback callback,
+     const std::optional<base::flat_map<mojom::Field, std::string>>& values) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index ff246bbcb16e443ba904ddc7ca0f0db1e5cbf45d..711e036f3d63b7aa252cd2b72ae2e99d03dec4fb 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -208,6 +208,8 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   using RevealCallback =
+       base::OnceCallback<void(VaultResult, const std::string& value)>;
+   void Reveal(const ItemId& id, mojom::Field field, RevealCallback callback);
++  // The same, but onto the clipboard, from where it is removed after a minute.
++  void Copy(const ItemId& id, mojom::Field field, ResultCallback callback);
+   // A new recovery key is used once ConfirmRecoveryKey() worked. Locking before
+   // that keeps the old one.
+   void ChangeSlots(const SlotChanges& changes,
+@@ -283,17 +285,28 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void OnChange(ResultCallback callback, mojom::ChangePtr change);
+   void OnWritten(ResultCallback callback, bool written);
+ 
+-  void OnRevealAllowed(const ItemId& id,
+-                       mojom::Field field,
+-                       RevealCallback callback,
+-                       base::expected<void, EnclaveError> allowed);
+-  void OnRevealHandle(mojom::Field field,
+-                      RevealCallback callback,
+-                      const std::optional<base::UnguessableToken>& handle);
+-  void OnRevealed(
++  // Asks the user, and then reads one field.
++  void Read(const ItemId& id,
++            mojom::Field field,
++            mojom::Action action,
++            const std::u16string& reason,
++            RevealCallback callback);
++  void OnReadAllowed(const ItemId& id,
++                     mojom::Field field,
++                     mojom::Action action,
++                     RevealCallback callback,
++                     base::expected<void, EnclaveError> allowed);
++  void OnReadHandle(mojom::Field field,
++                    mojom::Action action,
++                    RevealCallback callback,
++                    const std::optional<base::UnguessableToken>& handle);
++  void OnRead(
+       mojom::Field field,
+       RevealCallback callback,
+       const std::optional<base::flat_map<mojom::Field, std::string>>& values);
++  void OnReadToCopy(ResultCallback callback,
++                    VaultResult result,
++                    const std::string& value);
+ 
+   void OnChangeSlotsAllowed(const SlotChanges& changes,
+                             base::OnceCallback<void(Setup)> callback,
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.cc b/chrome/browser/stainless_vault/vault_service_test_base.cc
+index 21aeb5f5227b8a231b8b135c13c13270f58528d3..fc373f922e05532f5fddfda47879a1123fec9fd0 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.cc
++++ b/chrome/browser/stainless_vault/vault_service_test_base.cc
+@@ -179,6 +179,18 @@ std::pair<VaultResult, std::string> StainlessVaultServiceTest::Reveal(
+   return {revealed.Get<0>(), revealed.Get<1>()};
+ }
+ 
++bool FakePlatform::CopyForAMinute(const std::string& secret) {
++  copied = secret;
++  return !secret.empty();
++}
++
++VaultResult StainlessVaultServiceTest::Copy(const ItemId& id,
++                                            mojom::Field field) {
++  base::test::TestFuture<VaultResult> done;
++  service_->Copy(id, field, done.GetCallback());
++  return done.Get();
++}
++
+ VaultResult StainlessVaultServiceTest::Delete() {
+   base::test::TestFuture<VaultResult> result;
+   service_->Delete(result.GetCallback());
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.h b/chrome/browser/stainless_vault/vault_service_test_base.h
+index 3c41dcf6b780092ebac2e4eb2efd5650f6ebb311..ace959b24985d36641d353d9447ec3778b9de80f 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.h
++++ b/chrome/browser/stainless_vault/vault_service_test_base.h
+@@ -46,12 +46,14 @@ class FakePlatform : public VaultPlatform {
+   void AskForUser(const std::u16string&,
+                   EnclavePrompt::ConfirmCallback callback) override;
+   void ClosePrompt() override;
++  bool CopyForAMinute(const std::string& secret) override;
+ 
+   std::unique_ptr<VaultWorker> worker;
+   base::RepeatingClosure screen_locked;
+   base::expected<void, EnclaveError> answer = base::ok();
+   bool leave_open = false;
+   EnclavePrompt::ConfirmCallback pending;
++  std::string copied;
+   int prompts = 0;
+   int workers = 0;
+   std::vector<VaultEvent> events;
+@@ -94,6 +96,8 @@ class StainlessVaultServiceTest : public testing::Test {
+ 
+   std::pair<VaultResult, std::string> Reveal(const ItemId& id);
+ 
++  VaultResult Copy(const ItemId& id, mojom::Field field);
++
+   VaultResult Delete();
+ 
+   base::test::TaskEnvironment environment_{
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index bf5dc1804872ab0a5657d17bd9fffe3ec75e740e..95d8a1e134b19e1aad76258fe51eea9ec2bdb8a4 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -147,6 +147,35 @@ TEST_F(StainlessVaultServiceTest, RevealAsksEveryTime) {
+   EXPECT_EQ(service_->state(), VaultState::kUnlocked);
+ }
+ 
++TEST_F(StainlessVaultServiceTest, CopiesAToken) {
++  MakeVault();
++  auto token = mojom::ItemContent::New();
++  token->kind = mojom::ItemKind::kToken;
++  token->title = "Synthetic token";
++  token->fields[mojom::Field::kToken] = kSecret;
++  base::test::TestFuture<VaultResult> saved;
++  service_->Put(std::nullopt, std::move(token), saved.GetCallback());
++  EXPECT_EQ(saved.Get(), VaultResult::kOk);
++  const ItemId id = List()[0]->id;
++
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_EQ(Copy(id, mojom::Field::kToken), VaultResult::kCancelled);
++  EXPECT_EQ(platform_->copied, "");
++  platform_->answer = base::ok();
++  EXPECT_EQ(Copy(id, mojom::Field::kPassword), VaultResult::kFailed);
++  EXPECT_EQ(platform_->copied, "");
++  EXPECT_EQ(Copy(id, mojom::Field::kToken), VaultResult::kOk);
++  EXPECT_EQ(platform_->copied, kSecret);
++  EXPECT_EQ(platform_->prompts, 3);
++
++  platform_->leave_open = true;
++  base::test::TestFuture<VaultResult> open;
++  service_->Copy(id, mojom::Field::kToken, open.GetCallback());
++  service_->Lock();
++  EXPECT_EQ(open.Get(), VaultResult::kCancelled);
++  EXPECT_EQ(Copy(id, mojom::Field::kToken), VaultResult::kNotNow);
++}
++
+ TEST_F(StainlessVaultServiceTest, LockingEndsAnOpenPrompt) {
+   MakeVault();
+   EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 9f0d72163bdd78c82681e4e64a486fb88c41e8ce..8b7d16de423dbf853402ae853fa05806b447f44b 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -84,6 +84,30 @@ const char* ResultName(VaultResult result) {
+   }
+ }
+ 
++const char* KindName(mojom::ItemKind kind) {
++  switch (kind) {
++    case mojom::ItemKind::kPassword:
++      return "password";
++    case mojom::ItemKind::kNote:
++      return "note";
++    case mojom::ItemKind::kToken:
++      return "token";
++  }
++}
++
++std::optional<mojom::Field> ParseField(std::string_view name) {
++  if (name == "password") {
++    return mojom::Field::kPassword;
++  }
++  if (name == "note") {
++    return mojom::Field::kNote;
++  }
++  if (name == "token") {
++    return mojom::Field::kToken;
++  }
++  return std::nullopt;
++}
++
+ std::optional<ItemId> ParseId(std::string_view text) {
+   ItemId id;
+   if (!base::HexStringToSpan(text, id)) {
+@@ -109,6 +133,8 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("savePassword", 6, &VaultHandler::SavePassword);
+     Register("deleteImported", 1, &VaultHandler::DeleteImported);
+     Register("importSaved", 2, &VaultHandler::ImportSaved);
++    Register("saveToken", 5, &VaultHandler::SaveToken);
++    Register("copy", 3, &VaultHandler::Copy);
+     Register("reveal", 3, &VaultHandler::Reveal);
+     Register("removeItem", 2, &VaultHandler::RemoveItem);
+     Register("deleteVault", 1, &VaultHandler::DeleteVault);
+@@ -202,7 +228,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+       items.Append(
+           base::DictValue()
+               .Set("id", base::HexEncode(item->id))
+-              .Set("password", item->kind == mojom::ItemKind::kPassword)
++              .Set("kind", KindName(item->kind))
+               .Set("username", item->username)
+               .Set("sites", std::move(sites))
+               .Set("title", item->title)
+@@ -381,21 +407,54 @@ class VaultHandler final : public content::WebUIMessageHandler,
+                                   .Set("passwords", std::move(passwords)));
+   }
+ 
+-  // The password or the text of a note.
++  void SaveToken(VaultService& vault,
++                 const base::Value& callback,
++                 const base::ListValue& args) {
++    // It does not need a website.
++    std::optional<std::vector<url::Origin>> sites =
++        ParseSites(args[3].GetString());
++    if (!sites) {
++      ResolveJavascriptCallback(callback,
++                                base::DictValue().Set("result", "bad_site"));
++      return;
++    }
++    auto content = mojom::ItemContent::New();
++    content->kind = mojom::ItemKind::kToken;
++    content->title =
++        base::TrimWhitespaceASCII(args[2].GetString(), base::TRIM_ALL);
++    content->origins = std::move(*sites);
++    if (const std::string& token = args[4].GetString(); !token.empty()) {
++      content->fields[mojom::Field::kToken] = token;
++    }
++    vault.Put(ParseId(args[1].GetString()), std::move(content),
++              Reply(callback));
++  }
++
++  void Copy(VaultService& vault,
++            const base::Value& callback,
++            const base::ListValue& args) {
++    const std::optional<ItemId> id = ParseId(args[1].GetString());
++    const std::optional<mojom::Field> field = ParseField(args[2].GetString());
++    if (!id || !field) {
++      Resolve(callback.Clone(), VaultResult::kFailed);
++      return;
++    }
++    vault.Copy(*id, *field, Reply(callback));
++  }
++
++  // One secret of an item.
+   void Reveal(VaultService& vault,
+               const base::Value& callback,
+               const base::ListValue& args) {
+-    const std::string& field = args[2].GetString();
+     const std::optional<ItemId> id = ParseId(args[1].GetString());
+-    if (!id) {
++    const std::optional<mojom::Field> field = ParseField(args[2].GetString());
++    if (!id || !field) {
+       Resolve(callback.Clone(), VaultResult::kFailed);
+       return;
+     }
+-    vault.Reveal(
+-        *id,
+-        field == "password" ? mojom::Field::kPassword : mojom::Field::kNote,
+-        base::BindOnce(&VaultHandler::SendValue, weak_.GetWeakPtr(),
+-                       callback.Clone()));
++    vault.Reveal(*id, *field,
++                 base::BindOnce(&VaultHandler::SendValue, weak_.GetWeakPtr(),
++                                callback.Clone()));
+   }
+ 
+   void SendValue(base::Value callback,
