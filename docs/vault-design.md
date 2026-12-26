@@ -85,15 +85,21 @@ network service cannot get it.
 | `Put(item)`, `Remove(item)`, `ReplaceSlots(…)` | Ciphertext to write |
 | `FindPasswords(origin)`, `GetHandle(item, field, action)` | Handles |
 | `Use(handle, action, origin)` | Only what the action needs |
-| `ReadImportFile(text)` | The items of a CSV or CXF file |
+| `ImportFile(file, passphrase, write)` | What is in a CSV, CXF or exported file, without secrets, and ciphertext to write |
+| `CreatePasskey(site, user)` | A public key and ciphertext to write |
+| `FindPasskeys(site, allowed)` | The passkeys for exactly this site, without keys |
+| `SignWithPasskey(item, data, hash)` | A signature, if the data is for the passkey's site |
 | `Export(passphrase)` | An encrypted file |
 
 There is no request for locking: the browser process closes the connection and the process ends, also when it
 does not answer. If the file cannot be written, the vault locks, because the worker already uses the new state.
 
-Actions are `fill`, `copy` and `reveal`. Later steps add `sign` (passkey, SSH, client certificate), `code`
+Actions are `fill`, `copy` and `reveal`. Later steps add `sign` (SSH, client certificate), `code`
 (one-time code) and `header` (an API token for one HTTPS origin). For `sign` and `code` the stored key never
 leaves the worker. An API token cannot be used yet, only copied and shown.
+
+The private key of a passkey never leaves the worker except in an encrypted export, and nothing outside the
+worker can write one. A new passkey is a P-256 key. An imported one can also be Ed25519 or RSA.
 
 Items stay encrypted in the worker too. Only what the list shows is kept readable; a secret is decrypted when a
 handle is used. Copies that messages and libraries make are not overwritten one by one. They are gone when the
@@ -306,7 +312,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
    frames of other sites
 6. One-time codes, API tokens, copy and reveal.
 7. CSV and CXF import, encrypted export
-8. Passkeys
+8. Passkeys. *Done:* the worker makes them, signs with them, and imports and exports them. *Still open:* using them
+   on websites, and tying one to this Mac
 9. Cards, addresses and personas
 10. SSH keys and client certificates
 
