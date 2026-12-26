@@ -1466,6 +1466,34 @@ const VAULT_AGE_FILE: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCAyWDlaOF
 const VAULT_TEXT: &str = "MARKED-SECRET-VAULT-TEXT";
 const VAULT_PASSPHRASE: &str = "synthetic smoke passphrase";
 
+/// A certificate with its key in a PKCS#12 file, as base64.
+fn synthetic_client_certificate(directory: &Path) -> Result<String> {
+    let [key, certificate, file] =
+        ["client.key", "client.pem", "client.p12"].map(|name| directory.join(name));
+    run(Command::new("/usr/bin/openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        ])
+        .args(["-subj", "/CN=Synthetic certificate", "-keyout"])
+        .arg(&key)
+        .arg("-out")
+        .arg(&certificate))?;
+    run(Command::new("/usr/bin/openssl")
+        .args(["pkcs12", "-export", "-passout"])
+        .arg(format!("pass:{VAULT_PASSPHRASE}"))
+        .arg("-inkey")
+        .arg(&key)
+        .arg("-in")
+        .arg(&certificate)
+        .arg("-out")
+        .arg(&file))?;
+    let encoded = output(Command::new("/usr/bin/base64").arg("-i").arg(&file))?;
+    for path in [key, certificate, file] {
+        fs::remove_file(path)?;
+    }
+    Ok(encoded.trim().to_owned())
+}
+
 /// Creates a vault and uses it on its own page. macOS cannot ask for the user here, so everything that
 /// needs a prompt must be refused.
 fn check_vault(
@@ -1475,13 +1503,14 @@ fn check_vault(
     downloads: &Path,
     site: &str,
 ) -> Result<()> {
+    let certificate = synthetic_client_certificate(downloads)?;
     let run = |what: &str, script: &str| -> Result<Value> {
         let page = driver.post(
             session,
             "/execute/async",
             json!({
                 "script": format!(r#"
-                    const [title, text, passphrase, site, codeKey, ageFile, cardNumber, done] = arguments;
+                    const [title, text, passphrase, site, codeKey, ageFile, cardNumber, certificate, done] = arguments;
                     const $ = id => document.getElementById(id);
                     const deadline = Date.now() + 20000;
                     const state = () => document.body.dataset.state;
@@ -1494,7 +1523,7 @@ fn check_vault(
                     const submit = form => $(form).requestSubmit();
                     (async () => {{ {script} }})().then(done, error => done({{error: String(error)}}));
                 "#),
-                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, site, VAULT_CODE_KEY, VAULT_AGE_FILE, VAULT_CARD]
+                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, site, VAULT_CODE_KEY, VAULT_AGE_FILE, VAULT_CARD, certificate]
             }),
         )?;
         ensure!(page["error"].is_null(), "Vault, {what}: {page}");
@@ -1655,6 +1684,21 @@ fn check_vault(
         if ($('ssh-agent-on').checked) throw new Error('The SSH agent is on');
         $('ssh-agent-on').click();
         await until(() => !$('ssh-agent-setup').hidden && $('ssh-agent-config').textContent.includes('/Default/SSH Agent"'));
+        choose(Uint8Array.fromBase64(certificate));
+        await until(() => !$('open-file').hidden);
+        $('file-passphrase').value = 'another passphrase';
+        submit('open-file');
+        await until(() => status().includes('does not open the file'));
+        $('file-passphrase').value = passphrase;
+        submit('open-file');
+        await until(() => $('file-summary').textContent.includes('1 new, 0 already in the vault'));
+        $('import-file-now').click();
+        await until(() => $('items').children.length === 9);
+        const signIn = [...$('items').children].find(item => item.textContent.includes('Synthetic certificate'));
+        // Nothing can be opened or copied.
+        if (!signIn.textContent.includes('Client certificate') || signIn.querySelectorAll('button').length !== 1) {
+          throw new Error('The certificate is shown as ' + signIn.textContent);
+        }
         const encoded = Uint8Array.fromBase64(ageFile);
         choose(encoded);
         await until(() => !$('open-file').hidden);
@@ -1749,7 +1793,7 @@ fn check_vault(
     let unlocked = run(
         "using it again",
         r#"
-        await until(() => state() === 'unlocked' && $('items').children.length === 8);
+        await until(() => state() === 'unlocked' && $('items').children.length === 9);
         $('lock-after').value = '60';
         $('lock-after').dispatchEvent(new Event('change'));
         $('new-recovery').click();
@@ -1765,7 +1809,7 @@ fn check_vault(
     )?;
     ensure!(
         unlocked
-            == json!({"titles": ["From a file", "Synthetic card", "Synthetic home", "Synthetic passkey", "Synthetic server", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
+            == json!({"titles": ["From a file", "Synthetic card", "Synthetic certificate", "Synthetic home", "Synthetic passkey", "Synthetic server", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
         "The vault lost an item or its lock time: {unlocked}"
     );
     Ok(())

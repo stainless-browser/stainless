@@ -1,7 +1,7 @@
 # Vault
 
 *In the source, after preview.17. The first version keeps passwords, passkeys, one-time codes, API tokens,
-cards, addresses, SSH keys and notes, and fills passwords, cards and addresses on websites.*
+cards, addresses, SSH keys, client certificates and notes, and fills passwords, cards and addresses on websites.*
 
 The vault is an encrypted store of its own in your profile. You open it with Touch ID, this Mac's password, or
 a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
@@ -38,6 +38,8 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 - For an **SSH key**, the vault makes a new Ed25519 key, or imports the file of one that you have. Open it to copy the
   public key. Nothing shows or copies the private key; it leaves the vault only in an encrypted export. [Other
   programs](#ssh-keys-in-other-programs) can sign with it.
+- A **client certificate** signs you in to websites that ask for one. Import its `.p12` or `.pfx` file. Nothing shows
+  or copies its key. [How websites use it](#client-certificates).
 - **Note** shows the note that an item got from an import.
 - A password belongs to the websites you list, one per line. Each address counts exactly: `example.com` does not
   cover `login.example.com` or another port. Only HTTPS addresses and this Mac (`localhost`) are possible.
@@ -144,6 +146,24 @@ those hosts; name single hosts instead of `*` to keep both.
 - Signing with `ssh-keygen -Y sign`, which `git` uses for SSH-signed commits, works too. Give it the public key as a file.
 
 Think before you forward the agent to another computer with `ssh -A`: programs there can ask for signatures too.
+
+## Client certificates
+
+Some company and government websites ask the browser for a certificate instead of a password. While the vault is
+unlocked, its certificates are in the same list as those of the macOS keychain.
+
+1. Under **Import a file from another password manager**, choose the `.p12` or `.pfx` file and enter its passphrase.
+2. Unlock the vault before you open the website. Choose the certificate when the website asks for one.
+3. Confirm with Touch ID or your password. The question names the certificate and the website.
+
+- A browser opens several connections to a website, and each one needs a signature. **Your answer counts for this
+  certificate on this website for five minutes,** or until the vault locks. Another website asks again.
+- Only certificates that the website accepts and that have not expired are offered. If the vault and the keychain have
+  the same one, you see the vault's, which asks before it signs.
+- A locked vault offers none and does not ask you to unlock it. Unlock it and load the page again. The vault offers
+  none in Incognito.
+- Keys can be RSA from 2048 bits, or ECDSA with P-256, P-384 or P-521.
+- An export has certificates too, but as a type of its own: CXF has none for them, so only Stainless reads them back.
 
 ## Import from another password manager
 
