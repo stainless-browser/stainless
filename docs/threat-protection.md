@@ -84,6 +84,8 @@ Checks run only after an explicit action:
 - **When you edit a saved password** in Password Manager, for that password only.
 - **When you open Checkup or press its refresh button** in Password Manager. Up to 4 range
   requests run at a time. Breached saved passwords appear under **Compromised passwords**.
+- **When you press Check now** on the [vault's page](vault.md#check-your-passwords), for the passwords of the
+  unlocked vault.
 
 Safety Hub's background schedule only runs the local weak and reused password checks; it
 never contacts Have I Been Pwned. With breach checks off, Checkup still finds weak and

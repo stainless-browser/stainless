@@ -171,7 +171,7 @@ its own keys. No encrypted-database key exists. See
 | `github.com` (anonymous), `api.github.com` (with a token), `release-assets.githubusercontent.com`, `objects.githubusercontent.com` | `stainless-update` | Startup and every 4 hours while the helper runs; anonymous unless a token exists | [Automatic updates](install-macos.md#automatic-updates) |
 | User-entered HTTPS [update mirrors](update-mirrors.md) | `stainless-update` | Only when GitHub or an earlier mirror fails; credential-free `GET`s | [Update mirrors](update-mirrors.md) |
 | `cdn.jsdelivr.net`, `raw.githubusercontent.com`, `codeberg.org`, `gitlab.com`, `hole.cert.pl` | Browser | About 30 seconds after start, then every 6 hours while threat protection is on (default) | [Threat lists](threat-protection.md#threat-lists) |
-| `api.pwnedpasswords.com` | Browser | Opt-in, after a sign-in, a password edit or Checkup | [Breach checks](threat-protection.md#password-breach-checks) |
+| `api.pwnedpasswords.com` | Browser | Opt-in, after a sign-in, a password edit, Checkup or the vault's password check | [Breach checks](threat-protection.md#password-breach-checks) |
 | User-configured Autopush server | Browser | Opt-in Web Push in regular profiles | [Web Push](web-push-self-hosting.md) |
 | `<language>.wikipedia.org`, `<language>.wiktionary.org` and a user-entered SearXNG address | Browser | Only when the user submits a query to Stainless Search after confirming the source list; one credential-free `GET` per enabled source | [Stainless Search](search-aggregator.md#what-each-source-receives) |
 | `github.com` release assets and the two GitHub CDN hosts | Browser | Explicit, consented model-pack download | [Published model packs](local-services.md#published-model-packs) |

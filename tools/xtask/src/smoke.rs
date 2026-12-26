@@ -1703,6 +1703,16 @@ fn check_vault(
         if (!signIn.textContent.includes('Client certificate') || signIn.querySelectorAll('button').length !== 1) {
           throw new Error('The certificate is shown as ' + signIn.textContent);
         }
+        // Both passwords are the same. Breach checks are off, so nothing is sent.
+        $('check').open = true;
+        $('check-now').click();
+        await until(() => $('check-list').children.length === 2 && !$('check-now').disabled);
+        if ($('check-summary').textContent !== 'Of 2 passwords, 2 are used more than once and 0 are easy to guess.' ||
+            !$('check-breaches').textContent.includes('nothing was sent') || $('check-settings').hidden) {
+          throw new Error('The password check says ' + $('check-summary').textContent + $('check-breaches').textContent);
+        }
+        $('check-list').querySelector('button').click();
+        if ($('password-editor').hidden) throw new Error('The password check does not open the item');
         const encoded = Uint8Array.fromBase64(ageFile);
         choose(encoded);
         await until(() => !$('open-file').hidden);
@@ -1725,7 +1735,7 @@ fn check_vault(
         const refused = $('editor').hidden && !$('password').value && !$('code-key').value && !$('card-number').value && !document.body.innerText.includes(text);
         $('lock').click();
         await until(() => state() === 'locked');
-        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value && !$('address-street').value && !$('file').files.length && !$('export-passphrase').value && !$('file-list').children.length,
+        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value && !$('address-street').value && !$('file').files.length && !$('export-passphrase').value && !$('file-list').children.length && !$('check-list').children.length,
             remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name))};
     "#,
     )?;
