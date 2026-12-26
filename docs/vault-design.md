@@ -261,12 +261,12 @@ N = 2^20 are refused.
 
 ## Other parts of Stainless
 
-- **Incognito:** can use the vault of its profile after you ask for it, and never saves to it. Managed
-  Incognito profiles, Guest and Hardened Onion have no vault.
+- **Incognito:** has no vault for now. Using the vault of its profile after you ask for it, without saving to it,
+  is not built. Managed Incognito profiles, Guest and Hardened Onion never have a vault.
 - **Audit log:** records that a vault was created, a slot changed, or an export or import happened. By default it
   records no use of an item, because that would reveal browsing. Never a site, title or value.
-- **Breach checks:** the existing opt-in check runs on unlocked items and sends the same five characters of a
-  hash.
+- **Breach checks:** the existing opt-in check should also run on unlocked items, and send the same five characters
+  of a hash. Not built: Checkup looks only at Chromium's own passwords.
 - **Sync (#12):** would copy the encrypted items. The format is ready for it: random IDs, versions and no
   plaintext. No code for it now.
 - **Agents (#21):** will get handles with a purpose, an origin and an expiry. `reveal`, `copy` and `export` do not
@@ -346,8 +346,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`
 5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium, and the question for
    frames of other sites. *Done*
-6. One-time codes, API tokens, copy and reveal.
-7. CSV and CXF import, encrypted export
+6. One-time codes, API tokens, copy and reveal. *Done*
+7. CSV and CXF import, encrypted export. *Done*
 8. Passkeys: [websites can use them](#passkeys-on-websites), they can be imported and exported, and one can be tied
    to this Mac. *Done*
 9. Cards, addresses and personas. Both are filled into forms, a card only after the prompt. Each site can
