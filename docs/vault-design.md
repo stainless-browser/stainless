@@ -88,6 +88,7 @@ network service cannot get it.
 | `ImportFile(file, passphrase, write)` | What is in a CSV, CXF or exported file, without secrets, and ciphertext to write |
 | `CreatePasskey(site, user)` | A public key and ciphertext to write |
 | `CreateSshKey(title)` | Ciphertext to write. The list has the public keys |
+| `AnswerSshRequest(message, agreed)` | The public keys, or a signature after the user agreed |
 | `FindPasskeys(site, allowed)` | The passkeys for exactly this site, without keys |
 | `SignWithPasskey(item, data, hash)` | A signature, if the data is for the passkey's site |
 | `Export(passphrase)` | An encrypted file |
@@ -235,7 +236,7 @@ read the clipboard until then. Universal Clipboard does not get the copy.
 | Secure note, API token | Yes | Tokens can be injected once developer tools need them |
 | Passkey | Second | Portable by default: recovered and exported with the vault. When you create one you can tie it to this Mac instead; it is then lost with the Mac |
 | Card, address, persona | Third | Card security codes and PINs are never saved. An address has a name, email and phone too, so each one is a persona |
-| SSH key | Fourth | Sign only. New ones are Ed25519. Using them needs an SSH agent |
+| SSH key | Fourth | Sign only, through an SSH agent that is off by default. New ones are Ed25519 |
 | Client certificate | Later | Sign only. Needs Chromium's client certificate store |
 
 Email aliases need a provider and come last. Password managers that are extensions keep working as they do in
@@ -343,8 +344,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 8. Passkeys: [websites can use them](#passkeys-on-websites), they can be imported and exported, and one can be tied
    to this Mac. *Done*
 9. Cards, addresses and personas. Both are filled into forms, a card only after the prompt. *Still open:* email aliases
-10. SSH keys and client certificates. The vault makes, imports and exports SSH keys. *Still open:* the SSH agent and
-    client certificates
+10. SSH keys and client certificates. The vault makes, imports and exports SSH keys. Its SSH agent answers
+    programs on this Mac over a Unix socket. *Still open:* client certificates
 
 ## Decisions from the review
 
