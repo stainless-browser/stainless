@@ -193,6 +193,23 @@ card, SSH and client certificate signing, changing a slot and deleting the vault
   Chromium's lookalike code and runs in the worker, on this Mac.
 - If a site has a passkey, it is offered before the password.
 
+## Passkeys on websites
+
+The vault is one more authenticator in Chromium's own passkey dialog (`VaultAuthenticator`, a
+`device::FidoAuthenticator` of the type `kVault`). Chromium checks the site and builds the request; the worker signs.
+
+- Every use asks for the user, also while the vault is open. For a locked vault, opening it is that question. So
+  passkeys are always user verified.
+- With a vault, the dialog asks where a new passkey goes instead of choosing a place itself. If the site already has
+  one in the vault, it learns so only after the user agreed.
+- A site gets a new passkey only after the vault's file is written.
+- Passkeys report no AAGUID, so a site does not learn which program keeps them. They count as backed up and have no
+  signature counter.
+- A locked vault cannot say whether it has a passkey, so the dialog offers it without knowing. It is not offered to
+  requests that want an answer at once, nor for Chromium's silent upgrade of a password to a passkey.
+- `isUserVerifyingPlatformAuthenticatorAvailable()` is true if there is a vault that a prompt can open. Without it,
+  most sites do not offer passkeys.
+
 ## Copying
 
 Copied values are marked as concealed and transient, so clipboard managers that respect the marks skip them.
@@ -312,8 +329,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
    frames of other sites
 6. One-time codes, API tokens, copy and reveal.
 7. CSV and CXF import, encrypted export
-8. Passkeys. *Done:* the worker makes them, signs with them, and imports and exports them. *Still open:* using them
-   on websites, and tying one to this Mac
+8. Passkeys. *Done:* the worker makes them, signs with them, and imports and exports them, and
+   [websites can use them](#passkeys-on-websites). *Still open:* tying one to this Mac
 9. Cards, addresses and personas
 10. SSH keys and client certificates
 

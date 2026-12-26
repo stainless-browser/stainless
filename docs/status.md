@@ -146,7 +146,7 @@ It pins Chromium **160.0.8195.45**
 New since preview.17:
 
 - A [vault](vault.md) that keeps passwords, one-time codes, API tokens and notes encrypted, opens with Touch ID,
-  a passphrase or a recovery key, and saves and fills passwords for exact addresses. The [rest of
+  a passphrase or a recovery key, saves and fills passwords for exact addresses, and keeps passkeys for websites. The [rest of
   it](vault-design.md#order-of-work) is not built yet.
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
@@ -181,7 +181,7 @@ Open for the current source:
 - The vault's Touch ID prompt, and with it opening a note, changing how the vault opens and deleting it in a
   real window. Also choosing one of its passwords in a login form, its other rows there (unlock, add this site,
   lookalike warning), the save prompt, importing saved passwords and deleting them, choosing a file to import,
-  exporting, and copying. These need a person: [how to check it](vault-design.md#checking-the-prompt). The
+  exporting, and copying. Making and using a passkey in the dialog of a real website too. These need a person: [how to check it](vault-design.md#checking-the-prompt). The
   vault's menu items and locking when the Mac sleeps, the screen locks or the user switches need one too; tests
   send those events themselves.
 

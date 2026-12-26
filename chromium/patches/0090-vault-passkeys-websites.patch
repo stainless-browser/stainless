@@ -1,0 +1,1962 @@
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index 7f0a9d2a456368a7597ec5a4651a7e8a1770d14a..037c24f801c4877438654efd8c164e5de03ef6ff 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -91,6 +91,24 @@ source_set("password_backend") {
+   ]
+ }
+ 
++# The vault as a provider of passkeys for websites.
++source_set("authenticator") {
++  sources = [
++    "vault_authenticator.cc",
++    "vault_authenticator.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//device/fido",
++  ]
++  deps = [
++    "//components/device_event_log",
++    "//components/stainless_vault/public/mojom",
++    "//crypto",
++  ]
++}
++
+ source_set("stainless_vault") {
+   sources = [
+     "vault_page.cc",
+@@ -116,6 +134,7 @@ source_set("stainless_vault") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "vault_authenticator_unittest.cc",
+     "vault_clipboard_unittest.mm",
+     "vault_password_backend_unittest.cc",
+     "vault_service_test_base.cc",
+@@ -124,6 +143,7 @@ source_set("unit_tests") {
+     "vault_sites_unittest.cc",
+   ]
+   deps = [
++    ":authenticator",
+     ":clipboard",
+     ":core",
+     ":password_backend",
+@@ -137,6 +157,9 @@ source_set("unit_tests") {
+     "//components/password_manager/core/browser/password_store:test_support",
+     "//components/prefs:test_support",
+     "//components/stainless_vault:worker",
++    "//crypto",
++    "//device/fido",
++    "//device/fido:test_support",
+     "//mojo/core/test:test_support",
+     "//mojo/public/cpp/bindings",
+     "//testing/gmock",
+diff --git a/chrome/browser/stainless_vault/DEPS b/chrome/browser/stainless_vault/DEPS
+index a868550bbdf72eb344e5ae70dbdf6dcc54f77186..7ba5da4e9b4bbed33604d696850e2f972bb1e5b2 100644
+--- a/chrome/browser/stainless_vault/DEPS
++++ b/chrome/browser/stainless_vault/DEPS
+@@ -4,7 +4,9 @@ include_rules = [
+   "+components/password_manager/core/browser",
+   "+components/stainless_vault",
+   "+components/sync/model",
++  "+components/device_event_log",
+   "+components/url_formatter",
++  "+device/fido",
+   "+mojo/core/test",
+   "+sql",
+ ]
+diff --git a/chrome/browser/stainless_vault/vault_authenticator.cc b/chrome/browser/stainless_vault/vault_authenticator.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee985972862f0f9f537047cb4f5d7f56a9c0af9a
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_authenticator.cc
+@@ -0,0 +1,337 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_authenticator.h"
++
++#include <algorithm>
++#include <array>
++#include <utility>
++
++#include "base/containers/to_vector.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "components/device_event_log/device_event_log.h"
++#include "crypto/hash.h"
++#include "device/fido/attestation_object.h"
++#include "device/fido/attestation_statement.h"
++#include "device/fido/attested_credential_data.h"
++#include "device/fido/authenticator_data.h"
++#include "device/fido/authenticator_get_assertion_response.h"
++#include "device/fido/authenticator_make_credential_response.h"
++#include "device/fido/authenticator_supported_options.h"
++#include "device/fido/ctap_get_assertion_request.h"
++#include "device/fido/ctap_make_credential_request.h"
++#include "device/fido/discoverable_credential_metadata.h"
++#include "device/fido/prf_input.h"
++#include "device/fido/public/fido_constants.h"
++#include "device/fido/public/public_key_credential_descriptor.h"
++#include "device/fido/public/public_key_credential_user_entity.h"
++#include "device/fido/public_key.h"
++
++namespace stainless_vault {
++
++namespace {
++
++using device::AuthenticatorData;
++using device::CoseAlgorithmIdentifier;
++using device::FidoTransportProtocol;
++using RecognizedCredential =
++    device::FidoRequestHandlerBase::RecognizedCredential;
++
++constexpr auto kEs256 =
++    base::strict_cast<int32_t>(CoseAlgorithmIdentifier::kEs256);
++
++std::vector<std::vector<uint8_t>> GetIds(
++    const std::vector<device::PublicKeyCredentialDescriptor>& credentials) {
++  return base::ToVector(credentials,
++                        &device::PublicKeyCredentialDescriptor::id);
++}
++
++mojom::PrfValuesPtr ToSalts(const device::PRFInput& input) {
++  auto salts = mojom::PrfValues::New();
++  salts->first = base::ToVector(input.salt1);
++  if (input.salt2) {
++    salts->second = base::ToVector(*input.salt2);
++  }
++  return salts;
++}
++
++std::vector<uint8_t> FromPrf(const mojom::PrfValues& values) {
++  std::vector<uint8_t> all = values.first;
++  if (values.second) {
++    all.insert(all.end(), values.second->begin(), values.second->end());
++  }
++  return all;
++}
++
++// The vault can be copied to other Macs, so its passkeys count as backed up,
++// and have no counter.
++AuthenticatorData MakeAuthenticatorData(
++    const std::string& rp_id,
++    std::optional<device::AttestedCredentialData> created) {
++  using Flag = AuthenticatorData::Flag;
++  uint8_t flags = base::strict_cast<uint8_t>(Flag::kTestOfUserPresence) |
++                  base::strict_cast<uint8_t>(Flag::kTestOfUserVerification) |
++                  base::strict_cast<uint8_t>(Flag::kBackupEligible) |
++                  base::strict_cast<uint8_t>(Flag::kBackupState);
++  if (created) {
++    flags |= base::strict_cast<uint8_t>(Flag::kAttestation);
++  }
++  return AuthenticatorData(crypto::hash::Sha256(rp_id), flags,
++                           std::array<uint8_t, 4>{}, std::move(created),
++                           /*extensions=*/std::nullopt);
++}
++
++device::PublicKeyCredentialUserEntity ToUser(const mojom::ItemSummary& item) {
++  return device::PublicKeyCredentialUserEntity(
++      item.passkey->user_handle, item.username, item.passkey->display_name);
++}
++
++}  // namespace
++
++VaultAuthenticator::VaultAuthenticator(base::WeakPtr<VaultService> vault)
++    : vault_(std::move(vault)) {}
++
++VaultAuthenticator::~VaultAuthenticator() {
++  Cancel();
++}
++
++void VaultAuthenticator::InitializeAuthenticator(base::OnceClosure callback) {
++  std::move(callback).Run();
++}
++
++void VaultAuthenticator::MakeCredential(
++    device::CtapMakeCredentialRequest request,
++    device::MakeCredentialOptions options,
++    MakeCredentialCallback callback) {
++  using Info = device::PublicKeyCredentialParams::CredentialInfo;
++  if (!std::ranges::contains(
++          request.public_key_credential_params.public_key_credential_params(),
++          kEs256, &Info::algorithm)) {
++    std::move(callback).Run(device::MakeCredentialStatus::kNoCommonAlgorithms,
++                            std::nullopt);
++    return;
++  }
++  if (!vault_ || asking_) {
++    std::move(callback).Run(device::MakeCredentialStatus::kUserConsentDenied,
++                            std::nullopt);
++    return;
++  }
++  asking_ = true;
++  vault_->CreatePasskey(
++      request.rp.id,
++      {request.user.id, request.user.name.value_or(""),
++       request.user.display_name.value_or("")},
++      GetIds(request.exclude_list),
++      request.prf && request.prf_input ? ToSalts(*request.prf_input) : nullptr,
++      base::BindOnce(&VaultAuthenticator::OnCreated, weak_factory_.GetWeakPtr(),
++                     request.rp.id, request.prf, std::move(callback)));
++}
++
++void VaultAuthenticator::OnCreated(
++    const std::string& rp_id,
++    bool prf,
++    MakeCredentialCallback callback,
++    base::expected<mojom::NewPasskeyPtr, PasskeyError> passkey) {
++  asking_ = false;
++  if (!passkey.has_value()) {
++    FIDO_LOG(ERROR) << "The vault made no passkey: "
++                    << static_cast<int>(passkey.error());
++    std::move(callback).Run(
++        passkey.error() == PasskeyError::kExcluded
++            ? device::MakeCredentialStatus::kUserConsentButCredentialExcluded
++            : device::MakeCredentialStatus::kUserConsentDenied,
++        std::nullopt);
++    return;
++  }
++  const mojom::NewPasskey& created = **passkey;
++  // No AAGUID: sites do not need to know which program keeps the passkey.
++  device::AttestedCredentialData credential(
++      std::array<uint8_t, device::kAaguidLength>{}, created.credential_id,
++      device::PublicKey::FromSpkiDer(kEs256, created.public_key));
++  device::AuthenticatorMakeCredentialResponse response(
++      FidoTransportProtocol::kInternal,
++      device::AttestationObject(
++          MakeAuthenticatorData(rp_id, std::move(credential)),
++          std::make_unique<device::NoneAttestationStatement>()));
++  response.is_resident_key = true;
++  response.transports.emplace({FidoTransportProtocol::kInternal});
++  response.prf_enabled = prf;
++  if (created.prf) {
++    response.prf_results = FromPrf(*created.prf);
++  }
++  std::move(callback).Run(device::MakeCredentialStatus::kSuccess,
++                          std::move(response));
++}
++
++void VaultAuthenticator::GetAssertion(device::CtapGetAssertionRequest request,
++                                      device::CtapGetAssertionOptions options,
++                                      GetAssertionCallback callback) {
++  if (!vault_ || asking_) {
++    std::move(callback).Run(device::GetAssertionStatus::kUserConsentDenied, {});
++    return;
++  }
++  VaultService::PrfSalts salts;
++  for (const device::PRFInput& input : request.prf_inputs) {
++    salts[input.credential_id.value_or(std::vector<uint8_t>())] =
++        ToSalts(input);
++  }
++  asking_ = true;
++  vault_->SignWithPasskeys(
++      request.rp_id, GetIds(request.allow_list),
++      MakeAuthenticatorData(request.rp_id, std::nullopt).SerializeToByteArray(),
++      base::ToVector(request.client_data_hash), std::move(salts),
++      base::BindOnce(&VaultAuthenticator::OnSigned, weak_factory_.GetWeakPtr(),
++                     request.rp_id, std::move(callback)));
++}
++
++void VaultAuthenticator::OnSigned(
++    const std::string& rp_id,
++    GetAssertionCallback callback,
++    base::expected<std::vector<VaultService::SignedPasskey>, PasskeyError>
++        passkeys) {
++  asking_ = false;
++  if (!passkeys.has_value()) {
++    FIDO_LOG(ERROR) << "The vault signed with no passkey: "
++                    << static_cast<int>(passkeys.error());
++    // The first one is not only for iCloud: it says that there is no passkey.
++    std::move(callback).Run(
++        passkeys.error() == PasskeyError::kNotFound
++            ? device::GetAssertionStatus::kICloudKeychainNoCredentials
++            : device::GetAssertionStatus::kUserConsentDenied,
++        {});
++    return;
++  }
++  std::vector<device::AuthenticatorGetAssertionResponse> responses;
++  for (VaultService::SignedPasskey& passkey : *passkeys) {
++    device::AuthenticatorGetAssertionResponse& response =
++        responses.emplace_back(MakeAuthenticatorData(rp_id, std::nullopt),
++                               std::move(passkey.signature->signature),
++                               FidoTransportProtocol::kInternal);
++    response.credential = device::PublicKeyCredentialDescriptor(
++        device::CredentialType::kPublicKey,
++        passkey.passkey->passkey->credential_id);
++    response.user_entity = ToUser(*passkey.passkey);
++    if (passkey.signature->prf) {
++      response.hmac_secret = FromPrf(*passkey.signature->prf);
++    }
++  }
++  std::move(callback).Run(device::GetAssertionStatus::kSuccess,
++                          std::move(responses));
++}
++
++void VaultAuthenticator::GetPlatformCredentialInfoForRequest(
++    const device::CtapGetAssertionRequest& request,
++    const device::CtapGetAssertionOptions& options,
++    GetPlatformCredentialInfoForRequestCallback callback) {
++  if (!vault_ || !vault_->CanOpen()) {
++    std::move(callback).Run({}, RecognizedCredential::kNoRecognizedCredential);
++    return;
++  }
++  if (vault_->state() != VaultState::kUnlocked) {
++    std::move(callback).Run({}, RecognizedCredential::kUnknown);
++    return;
++  }
++  vault_->FindPasskeys(
++      request.rp_id, GetIds(request.allow_list),
++      base::BindOnce(
++          [](const std::string& rp_id,
++             GetPlatformCredentialInfoForRequestCallback callback,
++             std::vector<mojom::ItemSummaryPtr> passkeys) {
++            const auto found =
++                passkeys.empty()
++                    ? RecognizedCredential::kNoRecognizedCredential
++                    : RecognizedCredential::kHasRecognizedCredential;
++            std::move(callback).Run(
++                base::ToVector(passkeys,
++                               [&rp_id](const mojom::ItemSummaryPtr& passkey) {
++                                 return device::DiscoverableCredentialMetadata(
++                                     device::AuthenticatorType::kVault, rp_id,
++                                     passkey->passkey->credential_id,
++                                     ToUser(*passkey),
++                                     /*provider_name=*/"Stainless vault");
++                               }),
++                found);
++          },
++          request.rp_id, std::move(callback)));
++}
++
++std::optional<base::span<const int32_t>> VaultAuthenticator::GetAlgorithms() {
++  static constexpr std::array<int32_t, 1> kAlgorithms = {kEs256};
++  return kAlgorithms;
++}
++
++void VaultAuthenticator::Cancel() {
++  if (std::exchange(asking_, false) && vault_) {
++    weak_factory_.InvalidateWeakPtrs();
++    vault_->ClosePasskeyPrompt();
++  }
++}
++
++device::AuthenticatorType VaultAuthenticator::GetType() const {
++  return device::AuthenticatorType::kVault;
++}
++
++std::string VaultAuthenticator::GetId() const {
++  return "stainless-vault";
++}
++
++const device::AuthenticatorSupportedOptions& VaultAuthenticator::Options()
++    const {
++  static const base::NoDestructor<device::AuthenticatorSupportedOptions>
++      options([] {
++        using Options = device::AuthenticatorSupportedOptions;
++        Options options;
++        options.is_platform_device = Options::PlatformDevice::kYes;
++        options.supports_resident_key = true;
++        options.user_verification_availability =
++            Options::UserVerificationAvailability::kSupportedAndConfigured;
++        options.supports_prf = true;
++        return options;
++      }());
++  return *options;
++}
++
++std::optional<FidoTransportProtocol>
++VaultAuthenticator::AuthenticatorTransport() const {
++  return FidoTransportProtocol::kInternal;
++}
++
++base::WeakPtr<device::FidoAuthenticator> VaultAuthenticator::GetWeakPtr() {
++  return weak_factory_.GetWeakPtr();
++}
++
++VaultAuthenticatorDiscovery::VaultAuthenticatorDiscovery(
++    base::WeakPtr<VaultService> vault)
++    : FidoDiscoveryBase(FidoTransportProtocol::kInternal),
++      vault_(std::move(vault)) {}
++
++VaultAuthenticatorDiscovery::~VaultAuthenticatorDiscovery() = default;
++
++void VaultAuthenticatorDiscovery::Start() {
++  // The observer must not be called from here.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&VaultAuthenticatorDiscovery::WaitForVault,
++                                weak_factory_.GetWeakPtr()));
++}
++
++void VaultAuthenticatorDiscovery::WaitForVault() {
++  if (!vault_) {
++    OnVaultLoaded();
++    return;
++  }
++  vault_->WhenLoaded(base::BindOnce(&VaultAuthenticatorDiscovery::OnVaultLoaded,
++                                    weak_factory_.GetWeakPtr()));
++}
++
++void VaultAuthenticatorDiscovery::OnVaultLoaded() {
++  if (!vault_ || !vault_->CanOpen()) {
++    observer()->DiscoveryStarted(this, /*success=*/false);
++    return;
++  }
++  authenticator_ = std::make_unique<VaultAuthenticator>(vault_);
++  observer()->DiscoveryStarted(this, /*success=*/true, {authenticator_.get()});
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_authenticator.h b/chrome/browser/stainless_vault/vault_authenticator.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..32b497e32e0cc7cc11d1504ed2e0a1c91736b75a
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_authenticator.h
+@@ -0,0 +1,87 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_VAULT_AUTHENTICATOR_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_VAULT_AUTHENTICATOR_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/types/expected.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "device/fido/fido_authenticator.h"
++#include "device/fido/fido_discovery_base.h"
++
++namespace stainless_vault {
++
++// Makes and uses the vault's passkeys for one request of a website. Every use
++// asks for the user with Touch ID or the Mac's password.
++class VaultAuthenticator final : public device::FidoAuthenticator {
++ public:
++  explicit VaultAuthenticator(base::WeakPtr<VaultService> vault);
++  VaultAuthenticator(const VaultAuthenticator&) = delete;
++  VaultAuthenticator& operator=(const VaultAuthenticator&) = delete;
++  ~VaultAuthenticator() override;
++
++  // device::FidoAuthenticator:
++  void InitializeAuthenticator(base::OnceClosure callback) override;
++  void MakeCredential(device::CtapMakeCredentialRequest request,
++                      device::MakeCredentialOptions options,
++                      MakeCredentialCallback callback) override;
++  void GetAssertion(device::CtapGetAssertionRequest request,
++                    device::CtapGetAssertionOptions options,
++                    GetAssertionCallback callback) override;
++  void GetPlatformCredentialInfoForRequest(
++      const device::CtapGetAssertionRequest& request,
++      const device::CtapGetAssertionOptions& options,
++      GetPlatformCredentialInfoForRequestCallback callback) override;
++  std::optional<base::span<const int32_t>> GetAlgorithms() override;
++  void Cancel() override;
++  device::AuthenticatorType GetType() const override;
++  std::string GetId() const override;
++  const device::AuthenticatorSupportedOptions& Options() const override;
++  std::optional<device::FidoTransportProtocol> AuthenticatorTransport()
++      const override;
++  base::WeakPtr<device::FidoAuthenticator> GetWeakPtr() override;
++
++ private:
++  void OnCreated(const std::string& rp_id,
++                 bool prf,
++                 MakeCredentialCallback callback,
++                 base::expected<mojom::NewPasskeyPtr, PasskeyError> passkey);
++  void OnSigned(const std::string& rp_id,
++                GetAssertionCallback callback,
++                base::expected<std::vector<VaultService::SignedPasskey>,
++                               PasskeyError> passkeys);
++
++  const base::WeakPtr<VaultService> vault_;
++  // The vault's question to the user is for this request.
++  bool asking_ = false;
++  base::WeakPtrFactory<VaultAuthenticator> weak_factory_{this};
++};
++
++// Offers the vault, if there is one that can be opened.
++class VaultAuthenticatorDiscovery final : public device::FidoDiscoveryBase {
++ public:
++  explicit VaultAuthenticatorDiscovery(base::WeakPtr<VaultService> vault);
++  ~VaultAuthenticatorDiscovery() override;
++
++  // device::FidoDiscoveryBase:
++  void Start() override;
++
++ private:
++  void WaitForVault();
++  void OnVaultLoaded();
++
++  const base::WeakPtr<VaultService> vault_;
++  std::unique_ptr<VaultAuthenticator> authenticator_;
++  base::WeakPtrFactory<VaultAuthenticatorDiscovery> weak_factory_{this};
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_VAULT_AUTHENTICATOR_H_
+diff --git a/chrome/browser/stainless_vault/vault_authenticator_unittest.cc b/chrome/browser/stainless_vault/vault_authenticator_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..035259e62c765c109d280b56b5930bb5d0f56de5
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_authenticator_unittest.cc
+@@ -0,0 +1,329 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_authenticator.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/containers/to_vector.h"
++#include "base/test/run_until.h"
++#include "base/test/test_future.h"
++#include "chrome/browser/stainless_vault/vault_service_test_base.h"
++#include "crypto/keypair.h"
++#include "crypto/sign.h"
++#include "device/fido/authenticator_get_assertion_response.h"
++#include "device/fido/authenticator_make_credential_response.h"
++#include "device/fido/ctap_get_assertion_request.h"
++#include "device/fido/ctap_make_credential_request.h"
++#include "device/fido/discoverable_credential_metadata.h"
++#include "device/fido/fido_discovery_factory.h"
++#include "device/fido/fido_request_handler_base.h"
++#include "device/fido/prf_input.h"
++#include "device/fido/public_key.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++using device::GetAssertionStatus;
++using device::MakeCredentialStatus;
++using RecognizedCredential =
++    device::FidoRequestHandlerBase::RecognizedCredential;
++using Created =
++    std::pair<MakeCredentialStatus,
++              std::optional<device::AuthenticatorMakeCredentialResponse>>;
++using Signed =
++    std::pair<GetAssertionStatus,
++              std::vector<device::AuthenticatorGetAssertionResponse>>;
++
++constexpr char kSite[] = "example.test";
++
++class StainlessVaultAuthenticatorTest : public StainlessVaultServiceTest {
++ protected:
++  device::CtapMakeCredentialRequest NewRequest(
++      std::vector<uint8_t> user,
++      int32_t algorithm =
++          static_cast<int32_t>(device::CoseAlgorithmIdentifier::kEs256)) {
++    return device::CtapMakeCredentialRequest(
++        "{}", device::PublicKeyCredentialRpEntity(kSite),
++        device::PublicKeyCredentialUserEntity(std::move(user), "synthetic",
++                                              "Synthetic User"),
++        device::PublicKeyCredentialParams(
++            {{device::CredentialType::kPublicKey, algorithm}}));
++  }
++
++  Created Make(device::CtapMakeCredentialRequest request) {
++    VaultAuthenticator authenticator(service_->AsWeakPtr());
++    base::test::TestFuture<
++        MakeCredentialStatus,
++        std::optional<device::AuthenticatorMakeCredentialResponse>>
++        done;
++    authenticator.MakeCredential(std::move(request), {}, done.GetCallback());
++    auto [status, response] = done.Take();
++    return {status, std::move(response)};
++  }
++
++  Signed Sign(device::CtapGetAssertionRequest request) {
++    VaultAuthenticator authenticator(service_->AsWeakPtr());
++    base::test::TestFuture<
++        GetAssertionStatus,
++        std::vector<device::AuthenticatorGetAssertionResponse>>
++        done;
++    authenticator.GetAssertion(std::move(request), {}, done.GetCallback());
++    auto [status, responses] = done.Take();
++    return {status, std::move(responses)};
++  }
++
++  std::pair<std::vector<device::DiscoverableCredentialMetadata>,
++            RecognizedCredential>
++  Known(const std::string& site = kSite) {
++    VaultAuthenticator authenticator(service_->AsWeakPtr());
++    base::test::TestFuture<std::vector<device::DiscoverableCredentialMetadata>,
++                           RecognizedCredential>
++        done;
++    authenticator.GetPlatformCredentialInfoForRequest(
++        device::CtapGetAssertionRequest(site, "{}"), {}, done.GetCallback());
++    auto [credentials, known] = done.Take();
++    return {std::move(credentials), known};
++  }
++};
++
++device::PublicKeyCredentialDescriptor Descriptor(std::vector<uint8_t> id) {
++  return device::PublicKeyCredentialDescriptor(
++      device::CredentialType::kPublicKey, std::move(id));
++}
++
++TEST_F(StainlessVaultAuthenticatorTest, SignsInWithANewPasskey) {
++  MakeVault(/*use_enclave=*/true);
++  EXPECT_EQ(Known().second, RecognizedCredential::kNoRecognizedCredential);
++  int prompts = platform_->prompts;
++  auto [status, created] = Make(NewRequest({1, 2, 3}));
++  ASSERT_EQ(status, MakeCredentialStatus::kSuccess);
++  EXPECT_EQ(platform_->prompts, ++prompts);
++  EXPECT_EQ(created->is_resident_key, true);
++  const device::AuthenticatorData& data =
++      created->attestation_object.authenticator_data();
++  EXPECT_TRUE(data.obtained_user_verification());
++  EXPECT_TRUE(data.backup_eligible());
++  const std::vector<uint8_t> id = data.attested_data()->credential_id();
++
++  const auto [known, has] = Known();
++  EXPECT_EQ(has, RecognizedCredential::kHasRecognizedCredential);
++  ASSERT_EQ(known.size(), 1u);
++  EXPECT_EQ(known[0].cred_id, id);
++  EXPECT_EQ(known[0].source, device::AuthenticatorType::kVault);
++  EXPECT_EQ(Known("other.test").second,
++            RecognizedCredential::kNoRecognizedCredential);
++  EXPECT_EQ(platform_->prompts, prompts);
++
++  const device::CtapGetAssertionRequest request(kSite, "{}");
++  const auto [signed_status, responses] = Sign(request);
++  ASSERT_EQ(signed_status, GetAssertionStatus::kSuccess);
++  EXPECT_EQ(platform_->prompts, ++prompts);
++  ASSERT_EQ(responses.size(), 1u);
++  EXPECT_EQ(responses[0].credential->id, id);
++  EXPECT_EQ(responses[0].user_entity->id, (std::vector<uint8_t>{1, 2, 3}));
++  EXPECT_EQ(responses[0].user_entity->name, "synthetic");
++  std::vector<uint8_t> message =
++      responses[0].authenticator_data.SerializeToByteArray();
++  message.insert(message.end(), request.client_data_hash.begin(),
++                 request.client_data_hash.end());
++  const auto key = crypto::keypair::PublicKey::FromSubjectPublicKeyInfo(
++      *data.attested_data()->public_key()->der_bytes);
++  ASSERT_TRUE(key);
++  EXPECT_TRUE(crypto::sign::Verify(crypto::sign::ECDSA_SHA256, *key, message,
++                                   responses[0].signature));
++}
++
++TEST_F(StainlessVaultAuthenticatorTest, OpensALockedVaultWithOnePrompt) {
++  MakeVault(/*use_enclave=*/true);
++  ASSERT_EQ(Make(NewRequest({1})).first, MakeCredentialStatus::kSuccess);
++  ASSERT_EQ(Make(NewRequest({2})).first, MakeCredentialStatus::kSuccess);
++  service_->Lock();
++  EXPECT_EQ(Known().second, RecognizedCredential::kUnknown);
++  const int prompts = platform_->prompts;
++  const auto [status, responses] =
++      Sign(device::CtapGetAssertionRequest(kSite, "{}"));
++  EXPECT_EQ(status, GetAssertionStatus::kSuccess);
++  EXPECT_EQ(responses.size(), 2u);
++  EXPECT_EQ(platform_->prompts, prompts + 1);
++  EXPECT_EQ(service_->state(), VaultState::kUnlocked);
++}
++
++TEST_F(StainlessVaultAuthenticatorTest, KeepsToTheSitesLists) {
++  MakeVault(/*use_enclave=*/true);
++  auto [status, created] = Make(NewRequest({1}));
++  ASSERT_EQ(status, MakeCredentialStatus::kSuccess);
++  const std::vector<uint8_t> id =
++      created->attestation_object.authenticator_data()
++          .attested_data()
++          ->credential_id();
++
++  device::CtapMakeCredentialRequest excluded = NewRequest({1});
++  excluded.exclude_list = {Descriptor(id)};
++  EXPECT_EQ(Make(excluded).first,
++            MakeCredentialStatus::kUserConsentButCredentialExcluded);
++  excluded.exclude_list = {Descriptor({9})};
++  EXPECT_EQ(Make(excluded).first, MakeCredentialStatus::kSuccess);
++
++  device::CtapGetAssertionRequest request(kSite, "{}");
++  request.allow_list = {Descriptor({9}), Descriptor(id)};
++  const auto [signed_status, responses] = Sign(request);
++  EXPECT_EQ(signed_status, GetAssertionStatus::kSuccess);
++  ASSERT_EQ(responses.size(), 1u);
++  EXPECT_EQ(responses[0].credential->id, id);
++  request.allow_list = {Descriptor({9})};
++  EXPECT_EQ(Sign(request).first,
++            GetAssertionStatus::kICloudKeychainNoCredentials);
++}
++
++TEST_F(StainlessVaultAuthenticatorTest, DoesNothingWithoutTheUser) {
++  MakeVault(/*use_enclave=*/true);
++  // Ed25519 only. Nobody is asked.
++  int prompts = platform_->prompts;
++  EXPECT_EQ(Make(NewRequest({1}, -8)).first,
++            MakeCredentialStatus::kNoCommonAlgorithms);
++  EXPECT_EQ(platform_->prompts, prompts);
++
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_EQ(Make(NewRequest({1})).first,
++            MakeCredentialStatus::kUserConsentDenied);
++  EXPECT_EQ(Sign(device::CtapGetAssertionRequest(kSite, "{}")).first,
++            GetAssertionStatus::kUserConsentDenied);
++  EXPECT_TRUE(List().empty());
++  service_->Lock();
++  EXPECT_EQ(Sign(device::CtapGetAssertionRequest(kSite, "{}")).first,
++            GetAssertionStatus::kUserConsentDenied);
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++}
++
++TEST_F(StainlessVaultAuthenticatorTest, ClosesItsPromptWithTheRequest) {
++  MakeVault(/*use_enclave=*/true);
++  platform_->leave_open = true;
++  auto authenticator =
++      std::make_unique<VaultAuthenticator>(service_->AsWeakPtr());
++  authenticator->GetAssertion(device::CtapGetAssertionRequest(kSite, "{}"), {},
++                              base::DoNothing());
++  EXPECT_TRUE(platform_->pending);
++  // Another tab cannot close it, and gets no prompt of its own.
++  EXPECT_EQ(Sign(device::CtapGetAssertionRequest(kSite, "{}")).first,
++            GetAssertionStatus::kUserConsentDenied);
++  EXPECT_TRUE(platform_->pending);
++  authenticator.reset();
++  EXPECT_FALSE(platform_->pending);
++
++  platform_->leave_open = false;
++  EXPECT_EQ(Make(NewRequest({1})).first, MakeCredentialStatus::kSuccess);
++}
++
++TEST_F(StainlessVaultAuthenticatorTest, EvaluatesThePrf) {
++  MakeVault(/*use_enclave=*/true);
++  const device::PRFInput input = device::PRFInput::FromUnhashedInputs(
++      std::vector<uint8_t>{1}, std::vector<uint8_t>{2});
++  device::CtapMakeCredentialRequest request = NewRequest({1});
++  request.prf = true;
++  request.prf_input = input;
++  const auto [status, created] = Make(request);
++  ASSERT_EQ(status, MakeCredentialStatus::kSuccess);
++  EXPECT_TRUE(created->prf_enabled);
++  ASSERT_TRUE(created->prf_results);
++  EXPECT_EQ(created->prf_results->size(), 64u);
++
++  device::CtapGetAssertionRequest sign(kSite, "{}");
++  sign.prf_inputs = {input};
++  EXPECT_EQ(Sign(sign).second[0].hmac_secret, created->prf_results);
++  // One for another credential does not count.
++  sign.prf_inputs[0].credential_id = {9};
++  EXPECT_FALSE(Sign(sign).second[0].hmac_secret);
++}
++
++// What the dialog learns from the discovery.
++class Requester : public device::FidoRequestHandlerBase,
++                  public device::FidoRequestHandlerBase::Observer {
++ public:
++  Requester(device::FidoDiscoveryFactory* factory,
++            base::WeakPtr<VaultService> vault)
++      : FidoRequestHandlerBase(factory, Discoveries(std::move(vault)), {}) {
++    SetObserver(this);
++    Start();
++  }
++
++  static std::vector<std::unique_ptr<device::FidoDiscoveryBase>> Discoveries(
++      base::WeakPtr<VaultService> vault) {
++    std::vector<std::unique_ptr<device::FidoDiscoveryBase>> discoveries;
++    discoveries.push_back(
++        std::make_unique<VaultAuthenticatorDiscovery>(std::move(vault)));
++    return discoveries;
++  }
++
++  // device::FidoRequestHandlerBase:
++  void DispatchRequest(device::FidoAuthenticator*) override {}
++  void GetPlatformCredentialStatus(
++      device::FidoAuthenticator* authenticator) override {
++    authenticator->GetPlatformCredentialInfoForRequest(
++        device::CtapGetAssertionRequest(kSite, "{}"), {},
++        base::BindOnce(&Requester::OnHavePlatformCredentialStatus,
++                       base::Unretained(this), authenticator->GetType(),
++                       std::nullopt));
++  }
++
++  // device::FidoRequestHandlerBase::Observer:
++  void StartObserving(FidoRequestHandlerBase*) override {}
++  void StopObserving(FidoRequestHandlerBase*) override {}
++  void OnTransportAvailabilityEnumerated(
++      TransportAvailabilityInfo data) override {
++    info = std::move(data);
++  }
++  bool EmbedderControlsAuthenticatorDispatch(
++      const device::FidoAuthenticator&) override {
++    return true;
++  }
++  void BluetoothAdapterStatusChanged(BleStatus) override {}
++  void FidoAuthenticatorAdded(const device::FidoAuthenticator&) override {}
++  void FidoAuthenticatorRemoved(std::string_view) override {}
++  bool SupportsPIN() const override { return false; }
++  void CollectPIN(CollectPINOptions,
++                  base::OnceCallback<void(std::u16string)>) override {}
++  void FinishCollectToken() override {}
++  void StartBioEnrollment(base::OnceClosure) override {}
++  void OnSampleCollected(int) override {}
++  void OnRetryUserVerification(int) override {}
++
++  std::optional<TransportAvailabilityInfo> info;
++};
++
++TEST_F(StainlessVaultAuthenticatorTest, TellsTheDialogWhatItKnows) {
++  device::FidoDiscoveryFactory factory;
++  const auto ask = [&] {
++    Requester requester(&factory, service_->AsWeakPtr());
++    EXPECT_TRUE(
++        base::test::RunUntil([&] { return requester.info.has_value(); }));
++    EXPECT_EQ(requester.info->has_platform_authenticator_credential,
++              RecognizedCredential::kNoRecognizedCredential);
++    return requester.info->vault_credential;
++  };
++  EXPECT_EQ(ask(), std::nullopt);
++  MakeVault(/*use_enclave=*/true);
++  EXPECT_EQ(ask(), RecognizedCredential::kNoRecognizedCredential);
++  ASSERT_EQ(Make(NewRequest({1})).first, MakeCredentialStatus::kSuccess);
++  EXPECT_EQ(ask(), RecognizedCredential::kHasRecognizedCredential);
++  service_->Lock();
++  EXPECT_EQ(ask(), RecognizedCredential::kUnknown);
++}
++
++TEST_F(StainlessVaultAuthenticatorTest, NeedsAVaultThatAPromptCanOpen) {
++  MakeVault(/*use_enclave=*/false);
++  EXPECT_EQ(Known().second, RecognizedCredential::kNoRecognizedCredential);
++  EXPECT_EQ(Make(NewRequest({1})).first, MakeCredentialStatus::kSuccess);
++  service_->Lock();
++  EXPECT_FALSE(service_->CanOpen());
++  EXPECT_EQ(Known().second, RecognizedCredential::kNoRecognizedCredential);
++  EXPECT_EQ(Make(NewRequest({1})).first,
++            MakeCredentialStatus::kUserConsentDenied);
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 21453c34aeac6cde56f97f188d6f26a2c06b2cd7..b427d9f0839caeb9fd9a9c9dfc54654dc28593dc 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -193,6 +193,19 @@ bool VaultService::HasSlot(SlotType type) const {
+ void VaultService::SetState(VaultState state) {
+   state_ = state;
+   NotifyChanged();
++  if (state_ != VaultState::kLoading) {
++    for (base::OnceClosure& done : std::exchange(when_loaded_, {})) {
++      std::move(done).Run();
++    }
++  }
++}
++
++void VaultService::WhenLoaded(base::OnceClosure done) {
++  if (state_ != VaultState::kLoading) {
++    std::move(done).Run();
++    return;
++  }
++  when_loaded_.push_back(std::move(done));
+ }
+ 
+ void VaultService::NotifyChanged() {
+@@ -240,6 +253,7 @@ void VaultService::EndSession() {
+   unconfirmed_key_.reset();
+   damaged_.clear();
+   busy_ = false;
++  passkey_prompt_ = false;
+   file_.AsyncCall(&VaultFile::Close);
+   // Last, because callbacks that wait for the worker run now.
+   worker_.reset();
+@@ -693,11 +707,13 @@ VaultService::SaveTo VaultService::WhereToSave(
+   if (state_ == VaultState::kNone) {
+     return SaveTo::kChromium;
+   }
+-  const bool can_open =
+-      state_ == VaultState::kUnlocked ||
+-      (state_ == VaultState::kLocked && HasSlot(SlotType::kEnclave));
+-  return can_open && IsOriginAllowed(origin) ? SaveTo::kVault
+-                                             : SaveTo::kNowhere;
++  return CanOpen() && IsOriginAllowed(origin) ? SaveTo::kVault
++                                              : SaveTo::kNowhere;
++}
++
++bool VaultService::CanOpen() const {
++  return state_ == VaultState::kUnlocked ||
++         (state_ == VaultState::kLocked && HasSlot(SlotType::kEnclave));
+ }
+ 
+ void VaultService::SavePassword(const url::Origin& origin,
+@@ -908,6 +924,230 @@ void VaultService::Copy(const ItemId& id,
+                       std::move(callback)));
+ }
+ 
++void VaultService::FindPasskeys(
++    const std::string& rp_id,
++    const std::vector<std::vector<uint8_t>>& allowed,
++    base::OnceCallback<void(std::vector<mojom::ItemSummaryPtr>)> callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run({});
++    return;
++  }
++  worker_->FindPasskeys(
++      rp_id, allowed,
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          std::move(callback), std::vector<mojom::ItemSummaryPtr>()));
++}
++
++void VaultService::AskForPasskey(const std::u16string& reason,
++                                 ResultCallback callback) {
++  if (busy_ || !CanOpen()) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  passkey_prompt_ = true;
++  if (state_ == VaultState::kLocked) {
++    UnlockWithEnclave(base::BindOnce(&VaultService::OnUnlockedForPasskey,
++                                     weak_factory_.GetWeakPtr(),
++                                     std::move(callback)));
++    return;
++  }
++  busy_ = true;
++  OnUsed();
++  platform_->AskForUser(reason, base::BindOnce(&VaultService::OnAskedForPasskey,
++                                               session_factory_.GetWeakPtr(),
++                                               AlwaysRun(std::move(callback))));
++}
++
++void VaultService::OnUnlockedForPasskey(ResultCallback callback,
++                                        VaultResult result) {
++  passkey_prompt_ = false;
++  std::move(callback).Run(result);
++}
++
++void VaultService::OnAskedForPasskey(
++    ResultCallback callback,
++    base::expected<void, EnclaveError> allowed) {
++  busy_ = false;
++  passkey_prompt_ = false;
++  std::move(callback).Run(allowed.has_value() ? VaultResult::kOk
++                                              : ToResult(allowed.error()));
++}
++
++void VaultService::ClosePasskeyPrompt() {
++  if (passkey_prompt_ && state_ == VaultState::kLocked) {
++    // Stops opening it.
++    Lock();
++  } else if (passkey_prompt_) {
++    busy_ = false;
++    passkey_prompt_ = false;
++    platform_->ClosePrompt();
++  }
++}
++
++void VaultService::CreatePasskey(
++    const std::string& rp_id,
++    const PasskeyUser& user,
++    const std::vector<std::vector<uint8_t>>& excluded,
++    mojom::PrfValuesPtr prf_salts,
++    CreatePasskeyCallback callback) {
++  AskForPasskey(
++      u"save a passkey for " + base::UTF8ToUTF16(rp_id),
++      base::BindOnce(&VaultService::OnCreatePasskeyAllowed,
++                     weak_factory_.GetWeakPtr(), rp_id, user, excluded,
++                     std::move(prf_salts),
++                     mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                         std::move(callback),
++                         base::expected<mojom::NewPasskeyPtr, PasskeyError>(
++                             base::unexpected(PasskeyError::kRefused)))));
++}
++
++void VaultService::OnCreatePasskeyAllowed(
++    const std::string& rp_id,
++    const PasskeyUser& user,
++    const std::vector<std::vector<uint8_t>>& excluded,
++    mojom::PrfValuesPtr prf_salts,
++    CreatePasskeyCallback callback,
++    VaultResult result) {
++  if (result != VaultResult::kOk) {
++    std::move(callback).Run(base::unexpected(PasskeyError::kRefused));
++    return;
++  }
++  if (excluded.empty()) {
++    OnExcludedPasskeys(rp_id, user, std::move(prf_salts), std::move(callback),
++                       {});
++    return;
++  }
++  // Only now: a site must not learn without the user which ones there are.
++  worker_->FindPasskeys(
++      rp_id, excluded,
++      base::BindOnce(&VaultService::OnExcludedPasskeys,
++                     session_factory_.GetWeakPtr(), rp_id, user,
++                     std::move(prf_salts), std::move(callback)));
++}
++
++void VaultService::OnExcludedPasskeys(
++    const std::string& rp_id,
++    const PasskeyUser& user,
++    mojom::PrfValuesPtr prf_salts,
++    CreatePasskeyCallback callback,
++    std::vector<mojom::ItemSummaryPtr> excluded) {
++  if (!excluded.empty()) {
++    std::move(callback).Run(base::unexpected(PasskeyError::kExcluded));
++    return;
++  }
++  worker_->CreatePasskey(
++      rp_id, user.handle, user.name, user.display_name, std::move(prf_salts),
++      base::BindOnce(&VaultService::OnPasskeyCreated,
++                     session_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void VaultService::OnPasskeyCreated(CreatePasskeyCallback callback,
++                                    mojom::NewPasskeyPtr passkey) {
++  if (!passkey) {
++    std::move(callback).Run(base::unexpected(PasskeyError::kFailed));
++    return;
++  }
++  mojom::ChangePtr change = std::move(passkey->change);
++  // The site gets the passkey once it is in the file.
++  OnChange(
++      base::BindOnce(
++          [](CreatePasskeyCallback callback, mojom::NewPasskeyPtr passkey,
++             VaultResult result) {
++            if (result != VaultResult::kOk) {
++              std::move(callback).Run(base::unexpected(PasskeyError::kFailed));
++              return;
++            }
++            std::move(callback).Run(std::move(passkey));
++          },
++          std::move(callback), std::move(passkey)),
++      std::move(change));
++}
++
++void VaultService::SignWithPasskeys(
++    const std::string& rp_id,
++    const std::vector<std::vector<uint8_t>>& allowed,
++    const std::vector<uint8_t>& authenticator_data,
++    const std::vector<uint8_t>& client_data_hash,
++    PrfSalts prf_salts,
++    SignCallback callback) {
++  AskForPasskey(
++      u"sign in to " + base::UTF8ToUTF16(rp_id) + u" with a passkey",
++      base::BindOnce(
++          &VaultService::OnSignAllowed, weak_factory_.GetWeakPtr(), rp_id,
++          allowed, authenticator_data, client_data_hash, std::move(prf_salts),
++          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++              std::move(callback),
++              base::expected<std::vector<SignedPasskey>, PasskeyError>(
++                  base::unexpected(PasskeyError::kRefused)))));
++}
++
++void VaultService::OnSignAllowed(
++    const std::string& rp_id,
++    const std::vector<std::vector<uint8_t>>& allowed,
++    const std::vector<uint8_t>& authenticator_data,
++    const std::vector<uint8_t>& client_data_hash,
++    PrfSalts prf_salts,
++    SignCallback callback,
++    VaultResult result) {
++  if (result != VaultResult::kOk) {
++    std::move(callback).Run(base::unexpected(PasskeyError::kRefused));
++    return;
++  }
++  worker_->FindPasskeys(
++      rp_id, allowed,
++      base::BindOnce(&VaultService::OnPasskeysToSign,
++                     session_factory_.GetWeakPtr(), !allowed.empty(),
++                     authenticator_data, client_data_hash, std::move(prf_salts),
++                     std::move(callback)));
++}
++
++void VaultService::OnPasskeysToSign(
++    bool only_one,
++    const std::vector<uint8_t>& authenticator_data,
++    const std::vector<uint8_t>& client_data_hash,
++    PrfSalts prf_salts,
++    SignCallback callback,
++    std::vector<mojom::ItemSummaryPtr> passkeys) {
++  if (passkeys.empty()) {
++    std::move(callback).Run(base::unexpected(PasskeyError::kNotFound));
++    return;
++  }
++  if (only_one) {
++    passkeys.resize(1);
++  }
++  const auto collect = base::BarrierCallback<SignedPasskey>(
++      passkeys.size(),
++      base::BindOnce(
++          [](SignCallback callback, std::vector<SignedPasskey> passkeys) {
++            if (!std::ranges::all_of(passkeys,
++                                     [](const SignedPasskey& passkey) {
++                                       return !!passkey.signature;
++                                     })) {
++              std::move(callback).Run(base::unexpected(PasskeyError::kFailed));
++              return;
++            }
++            std::move(callback).Run(std::move(passkeys));
++          },
++          std::move(callback)));
++  for (mojom::ItemSummaryPtr& passkey : passkeys) {
++    auto salts = prf_salts.find(passkey->passkey->credential_id);
++    if (salts == prf_salts.end()) {
++      salts = prf_salts.find({});
++    }
++    const ItemId id = passkey->id;
++    worker_->SignWithPasskey(
++        id, authenticator_data, client_data_hash,
++        salts == prf_salts.end() ? nullptr : salts->second.Clone(),
++        base::BindOnce(
++            [](base::RepeatingCallback<void(SignedPasskey)> collect,
++               mojom::ItemSummaryPtr passkey,
++               mojom::PasskeySignaturePtr signature) {
++              collect.Run({std::move(passkey), std::move(signature)});
++            },
++            collect, std::move(passkey)));
++  }
++}
++
+ void VaultService::CopyCode(const ItemId& id, CodeCallback callback) {
+   if (!Begin({VaultState::kUnlocked})) {
+     std::move(callback).Run(VaultResult::kNotNow, nullptr);
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 27e993452defc42da5814e8fa218af7dd985737f..9468ed7a7bb639fc856306b95f42973a0f2adb66 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -20,6 +20,7 @@
+ #include "base/threading/sequence_bound.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
++#include "base/types/expected.h"
+ #include "chrome/browser/stainless_vault/vault_file.h"
+ #include "chrome/browser/stainless_vault/vault_platform.h"
+ #include "components/keyed_service/core/keyed_service.h"
+@@ -71,6 +72,17 @@ enum class VaultResult {
+   kFailed,
+ };
+ 
++// Why a site got no passkey.
++enum class PasskeyError {
++  // By the user, or because the vault was locked.
++  kRefused,
++  // The user agreed, but the vault already has one that the site named.
++  kExcluded,
++  // The user agreed, but the vault has none for the site.
++  kNotFound,
++  kFailed,
++};
++
+ inline constexpr size_t kMinPassphraseLength = 12;
+ 
+ // Minutes without use before the vault locks; 0 is never.
+@@ -195,6 +207,50 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                     const std::string& username,
+                     const std::string& password,
+                     ResultCallback callback);
++  // Runs `done` once the state is not kLoading any more.
++  void WhenLoaded(base::OnceClosure done);
++  // Whether the vault is open, or a prompt is enough to open it.
++  bool CanOpen() const;
++
++  // The passkeys for exactly this site, the newest first, or none while the
++  // vault is locked. With `allowed`, only those with one of these IDs.
++  void FindPasskeys(
++      const std::string& rp_id,
++      const std::vector<std::vector<uint8_t>>& allowed,
++      base::OnceCallback<void(std::vector<mojom::ItemSummaryPtr>)> callback);
++  // Both ask for the user every time. If the vault is locked, opening it is
++  // that question.
++  struct PasskeyUser {
++    std::vector<uint8_t> handle;
++    std::string name;
++    std::string display_name;
++  };
++  using CreatePasskeyCallback = base::OnceCallback<void(
++      base::expected<mojom::NewPasskeyPtr, PasskeyError>)>;
++  void CreatePasskey(const std::string& rp_id,
++                     const PasskeyUser& user,
++                     const std::vector<std::vector<uint8_t>>& excluded,
++                     mojom::PrfValuesPtr prf_salts,
++                     CreatePasskeyCallback callback);
++  struct SignedPasskey {
++    mojom::ItemSummaryPtr passkey;
++    mojom::PasskeySignaturePtr signature;
++  };
++  // By credential ID. The one with an empty ID is for all others.
++  using PrfSalts = std::map<std::vector<uint8_t>, mojom::PrfValuesPtr>;
++  using SignCallback = base::OnceCallback<void(
++      base::expected<std::vector<SignedPasskey>, PasskeyError>)>;
++  // Signs with one of the `allowed` passkeys, or without them with one of each
++  // user.
++  void SignWithPasskeys(const std::string& rp_id,
++                        const std::vector<std::vector<uint8_t>>& allowed,
++                        const std::vector<uint8_t>& authenticator_data,
++                        const std::vector<uint8_t>& client_data_hash,
++                        PrfSalts prf_salts,
++                        SignCallback callback);
++  // Closes the question of these two, for a site that no longer waits.
++  void ClosePasskeyPrompt();
++
+   // Asks the user, and copies the item's current one-time code.
+   using CodeCallback =
+       base::OnceCallback<void(VaultResult, mojom::OneTimeCodePtr)>;
+@@ -312,6 +368,37 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void OnChange(ResultCallback callback, mojom::ChangePtr change);
+   void OnWritten(ResultCallback callback, bool written);
+ 
++  void AskForPasskey(const std::u16string& reason, ResultCallback callback);
++  void OnUnlockedForPasskey(ResultCallback callback, VaultResult result);
++  void OnAskedForPasskey(ResultCallback callback,
++                         base::expected<void, EnclaveError> allowed);
++  void OnCreatePasskeyAllowed(const std::string& rp_id,
++                              const PasskeyUser& user,
++                              const std::vector<std::vector<uint8_t>>& excluded,
++                              mojom::PrfValuesPtr prf_salts,
++                              CreatePasskeyCallback callback,
++                              VaultResult result);
++  void OnExcludedPasskeys(const std::string& rp_id,
++                          const PasskeyUser& user,
++                          mojom::PrfValuesPtr prf_salts,
++                          CreatePasskeyCallback callback,
++                          std::vector<mojom::ItemSummaryPtr> excluded);
++  void OnPasskeyCreated(CreatePasskeyCallback callback,
++                        mojom::NewPasskeyPtr passkey);
++  void OnSignAllowed(const std::string& rp_id,
++                     const std::vector<std::vector<uint8_t>>& allowed,
++                     const std::vector<uint8_t>& authenticator_data,
++                     const std::vector<uint8_t>& client_data_hash,
++                     PrfSalts prf_salts,
++                     SignCallback callback,
++                     VaultResult result);
++  void OnPasskeysToSign(bool only_one,
++                        const std::vector<uint8_t>& authenticator_data,
++                        const std::vector<uint8_t>& client_data_hash,
++                        PrfSalts prf_salts,
++                        SignCallback callback,
++                        std::vector<mojom::ItemSummaryPtr> passkeys);
++
+   void OnCopyCodeAllowed(const ItemId& id,
+                          CodeCallback callback,
+                          base::expected<void, EnclaveError> allowed);
+@@ -360,6 +447,9 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   std::map<url::Origin, mojom::SiteHintsPtr> site_hints_;
+   Header header_;
+   bool busy_ = false;
++  // A question for a passkey is open.
++  bool passkey_prompt_ = false;
++  std::vector<base::OnceClosure> when_loaded_;
+   std::unique_ptr<UnconfirmedKey> unconfirmed_key_;
+   std::vector<ItemId> damaged_;
+   mojo::Remote<mojom::VaultWorker> worker_;
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.cc b/chrome/browser/stainless_vault/vault_service_test_base.cc
+index fc373f922e05532f5fddfda47879a1123fec9fd0..da4c1c31f5246d3e0dcb39b9efa13eb60ea4eaf9 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.cc
++++ b/chrome/browser/stainless_vault/vault_service_test_base.cc
+@@ -93,9 +93,10 @@ void StainlessVaultServiceTest::WaitWhile(VaultState state) {
+ }
+ 
+ VaultService::Setup StainlessVaultServiceTest::Create(
+-    std::optional<std::string> passphrase) {
++    std::optional<std::string> passphrase,
++    bool use_enclave) {
+   base::test::TestFuture<VaultService::Setup> setup;
+-  service_->Create(std::move(passphrase), false, setup.GetCallback());
++  service_->Create(std::move(passphrase), use_enclave, setup.GetCallback());
+   return setup.Take();
+ }
+ 
+@@ -111,8 +112,8 @@ std::vector<std::string> StainlessVaultServiceTest::AskedGroups(
+   return asked;
+ }
+ 
+-std::string StainlessVaultServiceTest::MakeVault() {
+-  const VaultService::Setup setup = Create(kPassphrase);
++std::string StainlessVaultServiceTest::MakeVault(bool use_enclave) {
++  const VaultService::Setup setup = Create(kPassphrase, use_enclave);
+   EXPECT_EQ(setup.result, VaultResult::kOk);
+   base::test::TestFuture<VaultResult> confirmed;
+   service_->ConfirmRecoveryKey(AskedGroups(setup), confirmed.GetCallback());
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.h b/chrome/browser/stainless_vault/vault_service_test_base.h
+index ace959b24985d36641d353d9447ec3778b9de80f..ab89abfefe38570f5d71a55612e1544b017d1822 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.h
++++ b/chrome/browser/stainless_vault/vault_service_test_base.h
+@@ -73,12 +73,13 @@ class StainlessVaultServiceTest : public testing::Test {
+ 
+   void WaitWhile(VaultState state);
+ 
+-  VaultService::Setup Create(std::optional<std::string> passphrase);
++  VaultService::Setup Create(std::optional<std::string> passphrase,
++                             bool use_enclave = false);
+ 
+   static std::vector<std::string> AskedGroups(const VaultService::Setup& setup);
+ 
+   // Returns the recovery key.
+-  std::string MakeVault();
++  std::string MakeVault(bool use_enclave = false);
+ 
+   VaultResult Unlock(const std::string& passphrase = kPassphrase);
+ 
+diff --git a/chrome/browser/ui/webauthn/sheet_models.cc b/chrome/browser/ui/webauthn/sheet_models.cc
+index f1fe13b92776e28f8cd68f09aba02e1be1a1142a..87a9ec9f15fbc136f012c8a5d51527d24f7bd3ae 100644
+--- a/chrome/browser/ui/webauthn/sheet_models.cc
++++ b/chrome/browser/ui/webauthn/sheet_models.cc
+@@ -49,6 +49,7 @@ namespace {
+ 
+ using CredentialMech = AuthenticatorRequestDialogModel::Mechanism::Credential;
+ using EnclaveMech = AuthenticatorRequestDialogModel::Mechanism::Enclave;
++using VaultMech = AuthenticatorRequestDialogModel::Mechanism::Vault;
+ using PasswordMech = AuthenticatorRequestDialogModel::Mechanism::Password;
+ using ICloudKeychainMech =
+     AuthenticatorRequestDialogModel::Mechanism::ICloudKeychain;
+@@ -62,6 +63,7 @@ bool IsLocalPasskeyOrEnclaveAuthenticatorOrPassword(
+           std::get<CredentialMech>(mech.type).value().source !=
+               device::AuthenticatorType::kPhone) ||
+          std::holds_alternative<EnclaveMech>(mech.type) ||
++         std::holds_alternative<VaultMech>(mech.type) ||
+          std::holds_alternative<PasswordMech>(mech.type);
+ }
+ 
+diff --git a/chrome/browser/ui/webauthn/user_actions.cc b/chrome/browser/ui/webauthn/user_actions.cc
+index 29f3419b42e4092a6ef964bf8c946e2d57182508..9ea63974e688d502d4227955dd887b1d9995cde2 100644
+--- a/chrome/browser/ui/webauthn/user_actions.cc
++++ b/chrome/browser/ui/webauthn/user_actions.cc
+@@ -63,6 +63,7 @@ AuthenticatorCategory CategoryFromMechanism(const Mechanism& mechanism) {
+         return AuthenticatorCategory::kWindows;
+       case AuthenticatorType::kChromeOS:
+       case AuthenticatorType::kPhone:
++      case AuthenticatorType::kVault:
+       case AuthenticatorType::kOther:
+         return AuthenticatorCategory::kOther;
+     }
+diff --git a/chrome/browser/webauthn/BUILD.gn b/chrome/browser/webauthn/BUILD.gn
+index 3de63bc805cc3337e218f1e0b8a1a7bfd974be44..d21000dd18a3954c06c23119b2ac383d5e1beb9d 100644
+--- a/chrome/browser/webauthn/BUILD.gn
++++ b/chrome/browser/webauthn/BUILD.gn
+@@ -227,6 +227,10 @@ source_set("impl") {
+       "chrome_authenticator_request_delegate_mac.mm",
+       "icloud_recovery.cc",
+     ]
++    deps += [
++      "//chrome/browser/stainless_vault:authenticator",
++      "//chrome/browser/stainless_vault:factory",
++    ]
+   }
+ 
+   if (is_win) {
+@@ -299,6 +303,10 @@ source_set("chrome_web_authentication_delegate") {
+     deps += [ "//chrome/browser/extensions/api/web_authentication_proxy" ]
+   }
+ 
++  if (is_mac) {
++    deps += [ "//chrome/browser/stainless_vault:factory" ]
++  }
++
+   if (!is_android) {
+     # TODO(crbug.com/506062130): Build the remoteClientDataJSON permission
+     # context on Android once the content setting is registered there.
+@@ -456,6 +464,22 @@ if (!is_android) {
+   }
+ }
+ 
++if (is_mac) {
++  source_set("stainless_unit_tests") {
++    testonly = true
++    sources = [ "stainless_vault_dialog_unittest.cc" ]
++    deps = [
++      ":webauthn",
++      "//base",
++      "//base/test:test_support",
++      "//chrome/test:test_support",
++      "//chrome/test/base:chrome_render_view_host_test_harness",
++      "//device/fido",
++      "//testing/gtest",
++    ]
++  }
++}
++
+ source_set("unit_tests") {
+   testonly = true
+ 
+diff --git a/chrome/browser/webauthn/authenticator_request_dialog_controller.cc b/chrome/browser/webauthn/authenticator_request_dialog_controller.cc
+index 530d820340637722d58123395e8e5a098a52ce7c..023eb9954ae27e49e4b56c835dbf74ddb7e57060 100644
+--- a/chrome/browser/webauthn/authenticator_request_dialog_controller.cc
++++ b/chrome/browser/webauthn/authenticator_request_dialog_controller.cc
+@@ -190,6 +190,7 @@ password_manager::PasskeyCredential::Source ToPasswordManagerSource(
+       return password_manager::PasskeyCredential::Source::
+           kGooglePasswordManager;
+     case AuthenticatorType::kChromeOS:
++    case AuthenticatorType::kVault:
+     case AuthenticatorType::kOther:
+       return password_manager::PasskeyCredential::Source::kOther;
+   }
+@@ -224,6 +225,8 @@ int GetHybridButtonLabel(bool has_security_key) {
+ // user ID.
+ int SourcePriority(AuthenticatorType source) {
+   switch (source) {
++    case AuthenticatorType::kVault:
++      return 5;
+     case AuthenticatorType::kEnclave:
+       return 4;
+     case AuthenticatorType::kICloudKeychain:
+@@ -315,6 +318,7 @@ bool IsChromeImplemented(AuthenticatorType type) {
+     case AuthenticatorType::kPhone:
+     case AuthenticatorType::kEnclave:
+     case AuthenticatorType::kICloudKeychain:
++    case AuthenticatorType::kVault:
+       return false;
+     case AuthenticatorType::kTouchID:
+     case AuthenticatorType::kChromeOS:
+@@ -398,6 +402,9 @@ const gfx::VectorIcon& GetMechanismIcon(
+                        ? vector_icons::kPasswordManagerIcon
+                        : vector_icons::kPasswordManagerOldIcon;
+           },
++          [](const Mechanism::Vault&) -> const gfx::VectorIcon& {
++            return GetCredentialIcon(AuthenticatorType::kVault);
++          },
+           [](const Mechanism::SignInAgain&) -> const gfx::VectorIcon& {
+             return features::IsRoundedIconsEnabled()
+                        ? vector_icons::kSyncIcon
+@@ -420,6 +427,9 @@ bool MechanismMatchesHint(const Mechanism::Type& mech,
+           [hint](const Mechanism::Enclave&) {
+             return hint == AuthenticatorTransport::kInternal;
+           },
++          [hint](const Mechanism::Vault&) {
++            return hint == AuthenticatorTransport::kInternal;
++          },
+           [hint](const Mechanism::ICloudKeychain&) {
+             return hint == AuthenticatorTransport::kInternal;
+           },
+@@ -879,6 +889,14 @@ void AuthenticatorRequestDialogController::
+     // authenticator, jump to it. There are no mechanisms for these
+     // authenticators so `priority_mechanism_index` cannot handle this.
+     if (!transport_availability_.has_empty_allow_list) {
++      if (transport_availability_.vault_credential ==
++          device::FidoRequestHandlerBase::RecognizedCredential::
++              kHasRecognizedCredential) {
++        ephemeral_state_.did_invoke_platform_despite_no_priority_mechanism_ =
++            true;
++        StartVault();
++        return;
++      }
+       if (transport_availability_.has_icloud_keychain_credential ==
+               device::FidoRequestHandlerBase::RecognizedCredential::
+                   kHasRecognizedCredential &&
+@@ -1295,10 +1313,14 @@ void AuthenticatorRequestDialogController::OnUserConsentDenied() {
+     return;
+   }
+ 
+-  if (ephemeral_state_.dispatched_platform_authenticator_type_ ==
+-      AuthenticatorType::kICloudKeychain) {
+-    webauthn::user_actions::RecordICloudCancelled();
+-    // If we dispatched automatically to Apple Passwords and the
++  const std::optional<AuthenticatorType> dispatched_type =
++      ephemeral_state_.dispatched_platform_authenticator_type_;
++  if (dispatched_type == AuthenticatorType::kICloudKeychain ||
++      dispatched_type == AuthenticatorType::kVault) {
++    if (dispatched_type == AuthenticatorType::kICloudKeychain) {
++      webauthn::user_actions::RecordICloudCancelled();
++    }
++    // If we dispatched automatically to Apple Passwords or the vault and the
+     // user clicked cancel, give them the option to try something else.
+     bool did_trigger_automatically =
+         ephemeral_state_.did_invoke_platform_despite_no_priority_mechanism_;
+@@ -1309,11 +1331,12 @@ void AuthenticatorRequestDialogController::OnUserConsentDenied() {
+       if (std::holds_alternative<Mechanism::Credential>(priority_type)) {
+         const Mechanism::CredentialInfo* cred_info =
+             &std::get<Mechanism::Credential>(priority_type).value();
+-        if (cred_info->source == AuthenticatorType::kICloudKeychain) {
++        if (cred_info->source == *dispatched_type) {
+           did_trigger_automatically = true;
+         }
+       } else if (std::holds_alternative<Mechanism::ICloudKeychain>(
+-                     priority_type)) {
++                     priority_type) ||
++                 std::holds_alternative<Mechanism::Vault>(priority_type)) {
+         did_trigger_automatically = true;
+       }
+     }
+@@ -1823,6 +1846,10 @@ void AuthenticatorRequestDialogController::StartICloudKeychain() {
+       AuthenticatorType::kICloudKeychain);
+ }
+ 
++void AuthenticatorRequestDialogController::StartVault() {
++  HideDialogAndDispatchToPlatformAuthenticator(AuthenticatorType::kVault);
++}
++
+ void AuthenticatorRequestDialogController::StartEnclave() {
+   model_->OnGPMCreationSelected();
+ }
+@@ -2019,6 +2046,23 @@ void AuthenticatorRequestDialogController::PopulateMechanisms() {
+     include_add_phone_option = !windows_handles_hybrid;
+   }
+ 
++  // The vault lists its passkeys, unless it is locked.
++  if (is_get_assertion
++          ? transport_availability_.vault_credential ==
++                    device::FidoRequestHandlerBase::RecognizedCredential::
++                        kUnknown &&
++                ui_presentation() != UIPresentation::kModalImmediate
++          : transport_availability_.vault_credential.has_value() &&
++                *transport_availability_.make_credential_attachment !=
++                    device::AuthenticatorAttachment::kCrossPlatform) {
++    const Mechanism::Type mechanism_type = Mechanism::Vault();
++    model_->mechanisms.emplace_back(
++        mechanism_type, u"Stainless vault",
++        GetMechanismIcon(mechanism_type, ui_presentation()),
++        base::BindRepeating(&AuthenticatorRequestDialogController::StartVault,
++                            base::Unretained(this)));
++  }
++
+   if (!is_get_assertion &&
+       enclave_enabled_status_ == EnclaveEnabledStatus::kEnabled &&
+       *transport_availability_.make_credential_attachment !=
+@@ -2268,6 +2312,13 @@ AuthenticatorRequestDialogController::IndexOfMakeCredentialPriorityMechanism() {
+     return std::nullopt;
+   }
+ 
++  // With a vault, the user decides where a passkey goes.
++  if (hints_.transport.value_or(AuthenticatorTransport::kInternal) ==
++          AuthenticatorTransport::kInternal &&
++      FindIndexOfFirstMechanismOfType(model_->mechanisms, Mechanism::Vault())) {
++    return std::nullopt;
++  }
++
+   bool windows_handles_hybrid = WebAuthnApiSupportsHybrid();
+   std::vector<Mechanism::Type> priority_list;
+ 
+diff --git a/chrome/browser/webauthn/authenticator_request_dialog_controller.h b/chrome/browser/webauthn/authenticator_request_dialog_controller.h
+index 73315229ecfea403aeacba3e6e95d90823acde77..b50619fb64fa5a1037926a8db82208c7b28f0fa4 100644
+--- a/chrome/browser/webauthn/authenticator_request_dialog_controller.h
++++ b/chrome/browser/webauthn/authenticator_request_dialog_controller.h
+@@ -395,6 +395,9 @@ class AuthenticatorRequestDialogController
+   void StartWinNativeApi();
+ 
+   void StartICloudKeychain();
++  // Asks for the vault's passkeys, or to keep a new one there.
++  void StartVault();
++
+   void StartEnclave();
+ 
+   // Triggers gaia account reauth to restore sync to working order.
+diff --git a/chrome/browser/webauthn/authenticator_request_dialog_model.h b/chrome/browser/webauthn/authenticator_request_dialog_model.h
+index c56c499f4966e6120a9cded1e324f4c89600e165..a545ee0e781cfd947e247f236447e7f01b82ca84 100644
+--- a/chrome/browser/webauthn/authenticator_request_dialog_model.h
++++ b/chrome/browser/webauthn/authenticator_request_dialog_model.h
+@@ -351,6 +351,7 @@ struct AuthenticatorRequestDialogModel
+         base::StrongAlias<class iCloudKeychainTag, std::monostate>;
+     using Hybrid = base::StrongAlias<class HybridTag, std::monostate>;
+     using Enclave = base::StrongAlias<class EnclaveTag, std::monostate>;
++    using Vault = base::StrongAlias<class VaultTag, std::monostate>;
+     using SignInAgain = base::StrongAlias<class SignInAgainTag, std::monostate>;
+     using Type = std::variant<Credential,
+                               Password,
+@@ -359,6 +360,7 @@ struct AuthenticatorRequestDialogModel
+                               Hybrid,
+                               ICloudKeychain,
+                               Enclave,
++                              Vault,
+                               SignInAgain>;
+ 
+     Mechanism(Type type,
+diff --git a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+index 2f16d2426260d6e88afc0203d4e6a9ccf476e723..e529b9004cfbdeb47e48cd506177742bc54ad11b 100644
+--- a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
++++ b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+@@ -117,6 +117,9 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_vault/vault_authenticator.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #include "chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h"
+ #include "device/fido/mac/credential_metadata.h"
+ #include "ui/views/widget/widget.h"
+@@ -148,6 +151,7 @@ static constexpr char kGoogleRpId[] = "google.com";
+ bool IsCredentialFromPlatformAuthenticator(
+     device::DiscoverableCredentialMetadata cred) {
+   return cred.source != device::AuthenticatorType::kICloudKeychain &&
++         cred.source != device::AuthenticatorType::kVault &&
+          cred.source != device::AuthenticatorType::kPhone;
+ }
+ 
+@@ -317,6 +321,7 @@ bool HasChromeUiInteractionForHats(device::AuthenticatorType type) {
+     // Completion of authentication flow is delegated to OS:
+     case device::AuthenticatorType::kWinNative:
+     case device::AuthenticatorType::kICloudKeychain:
++    case device::AuthenticatorType::kVault:
+       return false;
+   }
+   NOTREACHED();
+@@ -754,6 +759,20 @@ void ChromeAuthenticatorRequestDelegate::ConfigureDiscoveries(
+                  cmtg_key_requested, user_name);
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (request_source == RequestSource::kWebAuthentication &&
++      !IsVirtualEnvironmentEnabled() &&
++      dialog_controller_->ui_presentation() !=
++          UIPresentation::kPasskeyUpgrade) {
++    if (auto* vault =
++            stainless_vault::VaultServiceFactory::GetForProfile(profile())) {
++      platform_discoveries_.push_back(
++          std::make_unique<stainless_vault::VaultAuthenticatorDiscovery>(
++              vault->AsWeakPtr()));
++    }
++  }
++#endif
++
+   std::array<uint8_t, device::cablev2::kQRKeySize> qr_generator_key;
+   crypto::RandBytes(qr_generator_key);
+   std::string qr_string =
+@@ -1425,6 +1444,7 @@ void ChromeAuthenticatorRequestDelegate::FilterRecognizedCredentials(
+                          device::AuthenticatorType::kICloudKeychain,
+                          device::AuthenticatorType::kWinNative,
+                          device::AuthenticatorType::kChromeOS,
++                         device::AuthenticatorType::kVault,
+                          device::AuthenticatorType::kTouchID};
+   if (dialog_controller_->ui_presentation() ==
+       UIPresentation::kModalImmediate) {
+diff --git a/chrome/browser/webauthn/chrome_web_authentication_delegate.cc b/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
+index b446fbbba63383dd57e653b093ed8a593798265a..20c8c1cfbc8750d776ae2e68370a03b5cab3bceb 100644
+--- a/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
++++ b/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
+@@ -84,11 +84,42 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #include "device/fido/mac/credential_metadata.h"
+ #endif
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_MAC)
++using AvailableCallback = base::OnceCallback<void(std::optional<bool>)>;
++
++// Answers `callback` with true also if the profile has a vault that can keep a
++// passkey. Sites offer to make one only if there is a place for it.
++AvailableCallback OrVault(Profile* profile, AvailableCallback callback) {
++  auto* vault = stainless_vault::VaultServiceFactory::GetForProfile(profile);
++  if (!vault) {
++    return callback;
++  }
++  return base::BindOnce(
++      [](base::WeakPtr<stainless_vault::VaultService> vault,
++         AvailableCallback callback, std::optional<bool> available) {
++        if (!vault || available == true) {
++          std::move(callback).Run(available);
++          return;
++        }
++        vault->WhenLoaded(base::BindOnce(
++            [](base::WeakPtr<stainless_vault::VaultService> vault,
++               AvailableCallback callback, std::optional<bool> available) {
++              std::move(callback).Run(vault && vault->CanOpen() ? true
++                                                                : available);
++            },
++            vault, std::move(callback), available));
++      },
++      vault->AsWeakPtr(), std::move(callback));
++}
++#endif
++
+ // Returns true iff |relying_party_id| is listed in the
+ // SecurityKeyPermitAttestation policy.
+ bool IsWebAuthnRPIDListedInSecurityKeyPermitAttestationPolicy(
+@@ -291,6 +322,10 @@ void ChromeWebAuthenticationDelegate::
+                   return;
+                 }
+ 
++#if BUILDFLAG(IS_MAC)
++                callback = OrVault(profile, std::move(callback));
++#endif
++
+                 // The enclave won't allow credentials for an account to be
+                 // stored in GPM _in_ that account. So we don't want to tell
+                 // accounts.google.com that there is a platform authenticator
+diff --git a/chrome/browser/webauthn/stainless_vault_dialog_unittest.cc b/chrome/browser/webauthn/stainless_vault_dialog_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..08c1b5b3816307cd32b1f240d9bf1722e014010e
+--- /dev/null
++++ b/chrome/browser/webauthn/stainless_vault_dialog_unittest.cc
+@@ -0,0 +1,158 @@
++// Copyright 2026 Synctune Open
++
++// The vault in the passkey dialog. No window is opened.
++
++#include <optional>
++#include <string>
++#include <utility>
++#include <variant>
++#include <vector>
++
++#include "base/memory/scoped_refptr.h"
++#include "base/test/bind.h"
++#include "chrome/browser/webauthn/authenticator_reference.h"
++#include "chrome/browser/webauthn/authenticator_request_dialog_controller.h"
++#include "chrome/browser/webauthn/authenticator_request_dialog_model.h"
++#include "chrome/test/base/chrome_render_view_host_test_harness.h"
++#include "device/fido/discoverable_credential_metadata.h"
++#include "device/fido/fido_request_handler_base.h"
++#include "device/fido/public/fido_types.h"
++#include "device/fido/public/public_key_credential_user_entity.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace {
++
++using device::AuthenticatorType;
++using device::FidoTransportProtocol;
++using Mechanism = AuthenticatorRequestDialogModel::Mechanism;
++using RecognizedCredential =
++    device::FidoRequestHandlerBase::RecognizedCredential;
++using Step = AuthenticatorRequestDialogModel::Step;
++using TransportAvailabilityInfo =
++    device::FidoRequestHandlerBase::TransportAvailabilityInfo;
++
++constexpr char kVault[] = "stainless-vault";
++
++class StainlessVaultDialogTest : public ChromeRenderViewHostTestHarness {
++ protected:
++  // The dialog of one request, which could also use a security key.
++  void StartFlow(TransportAvailabilityInfo info) {
++    info.available_transports = {
++        FidoTransportProtocol::kUsbHumanInterfaceDevice};
++    model_ = base::MakeRefCounted<AuthenticatorRequestDialogModel>(main_rfh());
++    model_->relying_party_id = "example.test";
++    model_->request_type = info.request_type;
++    model_->resident_key_requirement = info.resident_key_requirement;
++    controller_ = std::make_unique<AuthenticatorRequestDialogController>(
++        model_.get(), main_rfh());
++    controller_->SetAccountPreselectedCallback(base::BindLambdaForTesting(
++        [&](device::DiscoverableCredentialMetadata credential) {
++          preselected_ = credential.cred_id;
++        }));
++    controller_->SetRequestCallback(base::BindLambdaForTesting(
++        [&](const std::string& id) { dispatched_.push_back(id); }));
++    controller_->saved_authenticators().emplace_back(
++        kVault, FidoTransportProtocol::kInternal, AuthenticatorType::kVault);
++    controller_->StartFlow(std::move(info), {});
++    task_environment()->RunUntilIdle();
++  }
++
++  void TearDown() override {
++    controller_.reset();
++    model_.reset();
++    ChromeRenderViewHostTestHarness::TearDown();
++  }
++
++  std::vector<const Mechanism*> VaultMechanisms() {
++    std::vector<const Mechanism*> found;
++    for (const Mechanism& mechanism : model_->mechanisms) {
++      if (std::holds_alternative<Mechanism::Vault>(mechanism.type)) {
++        found.push_back(&mechanism);
++      }
++    }
++    return found;
++  }
++
++  scoped_refptr<AuthenticatorRequestDialogModel> model_;
++  std::unique_ptr<AuthenticatorRequestDialogController> controller_;
++  std::vector<std::string> dispatched_;
++  std::optional<std::vector<uint8_t>> preselected_;
++};
++
++TransportAvailabilityInfo GetInfo(RecognizedCredential vault) {
++  TransportAvailabilityInfo info;
++  info.request_type = device::FidoRequestType::kGetAssertion;
++  info.has_empty_allow_list = true;
++  info.vault_credential = vault;
++  if (vault == RecognizedCredential::kHasRecognizedCredential) {
++    info.recognized_credentials = {device::DiscoverableCredentialMetadata(
++        AuthenticatorType::kVault, "example.test", {1, 2},
++        device::PublicKeyCredentialUserEntity({3}, "synthetic", "Synthetic"),
++        "Stainless vault")};
++  }
++  return info;
++}
++
++TransportAvailabilityInfo CreateInfo(
++    device::AuthenticatorAttachment attachment) {
++  TransportAvailabilityInfo info;
++  info.request_type = device::FidoRequestType::kMakeCredential;
++  info.attestation_conveyance_preference =
++      device::AttestationConveyancePreference::kNone;
++  info.make_credential_attachment = attachment;
++  info.vault_credential = RecognizedCredential::kNoRecognizedCredential;
++  return info;
++}
++
++TEST_F(StainlessVaultDialogTest, AsksWhereANewPasskeyGoes) {
++  StartFlow(CreateInfo(device::AuthenticatorAttachment::kAny));
++  EXPECT_EQ(model_->step(), Step::kMechanismSelection);
++  EXPECT_TRUE(dispatched_.empty());
++  ASSERT_EQ(VaultMechanisms().size(), 1u);
++  EXPECT_EQ(VaultMechanisms()[0]->name, u"Stainless vault");
++  VaultMechanisms()[0]->callback.Run();
++  task_environment()->RunUntilIdle();
++  EXPECT_EQ(dispatched_, std::vector<std::string>{kVault});
++
++  // Only a security key will do for this site.
++  StartFlow(CreateInfo(device::AuthenticatorAttachment::kCrossPlatform));
++  EXPECT_TRUE(VaultMechanisms().empty());
++}
++
++TEST_F(StainlessVaultDialogTest, ShowsTheAccountBeforeItAsks) {
++  StartFlow(GetInfo(RecognizedCredential::kHasRecognizedCredential));
++  EXPECT_EQ(model_->step(), Step::kSelectPriorityMechanism);
++  EXPECT_TRUE(dispatched_.empty());
++  EXPECT_TRUE(VaultMechanisms().empty());
++  const Mechanism& passkey =
++      model_->mechanisms[*model_->priority_mechanism_index];
++  EXPECT_EQ(passkey.name, u"synthetic");
++  EXPECT_EQ(passkey.description, u"Stainless vault");
++  passkey.callback.Run();
++  task_environment()->RunUntilIdle();
++  EXPECT_EQ(preselected_, (std::vector<uint8_t>{1, 2}));
++  EXPECT_EQ(dispatched_, std::vector<std::string>{kVault});
++}
++
++TEST_F(StainlessVaultDialogTest, OffersALockedVaultWithoutOpeningIt) {
++  StartFlow(GetInfo(RecognizedCredential::kUnknown));
++  EXPECT_EQ(model_->step(), Step::kMechanismSelection);
++  EXPECT_EQ(VaultMechanisms().size(), 1u);
++  EXPECT_TRUE(dispatched_.empty());
++
++  StartFlow(GetInfo(RecognizedCredential::kNoRecognizedCredential));
++  EXPECT_TRUE(VaultMechanisms().empty());
++}
++
++TEST_F(StainlessVaultDialogTest, OffersTheRestAfterARefusal) {
++  TransportAvailabilityInfo info =
++      GetInfo(RecognizedCredential::kHasRecognizedCredential);
++  info.has_empty_allow_list = false;
++  StartFlow(std::move(info));
++  // The site named this passkey, so there is nothing to choose.
++  EXPECT_EQ(dispatched_, std::vector<std::string>{kVault});
++  controller_->OnUserConsentDenied();
++  EXPECT_EQ(model_->step(), Step::kMechanismSelection);
++}
++
++}  // namespace
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 695e9eb44915f73b8b85dd18c2b15e4786e20b0f..465ed1495cf2e23fbd2d62b4c25695fa24b0756e 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1454,6 +1454,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_dashboard:unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
+         "//chrome/browser/download:target_determiner_unit_tests",
++        "//chrome/browser/webauthn:stainless_unit_tests",
+       ]
+     }
+ 
+diff --git a/content/browser/webauth/authenticator_common_impl.cc b/content/browser/webauth/authenticator_common_impl.cc
+index 4fa648af0b4029128f28da0af430da6d6c43078e..598d92347efe5db92f5d07f7269d05a2bbbd5375 100644
+--- a/content/browser/webauth/authenticator_common_impl.cc
++++ b/content/browser/webauth/authenticator_common_impl.cc
+@@ -583,6 +583,7 @@ bool IsPlatformAuthenticatorForInvalidStateError(
+     case device::AuthenticatorType::kChromeOS:
+     case device::AuthenticatorType::kICloudKeychain:
+     case device::AuthenticatorType::kEnclave:
++    case device::AuthenticatorType::kVault:
+       return true;
+     // kWinNative can be a platform authenticator but, in the context where this
+     // function is used, Windows returns a specific error when InvalidStateError
+@@ -608,6 +609,7 @@ CredentialRequestResult CredentialRequestResultFromCode(
+     case device::AuthenticatorType::kICloudKeychain:
+       return success ? CredentialRequestResult::kICloudKeychainSuccess
+                      : CredentialRequestResult::kICloudKeychainError;
++    case device::AuthenticatorType::kVault:
+     case device::AuthenticatorType::kOther:
+       return success ? CredentialRequestResult::kOtherSuccess
+                      : CredentialRequestResult::kOtherError;
+diff --git a/device/fido/fido_request_handler_base.cc b/device/fido/fido_request_handler_base.cc
+index b516ed900f2006389e57c20698a3e737d02d86d5..a50c277e5a1ca50d83286d675687ef4edb767a59 100644
+--- a/device/fido/fido_request_handler_base.cc
++++ b/device/fido/fido_request_handler_base.cc
+@@ -50,6 +50,7 @@ bool IsGpmPasskeyAuthenticator(const FidoAuthenticator& authenticator) {
+     case AuthenticatorType::kChromeOS:
+     case AuthenticatorType::kPhone:
+     case AuthenticatorType::kICloudKeychain:
++    case AuthenticatorType::kVault:
+     case AuthenticatorType::kOther:
+       return false;
+     case AuthenticatorType::kEnclave:
+@@ -460,7 +461,12 @@ void FidoRequestHandlerBase::DiscoveryStarted(
+         ->num_platform_discoveries_pending--;
+   }
+ 
+-  if (!success) {
++  // The vault says nothing about the platform's own authenticators, which are
++  // what the internal transport stands for in the UI.
++  const bool is_vault =
++      !authenticators.empty() &&
++      authenticators.front()->GetType() == AuthenticatorType::kVault;
++  if (!success || is_vault) {
+     if (!is_platform_discovery ||
+         (transport_availability_callback_readiness_
+                  ->num_platform_discoveries_pending == 0 &&
+@@ -469,7 +475,8 @@ void FidoRequestHandlerBase::DiscoveryStarted(
+       transport_availability_info_.available_transports.Remove(
+           discovery->transport());
+     }
+-  } else {
++  }
++  if (success) {
+     for (auto* authenticator : authenticators) {
+       AuthenticatorAdded(discovery, authenticator);
+     }
+@@ -479,8 +486,13 @@ void FidoRequestHandlerBase::DiscoveryStarted(
+     // that check is done.
+     // |authenticators| can be empty in tests.
+     if (is_platform_discovery && !authenticators.empty()) {
+-      transport_availability_callback_readiness_->platform_discovery_succeeded =
+-          true;
++      if (is_vault) {
++        transport_availability_info_.vault_credential =
++            RecognizedCredential::kNoRecognizedCredential;
++      } else {
++        transport_availability_callback_readiness_
++            ->platform_discovery_succeeded = true;
++      }
+       for (FidoAuthenticator* platform_authenticator : authenticators) {
+         if (IsGpmPasskeyAuthenticator(*platform_authenticator)) {
+           // GPM credential availability is checked in
+@@ -574,6 +586,8 @@ void FidoRequestHandlerBase::OnHavePlatformCredentialStatus(
+               RecognizedCredential::kNoRecognizedCredential);
+     transport_availability_info_.has_icloud_keychain_credential =
+         has_credentials;
++  } else if (authenticator_type == AuthenticatorType::kVault) {
++    transport_availability_info_.vault_credential = has_credentials;
+   } else {
+     DCHECK_EQ(
+         transport_availability_info_.has_platform_authenticator_credential,
+diff --git a/device/fido/fido_request_handler_base.h b/device/fido/fido_request_handler_base.h
+index 856f919ae804c56531d7957e1af0fb5d5fd79600..18ee9ffb785c96aa118f8f086b1f917d59051465 100644
+--- a/device/fido/fido_request_handler_base.h
++++ b/device/fido/fido_request_handler_base.h
+@@ -109,6 +109,10 @@ class COMPONENT_EXPORT(DEVICE_FIDO) FidoRequestHandlerBase
+     RecognizedCredential has_icloud_keychain_credential =
+         RecognizedCredential::kNoRecognizedCredential;
+ 
++    // Stainless's vault, if it can be used. A locked one does not know its
++    // credentials.
++    std::optional<RecognizedCredential> vault_credential;
++
+     // The set of recognized credential user entities that can fulfill a
+     // GetAssertion request. Not all authenticators report this, so the set
+     // might be empty even if |has_platform_authenticator_credential| is
+diff --git a/device/fido/public/fido_types.h b/device/fido/public/fido_types.h
+index 002e4a30a7295086ecbea2473888d421f63cf0d3..c153c72a0ba6dfeef949d4cae41da29513d5f3ba 100644
+--- a/device/fido/public/fido_types.h
++++ b/device/fido/public/fido_types.h
+@@ -103,6 +103,7 @@ enum class AuthenticatorType {
+   kPhone,           // the credential can be exercised via hybrid CTAP
+   kICloudKeychain,  // iCloud Keychain on macOS
+   kEnclave,         // cloud enclave service
++  kVault,           // Stainless's vault
+   kOther,
+ };
+ 
