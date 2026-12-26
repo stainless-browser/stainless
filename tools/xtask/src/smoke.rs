@@ -1458,19 +1458,27 @@ fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
 
 const VAULT_TITLE: &str = "Synthetic vault note";
 const VAULT_CODE_KEY: &str = "GEZDGNBVGY3TQOJQ";
+/// A CSV file with one synthetic password in an age file, made with another program.
+const VAULT_AGE_FILE: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCAyWDlaOFNvTklwQmNLOC9tWmgvcWFRIDEwCmVyaHhXMGU1bjZidlBkZEVYVnZXMkJWQWh1NE5MRU9XdlRRY1F2bnZPTE0KLS0tIE9aUVBtZEIxRVFTNjJmTUZVbG85MUV1dEJwSndmeEE5T2wyclk0b3RVSUEKiZs/hxLuvuZs7Q2myzpqWs3y544Xb6KagZU69nvgSY0C3ZdP96hgGkMfkJwUcUYeBap8yCV6DpWsL4ctEuvaYThF99AFlZ7y/g54+mt0iZcts3CZxxK1CvHgMa570sD+FIQynwnvnVRi9TCmeNJm9blYgQYy1Q==";
 const VAULT_TEXT: &str = "MARKED-SECRET-VAULT-TEXT";
 const VAULT_PASSPHRASE: &str = "synthetic smoke passphrase";
 
 /// Creates a vault and uses it on its own page. macOS cannot ask for the user here, so everything that
 /// needs a prompt must be refused.
-fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Result<()> {
+fn check_vault(
+    driver: &Driver,
+    session: &str,
+    profile: &Path,
+    downloads: &Path,
+    site: &str,
+) -> Result<()> {
     let run = |what: &str, script: &str| -> Result<Value> {
         let page = driver.post(
             session,
             "/execute/async",
             json!({
                 "script": format!(r#"
-                    const [title, text, passphrase, site, codeKey, done] = arguments;
+                    const [title, text, passphrase, site, codeKey, ageFile, done] = arguments;
                     const $ = id => document.getElementById(id);
                     const deadline = Date.now() + 20000;
                     const state = () => document.body.dataset.state;
@@ -1483,7 +1491,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
                     const submit = form => $(form).requestSubmit();
                     (async () => {{ {script} }})().then(done, error => done({{error: String(error)}}));
                 "#),
-                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, site, VAULT_CODE_KEY]
+                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, site, VAULT_CODE_KEY, VAULT_AGE_FILE]
             }),
         )?;
         ensure!(page["error"].is_null(), "Vault, {what}: {page}");
@@ -1586,10 +1594,29 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
         await until(() => $('file-summary').textContent.includes('1 new, 0 already in the vault, 1 cannot'));
         $('import-file-now').click();
         await until(() => $('items').children.length === 4 && !$('delete-file').hidden);
+        const encoded = Uint8Array.fromBase64(ageFile);
+        choose(encoded);
+        await until(() => !$('open-file').hidden);
+        $('file-passphrase').value = 'another passphrase';
+        submit('open-file');
+        await until(() => status().includes('does not open the file'));
+        $('file-passphrase').value = 'synthetic file passphrase';
+        submit('open-file');
+        await until(() => $('file-list').textContent.includes('From an export, age-user'));
+        $('export').open = true;
+        $('export-passphrase').value = 'synthetic file passphrase';
+        $('export-passphrase-again').value = 'synthetic file passphrase';
+        submit('export-form');
+        await until(() => status().includes('could not confirm'));
+        // Without the user there is no export. This is how the page would save one.
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([encoded], {type: 'application/octet-stream'}));
+        link.download = 'synthetic vault.age';
+        link.click();
         const refused = $('editor').hidden && !$('password').value && !$('code-key').value && !document.body.innerText.includes(text);
         $('lock').click();
         await until(() => state() === 'locked');
-        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value && !$('file').files.length && !$('file-list').children.length,
+        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value && !$('file').files.length && !$('export-passphrase').value && !$('file-list').children.length,
             remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name))};
     "#,
     )?;
@@ -1598,6 +1625,10 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
             == json!({"groups": 14, "refused": true, "sites": ["https://vault.example.test", site],
                 "forgotten": true, "remote": []}),
         "The vault page is wrong: {created}"
+    );
+    ensure!(
+        wait_for_file(&downloads.join("synthetic vault.age")),
+        "The vault page could not save a file"
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while workers()? != 0 {
@@ -3041,6 +3072,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &driver,
         &session,
         &profile,
+        &downloads,
         &format!("http://{}", fixture.address),
     )?;
     driver.post(&session, "/url", json!({"url": "chrome://settings/help"}))?;

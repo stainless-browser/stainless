@@ -1,0 +1,1538 @@
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 9bd826ed94ea0c86dcab552e1f86c058324c5b48..14167c0176c57e9c5920fa719d42efba631a00eb 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -174,11 +174,17 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     </div>
+   </details>
+   <details id="import-file">
+-    <summary>Import a file from another password manager</summary>
++    <summary>Import a file</summary>
+     <p>Export your passwords there as CSV, or as an unencrypted CXF file, and
+-    choose the file here. You see what is in it before anything is added.</p>
+-    <label for="file">CSV or CXF file</label>
+-    <input id="file" type="file" accept=".csv,.json,.cxf">
++    choose the file here. An export of a vault works too. You see what is in it
++    before anything is added.</p>
++    <label for="file">CSV, CXF or age file</label>
++    <input id="file" type="file" accept=".csv,.json,.cxf,.age">
++    <form id="open-file" hidden>
++      <label for="file-passphrase">Passphrase of the file</label>
++      <input id="file-passphrase" type="password" autocomplete="off">
++      <button>Open</button>
++    </form>
+     <p id="file-summary"></p>
+     <ul id="file-list" aria-label="Items in the file"></ul>
+     <button id="import-file-now" type="button" hidden>Import</button>
+@@ -186,6 +192,21 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     Trash.</strong> Everything in it can be read by anyone who gets the
+     file.</p>
+   </details>
++  <details id="export">
++    <summary>Export</summary>
++    <p>This saves everything in the vault to one encrypted file, for a backup or
++    another program. Only its passphrase opens it: Touch ID and the recovery key do
++    not. If you lose the passphrase, nobody can open the file.</p>
++    <form id="export-form">
++      <label for="export-passphrase">Passphrase for the file, at least 12
++      characters</label>
++      <input id="export-passphrase" type="password" autocomplete="off" required>
++      <label for="export-passphrase-again">The same again</label>
++      <input id="export-passphrase-again" type="password" autocomplete="off"
++          required>
++      <button>Export</button>
++    </form>
++  </details>
+   <details id="slots">
+     <summary>Ways to unlock</summary>
+     <p>Each change asks for Touch ID or your password and makes a new key for the
+@@ -315,6 +336,7 @@ function clearFields() {
+   $('groups').replaceChildren();
+   $('import').open = false;
+   $('import-file').open = false;
++  $('export').open = false;
+   clearFile();
+   showImport([]);
+   closeEditor();
+@@ -371,24 +393,34 @@ function importRows(entries) {
+ async function importFile(write) {
+   const file = $('file').files[0];
+   if (!file) return null;
+-  if (file.size > 20 * 1024 * 1024) {
+-    say(failures.wrong_file);
+-    return null;
+-  }
+-  let text;
+-  try {
+-    // Other encodings would change passwords without a sign.
+-    text = new TextDecoder('utf-8', {fatal: true}).decode(
+-        await file.arrayBuffer());
+-  } catch (error) {
+-    say(failures.wrong_file);
+-    return null;
++  let result = 'wrong_file';
++  if (file.size <= 32 * 1024 * 1024) {
++    try {
++      say('');
++      const bytes = new Uint8Array(await file.arrayBuffer());
++      const reply = await sendWithPromise(
++          'importFile', bytes.toBase64(), $('file-passphrase').value, write);
++      if (reply.result === 'ok') return reply;
++      result = reply.result;
++    } catch (error) {
++      console.error(error);
++    }
+   }
+-  return ask('importFile', text, write);
++  say(result === 'wrong_secret' ? 'That passphrase does not open the file.' :
++      failures[result] || failures.failed);
++  if (result !== 'wrong_secret') clearFile();
++  return null;
++}
++
++async function isAgeFile(file) {
++  const start = 'age-encryption.org/';
++  return await file.slice(0, start.length).text() === start;
+ }
+ 
+ function clearFile() {
+   $('file').value = '';
++  $('file-passphrase').value = '';
++  $('open-file').hidden = true;
+   $('file-summary').textContent = '';
+   $('file-list').replaceChildren();
+   $('import-file-now').hidden = true;
+@@ -398,11 +430,7 @@ function clearFile() {
+ async function previewFile() {
+   const file = $('file').files[0];
+   const reply = await importFile(false);
+-  if ($('file').files[0] !== file) return;
+-  if (!reply) {
+-    clearFile();
+-    return;
+-  }
++  if (!reply || $('file').files[0] !== file) return;
+   const count = result =>
+       reply.items.filter(item => item.result === result).length;
+   $('file-summary').textContent =
+@@ -677,16 +705,54 @@ $('import-now').addEventListener('click', async () => {
+   say(added === 1 ? '1 password was imported.' :
+                     `${added} passwords were imported.`);
+ });
+-$('file').addEventListener('change', () => {
++$('file').addEventListener('change', async () => {
++  const file = $('file').files[0];
++  if (!file) {
++    clearFile();
++    return;
++  }
++  $('file-passphrase').value = '';
++  $('file-summary').textContent = '';
++  $('file-list').replaceChildren();
++  $('import-file-now').hidden = true;
+   $('delete-file').hidden = true;
+-  previewFile();
++  const encrypted = await isAgeFile(file).catch(() => false);
++  if ($('file').files[0] !== file) return;
++  $('open-file').hidden = !encrypted;
++  if (encrypted) {
++    $('file-passphrase').focus();
++  } else {
++    previewFile();
++  }
++});
++onSubmit('open-file', previewFile);
++onSubmit('export-form', async () => {
++  const passphrase = $('export-passphrase').value;
++  if (passphrase !== $('export-passphrase-again').value) {
++    say('The two passphrases are different.');
++    return;
++  }
++  const reply = await ask('export', passphrase);
++  if (!reply) return;
++  $('export-passphrase').value = '';
++  $('export-passphrase-again').value = '';
++  const url = URL.createObjectURL(new Blob(
++      [Uint8Array.fromBase64(reply.file)], {type: 'application/octet-stream'}));
++  const link = document.createElement('a');
++  link.href = url;
++  link.download =
++      `Stainless vault ${new Date().toISOString().slice(0, 10)}.age`;
++  link.click();
++  setTimeout(() => URL.revokeObjectURL(url), 60000);
++  say('Exported to your downloads. Try the file under "Import a file" before ' +
++      'you rely on it.');
+ });
+ $('import-file-now').addEventListener('click', async () => {
+   const reply = await importFile(true);
+   if (!reply) return;
+   const added = reply.items.filter(item => item.result === 'new').length;
+   await previewFile();
+-  $('delete-file').hidden = false;
++  $('delete-file').hidden = !$('open-file').hidden;
+   say(added === 1 ? '1 item was imported.' : `${added} items were imported.`);
+ });
+ $('delete-imported').addEventListener('click', () => {
+diff --git a/chrome/browser/stainless_vault/vault_platform.h b/chrome/browser/stainless_vault/vault_platform.h
+index 0442531fe0dc7709763dc0ae838dd83e661d3ec6..15f26a6a113c757475be9f51ef82856fd4ae9071 100644
+--- a/chrome/browser/stainless_vault/vault_platform.h
++++ b/chrome/browser/stainless_vault/vault_platform.h
+@@ -22,6 +22,8 @@ enum class VaultEvent {
+   kRecoveryKeyReplaced,
+   kPassphraseChanged,
+   kEnclaveKeyChanged,
++  kImported,
++  kExported,
+ };
+ 
+ // What the vault needs from the Mac: its own process, the Secure Enclave and
+diff --git a/chrome/browser/stainless_vault/vault_platform.mm b/chrome/browser/stainless_vault/vault_platform.mm
+index 2da92216bab6c7c8a8d9621721e24970c9990c20..c66f0d2bace69b7c5fdcd062bd3daed81d67b3a3 100644
+--- a/chrome/browser/stainless_vault/vault_platform.mm
++++ b/chrome/browser/stainless_vault/vault_platform.mm
+@@ -27,6 +27,10 @@ const char* EventName(VaultEvent event) {
+       return "passphrase";
+     case VaultEvent::kEnclaveKeyChanged:
+       return "touch-id";
++    case VaultEvent::kImported:
++      return "imported";
++    case VaultEvent::kExported:
++      return "exported";
+   }
+ }
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 240211402847edd42f6ed7fbdfd420e42090b1a0..a357f2ec94f605699d68ea250b0e7f2a98de00d3 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -749,7 +749,51 @@ void VaultService::OnFilled() {
+   }
+ }
+ 
+-void VaultService::ImportFile(const std::string& text,
++void VaultService::Export(const std::string& passphrase,
++                          ExportCallback callback) {
++  if (CountCharacters(passphrase) < kMinPassphraseLength) {
++    std::move(callback).Run(VaultResult::kWeakPassphrase, {});
++    return;
++  }
++  if (!Begin({VaultState::kUnlocked})) {
++    std::move(callback).Run(VaultResult::kNotNow, {});
++    return;
++  }
++  OnUsed();
++  platform_->AskForUser(
++      u"export everything in your vault",
++      base::BindOnce(&VaultService::OnExportAllowed,
++                     session_factory_.GetWeakPtr(), passphrase,
++                     mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                         std::move(callback), VaultResult::kCancelled,
++                         std::vector<uint8_t>())));
++}
++
++void VaultService::OnExportAllowed(const std::string& passphrase,
++                                   ExportCallback callback,
++                                   base::expected<void, EnclaveError> allowed) {
++  busy_ = false;
++  if (!allowed.has_value()) {
++    std::move(callback).Run(ToResult(allowed.error()), {});
++    return;
++  }
++  worker_->Export(passphrase, base::BindOnce(&VaultService::OnExported,
++                                             session_factory_.GetWeakPtr(),
++                                             std::move(callback)));
++}
++
++void VaultService::OnExported(ExportCallback callback,
++                              const std::optional<std::vector<uint8_t>>& file) {
++  if (!file) {
++    std::move(callback).Run(VaultResult::kFailed, {});
++    return;
++  }
++  platform_->Record(VaultEvent::kExported);
++  std::move(callback).Run(VaultResult::kOk, *file);
++}
++
++void VaultService::ImportFile(const std::vector<uint8_t>& file,
++                              const std::string& passphrase,
+                               bool write,
+                               ImportFileCallback callback) {
+   if (busy_ || state_ != VaultState::kUnlocked) {
+@@ -758,30 +802,34 @@ void VaultService::ImportFile(const std::string& text,
+   }
+   OnUsed();
+   worker_->ReadImportFile(
+-      text, base::BindOnce(&VaultService::OnImportFileRead,
+-                           session_factory_.GetWeakPtr(), write,
+-                           mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+-                               std::move(callback), VaultResult::kCancelled,
+-                               std::vector<FileEntry>())));
+-}
+-
+-void VaultService::OnImportFileRead(
+-    bool write,
+-    ImportFileCallback callback,
+-    std::optional<std::vector<mojom::ItemContentPtr>> items) {
+-  if (!items) {
+-    std::move(callback).Run(VaultResult::kWrongFile, {});
++      file, passphrase,
++      base::BindOnce(&VaultService::OnImportFileRead,
++                     session_factory_.GetWeakPtr(), write,
++                     mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                         std::move(callback), VaultResult::kCancelled,
++                         std::vector<FileEntry>())));
++}
++
++void VaultService::OnImportFileRead(bool write,
++                                    ImportFileCallback callback,
++                                    mojom::ReadFileResult result,
++                                    std::vector<mojom::ItemContentPtr> items) {
++  if (result != mojom::ReadFileResult::kOk) {
++    std::move(callback).Run(result == mojom::ReadFileResult::kWrongPassphrase
++                                ? VaultResult::kWrongSecret
++                                : VaultResult::kWrongFile,
++                            {});
+     return;
+   }
+   std::vector<FileEntry> entries;
+-  for (const mojom::ItemContentPtr& item : *items) {
++  for (const mojom::ItemContentPtr& item : items) {
+     const auto username = item->fields.find(mojom::Field::kUsername);
+     entries.push_back(
+         {item->title,
+          username == item->fields.end() ? std::string() : username->second,
+          mojom::ImportResult::kRefused});
+   }
+-  Import(std::move(*items), write,
++  Import(std::move(items), write,
+          base::BindOnce(
+              [](std::vector<FileEntry> entries, ImportFileCallback callback,
+                 VaultResult result,
+@@ -826,6 +874,7 @@ void VaultService::OnImported(ImportCallback callback,
+          VaultResult result) { std::move(callback).Run(result, results); },
+       std::move(callback), std::move(report->results));
+   if (report->change) {
++    platform_->Record(VaultEvent::kImported);
+     OnChange(std::move(reply), std::move(report->change));
+   } else {
+     std::move(reply).Run(VaultResult::kOk);
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 7bc9628820fae0a51f0f2ebc243d5fb4ceb42b6f..96527c0f1ce487e5ee03f2674d9a0f5a156f4bcf 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -206,6 +206,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   using ImportCallback =
+       base::OnceCallback<void(VaultResult,
+                               const std::vector<mojom::ImportResult>&)>;
++  // Asks the user, and returns an encrypted file with everything.
++  using ExportCallback =
++      base::OnceCallback<void(VaultResult, const std::vector<uint8_t>&)>;
++  void Export(const std::string& passphrase, ExportCallback callback);
+   // One item of a file, without its secrets.
+   struct FileEntry {
+     std::string title;
+@@ -214,8 +218,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   };
+   using ImportFileCallback =
+       base::OnceCallback<void(VaultResult, std::vector<FileEntry>)>;
+-  // `text` is a CSV or CXF file of another password manager.
+-  void ImportFile(const std::string& text,
++  // `file` is a CSV or CXF file of another password manager, or an export. Only
++  // an export needs the passphrase: kWrongSecret if it is missing or wrong.
++  void ImportFile(const std::vector<uint8_t>& file,
++                  const std::string& passphrase,
+                   bool write,
+                   ImportFileCallback callback);
+   void Import(std::vector<mojom::ItemContentPtr> items,
+@@ -300,10 +306,15 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                        bool saved,
+                        mojom::ChangePtr change);
+   void OnImported(ImportCallback callback, mojom::ImportReportPtr report);
+-  void OnImportFileRead(
+-      bool write,
+-      ImportFileCallback callback,
+-      std::optional<std::vector<mojom::ItemContentPtr>> items);
++  void OnImportFileRead(bool write,
++                        ImportFileCallback callback,
++                        mojom::ReadFileResult result,
++                        std::vector<mojom::ItemContentPtr> items);
++  void OnExportAllowed(const std::string& passphrase,
++                       ExportCallback callback,
++                       base::expected<void, EnclaveError> allowed);
++  void OnExported(ExportCallback callback,
++                  const std::optional<std::vector<uint8_t>>& file);
+   void OnChange(ResultCallback callback, mojom::ChangePtr change);
+   void OnWritten(ResultCallback callback, bool written);
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index e37fb4fe66570f7b4fa12fd4128e4dd70ad18492..c63bf607bd48f72c40200e2abcb333f90c32eaae 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -10,6 +10,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/containers/to_vector.h"
+ #include "base/files/file_util.h"
+ #include "base/files/scoped_temp_dir.h"
+ #include "base/memory/raw_ptr.h"
+@@ -180,7 +181,8 @@ TEST_F(StainlessVaultServiceTest, ImportsAFile) {
+   const auto import = [&](const std::string& text, bool write) {
+     base::test::TestFuture<VaultResult, std::vector<VaultService::FileEntry>>
+         done;
+-    service_->ImportFile(text, write, done.GetCallback());
++    service_->ImportFile(base::ToVector(base::as_byte_span(text)), "", write,
++                         done.GetCallback());
+     auto [result, entries] = done.Take();
+     std::vector<mojom::ImportResult> results;
+     for (const auto& entry : entries) {
+@@ -218,6 +220,67 @@ TEST_F(StainlessVaultServiceTest, ImportsAFile) {
+   EXPECT_EQ(List().size(), 5u);
+ }
+ 
++TEST_F(StainlessVaultServiceTest, ExportsAFileThatItCanImport) {
++  constexpr char kFilePassphrase[] = "synthetic file passphrase";
++  const auto export_file = [&](const std::string& passphrase) {
++    base::test::TestFuture<VaultResult, const std::vector<uint8_t>&> done;
++    service_->Export(passphrase, done.GetCallback());
++    return std::pair(done.Get<0>(), std::vector<uint8_t>(done.Get<1>()));
++  };
++  const auto import = [&](const std::vector<uint8_t>& file,
++                          const std::string& passphrase) {
++    base::test::TestFuture<VaultResult, std::vector<VaultService::FileEntry>>
++        done;
++    service_->ImportFile(file, passphrase, true, done.GetCallback());
++    auto [result, entries] = done.Take();
++    std::vector<mojom::ImportResult> results;
++    for (const auto& entry : entries) {
++      results.push_back(entry.result);
++    }
++    return std::pair(result, results);
++  };
++  using enum mojom::ImportResult;
++  using Results = std::vector<mojom::ImportResult>;
++  EXPECT_EQ(export_file(kFilePassphrase).first, VaultResult::kNotNow);
++
++  MakeVault();
++  EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
++  auto item = mojom::ItemContent::New();
++  item->kind = mojom::ItemKind::kPassword;
++  item->title = "Synthetic site";
++  item->origins = {url::Origin::Create(GURL("https://example.test"))};
++  item->fields = {{mojom::Field::kPassword, "synthetic"},
++                  {mojom::Field::kOneTimeKey, "gezd gnbv gy3t qojq"}};
++  base::test::TestFuture<VaultResult> saved;
++  service_->Put(std::nullopt, std::move(item), saved.GetCallback());
++  EXPECT_EQ(saved.Get(), VaultResult::kOk);
++
++  EXPECT_EQ(export_file("short").first, VaultResult::kWeakPassphrase);
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_EQ(export_file(kFilePassphrase),
++            std::pair(VaultResult::kCancelled, std::vector<uint8_t>()));
++  platform_->answer = base::ok();
++  const auto [result, file] = export_file(kFilePassphrase);
++  EXPECT_EQ(result, VaultResult::kOk);
++  EXPECT_FALSE(base::as_string_view(file).contains("Synthetic"));
++  EXPECT_EQ(platform_->events.back(), VaultEvent::kExported);
++
++  EXPECT_EQ(import(file, ""), std::pair(VaultResult::kWrongSecret, Results()));
++  // The vault has all of it.
++  EXPECT_EQ(import(file, kFilePassphrase),
++            std::pair(VaultResult::kOk, Results({kExisting, kExisting})));
++  EXPECT_EQ(platform_->events.back(), VaultEvent::kExported);
++
++  // Another vault gets all of it.
++  EXPECT_EQ(Delete(), VaultResult::kOk);
++  WaitWhile(VaultState::kLoading);
++  MakeVault();
++  EXPECT_EQ(import(file, kFilePassphrase),
++            std::pair(VaultResult::kOk, Results({kNew, kNew})));
++  EXPECT_EQ(List().size(), 2u);
++  EXPECT_EQ(platform_->events.back(), VaultEvent::kImported);
++}
++
+ TEST_F(StainlessVaultServiceTest, CopiesAOneTimeCode) {
+   MakeVault();
+   auto item = mojom::ItemContent::New();
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 278a8849bbc8dc5c8440eb8c5432d7c9f1dcd563..98badce90f95d122119d7157fba988fef1b1143a 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -10,6 +10,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/base64.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/ref_counted_memory.h"
+ #include "base/memory/weak_ptr.h"
+@@ -148,7 +149,8 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("copyCode", 2, &VaultHandler::CopyCode);
+     Register("savePassword", 8, &VaultHandler::SavePassword);
+     Register("deleteImported", 1, &VaultHandler::DeleteImported);
+-    Register("importFile", 3, &VaultHandler::ImportFile);
++    Register("export", 2, &VaultHandler::Export);
++    Register("importFile", 4, &VaultHandler::ImportFile);
+     Register("importSaved", 2, &VaultHandler::ImportSaved);
+     Register("saveToken", 5, &VaultHandler::SaveToken);
+     Register("copy", 3, &VaultHandler::Copy);
+@@ -389,11 +391,34 @@ class VaultHandler final : public content::WebUIMessageHandler,
+   void ImportFile(VaultService& vault,
+                   const base::Value& callback,
+                   const base::ListValue& args) {
+-    vault.ImportFile(args[1].GetString(), args[2].GetBool(),
++    const auto file = base::Base64Decode(args[1].GetString());
++    if (!file) {
++      Resolve(callback.Clone(), VaultResult::kWrongFile);
++      return;
++    }
++    vault.ImportFile(*file, args[2].GetString(), args[3].GetBool(),
+                      base::BindOnce(&VaultHandler::SendFile, weak_.GetWeakPtr(),
+                                     callback.Clone()));
+   }
+ 
++  void Export(VaultService& vault,
++              const base::Value& callback,
++              const base::ListValue& args) {
++    vault.Export(args[1].GetString(),
++                 base::BindOnce(&VaultHandler::SendExport, weak_.GetWeakPtr(),
++                                callback.Clone()));
++  }
++
++  // The page gets only the encrypted file, and saves it.
++  void SendExport(base::Value callback,
++                  VaultResult result,
++                  const std::vector<uint8_t>& file) {
++    ResolveJavascriptCallback(callback,
++                              base::DictValue()
++                                  .Set("result", ResultName(result))
++                                  .Set("file", base::Base64Encode(file)));
++  }
++
+   void SendFile(base::Value callback,
+                 VaultResult result,
+                 std::vector<VaultService::FileEntry> entries) {
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 261c38867a5d8a41e900df0af9b6cdf848f6ed40..1fe5b842c40e62eca3fecc7c6b6b5362c03f4b84 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -44,6 +44,8 @@ source_set("worker") {
+   sources = [
+     "worker/handle_table.cc",
+     "worker/handle_table.h",
++    "worker/age.cc",
++    "worker/age.h",
+     "worker/cxf.cc",
+     "worker/cxf.h",
+     "worker/import_file.cc",
+@@ -70,6 +72,7 @@ source_set("worker") {
+     "//components/stainless_vault/public/cpp",
+     "//crypto",
+     "//net",
++    "//third_party/boringssl",
+   ]
+ }
+ 
+@@ -83,6 +86,7 @@ source_set("unit_tests") {
+     "vault_store_unittest.cc",
+     "vault_unittest.cc",
+     "worker/handle_table_unittest.cc",
++    "worker/age_unittest.cc",
+     "worker/cxf_unittest.cc",
+     "worker/import_file_unittest.cc",
+     "worker/item_unittest.cc",
+diff --git a/components/stainless_vault/public/cpp/one_time_code.cc b/components/stainless_vault/public/cpp/one_time_code.cc
+index d76336894bf5993ca39e057978c4592b455437f0..069834fc3e812139d4eb92f6398477db1a510e0a 100644
+--- a/components/stainless_vault/public/cpp/one_time_code.cc
++++ b/components/stainless_vault/public/cpp/one_time_code.cc
+@@ -25,25 +25,29 @@ constexpr size_t kMaxKeyText = 2048;
+ constexpr size_t kMinKeySize = 5;
+ constexpr int64_t kMaxPeriod = 300;
+ 
+-struct Settings {
+-  std::string key;
+-  crypto::hash::HashKind hash = crypto::hash::HashKind::kSha1;
+-  int digits = 6;
+-  int64_t period = 30;
+-};
++crypto::hash::HashKind HashKindOf(OneTimeKey::Hash hash) {
++  switch (hash) {
++    case OneTimeKey::Hash::kSha1:
++      return crypto::hash::HashKind::kSha1;
++    case OneTimeKey::Hash::kSha256:
++      return crypto::hash::HashKind::kSha256;
++    case OneTimeKey::Hash::kSha512:
++      return crypto::hash::HashKind::kSha512;
++  }
++}
+ 
+-std::optional<Settings> ReadAddress(std::string_view text) {
++std::optional<OneTimeKey> ReadAddress(std::string_view text) {
+   const GURL url(text);
+   // Codes that count uses instead of time need a counter that is saved.
+   if (!url.is_valid() || url.GetHost() != "totp") {
+     return std::nullopt;
+   }
+-  Settings settings;
++  OneTimeKey settings;
+   for (net::QueryIterator it(url); !it.IsAtEnd(); it.Advance()) {
+     const std::string name = base::ToLowerASCII(it.GetKey());
+     const std::string& value = it.GetUnescapedValue();
+     if (name == "secret") {
+-      settings.key = value;
++      settings.secret = value;
+     } else if (name == "digits") {
+       if (!base::StringToInt(value, &settings.digits) || settings.digits < 6 ||
+           settings.digits > 8) {
+@@ -57,9 +61,9 @@ std::optional<Settings> ReadAddress(std::string_view text) {
+     } else if (name == "algorithm") {
+       const std::string algorithm = base::ToUpperASCII(value);
+       if (algorithm == "SHA256") {
+-        settings.hash = crypto::hash::HashKind::kSha256;
++        settings.hash = OneTimeKey::Hash::kSha256;
+       } else if (algorithm == "SHA512") {
+-        settings.hash = crypto::hash::HashKind::kSha512;
++        settings.hash = OneTimeKey::Hash::kSha512;
+       } else if (algorithm != "SHA1") {
+         return std::nullopt;
+       }
+@@ -70,47 +74,53 @@ std::optional<Settings> ReadAddress(std::string_view text) {
+ 
+ }  // namespace
+ 
+-std::optional<OneTimeCode> MakeOneTimeCode(std::string_view key,
+-                                           base::Time time) {
+-  key = base::TrimWhitespaceASCII(key, base::TRIM_ALL);
+-  if (key.size() > kMaxKeyText) {
++std::optional<OneTimeKey> ReadOneTimeKey(std::string_view text) {
++  text = base::TrimWhitespaceASCII(text, base::TRIM_ALL);
++  if (text.size() > kMaxKeyText) {
+     return std::nullopt;
+   }
+-  std::optional<Settings> settings;
+-  if (base::StartsWith(key, "otpauth:", base::CompareCase::INSENSITIVE_ASCII)) {
+-    settings = ReadAddress(key);
+-    if (!settings) {
++  OneTimeKey key;
++  if (base::StartsWith(text,
++                       "otpauth:", base::CompareCase::INSENSITIVE_ASCII)) {
++    std::optional<OneTimeKey> read = ReadAddress(text);
++    if (!read) {
+       return std::nullopt;
+     }
++    key = *std::move(read);
+   } else {
+-    settings.emplace().key = key;
++    key.secret = text;
+   }
+-  std::string base32;
+-  base::RemoveChars(settings->key, " -", &base32);
+-  const std::vector<uint8_t> secret =
+-      base32::Base32Decode(base::ToUpperASCII(base32));
+-  const int64_t seconds = (time - base::Time::UnixEpoch()).InSeconds();
+-  if (secret.size() < kMinKeySize || seconds < 0) {
++  base::RemoveChars(key.secret, " -=", &key.secret);
++  key.secret = base::ToUpperASCII(key.secret);
++  if (base32::Base32Decode(key.secret).size() < kMinKeySize) {
+     return std::nullopt;
+   }
++  return key;
++}
+ 
+-  std::vector<uint8_t> mac(crypto::hash::DigestSizeForHashKind(settings->hash));
++std::optional<OneTimeCode> MakeOneTimeCode(std::string_view text,
++                                           base::Time time) {
++  const std::optional<OneTimeKey> key = ReadOneTimeKey(text);
++  const int64_t seconds = (time - base::Time::UnixEpoch()).InSeconds();
++  if (!key || seconds < 0) {
++    return std::nullopt;
++  }
++  const crypto::hash::HashKind hash = HashKindOf(key->hash);
++  std::vector<uint8_t> mac(crypto::hash::DigestSizeForHashKind(hash));
+   crypto::hmac::Sign(
+-      settings->hash, secret,
+-      base::U64ToBigEndian(static_cast<uint64_t>(seconds / settings->period)),
+-      mac);
++      hash, base32::Base32Decode(key->secret),
++      base::U64ToBigEndian(static_cast<uint64_t>(seconds / key->period)), mac);
+   // RFC 4226, 5.3.
+   const size_t offset = mac.back() & 0xf;
+   const uint32_t number =
+       base::U32FromBigEndian(base::span(mac).subspan(offset).first<4u>()) &
+       0x7fffffff;
+   uint32_t limit = 1;
+-  for (int i = 0; i < settings->digits; ++i) {
++  for (int i = 0; i < key->digits; ++i) {
+     limit *= 10;
+   }
+-  return OneTimeCode{
+-      base::StringPrintf("%0*u", settings->digits, number % limit),
+-      base::Seconds(settings->period - seconds % settings->period)};
++  return OneTimeCode{base::StringPrintf("%0*u", key->digits, number % limit),
++                     base::Seconds(key->period - seconds % key->period)};
+ }
+ 
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/public/cpp/one_time_code.h b/components/stainless_vault/public/cpp/one_time_code.h
+index a59c1184c5f82809244eb18fb72942999f363e0f..1f7a74e3ad28c3132a37426ad6adfbc50f40105f 100644
+--- a/components/stainless_vault/public/cpp/one_time_code.h
++++ b/components/stainless_vault/public/cpp/one_time_code.h
+@@ -17,10 +17,25 @@ struct OneTimeCode {
+   base::TimeDelta left;
+ };
+ 
+-// The code for that time (RFC 6238). `key` is what a site shows for setting up
+-// an authenticator app: a base32 key, with or without spaces, or an
+-// otpauth://totp/ address. Returns nothing if it is neither.
+-std::optional<OneTimeCode> MakeOneTimeCode(std::string_view key,
++struct OneTimeKey {
++  enum class Hash { kSha1, kSha256, kSha512 };
++  bool operator==(const OneTimeKey&) const = default;
++
++  // Base32, in upper case and without spaces or padding.
++  std::string secret;
++  Hash hash = Hash::kSha1;
++  int digits = 6;
++  // Seconds.
++  int64_t period = 30;
++};
++
++// Reads what a site shows for setting up an authenticator app: a base32 key,
++// with or without spaces, or an otpauth://totp/ address. Returns nothing if it
++// is neither.
++std::optional<OneTimeKey> ReadOneTimeKey(std::string_view text);
++
++// The code for that time (RFC 6238).
++std::optional<OneTimeCode> MakeOneTimeCode(std::string_view text,
+                                            base::Time time);
+ 
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index e377a9998b44f3672631d6a722e9340aed88f92b..c522454bcd8bcc52fd9c72067f1aeeb88f021662 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -114,6 +114,13 @@ struct ImportReport {
+   Change? change;
+ };
+ 
++enum ReadFileResult {
++  kOk,
++  kWrongFile,
++  // Also if none was given.
++  kWrongPassphrase,
++};
++
+ enum UnlockResult {
+   kOk,
+   // Also if there is no such slot.
+@@ -210,9 +217,13 @@ interface VaultWorker {
+   // vault already has it.
+   SavePassword(url.mojom.Origin origin, string username, string password)
+       => (bool saved, Change? change);
+-  // Reads a CSV or CXF file of another password manager, for Import(). Returns nothing
+-  // if it is something else.
+-  ReadImportFile(string text) => (array<ItemContent>? items);
++  // Reads a file for Import(): CSV or CXF of another password manager, or an
++  // export of a vault.
++  ReadImportFile(array<uint8> file, string passphrase)
++      => (ReadFileResult result, array<ItemContent> items);
++  // All items as an encrypted file: CXF in an age file. Returns nothing if they
++  // do not fit.
++  Export(string passphrase) => (array<uint8>? file);
+   // Adds items from somewhere else. Without `write` it only says what would
+   // happen. Returns nothing if they do not fit.
+   Import(array<ItemContent> items, bool write) => (ImportReport? report);
+diff --git a/components/stainless_vault/worker/age.cc b/components/stainless_vault/worker/age.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b23fa2bf79e01c185f63027d439fbce19264a6f
+--- /dev/null
++++ b/components/stainless_vault/worker/age.cc
+@@ -0,0 +1,221 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/age.h"
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/check.h"
++#include "base/containers/extend.h"
++#include "base/containers/to_vector.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "crypto/aead.h"
++#include "crypto/hash.h"
++#include "crypto/hmac.h"
++#include "crypto/kdf.h"
++#include "crypto/random.h"
++#include "crypto/secure_util.h"
++#include "third_party/boringssl/src/include/openssl/evp.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr std::string_view kVersion = "age-encryption.org/v1\n";
++constexpr std::string_view kStanza = "-> scrypt ";
++constexpr std::string_view kEnd = "---";
++constexpr std::string_view kSaltLabel = "age-encryption.org/v1/scrypt";
++constexpr size_t kChunkSize = 64 * 1024;
++constexpr size_t kTagSize = 16;
++// 1 GiB of memory. The number comes from the file.
++constexpr int kMaxLogCost = 20;
++
++std::string Encode(base::span<const uint8_t> bytes) {
++  std::string text = base::Base64Encode(bytes);
++  text.resize(text.find_last_not_of('=') + 1);
++  return text;
++}
++
++template <size_t N>
++std::optional<std::array<uint8_t, N>> Decode(std::string_view text) {
++  std::string padded(text);
++  padded.append((4 - text.size() % 4) % 4, '=');
++  const auto bytes = base::Base64Decode(padded);
++  // Only one way to write it is allowed.
++  if (!bytes || bytes->size() != N || Encode(*bytes) != text) {
++    return std::nullopt;
++  }
++  std::array<uint8_t, N> result;
++  std::ranges::copy(*bytes, result.begin());
++  return result;
++}
++
++// Returns nothing if there is not enough memory.
++std::optional<SecretKey> WrapKey(std::string_view passphrase,
++                                 base::span<const uint8_t, 16> salt,
++                                 int log_cost) {
++  std::vector<uint8_t> full_salt =
++      base::ToVector(base::as_byte_span(kSaltLabel));
++  base::Extend(full_salt, salt);
++  std::array<uint8_t, SecretKey::kSize> bytes;
++  const uint64_t cost = uint64_t{1} << log_cost;
++  const bool derived = EVP_PBE_scrypt(
++      passphrase.data(), passphrase.size(), full_salt.data(), full_salt.size(),
++      cost, /*r=*/8, /*p=*/1,
++      /*max_mem=*/128 * 8 * (cost + 33), bytes.data(), bytes.size());
++  std::optional<SecretKey> key;
++  if (derived) {
++    key.emplace(bytes);
++  }
++  crypto::SecureZeroBuffer(bytes);
++  return key;
++}
++
++SecretKey Derive(base::span<const uint8_t> file_key,
++                 base::span<const uint8_t> salt,
++                 std::string_view info) {
++  auto bytes = crypto::kdf::Hkdf<SecretKey::kSize>(
++      crypto::hash::kSha256, file_key, salt, base::as_byte_span(info));
++  SecretKey key(bytes);
++  crypto::SecureZeroBuffer(bytes);
++  return key;
++}
++
++std::array<uint8_t, 32> HeaderMac(base::span<const uint8_t> file_key,
++                                  std::string_view header) {
++  return crypto::hmac::SignSha256(Derive(file_key, {}, "header").bytes(),
++                                  base::as_byte_span(header));
++}
++
++std::array<uint8_t, 12> ChunkNonce(uint64_t chunk, bool last) {
++  std::array<uint8_t, 12> nonce = {};
++  base::span(nonce).subspan<3u, 8u>().copy_from(base::U64ToBigEndian(chunk));
++  nonce.back() = last;
++  return nonce;
++}
++
++}  // namespace
++
++AgeSecrets AgeSecrets::Random() {
++  AgeSecrets secrets;
++  crypto::RandBytes(secrets.file_key);
++  crypto::RandBytes(secrets.salt);
++  crypto::RandBytes(secrets.nonce);
++  return secrets;
++}
++
++AgeSecrets::~AgeSecrets() {
++  crypto::SecureZeroBuffer(file_key);
++}
++
++std::vector<uint8_t> AgeEncrypt(base::span<const uint8_t> data,
++                                std::string_view passphrase,
++                                const AgeSecrets& secrets,
++                                int log_cost) {
++  const std::optional<SecretKey> wrap_key =
++      WrapKey(passphrase, secrets.salt, log_cost);
++  CHECK(wrap_key);
++  const std::string header = base::StrCat(
++      {kVersion, kStanza, Encode(secrets.salt), " ",
++       base::NumberToString(log_cost), "\n",
++       Encode(crypto::Aead(crypto::aead::CHACHA20_POLY1305, wrap_key->bytes())
++                  .Seal(secrets.file_key, std::array<uint8_t, 12>(), {})),
++       "\n", kEnd});
++
++  std::vector<uint8_t> file = base::ToVector(base::as_byte_span(base::StrCat(
++      {header, " ", Encode(HeaderMac(secrets.file_key, header)), "\n"})));
++  base::Extend(file, secrets.nonce);
++  const SecretKey key = Derive(secrets.file_key, secrets.nonce, "payload");
++  const crypto::Aead aead(crypto::aead::CHACHA20_POLY1305, key.bytes());
++  uint64_t chunk = 0;
++  do {
++    const auto part = data.first(std::min(data.size(), kChunkSize));
++    data = data.subspan(part.size());
++    base::Extend(file, aead.Seal(part, ChunkNonce(chunk++, data.empty()), {}));
++  } while (!data.empty());
++  return file;
++}
++
++bool IsAgeFile(base::span<const uint8_t> file) {
++  return base::as_string_view(file).starts_with(kVersion);
++}
++
++base::expected<SecretBytes, AgeError> AgeDecrypt(base::span<const uint8_t> file,
++                                                 std::string_view passphrase) {
++  const base::unexpected<AgeError> not_readable(AgeError::kNotReadable);
++  // version, stanza, wrapped key, end
++  const std::string_view text = base::as_string_view(file);
++  std::array<std::string_view, 4> lines;
++  size_t position = 0;
++  for (std::string_view& line : lines) {
++    const size_t end = text.find('\n', position);
++    if (end == std::string_view::npos) {
++      return not_readable;
++    }
++    line = text.substr(position, end - position);
++    position = end + 1;
++  }
++  if (!IsAgeFile(file) || !lines[1].starts_with(kStanza) ||
++      !lines[3].starts_with("--- ")) {
++    return not_readable;
++  }
++  const std::vector<std::string_view> arguments =
++      base::SplitStringPiece(lines[1].substr(kStanza.size()), " ",
++                             base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  int log_cost = 0;
++  if (arguments.size() != 2 || !base::StringToInt(arguments[1], &log_cost) ||
++      log_cost < 1 || log_cost > kMaxLogCost ||
++      base::NumberToString(log_cost) != arguments[1]) {
++    return not_readable;
++  }
++  const auto salt = Decode<16>(arguments[0]);
++  const auto wrapped_key = Decode<16 + kTagSize>(lines[2]);
++  const auto mac = Decode<32>(lines[3].substr(kEnd.size() + 1));
++  auto payload = file.subspan(position);
++  if (!salt || !wrapped_key || !mac || payload.size() < 16 + kTagSize) {
++    return not_readable;
++  }
++
++  const std::optional<SecretKey> wrap_key =
++      WrapKey(passphrase, *salt, log_cost);
++  if (!wrap_key) {
++    return not_readable;
++  }
++  auto opened = crypto::Aead(crypto::aead::CHACHA20_POLY1305, wrap_key->bytes())
++                    .Open(*wrapped_key, std::array<uint8_t, 12>(), {});
++  if (!opened) {
++    return base::unexpected(AgeError::kWrongPassphrase);
++  }
++  const SecretBytes file_key = TakeSecret(*opened);
++  const std::string_view header =
++      text.substr(0, lines[3].data() - text.data() + kEnd.size());
++  if (!crypto::SecureMemEqual(HeaderMac(file_key, header), *mac)) {
++    return not_readable;
++  }
++
++  const SecretKey key = Derive(file_key, payload.first<16u>(), "payload");
++  payload = payload.subspan<16u>();
++  const crypto::Aead aead(crypto::aead::CHACHA20_POLY1305, key.bytes());
++  SecretBytes data;
++  data.reserve(payload.size());
++  for (uint64_t chunk = 0; !payload.empty(); ++chunk) {
++    const auto part =
++        payload.first(std::min(payload.size(), kChunkSize + kTagSize));
++    payload = payload.subspan(part.size());
++    auto plain = aead.Open(part, ChunkNonce(chunk, payload.empty()), {});
++    // Only an empty file ends with an empty part.
++    if (!plain || (plain->empty() && chunk != 0)) {
++      return not_readable;
++    }
++    data.insert(data.end(), plain->begin(), plain->end());
++    crypto::SecureZeroBuffer(*plain);
++  }
++  return data;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/age.h b/components/stainless_vault/worker/age.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..414811c97c5099006f313b9ace93dcced2bae93d
+--- /dev/null
++++ b/components/stainless_vault/worker/age.h
+@@ -0,0 +1,47 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_AGE_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_AGE_H_
++
++#include <array>
++#include <cstdint>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/types/expected.h"
++#include "components/stainless_vault/secret.h"
++
++namespace stainless_vault {
++
++// The age file format (https://c2sp.org/age) with a passphrase, so that other
++// programs can open an export too. The passphrase is used exactly as given.
++
++// Every value must be random and used once. Tests fix them.
++struct AgeSecrets {
++  static AgeSecrets Random();
++  ~AgeSecrets();
++
++  std::array<uint8_t, 16> file_key;
++  std::array<uint8_t, 16> salt;
++  std::array<uint8_t, 16> nonce;
++};
++
++std::vector<uint8_t> AgeEncrypt(base::span<const uint8_t> data,
++                                std::string_view passphrase,
++                                const AgeSecrets& secrets,
++                                int log_cost = 18);
++
++bool IsAgeFile(base::span<const uint8_t> file);
++
++enum class AgeError {
++  kWrongPassphrase,
++  // Damaged, for a key instead of a passphrase, or too costly.
++  kNotReadable,
++};
++base::expected<SecretBytes, AgeError> AgeDecrypt(base::span<const uint8_t> file,
++                                                 std::string_view passphrase);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_AGE_H_
+diff --git a/components/stainless_vault/worker/age_unittest.cc b/components/stainless_vault/worker/age_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..65b5c10a5ad019179cf5f88a4b5a3dab8434c98f
+--- /dev/null
++++ b/components/stainless_vault/worker/age_unittest.cc
+@@ -0,0 +1,94 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/age.h"
++
++#include <numeric>
++#include <string>
++
++#include "base/containers/to_vector.h"
++#include "base/strings/string_number_conversions.h"
++#include "crypto/hash.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr char kPassphrase[] = "synthetic passphrase";
++
++// Made with a separate Python program that also opens the published test file
++// at https://github.com/C2SP/CCTV/blob/main/age/testdata/scrypt.
++constexpr char kFile[] =
++    "6167652d656e6372797074696f6e2e6f72672f76310a2d3e207363727970742045424553"
++    "457851564668635947526f624842306548772031300a642b4b794574533455347a446444"
++    "344f6b50703567316a4e34744b354c36596e58334877355a41794c54730a2d2d2d204a36"
++    "2b334f6c316b52764149586955354a4e744a394c625254674e68554b64375262526a7134"
++    "30783231670a202122232425262728292a2b2c2d2e2f21faad50430e11dc2c25603423a1"
++    "9ec4f524de4c0b535b813f0fcf02f3384433";
++
++AgeSecrets Fixed() {
++  AgeSecrets secrets;
++  std::iota(secrets.file_key.begin(), secrets.file_key.end(), 0);
++  std::iota(secrets.salt.begin(), secrets.salt.end(), 16);
++  std::iota(secrets.nonce.begin(), secrets.nonce.end(), 32);
++  return secrets;
++}
++
++std::vector<uint8_t> Encrypt(std::string_view data) {
++  return AgeEncrypt(base::as_byte_span(data), kPassphrase, Fixed(), 10);
++}
++
++std::string Hash(base::span<const uint8_t> data) {
++  return base::HexEncodeLower(crypto::hash::Sha256(data));
++}
++
++TEST(StainlessVaultAgeTest, WritesWhatOthersRead) {
++  EXPECT_EQ(base::HexEncodeLower(Encrypt("synthetic export")), kFile);
++  // One full part, and one byte more.
++  EXPECT_EQ(Hash(Encrypt(std::string(65536, 'a'))),
++            "367733f2bd312545f5b2a098696da42ae7f8c00b3d6028666325a469d034fc90");
++  EXPECT_EQ(Hash(Encrypt(std::string(65537, 'a'))),
++            "f6c2546fe40f2b8188221094c044909c4ef164ab0c8b29fa27190b93280172e4");
++}
++
++TEST(StainlessVaultAgeTest, ReadsItBack) {
++  for (const size_t size : {0, 1, 65535, 65536, 65537, 200000}) {
++    const std::string data(size, 'a');
++    const auto opened = AgeDecrypt(Encrypt(data), kPassphrase);
++    ASSERT_TRUE(opened.has_value()) << size;
++    EXPECT_EQ(base::as_string_view(*opened), data);
++  }
++  EXPECT_EQ(AgeDecrypt(Encrypt("data"), "another").error(),
++            AgeError::kWrongPassphrase);
++}
++
++TEST(StainlessVaultAgeTest, NoticesEveryChange) {
++  const std::vector<uint8_t> file = Encrypt("data");
++  for (size_t i = 0; i < file.size(); ++i) {
++    std::vector<uint8_t> changed = file;
++    changed[i] ^= 1;
++    EXPECT_FALSE(AgeDecrypt(changed, kPassphrase).has_value()) << i;
++    EXPECT_FALSE(
++        AgeDecrypt(base::span(file).first(i), kPassphrase).has_value());
++  }
++  // A missing last part.
++  const std::vector<uint8_t> large = Encrypt(std::string(65537, 'a'));
++  EXPECT_FALSE(
++      AgeDecrypt(base::span(large).first(large.size() - 17), kPassphrase)
++          .has_value());
++}
++
++TEST(StainlessVaultAgeTest, RefusesACostlyFile) {
++  std::string file(base::as_string_view(Encrypt("data")));
++  const size_t cost = file.find(" 10\n");
++  ASSERT_NE(cost, std::string::npos);
++  for (const char* other : {" 31\n", " 0\n", " 010\n", " +10\n", " 10 1\n"}) {
++    std::string changed = file;
++    changed.replace(cost, 4, other);
++    EXPECT_EQ(AgeDecrypt(base::as_byte_span(changed), kPassphrase).error(),
++              AgeError::kNotReadable)
++        << other;
++  }
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/cxf.cc b/components/stainless_vault/worker/cxf.cc
+index 971477707c4d8f14baefee5830881fcda348ef87..266d7d42d6602bc6d128792b6480159ee98c5b32 100644
+--- a/components/stainless_vault/worker/cxf.cc
++++ b/components/stainless_vault/worker/cxf.cc
+@@ -5,12 +5,15 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/base64url.h"
+ #include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
+ #include "base/strings/escape.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/values.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/vault.h"
+ #include "components/stainless_vault/worker/import_helpers.h"
+ 
+@@ -34,7 +37,7 @@ std::string FieldText(const DictValue& dict, std::string_view name) {
+ }
+ 
+ // The address that MakeOneTimeCode() reads.
+-std::string OneTimeKey(const DictValue& totp) {
++std::string OneTimeKeyAddress(const DictValue& totp) {
+   return base::StrCat(
+       {"otpauth://totp/?secret=",
+        base::EscapeQueryParamValue(Text(totp, "secret"), /*use_plus=*/false),
+@@ -75,7 +78,7 @@ class ItemReader {
+       if (Main().fields.contains(Field::kOneTimeKey)) {
+         Finish(std::move(main_));
+       }
+-      SetOneTimeKey(Main(), OneTimeKey(credential));
++      SetOneTimeKey(Main(), OneTimeKeyAddress(credential));
+     } else if (type == "note") {
+       notes_.push_back(FieldText(credential, "content"));
+     } else if (type == "custom-fields") {
+@@ -84,15 +87,16 @@ class ItemReader {
+       auto token = New(ItemKind::kToken);
+       token->fields[Field::kUsername] = FieldText(credential, "username");
+       token->fields[Field::kToken] = FieldText(credential, "key");
++      // An address is only a reminder, and not worth losing the token.
+       const std::string url = FieldText(credential, "url");
+       if (!url.empty()) {
+-        // It is only a reminder, and not worth losing the token.
+-        std::vector<url::Origin> sites = SitesFromAddresses({url});
+-        if (IsOriginAllowed(sites.front())) {
+-          token->origins = std::move(sites);
+-        } else {
++        token->origins = SitesFromAddresses({url});
++        if (!IsOriginAllowed(token->origins.front())) {
++          token->origins.clear();
+           AddToNote(*token, url);
+         }
++      } else if (!sites_.empty() && IsOriginAllowed(sites_.front())) {
++        token->origins = sites_;
+       }
+       Finish(std::move(token));
+     } else {
+@@ -103,15 +107,17 @@ class ItemReader {
+   }
+ 
+   std::vector<mojom::ItemContentPtr> TakeItems() {
+-    if (!main_ && !notes_.empty()) {
++    const bool only_token = !main_ && items_.size() == 1 &&
++                            items_.front()->kind == ItemKind::kToken;
++    if (!main_ && !only_token && !notes_.empty()) {
+       main_ = New(ItemKind::kNote);
+     }
+-    if (main_) {
+-      for (const std::string& note : notes_) {
+-        if (!note.empty()) {
+-          AddToNote(*main_, note);
+-        }
++    for (const std::string& note : notes_) {
++      if (!note.empty()) {
++        AddToNote(only_token ? *items_.front() : *main_, note);
+       }
++    }
++    if (main_) {
+       Finish(std::move(main_));
+     }
+     return std::move(items_);
+@@ -163,6 +169,92 @@ class ItemReader {
+   std::vector<mojom::ItemContentPtr> items_;
+ };
+ 
++std::string EncodeId(base::span<const uint8_t> id) {
++  return base::Base64UrlEncode(id, base::Base64UrlEncodePolicy::OMIT_PADDING);
++}
++
++// Written without a fraction, see WriteCxf().
++double Seconds(base::Time time) {
++  return static_cast<double>((time - base::Time::UnixEpoch()).InSeconds());
++}
++
++DictValue EditableField(std::string_view type, const std::string& value) {
++  return DictValue().Set("fieldType", type).Set("value", value);
++}
++
++const char* HashName(OneTimeKey::Hash hash) {
++  switch (hash) {
++    case OneTimeKey::Hash::kSha1:
++      return "sha1";
++    case OneTimeKey::Hash::kSha256:
++      return "sha256";
++    case OneTimeKey::Hash::kSha512:
++      return "sha512";
++  }
++}
++
++DictValue WriteItem(const ExportItem& source) {
++  const mojom::ItemContent& content = *source.item.content;
++  const auto field = [&](Field name) -> const std::string* {
++    const auto it = content.fields.find(name);
++    return it == content.fields.end() ? nullptr : &it->second;
++  };
++  ListValue credentials;
++  const std::string* username = field(Field::kUsername);
++  const std::string* password = field(Field::kPassword);
++  if (content.kind == ItemKind::kPassword && (username || password)) {
++    auto login = DictValue().Set("type", "basic-auth");
++    if (username) {
++      login.Set("username", EditableField("string", *username));
++    }
++    if (password) {
++      login.Set("password", EditableField("concealed-string", *password));
++    }
++    credentials.Append(std::move(login));
++  }
++  if (const std::string* token = field(Field::kToken)) {
++    auto key = DictValue()
++                   .Set("type", "api-key")
++                   .Set("key", EditableField("concealed-string", *token));
++    if (username) {
++      key.Set("username", EditableField("string", *username));
++    }
++    credentials.Append(std::move(key));
++  }
++  if (const std::string* text = field(Field::kOneTimeKey)) {
++    if (const std::optional<OneTimeKey> key = ReadOneTimeKey(*text)) {
++      credentials.Append(DictValue()
++                             .Set("type", "totp")
++                             .Set("secret", key->secret)
++                             .Set("period", static_cast<int>(key->period))
++                             .Set("digits", key->digits)
++                             .Set("algorithm", HashName(key->hash)));
++    }
++  }
++  if (const std::string* note = field(Field::kNote)) {
++    credentials.Append(DictValue()
++                           .Set("type", "note")
++                           .Set("content", EditableField("string", *note)));
++  }
++
++  auto item = DictValue()
++                  .Set("id", EncodeId(source.id))
++                  .Set("creationAt", Seconds(source.item.created))
++                  .Set("modifiedAt", Seconds(source.item.modified))
++                  .Set("title", content.title)
++                  .Set("credentials", std::move(credentials));
++  if (!content.origins.empty()) {
++    ListValue urls;
++    for (const url::Origin& origin : content.origins) {
++      urls.Append(origin.Serialize());
++    }
++    item.Set("scope", DictValue()
++                          .Set("urls", std::move(urls))
++                          .Set("androidApps", ListValue()));
++  }
++  return item;
++}
++
+ }  // namespace
+ 
+ std::optional<std::vector<mojom::ItemContentPtr>> ReadCxf(
+@@ -206,4 +298,29 @@ std::optional<std::vector<mojom::ItemContentPtr>> ReadCxf(
+   return result;
+ }
+ 
++std::optional<std::string> WriteCxf(const std::vector<ExportItem>& items,
++                                    base::Time now) {
++  ListValue list;
++  for (const ExportItem& item : items) {
++    list.Append(WriteItem(item));
++  }
++  auto header =
++      DictValue()
++          .Set("version", DictValue().Set("major", 1).Set("minor", 0))
++          .Set("exporterRpId", "stainless-browser.invalid")
++          .Set("exporterDisplayName", "Stainless")
++          .Set("timestamp", Seconds(now))
++          .Set("accounts", ListValue().Append(
++                               DictValue()
++                                   // The same in every export.
++                                   .Set("id", EncodeId(base::as_byte_span(
++                                                  std::string_view("vault"))))
++                                   .Set("username", "")
++                                   .Set("email", "")
++                                   .Set("collections", ListValue())
++                                   .Set("items", std::move(list))));
++  return base::WriteJsonWithOptions(
++      header, base::OPTIONS_OMIT_DOUBLE_TYPE_PRESERVATION);
++}
++
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/cxf.h b/components/stainless_vault/worker/cxf.h
+index 200bbe95dbf5db43487e822855a96b9558afd617..4a5825d662b545174301b71c2aa3748db690e1f1 100644
+--- a/components/stainless_vault/worker/cxf.h
++++ b/components/stainless_vault/worker/cxf.h
+@@ -4,10 +4,13 @@
+ #define COMPONENTS_STAINLESS_VAULT_WORKER_CXF_H_
+ 
+ #include <optional>
++#include <string>
+ #include <string_view>
+ #include <vector>
+ 
++#include "base/time/time.h"
+ #include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "components/stainless_vault/worker/item.h"
+ 
+ namespace stainless_vault {
+ 
+@@ -18,6 +21,14 @@ namespace stainless_vault {
+ std::optional<std::vector<mojom::ItemContentPtr>> ReadCxf(
+     std::string_view json);
+ 
++// Writes every item. Returns nothing if one cannot be written.
++struct ExportItem {
++  ItemId id;
++  Item item;
++};
++std::optional<std::string> WriteCxf(const std::vector<ExportItem>& items,
++                                    base::Time now);
++
+ }  // namespace stainless_vault
+ 
+ #endif  // COMPONENTS_STAINLESS_VAULT_WORKER_CXF_H_
+diff --git a/components/stainless_vault/worker/cxf_unittest.cc b/components/stainless_vault/worker/cxf_unittest.cc
+index e76396fcdb6e1467b2e97d4cc54f5d2f49a1abdc..934c1a1aa8e976e3f81133f24e387a9c8480a23e 100644
+--- a/components/stainless_vault/worker/cxf_unittest.cc
++++ b/components/stainless_vault/worker/cxf_unittest.cc
+@@ -89,6 +89,45 @@ TEST(StainlessVaultCxfTest, ReadsTheRestOnItsOwn) {
+   EXPECT_EQ(all[5]->title, "Only text");
+ }
+ 
++TEST(StainlessVaultCxfTest, ReadsWhatItWrites) {
++  const std::vector<url::Origin> sites = {
++      url::Origin::Create(GURL("https://example.test")),
++      url::Origin::Create(GURL("https://login.example.test:444"))};
++  std::vector<ExportItem> items(3);
++  using Fields = base::flat_map<Field, std::string>;
++  items[0].item.content = mojom::ItemContent::New(
++      ItemKind::kPassword, "Synthetic \u00e9", sites,
++      Fields{{Field::kUsername, "user"},
++             {Field::kPassword, "\"secret\"\n"},
++             {Field::kNote, "text"},
++             {Field::kOneTimeKey,
++              "otpauth://totp/?secret=GEZDGNBVGY3TQOJQ&digits=8&period=60"
++              "&algorithm=sha512"}});
++  items[1].item.content = mojom::ItemContent::New(
++      ItemKind::kToken, "Token", sites,
++      Fields{{Field::kToken, "token"}, {Field::kNote, "text"}});
++  items[2].item.content = mojom::ItemContent::New(
++      ItemKind::kNote, "Note", std::vector<url::Origin>(),
++      Fields{{Field::kNote, "text"}});
++  const base::Time time = base::Time::UnixEpoch() + base::Seconds(1700000000);
++  for (ExportItem& item : items) {
++    item.item.created = time;
++    item.item.modified = time;
++  }
++
++  const std::optional<std::string> json = WriteCxf(items, time);
++  ASSERT_TRUE(json);
++  EXPECT_TRUE(json->contains("\"creationAt\":1700000000,")) << *json;
++  const auto read = ReadCxf(*json);
++  ASSERT_TRUE(read);
++  ASSERT_EQ(read->size(), items.size());
++  for (size_t i = 0; i < items.size(); ++i) {
++    base::EraseIf((*read)[i]->fields,
++                  [](const auto& field) { return field.second.empty(); });
++    EXPECT_EQ((*read)[i], items[i].item.content) << i;
++  }
++}
++
+ TEST(StainlessVaultCxfTest, RefusesOtherFiles) {
+   for (const char* text :
+        {"", "{}", "[]", R"({"version": {"major": 2}, "accounts": []})",
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 2ac927286728bfbe7ca4aaa486848ab54cc4a269..43f09634af222a685c645656220b49bc93ad7979 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -14,15 +14,21 @@
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/slot.h"
++#include "components/stainless_vault/worker/age.h"
++#include "components/stainless_vault/worker/cxf.h"
+ #include "components/stainless_vault/worker/import_file.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
+ #include "crypto/random.h"
++#include "crypto/secure_util.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ 
+ namespace stainless_vault {
+ 
+ namespace {
+ 
++// The page takes no larger file back.
++constexpr size_t kMaxExportSize = 30 * 1024 * 1024;
++
+ mojom::SealedItemPtr ToMojom(const SealedItem& item) {
+   return mojom::SealedItem::New(item.id, item.version, item.wrapped_key,
+                                 item.data);
+@@ -387,10 +393,60 @@ void VaultWorker::SavePassword(const url::Origin& origin,
+   std::move(callback).Run(saved, std::move(change));
+ }
+ 
+-void VaultWorker::ReadImportFile(const std::string& text,
++void VaultWorker::ReadImportFile(const std::vector<uint8_t>& file,
++                                 const std::string& passphrase,
+                                  ReadImportFileCallback callback) {
+-  std::move(callback).Run(loaded_ ? stainless_vault::ReadImportFile(text)
+-                                  : std::nullopt);
++  const auto refuse = [&](mojom::ReadFileResult result) {
++    std::move(callback).Run(result, {});
++  };
++  base::span<const uint8_t> data = file;
++  std::optional<SecretBytes> opened;
++  if (IsAgeFile(file)) {
++    auto decrypted = AgeDecrypt(file, passphrase);
++    if (!decrypted.has_value()) {
++      refuse(decrypted.error() == AgeError::kWrongPassphrase
++                 ? mojom::ReadFileResult::kWrongPassphrase
++                 : mojom::ReadFileResult::kWrongFile);
++      return;
++    }
++    opened.emplace(*std::move(decrypted));
++    data = *opened;
++  }
++  std::string_view text = base::as_string_view(data);
++  if (text.starts_with(base::kUtf8ByteOrderMark)) {
++    text.remove_prefix(std::string_view(base::kUtf8ByteOrderMark).size());
++  }
++  // Another encoding would change passwords without a sign.
++  std::optional<std::vector<mojom::ItemContentPtr>> items;
++  if (loaded_ && base::IsStringUTF8AllowingNoncharacters(text)) {
++    items = stainless_vault::ReadImportFile(text);
++  }
++  if (!items) {
++    refuse(mojom::ReadFileResult::kWrongFile);
++    return;
++  }
++  std::move(callback).Run(mojom::ReadFileResult::kOk, *std::move(items));
++}
++
++void VaultWorker::Export(const std::string& passphrase,
++                         ExportCallback callback) {
++  std::vector<ExportItem> items;
++  for (const auto& [id, entry] : entries_) {
++    std::optional<Item> item = OpenItem(entry.sealed);
++    if (!item) {
++      std::move(callback).Run(std::nullopt);
++      return;
++    }
++    items.push_back({id, *std::move(item)});
++  }
++  std::string text = WriteCxf(items, base::Time::Now()).value_or("");
++  std::optional<std::vector<uint8_t>> file;
++  if (loaded_ && !text.empty() && text.size() <= kMaxExportSize) {
++    file =
++        AgeEncrypt(base::as_byte_span(text), passphrase, AgeSecrets::Random());
++  }
++  crypto::SecureZeroBuffer(base::as_writable_byte_span(text));
++  std::move(callback).Run(std::move(file));
+ }
+ 
+ void VaultWorker::Import(std::vector<mojom::ItemContentPtr> items,
+@@ -476,12 +532,15 @@ mojom::ImportReportPtr VaultWorker::DoImport(
+           const auto equal = [&](mojom::Field field) {
+             return value(other, field) == value(fields, field);
+           };
+-          // A key for one-time codes may have been added in the vault.
++          // A key for one-time codes may have been added in the vault, and can
++          // be written in several ways.
++          const std::string_view key = value(fields, mojom::Field::kOneTimeKey);
+           return equal(mojom::Field::kUsername) &&
+                  equal(mojom::Field::kPassword) && equal(mojom::Field::kNote) &&
+                  equal(mojom::Field::kToken) &&
+-                 (value(fields, mojom::Field::kOneTimeKey).empty() ||
+-                  equal(mojom::Field::kOneTimeKey));
++                 (key.empty() ||
++                  ReadOneTimeKey(key) ==
++                      ReadOneTimeKey(value(other, mojom::Field::kOneTimeKey)));
+         })) {
+       result->results.push_back(mojom::ImportResult::kExisting);
+       continue;
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 52853565ff794e81ac229d4b6a27903ff10f897d..595a333d0bed448d043d71004adb27dccab409a3 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -46,7 +46,9 @@ class VaultWorker : public mojom::VaultWorker {
+                     const std::string& username,
+                     const std::string& password,
+                     SavePasswordCallback callback) override;
+-  void ReadImportFile(const std::string& text,
++  void Export(const std::string& passphrase, ExportCallback callback) override;
++  void ReadImportFile(const std::vector<uint8_t>& file,
++                      const std::string& passphrase,
+                       ReadImportFileCallback callback) override;
+   void Import(std::vector<mojom::ItemContentPtr> items,
+               bool write,
