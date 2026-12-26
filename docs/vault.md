@@ -36,8 +36,8 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 - An **address** also has a name, company, email and phone. Make one for each side of your life, such as Home and Work.
   Opening one does not ask while the vault is unlocked.
 - For an **SSH key**, the vault makes a new Ed25519 key, or imports the file of one that you have. Open it to copy the
-  public key. Nothing shows or copies the private key; it leaves the vault only in an encrypted export. Programs such as
-  `ssh` cannot use the keys yet.
+  public key. Nothing shows or copies the private key; it leaves the vault only in an encrypted export. [Other
+  programs](#ssh-keys-in-other-programs) can sign with it.
 - **Note** shows the note that an item got from an import.
 - A password belongs to the websites you list, one per line. Each address counts exactly: `example.com` does not
   cover `login.example.com` or another port. Only HTTPS addresses and this Mac (`localhost`) are possible.
@@ -120,6 +120,30 @@ back, and exports leave it out.
 - Remove a passkey on the vault's page. The website is not told: remove it in your account there too.
 - A site can see that this browser can keep passkeys, not whether you have one.
 - Private windows and Guest do not use the vault.
+
+## SSH keys in other programs
+
+`ssh`, `git` and other programs can sign in with the vault's SSH keys, as with `ssh-agent`. It is off until you turn on
+**Answer programs on this Mac** under **Use SSH keys in other programs** in the vault. The page then shows two lines
+for `~/.ssh/config`:
+
+```text
+Host *
+  IdentityAgent "~/Library/Application Support/Stainless/Default/SSH Agent"
+```
+
+Copy them from the page, because the folder depends on your profile. `IdentityAgent` replaces the agent of macOS for
+those hosts; name single hosts instead of `*` to keep both.
+
+- Stainless has to be open and the vault unlocked. Otherwise the agent has no keys, and does not ask you to unlock it.
+- **Every signature asks** for Touch ID or your password and names the key. macOS does not say which program wants it, so
+  refuse a question that you did not cause.
+- Several programs at once wait for each other.
+- Only your macOS user can connect. A program can list the public keys and their comments without a question.
+- RSA keys sign with SHA-256 or SHA-512, never SHA-1. Keys cannot be added or removed through the agent.
+- Signing with `ssh-keygen -Y sign`, which `git` uses for SSH-signed commits, works too. Give it the public key as a file.
+
+Think before you forward the agent to another computer with `ssh -A`: programs there can ask for signatures too.
 
 ## Import from another password manager
 

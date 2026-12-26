@@ -4,8 +4,9 @@ use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -1651,6 +1652,9 @@ fn check_vault(
         const sshKey = [...$('items').children].find(item => item.textContent.includes('Synthetic server'));
         sshKey.querySelector('button').click();
         await until(() => /^ssh-ed25519 AAAA\S+ synthetic@example\.test$/.test($('ssh-key-public').value));
+        if ($('ssh-agent-on').checked) throw new Error('The SSH agent is on');
+        $('ssh-agent-on').click();
+        await until(() => !$('ssh-agent-setup').hidden && $('ssh-agent-config').textContent.includes('/Default/SSH Agent"'));
         const encoded = Uint8Array.fromBase64(ageFile);
         choose(encoded);
         await until(() => !$('open-file').hidden);
@@ -1686,6 +1690,17 @@ fn check_vault(
     ensure!(
         wait_for_file(&downloads.join("synthetic vault.age")),
         "The vault page could not save a file"
+    );
+    // The SSH agent refuses to list keys now, but still answers.
+    let mut agent = UnixStream::connect(profile.join("Default").join("SSH Agent"))
+        .context("The SSH agent has no socket")?;
+    agent.set_read_timeout(Some(Duration::from_secs(5)))?;
+    agent.write_all(&[0, 0, 0, 1, 11])?;
+    let mut answer = [0; 5];
+    agent.read_exact(&mut answer)?;
+    ensure!(
+        answer == [0, 0, 0, 1, 5],
+        "The SSH agent of a locked vault answered {answer:?}"
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while workers()? != 0 {

@@ -1,0 +1,1669 @@
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index 6fb0338528f43261dbe2aca5df7555c376b13f23..799714b2c9dee7ae3f0ec0bfba575280541c88f8 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -218,6 +218,7 @@
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_local/local_models.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
++#include "chrome/browser/stainless_vault/ssh_agent_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #endif
+ #include "chrome/browser/readaloud/read_aloud_service_factory.h"
+@@ -1387,6 +1388,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+   stainless::EnsurePushMessagingServiceFactory();
+   stainless_blocker::GetCustomRulesFactory();
+   stainless_audit::EnsureProfilePrivacyAuditFactory();
++  stainless_vault::SshAgentServiceFactory::GetInstance();
+   stainless_vault::VaultServiceFactory::GetInstance();
+   stainless_local::EnsureLocalModelsFactory();
+   stainless::EnsureResourceLimiterFactory();
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index 3210edce5164ba4d5299ad2b91d42ebe317ce43f..cd0377610c0f1334b9ed2aa449f762f6dab560c0 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -35,6 +35,25 @@ source_set("core") {
+   ]
+ }
+ 
++# Lets SSH programs use the vault's keys.
++source_set("ssh_agent") {
++  sources = [
++    "ssh_agent_service.cc",
++    "ssh_agent_service.h",
++    "ssh_agent_socket.cc",
++    "ssh_agent_socket.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/keyed_service/core",
++    "//components/prefs",
++  ]
++  deps = [
++    ":core",
++    "//net",
++  ]
++}
++
+ source_set("clipboard") {
+   sources = [
+     "vault_clipboard.h",
+@@ -48,12 +67,15 @@ source_set("factory") {
+   sources = [
+     "lock_triggers.h",
+     "lock_triggers.mm",
++    "ssh_agent_service_factory.cc",
++    "ssh_agent_service_factory.h",
+     "vault_platform.mm",
+     "vault_service_factory.cc",
+     "vault_service_factory.h",
+   ]
+   public_deps = [
+     ":core",
++    ":ssh_agent",
+     "//base",
+     "//chrome/browser/profiles:profile",
+   ]
+@@ -190,6 +212,7 @@ source_set("autofill_unit_tests") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "ssh_agent_service_unittest.cc",
+     "vault_authenticator_unittest.cc",
+     "vault_clipboard_unittest.mm",
+     "vault_password_backend_unittest.cc",
+@@ -201,6 +224,7 @@ source_set("unit_tests") {
+     ":clipboard",
+     ":core",
+     ":password_backend",
++    ":ssh_agent",
+     ":test_support",
+     "//base",
+     "//base/test:test_support",
+@@ -217,6 +241,9 @@ source_set("unit_tests") {
+     "//device/fido:test_support",
+     "//mojo/core/test:test_support",
+     "//mojo/public/cpp/bindings",
++    "//net",
++    "//net:test_support",
++    "//net/traffic_annotation:test_support",
+     "//testing/gmock",
+     "//testing/gtest",
+   ]
+diff --git a/chrome/browser/stainless_vault/ssh_agent_service.cc b/chrome/browser/stainless_vault/ssh_agent_service.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f9dde1e452e5a717bfdb0f411101455f1a9276b
+--- /dev/null
++++ b/chrome/browser/stainless_vault/ssh_agent_service.cc
+@@ -0,0 +1,121 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/ssh_agent_service.h"
++
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "components/prefs/pref_service.h"
++
++namespace stainless_vault {
++
++SshAgentService::SshAgentService(base::RepeatingCallback<VaultService*()> vault,
++                                 PrefService* prefs,
++                                 const base::FilePath& socket_path,
++                                 scoped_refptr<base::SequencedTaskRunner> io)
++    : vault_(std::move(vault)),
++      prefs_(prefs),
++      socket_path_(socket_path),
++      io_(std::move(io)),
++      files_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++           base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})) {
++  registrar_.Init(prefs);
++  registrar_.Add(kSshAgentPref, base::BindRepeating(&SshAgentService::Update,
++                                                    base::Unretained(this)));
++  Update();
++}
++
++SshAgentService::~SshAgentService() = default;
++
++void SshAgentService::SetEnabled(bool enabled, base::OnceClosure done) {
++  prefs_->SetBoolean(kSshAgentPref, enabled);
++  if (state_ == State::kStarting) {
++    when_started_.push_back(std::move(done));
++  } else {
++    std::move(done).Run();
++  }
++}
++
++void SshAgentService::Shutdown() {
++  registrar_.Reset();
++  socket_factory_.InvalidateWeakPtrs();
++  socket_.Reset();
++  requests_ = {};
++  when_started_.clear();
++  vault_.Reset();
++}
++
++void SshAgentService::Update() {
++  if (prefs_->GetBoolean(kSshAgentPref) == (state_ != State::kOff)) {
++    return;
++  }
++  // An old socket is there after a crash. The profile belongs to this process.
++  auto remove =
++      base::BindOnce(base::IgnoreResult(&base::DeleteFile), socket_path_);
++  if (state_ == State::kOff) {
++    SetState(State::kStarting);
++    files_->PostTaskAndReply(
++        FROM_HERE, std::move(remove),
++        base::BindOnce(&SshAgentService::Listen, socket_factory_.GetWeakPtr()));
++    return;
++  }
++  socket_factory_.InvalidateWeakPtrs();
++  socket_.Reset();
++  requests_ = {};
++  handling_ = false;
++  files_->PostTask(FROM_HERE, std::move(remove));
++  SetState(State::kOff);
++}
++
++void SshAgentService::Listen() {
++  socket_ = base::SequenceBound<SshAgentSocket>(
++      io_, socket_path_.value(),
++      base::BindPostTaskToCurrentDefault(base::BindRepeating(
++          &SshAgentService::OnRequest, socket_factory_.GetWeakPtr())),
++      base::BindPostTaskToCurrentDefault(base::BindOnce(
++          &SshAgentService::OnListening, socket_factory_.GetWeakPtr())));
++}
++
++void SshAgentService::OnListening(bool listening) {
++  SetState(listening ? State::kOn : State::kFailed);
++}
++
++void SshAgentService::SetState(State state) {
++  state_ = state;
++  if (state_ != State::kStarting) {
++    for (base::OnceClosure& done : std::exchange(when_started_, {})) {
++      std::move(done).Run();
++    }
++  }
++}
++
++void SshAgentService::OnRequest(const std::vector<uint8_t>& request,
++                                Answer answer) {
++  requests_.emplace(request, std::move(answer));
++  HandleNext();
++}
++
++void SshAgentService::HandleNext() {
++  if (handling_ || requests_.empty()) {
++    return;
++  }
++  handling_ = true;
++  auto [request, answer] = std::move(requests_.front());
++  requests_.pop();
++  vault_.Run()->AnswerSshRequest(
++      request, base::BindOnce(&SshAgentService::OnAnswer,
++                              socket_factory_.GetWeakPtr(), std::move(answer)));
++}
++
++void SshAgentService::OnAnswer(Answer answer,
++                               const std::vector<uint8_t>& message) {
++  handling_ = false;
++  std::move(answer).Run(message);
++  HandleNext();
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/ssh_agent_service.h b/chrome/browser/stainless_vault/ssh_agent_service.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..afd644fee8d79e5aa912a0b2e3fe17d2d58f7016
+--- /dev/null
++++ b/chrome/browser/stainless_vault/ssh_agent_service.h
+@@ -0,0 +1,87 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_SSH_AGENT_SERVICE_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_SSH_AGENT_SERVICE_H_
++
++#include <cstdint>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "base/containers/queue.h"
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/threading/sequence_bound.h"
++#include "chrome/browser/stainless_vault/ssh_agent_socket.h"
++#include "components/keyed_service/core/keyed_service.h"
++#include "components/prefs/pref_change_registrar.h"
++
++class PrefService;
++
++namespace stainless_vault {
++
++class VaultService;
++
++// Lets `ssh` and other programs of the user sign with the vault's SSH keys,
++// while kSshAgentPref is on.
++class SshAgentService : public KeyedService {
++ public:
++  enum class State { kOff, kStarting, kOn, kFailed };
++
++  // `vault` is only asked for a request, so
++  // that no vault is opened for nothing when the browser starts. `io` runs
++  // tasks on a thread that can watch files.
++  SshAgentService(base::RepeatingCallback<VaultService*()> vault,
++                  PrefService* prefs,
++                  const base::FilePath& socket_path,
++                  scoped_refptr<base::SequencedTaskRunner> io);
++  SshAgentService(const SshAgentService&) = delete;
++  SshAgentService& operator=(const SshAgentService&) = delete;
++  ~SshAgentService() override;
++
++  State state() const { return state_; }
++  const base::FilePath& socket_path() const { return socket_path_; }
++
++  // Runs `done` when it is on, or could not be turned on.
++  void SetEnabled(bool enabled, base::OnceClosure done);
++
++  // KeyedService:
++  void Shutdown() override;
++
++ private:
++  using Answer = base::OnceCallback<void(const std::vector<uint8_t>&)>;
++
++  void Update();
++  void Listen();
++  void OnListening(bool listening);
++  void SetState(State state);
++
++  // One request after the other, because each may ask the user.
++  void OnRequest(const std::vector<uint8_t>& request, Answer answer);
++  void HandleNext();
++  void OnAnswer(Answer answer, const std::vector<uint8_t>& message);
++
++  base::RepeatingCallback<VaultService*()> vault_;
++  const raw_ptr<PrefService> prefs_;
++  PrefChangeRegistrar registrar_;
++  const base::FilePath socket_path_;
++  const scoped_refptr<base::SequencedTaskRunner> io_;
++  // Removes the sockets that are no longer used.
++  const scoped_refptr<base::SequencedTaskRunner> files_;
++  base::SequenceBound<SshAgentSocket> socket_;
++  State state_ = State::kOff;
++  std::vector<base::OnceClosure> when_started_;
++  base::queue<std::pair<std::vector<uint8_t>, Answer>> requests_;
++  bool handling_ = false;
++
++  // Everything about one socket.
++  base::WeakPtrFactory<SshAgentService> socket_factory_{this};
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_SSH_AGENT_SERVICE_H_
+diff --git a/chrome/browser/stainless_vault/ssh_agent_service_factory.cc b/chrome/browser/stainless_vault/ssh_agent_service_factory.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c6543ccc7e22c715356689ee539b1700016768b
+--- /dev/null
++++ b/chrome/browser/stainless_vault/ssh_agent_service_factory.cc
+@@ -0,0 +1,56 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/ssh_agent_service_factory.h"
++
++#include <memory>
++
++#include "base/functional/bind.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_vault/ssh_agent_service.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
++#include "content/public/browser/browser_thread.h"
++
++namespace stainless_vault {
++
++// static
++SshAgentServiceFactory* SshAgentServiceFactory::GetInstance() {
++  static base::NoDestructor<SshAgentServiceFactory> factory;
++  return factory.get();
++}
++
++// static
++SshAgentService* SshAgentServiceFactory::GetForProfile(Profile* profile) {
++  return static_cast<SshAgentService*>(
++      GetInstance()->GetServiceForBrowserContext(profile, /*create=*/true));
++}
++
++SshAgentServiceFactory::SshAgentServiceFactory()
++    : ProfileKeyedServiceFactory("StainlessSshAgent",
++                                 ProfileSelections::BuildForRegularProfile()) {
++  DependsOn(VaultServiceFactory::GetInstance());
++}
++
++SshAgentServiceFactory::~SshAgentServiceFactory() = default;
++
++std::unique_ptr<KeyedService>
++SshAgentServiceFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  Profile* const profile = Profile::FromBrowserContext(context);
++  // The service ends before the profile.
++  return std::make_unique<SshAgentService>(
++      base::BindRepeating(&VaultServiceFactory::GetForProfile,
++                          base::Unretained(profile)),
++      profile->GetPrefs(), profile->GetPath().AppendASCII("SSH Agent"),
++      content::GetIOThreadTaskRunner({}));
++}
++
++// SSH programs may need it before anybody opens the vault's page.
++bool SshAgentServiceFactory::ServiceIsCreatedWithBrowserContext() const {
++  return true;
++}
++
++bool SshAgentServiceFactory::ServiceIsNULLWhileTesting() const {
++  return true;
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/ssh_agent_service_factory.h b/chrome/browser/stainless_vault/ssh_agent_service_factory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd2dba549e114e58dc8185e2fd13d8659b117aa3
+--- /dev/null
++++ b/chrome/browser/stainless_vault/ssh_agent_service_factory.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_SSH_AGENT_SERVICE_FACTORY_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_SSH_AGENT_SERVICE_FACTORY_H_
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++class Profile;
++
++namespace stainless_vault {
++
++class SshAgentService;
++
++class SshAgentServiceFactory final : public ProfileKeyedServiceFactory {
++ public:
++  static SshAgentServiceFactory* GetInstance();
++  static SshAgentService* GetForProfile(Profile* profile);
++
++ private:
++  friend base::NoDestructor<SshAgentServiceFactory>;
++
++  SshAgentServiceFactory();
++  ~SshAgentServiceFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++  bool ServiceIsCreatedWithBrowserContext() const override;
++  bool ServiceIsNULLWhileTesting() const override;
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_SSH_AGENT_SERVICE_FACTORY_H_
+diff --git a/chrome/browser/stainless_vault/ssh_agent_service_unittest.cc b/chrome/browser/stainless_vault/ssh_agent_service_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c195c62a3e983cf091c9ae3ae137d1b0ddb7b84d
+--- /dev/null
++++ b/chrome/browser/stainless_vault/ssh_agent_service_unittest.cc
+@@ -0,0 +1,270 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/ssh_agent_service.h"
++
++#include "base/base64.h"
++#include "base/containers/extend.h"
++#include "base/containers/to_vector.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/process/launch.h"
++#include "base/process/process.h"
++#include "base/strings/string_split.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/stainless_vault/vault_service_test_base.h"
++#include "net/base/io_buffer.h"
++#include "net/base/net_errors.h"
++#include "net/base/test_completion_callback.h"
++#include "net/socket/unix_domain_client_socket_posix.h"
++#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
++
++namespace stainless_vault {
++namespace {
++
++using Bytes = std::vector<uint8_t>;
++
++void Append(Bytes& to, base::span<const uint8_t> bytes) {
++  base::Extend(to, base::U32ToBigEndian(static_cast<uint32_t>(bytes.size())));
++  base::Extend(to, bytes);
++}
++
++class StainlessVaultSshAgentServiceTest : public StainlessVaultServiceTest {
++ protected:
++  void SetUp() override {
++    StainlessVaultServiceTest::SetUp();
++    // The clock of the test moves on while it waits for a socket.
++    prefs_.SetInteger(kLockAfterMinutesPref, 0);
++    agent_ = std::make_unique<SshAgentService>(
++        base::BindRepeating(
++            [](StainlessVaultSshAgentServiceTest* test) {
++              return test->service_.get();
++            },
++            base::Unretained(this)),
++        &prefs_, directory_.GetPath().AppendASCII("agent"),
++        base::SingleThreadTaskRunner::GetCurrentDefault());
++  }
++
++  void TearDown() override {
++    agent_->Shutdown();
++    agent_.reset();
++    StainlessVaultServiceTest::TearDown();
++  }
++
++  void Enable(bool enabled) {
++    base::test::TestFuture<void> done;
++    agent_->SetEnabled(enabled, done.GetCallback());
++    ASSERT_TRUE(done.Wait());
++  }
++
++  std::unique_ptr<net::UnixDomainClientSocket> Connect() {
++    auto socket = std::make_unique<net::UnixDomainClientSocket>(
++        agent_->socket_path().value(), /*use_abstract_namespace=*/false);
++    net::TestCompletionCallback connected;
++    if (connected.GetResult(socket->Connect(connected.callback())) != net::OK) {
++      return nullptr;
++    }
++    return socket;
++  }
++
++  void Send(net::StreamSocket& socket, const Bytes& bytes) {
++    net::TestCompletionCallback written;
++    const auto buffer = base::MakeRefCounted<net::VectorIOBuffer>(bytes);
++    ASSERT_EQ(written.GetResult(socket.Write(buffer.get(), bytes.size(),
++                                             written.callback(),
++                                             TRAFFIC_ANNOTATION_FOR_TESTS)),
++              static_cast<int>(bytes.size()));
++  }
++
++  // Returns nothing if the agent closed the connection.
++  Bytes Receive(net::StreamSocket& socket) {
++    Bytes received;
++    while (received.size() < 4 ||
++           received.size() <
++               4 + base::U32FromBigEndian(base::span(received).first<4u>())) {
++      const auto buffer = base::MakeRefCounted<net::IOBufferWithSize>(4096);
++      net::TestCompletionCallback read;
++      const int result = read.GetResult(
++          socket.Read(buffer.get(), buffer->size(), read.callback()));
++      if (result <= 0) {
++        return {};
++      }
++      base::Extend(
++          received,
++          base::as_bytes(buffer->span().first(static_cast<size_t>(result))));
++    }
++    received.erase(received.begin(), received.begin() + 4);
++    return received;
++  }
++
++  Bytes Ask(const Bytes& request) {
++    const auto socket = Connect();
++    if (!socket) {
++      ADD_FAILURE() << "No connection";
++      return {};
++    }
++    Bytes message;
++    Append(message, request);
++    Send(*socket, message);
++    return Receive(*socket);
++  }
++
++  // Makes a key and returns its public one.
++  Bytes MakeKey() {
++    base::test::TestFuture<VaultResult> done;
++    service_->CreateSshKey("Server", "synthetic@example.test",
++                           done.GetCallback());
++    EXPECT_EQ(done.Get(), VaultResult::kOk);
++    const auto parts =
++        base::SplitString(List()[0]->public_key, " ", base::KEEP_WHITESPACE,
++                          base::SPLIT_WANT_ALL);
++    return base::Base64Decode(parts.at(1)).value();
++  }
++
++  static Bytes SignRequest(const Bytes& key) {
++    Bytes request = {13};
++    Append(request, key);
++    Append(request, Bytes{1, 2, 3});
++    // No flags.
++    Append(request, {});
++    return request;
++  }
++
++  std::unique_ptr<SshAgentService> agent_;
++};
++
++TEST_F(StainlessVaultSshAgentServiceTest, IsOffUntilTurnedOn) {
++  EXPECT_EQ(agent_->state(), SshAgentService::State::kOff);
++  EXPECT_FALSE(Connect());
++  Enable(true);
++  EXPECT_EQ(agent_->state(), SshAgentService::State::kOn);
++  EXPECT_TRUE(Connect());
++  Enable(false);
++  environment_.RunUntilIdle();
++  EXPECT_FALSE(Connect());
++  // Also with an old socket or file in its place.
++  ASSERT_TRUE(base::WriteFile(agent_->socket_path(), "old"));
++  Enable(true);
++  EXPECT_TRUE(Connect());
++}
++
++TEST_F(StainlessVaultSshAgentServiceTest, ListsKeysWhileUnlocked) {
++  Enable(true);
++  EXPECT_EQ(Ask({11}), Bytes({5}));
++  MakeVault();
++  EXPECT_EQ(Ask({11}), Bytes({12, 0, 0, 0, 0}));
++  Bytes expected = {12, 0, 0, 0, 1};
++  Append(expected, MakeKey());
++  Append(expected, base::byte_span_from_cstring("synthetic@example.test"));
++  EXPECT_EQ(Ask({11}), expected);
++  EXPECT_EQ(platform_->prompts, 0);
++  service_->Lock();
++  EXPECT_EQ(Ask({11}), Bytes({5}));
++}
++
++TEST_F(StainlessVaultSshAgentServiceTest, AsksForEverySignature) {
++  Enable(true);
++  MakeVault();
++  const Bytes key = MakeKey();
++  for (int i = 1; i <= 2; ++i) {
++    const Bytes answer = Ask(SignRequest(key));
++    ASSERT_GT(answer.size(), 5u);
++    EXPECT_EQ(answer[0], 14);
++    EXPECT_EQ(platform_->prompts, i);
++  }
++  EXPECT_NE(platform_->reason.find(u"Server"), std::u16string::npos);
++
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  EXPECT_EQ(Ask(SignRequest(key)), Bytes({5}));
++  EXPECT_EQ(platform_->prompts, 3);
++  // Nothing is asked for a key that is not there.
++  EXPECT_EQ(Ask(SignRequest(Bytes{1})), Bytes({5}));
++  EXPECT_EQ(platform_->prompts, 3);
++}
++
++TEST_F(StainlessVaultSshAgentServiceTest, AsksOneAfterTheOther) {
++  Enable(true);
++  MakeVault();
++  const Bytes key = MakeKey();
++  Bytes message;
++  Append(message, SignRequest(key));
++  platform_->leave_open = true;
++  const auto first = Connect();
++  const auto second = Connect();
++  ASSERT_TRUE(first && second);
++  Send(*first, message);
++  ASSERT_TRUE(
++      base::test::RunUntil([&] { return !platform_->pending.is_null(); }));
++  Send(*second, message);
++  environment_.RunUntilIdle();
++  EXPECT_EQ(platform_->prompts, 1);
++  std::move(platform_->pending).Run(base::ok());
++  EXPECT_EQ(Receive(*first).at(0), 14);
++  ASSERT_TRUE(
++      base::test::RunUntil([&] { return !platform_->pending.is_null(); }));
++  EXPECT_EQ(platform_->prompts, 2);
++  // Locking closes the question.
++  service_->Lock();
++  EXPECT_EQ(Receive(*second), Bytes({5}));
++}
++
++// With the program that comes with macOS.
++TEST_F(StainlessVaultSshAgentServiceTest, SignsForSshKeygen) {
++  Enable(true);
++  MakeVault();
++  const auto run = [&](const std::string& command) {
++    base::LaunchOptions options;
++    options.current_directory = directory_.GetPath();
++    options.environment["SSH_AUTH_SOCK"] = agent_->socket_path().value();
++    base::test::TestFuture<int> code;
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::WithBaseSyncPrimitives()},
++        base::BindOnce(
++            [](const std::string& command, const base::LaunchOptions& options) {
++              int code = -1;
++              base::LaunchProcess({"/bin/sh", "-c", command}, options)
++                  .WaitForExit(&code);
++              return code;
++            },
++            command, options),
++        code.GetCallback());
++    return code.Get();
++  };
++  ASSERT_EQ(run("echo synthetic > data"), 0);
++  for (const std::string type : {"ed25519", "ecdsa", "rsa"}) {
++    SCOPED_TRACE(type);
++    ASSERT_EQ(run("/usr/bin/ssh-keygen -q -N '' -t " + type + " -f " + type),
++              0);
++    const base::FilePath file = directory_.GetPath().AppendASCII(type);
++    std::string key;
++    ASSERT_TRUE(base::ReadFileToString(file, &key));
++    base::test::TestFuture<VaultResult, std::vector<mojom::FileEntryPtr>> done;
++    service_->ImportFile(base::ToVector(base::as_byte_span(key)), "",
++                         /*write=*/true, done.GetCallback());
++    ASSERT_EQ(done.Get<0>(), VaultResult::kOk);
++    // Only the vault has the private key now.
++    ASSERT_TRUE(base::DeleteFile(file));
++    const int prompts = platform_->prompts;
++    ASSERT_EQ(run("rm -f data.sig; /usr/bin/ssh-keygen -q -Y sign -n test -f " +
++                  type + ".pub data"),
++              0);
++    EXPECT_EQ(platform_->prompts, prompts + 1);
++    EXPECT_EQ(run("/usr/bin/ssh-keygen -q -Y check-novalidate -n test -s "
++                  "data.sig < data"),
++              0);
++  }
++}
++
++TEST_F(StainlessVaultSshAgentServiceTest, SplitsMessages) {
++  Enable(true);
++  MakeVault();
++  const auto socket = Connect();
++  ASSERT_TRUE(socket);
++  Send(*socket, {0, 0});
++  environment_.RunUntilIdle();
++  // The rest, a second message, and a size that is too large.
++  Send(*socket, {0, 1, 11, 0, 0, 0, 1, 17, 255, 255, 255, 255});
++  EXPECT_EQ(Receive(*socket).size(), 5u);
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/ssh_agent_socket.cc b/chrome/browser/stainless_vault/ssh_agent_socket.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7db3a43fe4a60422159c94857793053ea7609a90
+--- /dev/null
++++ b/chrome/browser/stainless_vault/ssh_agent_socket.cc
+@@ -0,0 +1,216 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/ssh_agent_socket.h"
++
++#include <unistd.h>
++
++#include <utility>
++
++#include "base/containers/extend.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/task/bind_post_task.h"
++#include "net/base/io_buffer.h"
++#include "net/base/net_errors.h"
++#include "net/socket/stream_socket.h"
++#include "net/socket/unix_domain_server_socket_posix.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++
++namespace stainless_vault {
++namespace {
++
++// OpenSSH's own agent has the same limit.
++constexpr size_t kMaxMessage = 256 * 1024;
++constexpr size_t kSizeBytes = 4;
++constexpr size_t kMaxConnections = 32;
++
++constexpr net::NetworkTrafficAnnotationTag kTraffic =
++    net::DefineNetworkTrafficAnnotation("stainless_ssh_agent", R"(
++      semantics {
++        sender: "Stainless vault"
++        description:
++          "Answers SSH programs on this Mac over a Unix socket. Nothing goes "
++          "to the network."
++        trigger: "A program asks for the vault's SSH keys or a signature."
++        data: "Public SSH keys, and signatures that the user agreed to."
++        destination: LOCAL
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Off by default. The vault's page turns it on."
++        policy_exception_justification: "Not implemented."
++      })");
++
++}  // namespace
++
++// Handles one message after the other.
++class SshAgentSocket::Connection {
++ public:
++  Connection(std::unique_ptr<net::StreamSocket> socket,
++             SshRequestHandler handler)
++      : socket_(std::move(socket)),
++        handler_(std::move(handler)),
++        buffer_(base::MakeRefCounted<net::IOBufferWithSize>(16 * 1024)) {}
++
++  // `close` deletes this.
++  void Start(base::OnceClosure close) {
++    close_ = std::move(close);
++    Read();
++  }
++
++ private:
++  void Read() {
++    const int result = socket_->Read(
++        buffer_.get(), buffer_->size(),
++        base::BindOnce(&Connection::OnRead, base::Unretained(this)));
++    if (result != net::ERR_IO_PENDING) {
++      OnRead(result);
++    }
++  }
++
++  void OnRead(int result) {
++    if (result <= 0) {
++      std::move(close_).Run();
++      return;
++    }
++    base::Extend(
++        received_,
++        base::as_bytes(buffer_->span().first(static_cast<size_t>(result))));
++    HandleMessage();
++  }
++
++  void HandleMessage() {
++    if (received_.size() < kSizeBytes) {
++      Read();
++      return;
++    }
++    const size_t size =
++        base::U32FromBigEndian(base::span(received_).first<kSizeBytes>());
++    if (size == 0 || size > kMaxMessage) {
++      std::move(close_).Run();
++      return;
++    }
++    if (received_.size() < kSizeBytes + size) {
++      Read();
++      return;
++    }
++    const auto end = received_.begin() + kSizeBytes + size;
++    const std::vector<uint8_t> request(received_.begin() + kSizeBytes, end);
++    received_.erase(received_.begin(), end);
++    handler_.Run(request, base::BindPostTaskToCurrentDefault(base::BindOnce(
++                              &Connection::Answer, weak_.GetWeakPtr())));
++  }
++
++  void Answer(const std::vector<uint8_t>& answer) {
++    std::vector<uint8_t> message;
++    base::Extend(message,
++                 base::U32ToBigEndian(static_cast<uint32_t>(answer.size())));
++    base::Extend(message, answer);
++    const int size = static_cast<int>(message.size());
++    answer_ = base::MakeRefCounted<net::DrainableIOBuffer>(
++        base::MakeRefCounted<net::VectorIOBuffer>(std::move(message)), size);
++    Write();
++  }
++
++  void Write() {
++    const int result = socket_->Write(
++        answer_.get(), answer_->BytesRemaining(),
++        base::BindOnce(&Connection::OnWritten, base::Unretained(this)),
++        kTraffic);
++    if (result != net::ERR_IO_PENDING) {
++      OnWritten(result);
++    }
++  }
++
++  void OnWritten(int result) {
++    if (result <= 0) {
++      std::move(close_).Run();
++      return;
++    }
++    answer_->DidConsume(result);
++    if (answer_->BytesRemaining() > 0) {
++      Write();
++      return;
++    }
++    HandleMessage();
++  }
++
++  const std::unique_ptr<net::StreamSocket> socket_;
++  const SshRequestHandler handler_;
++  base::OnceClosure close_;
++  const scoped_refptr<net::IOBufferWithSize> buffer_;
++  std::vector<uint8_t> received_;
++  scoped_refptr<net::DrainableIOBuffer> answer_;
++  base::WeakPtrFactory<Connection> weak_{this};
++};
++
++SshAgentSocket::SshAgentSocket(const std::string& path,
++                               SshRequestHandler handler,
++                               base::OnceCallback<void(bool)> listening)
++    : handler_(std::move(handler)),
++      socket_(std::make_unique<net::UnixDomainServerSocket>(
++          base::BindRepeating(
++              [](const net::UnixDomainServerSocket::Credentials& program) {
++                return program.user_id == geteuid();
++              }),
++          /*use_abstract_namespace=*/false)) {
++  const int result = socket_->BindAndListen(path, /*backlog=*/16);
++  if (result != net::OK) {
++    LOG(ERROR) << "The SSH agent has no socket: " << net::ErrorToString(result);
++    socket_.reset();
++    std::move(listening).Run(false);
++    return;
++  }
++  std::move(listening).Run(true);
++  Accept();
++}
++
++SshAgentSocket::~SshAgentSocket() = default;
++
++void SshAgentSocket::Accept() {
++  while (true) {
++    const int result = socket_->Accept(
++        &accepted_,
++        base::BindOnce(&SshAgentSocket::OnAccepted, base::Unretained(this)));
++    if (result == net::ERR_IO_PENDING) {
++      return;
++    }
++    if (result != net::OK) {
++      LOG(ERROR) << "The SSH agent stopped: " << net::ErrorToString(result);
++      return;
++    }
++    OnConnection();
++  }
++}
++
++void SshAgentSocket::OnAccepted(int result) {
++  if (result != net::OK) {
++    LOG(ERROR) << "The SSH agent stopped: " << net::ErrorToString(result);
++    return;
++  }
++  OnConnection();
++  Accept();
++}
++
++void SshAgentSocket::OnConnection() {
++  std::unique_ptr<net::StreamSocket> socket = std::move(accepted_);
++  if (connections_.size() >= kMaxConnections) {
++    return;
++  }
++  auto connection = std::make_unique<Connection>(std::move(socket), handler_);
++  Connection* const added = connection.get();
++  connections_.insert(std::move(connection));
++  added->Start(base::BindOnce(&SshAgentSocket::Close, base::Unretained(this),
++                              base::Unretained(added)));
++}
++
++void SshAgentSocket::Close(Connection* connection) {
++  connections_.erase(connections_.find(connection));
++}
++
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/ssh_agent_socket.h b/chrome/browser/stainless_vault/ssh_agent_socket.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6cfa8e2390bf5024d1e122f3c98ce5d53391a3fb
+--- /dev/null
++++ b/chrome/browser/stainless_vault/ssh_agent_socket.h
+@@ -0,0 +1,57 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VAULT_SSH_AGENT_SOCKET_H_
++#define CHROME_BROWSER_STAINLESS_VAULT_SSH_AGENT_SOCKET_H_
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/containers/flat_set.h"
++#include "base/containers/unique_ptr_adapters.h"
++#include "base/functional/callback.h"
++
++namespace net {
++class StreamSocket;
++class UnixDomainServerSocket;
++}  // namespace net
++
++namespace stainless_vault {
++
++// Gets a message of the agent protocol without its size, and returns the
++// answer in the same form.
++using SshRequestHandler = base::RepeatingCallback<void(
++    const std::vector<uint8_t>& request,
++    base::OnceCallback<void(const std::vector<uint8_t>& answer)> done)>;
++
++// Takes connections of the user's programs to a Unix socket. Needs a thread
++// that can watch files.
++class SshAgentSocket {
++ public:
++  // `listening` gets false if there can be no socket at `path`.
++  SshAgentSocket(const std::string& path,
++                 SshRequestHandler handler,
++                 base::OnceCallback<void(bool)> listening);
++  SshAgentSocket(const SshAgentSocket&) = delete;
++  SshAgentSocket& operator=(const SshAgentSocket&) = delete;
++  ~SshAgentSocket();
++
++ private:
++  class Connection;
++
++  void Accept();
++  void OnAccepted(int result);
++  void OnConnection();
++  void Close(Connection* connection);
++
++  const SshRequestHandler handler_;
++  std::unique_ptr<net::UnixDomainServerSocket> socket_;
++  std::unique_ptr<net::StreamSocket> accepted_;
++  base::flat_set<std::unique_ptr<Connection>, base::UniquePtrComparator>
++      connections_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // CHROME_BROWSER_STAINLESS_VAULT_SSH_AGENT_SOCKET_H_
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 7c13efd9b7856e3fdbeeeb80e44f4f2fe8dd3379..6d04ebbc8da87abcd92a8a33bd10cc32a66e4d47 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -221,6 +221,18 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   </select></p>
+   <p>It also locks when the Mac sleeps, the screen locks or another user takes
+   over.</p>
++  <details id="ssh-agent">
++    <summary>Use SSH keys in other programs</summary>
++    <p>Programs such as ssh and git can then sign in with the SSH keys of this
++    vault while Stainless is open and the vault is unlocked. You are asked for
++    every signature, and no program gets a key.</p>
++    <label><input id="ssh-agent-on" type="checkbox"> Answer programs on this
++    Mac</label>
++    <div id="ssh-agent-setup" hidden>
++      <p>Add this to the file .ssh/config in your home folder:</p>
++      <pre id="ssh-agent-config"></pre>
++    </div>
++  </details>
+   <details id="import">
+     <summary>Import passwords that Stainless saved</summary>
+     <p>This copies the passwords of this profile into the vault. The saved ones
+@@ -767,6 +779,10 @@ function render(state) {
+       (id, index) => row(id, 'Unreadable item ' + (index + 1), '',
+                          removeButton(id, 'unreadable item ' + (index + 1)))));
+   $('lock-after').value = state.lockAfter;
++  $('ssh-agent-on').checked = state.sshAgent;
++  $('ssh-agent-setup').hidden = !state.sshAgent;
++  $('ssh-agent-config').textContent =
++      'Host *\n  IdentityAgent "' + state.sshSocket + '"';
+   $('add-enclave').hidden = !state.hasEnclave;
+   $('add-enclave').textContent =
+       state.enclaveSlot ? 'Renew for this Mac' : 'Use on this Mac';
+@@ -844,6 +860,10 @@ onSubmit('unlock-passphrase', async () => {
+ });
+ onSubmit('unlock-recovery',
+     () => ask('unlock', 'recovery', $('unlock-recovery-text').value));
++$('ssh-agent-on').addEventListener('change', async () => {
++  await ask('setSshAgent', $('ssh-agent-on').checked);
++  await update();
++});
+ $('lock-after').addEventListener('change',
+     () => ask('setLockAfter', Number($('lock-after').value)));
+ $('add-enclave').addEventListener('click', () => changeSlot('enclave'));
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 40d6b7517c168c88c6b8126316545deac421c10e..496a722d7a2ef6a2146c01ffea8d63158fb233d7 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -13,6 +13,7 @@
+ #include "base/logging.h"
+ #include "base/power_monitor/power_monitor.h"
+ #include "base/rand_util.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversion_utils.h"
+@@ -121,6 +122,11 @@ VaultResult ToResult(mojom::UnlockResult result) {
+   }
+ }
+ 
++// The agent protocol's answer to what it does not do.
++std::vector<uint8_t> SshFailure() {
++  return {5};
++}
++
+ VaultService::ResultCallback AlwaysRun(VaultService::ResultCallback callback) {
+   return mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback),
+                                                      VaultResult::kCancelled);
+@@ -144,6 +150,7 @@ struct VaultService::UnconfirmedKey {
+ 
+ void RegisterVaultPrefs(PrefRegistrySimple* registry) {
+   registry->RegisterIntegerPref(kLockAfterMinutesPref, 15);
++  registry->RegisterBooleanPref(kSshAgentPref, false);
+ }
+ 
+ VaultService::SlotChanges::SlotChanges() = default;
+@@ -595,6 +602,60 @@ void VaultService::CreateSshKey(const std::string& title,
+                      AlwaysRun(std::move(callback))));
+ }
+ 
++void VaultService::AnswerSshRequest(const std::vector<uint8_t>& request,
++                                    SshCallback callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(SshFailure());
++    return;
++  }
++  worker_->AnswerSshRequest(
++      request, /*agreed=*/false,
++      base::BindOnce(&VaultService::OnSshRequest, session_factory_.GetWeakPtr(),
++                     request,
++                     mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                         std::move(callback), SshFailure())));
++}
++
++void VaultService::OnSshRequest(
++    const std::vector<uint8_t>& request,
++    SshCallback callback,
++    const std::optional<std::vector<uint8_t>>& answer,
++    const std::string& title) {
++  if (answer) {
++    std::move(callback).Run(*answer);
++    return;
++  }
++  if (!Begin({VaultState::kUnlocked})) {
++    std::move(callback).Run(SshFailure());
++    return;
++  }
++  platform_->AskForUser(
++      base::StrCat({u"use the SSH key “", base::UTF8ToUTF16(title),
++                    u"” for another program"}),
++      base::BindOnce(&VaultService::OnSshAllowed, session_factory_.GetWeakPtr(),
++                     request, std::move(callback)));
++}
++
++void VaultService::OnSshAllowed(const std::vector<uint8_t>& request,
++                                SshCallback callback,
++                                base::expected<void, EnclaveError> allowed) {
++  busy_ = false;
++  if (!allowed.has_value()) {
++    std::move(callback).Run(SshFailure());
++    return;
++  }
++  OnUsed();
++  worker_->AnswerSshRequest(
++      request, /*agreed=*/true,
++      base::BindOnce(
++          [](SshCallback callback,
++             const std::optional<std::vector<uint8_t>>& answer,
++             const std::string& title) {
++            std::move(callback).Run(answer.value_or(SshFailure()));
++          },
++          std::move(callback)));
++}
++
+ void VaultService::Put(const std::optional<ItemId>& id,
+                        mojom::ItemContentPtr content,
+                        ResultCallback callback) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 86c3ad39a71c9e69f2e67b4fbeab9c719602356f..f930e00b24e97eee751a353853ce41495c38d8ef 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -94,6 +94,9 @@ inline constexpr char kLockAfterMinutesPref[] =
+ inline constexpr int kLockAfterMinutesChoices[] = {1,  5,   15,  30,
+                                                    60, 240, 480, 0};
+ 
++// Whether programs can use the SSH keys.
++inline constexpr char kSshAgentPref[] = "stainless.vault.ssh_agent";
++
+ void RegisterVaultPrefs(PrefRegistrySimple* registry);
+ 
+ // The vault of one profile. It decides when the vault is open and asks for the
+@@ -186,6 +189,11 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void CreateSshKey(const std::string& title,
+                     const std::string& comment,
+                     ResultCallback callback);
++  // Answers a message to the SSH agent. Asks the user for every signature, and
++  // refuses everything while the vault is locked.
++  using SshCallback = base::OnceCallback<void(const std::vector<uint8_t>&)>;
++  void AnswerSshRequest(const std::vector<uint8_t>& request,
++                        SshCallback callback);
+   void Put(const std::optional<ItemId>& id,
+            mojom::ItemContentPtr content,
+            ResultCallback callback);
+@@ -392,6 +400,13 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                        base::expected<void, EnclaveError> allowed);
+   void OnExported(ExportCallback callback,
+                   const std::optional<std::vector<uint8_t>>& file);
++  void OnSshRequest(const std::vector<uint8_t>& request,
++                    SshCallback callback,
++                    const std::optional<std::vector<uint8_t>>& answer,
++                    const std::string& title);
++  void OnSshAllowed(const std::vector<uint8_t>& request,
++                    SshCallback callback,
++                    base::expected<void, EnclaveError> allowed);
+   void OnChange(ResultCallback callback, mojom::ChangePtr change);
+   void OnWritten(ResultCallback callback, bool written);
+ 
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 218b404e5429aa078714f7c8018fad7775baf32d..3957d6c79172d96ae8d6b394a1635ce302eaad84 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -22,6 +22,8 @@
+ #include "chrome/browser/password_manager/factories/profile_password_store_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/stainless_vault/chromium_passwords.h"
++#include "chrome/browser/stainless_vault/ssh_agent_service.h"
++#include "chrome/browser/stainless_vault/ssh_agent_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_page.h"
+ #include "chrome/browser/stainless_vault/vault_service.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+@@ -193,6 +195,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("deleteVault", 1, &VaultHandler::DeleteVault);
+     Register("changeSlot", 3, &VaultHandler::ChangeSlot);
+     Register("setLockAfter", 2, &VaultHandler::SetLockAfter);
++    Register("setSshAgent", 2, &VaultHandler::SetSshAgent);
+   }
+ 
+   void OnJavascriptAllowed() override {
+@@ -272,6 +275,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+   void SendState(base::Value callback,
+                  std::vector<mojom::ItemSummaryPtr> summaries) {
+     const VaultService& vault = *service();
++    const SshAgentService& agent = *ssh_agent();
+     base::ListValue items;
+     for (const auto& item : summaries) {
+       base::ListValue sites;
+@@ -312,6 +316,8 @@ class VaultHandler final : public content::WebUIMessageHandler,
+             .Set("state", StateName(vault.state()))
+             .Set("hasEnclave", vault.HasEnclave())
+             .Set("lockAfter", vault.lock_after_minutes())
++            .Set("sshAgent", agent.state() == SshAgentService::State::kOn)
++            .Set("sshSocket", agent.socket_path().value())
+             .Set("enclaveSlot", vault.HasSlot(SlotType::kEnclave))
+             .Set("passphraseSlot", vault.HasSlot(SlotType::kPassphrase))
+             .Set("items", std::move(items))
+@@ -742,6 +748,30 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Resolve(callback.Clone(), VaultResult::kOk);
+   }
+ 
++  void SetSshAgent(VaultService&,
++                   const base::Value& callback,
++                   const base::ListValue& args) {
++    const bool enabled = args[1].GetBool();
++    ssh_agent()->SetEnabled(
++        enabled, base::BindOnce(&VaultHandler::OnSshAgent, weak_.GetWeakPtr(),
++                                callback.Clone(), enabled));
++  }
++
++  void OnSshAgent(base::Value callback, bool enabled) {
++    const bool failed =
++        enabled && ssh_agent()->state() != SshAgentService::State::kOn;
++    if (failed) {
++      // Do not try again at every start.
++      ssh_agent()->SetEnabled(false, base::DoNothing());
++    }
++    Resolve(std::move(callback),
++            failed ? VaultResult::kFailed : VaultResult::kOk);
++  }
++
++  SshAgentService* ssh_agent() {
++    return SshAgentServiceFactory::GetForProfile(Profile::FromWebUI(web_ui()));
++  }
++
+   // This page shows a recovery key that is not in use yet.
+   bool setting_up_ = false;
+   std::unique_ptr<ChromiumPasswords> saved_passwords_;
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 7dde9e0f267406182c203a253a65ef633fb32c89..2b3e26bfc42a627714528e9e253cc0fe8a2024b2 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -58,6 +58,8 @@ source_set("worker") {
+     "worker/passkey.h",
+     "worker/process_hardening.h",
+     "worker/process_hardening_mac.cc",
++    "worker/ssh_agent.cc",
++    "worker/ssh_agent.h",
+     "worker/ssh_key.cc",
+     "worker/ssh_key.h",
+     "worker/vault_worker.cc",
+@@ -96,6 +98,7 @@ source_set("unit_tests") {
+     "worker/import_file_unittest.cc",
+     "worker/item_unittest.cc",
+     "worker/passkey_unittest.cc",
++    "worker/ssh_agent_unittest.cc",
+     "worker/ssh_key_unittest.cc",
+     "worker/vault_worker_unittest.cc",
+   ]
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index dbdbea2cbc9b8e6409fe8a6ff4a63477039bc293..30ad9e5a81c9a79ec6dd593089ccdf01b195f904 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -337,6 +337,11 @@ interface VaultWorker {
+   Export(string passphrase) => (array<uint8>? file);
+   // Adds a new key. Put() can only change its title, comment and note.
+   CreateSshKey(string title, string comment) => (Change? change);
++  // Answers a program that uses the vault as its SSH agent. Without an answer,
++  // the user has to agree first to sign with the key that has this title. Then
++  // the same request with `agreed` signs.
++  AnswerSshRequest(array<uint8> request, bool agreed)
++      => (array<uint8>? answer, string title);
+   // Adds items from somewhere else. Without `write` it only says what would
+   // happen. Returns nothing if they do not fit.
+   Import(array<ItemContent> items, bool write) => (ImportReport? report);
+diff --git a/components/stainless_vault/worker/ssh_agent.cc b/components/stainless_vault/worker/ssh_agent.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4db657af79de14ae7d5b0a92e2e7706fa505d50c
+--- /dev/null
++++ b/components/stainless_vault/worker/ssh_agent.cc
+@@ -0,0 +1,97 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/ssh_agent.h"
++
++#include "base/containers/extend.h"
++#include "base/containers/span_reader.h"
++#include "base/numerics/byte_conversions.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr uint8_t kFailure = 5;
++constexpr uint8_t kListKeys = 11;
++constexpr uint8_t kKeys = 12;
++constexpr uint8_t kSign = 13;
++constexpr uint8_t kSignature = 14;
++
++std::optional<std::vector<uint8_t>> ReadBytes(
++    base::SpanReader<const uint8_t>& reader) {
++  uint32_t size;
++  if (!reader.ReadU32BigEndian(size)) {
++    return std::nullopt;
++  }
++  const auto bytes = reader.Read(size);
++  if (!bytes) {
++    return std::nullopt;
++  }
++  return std::vector<uint8_t>(bytes->begin(), bytes->end());
++}
++
++void AddNumber(std::vector<uint8_t>& to, size_t number) {
++  base::Extend(to, base::U32ToBigEndian(static_cast<uint32_t>(number)));
++}
++
++void AddBytes(std::vector<uint8_t>& to, base::span<const uint8_t> bytes) {
++  AddNumber(to, bytes.size());
++  base::Extend(to, bytes);
++}
++
++}  // namespace
++
++SshAgentRequest::SshAgentRequest() = default;
++SshAgentRequest::SshAgentRequest(SshAgentRequest&&) = default;
++SshAgentRequest& SshAgentRequest::operator=(SshAgentRequest&&) = default;
++SshAgentRequest::~SshAgentRequest() = default;
++
++std::optional<SshAgentRequest> ReadSshAgentRequest(
++    base::span<const uint8_t> message) {
++  base::SpanReader reader(message);
++  uint8_t type;
++  if (!reader.ReadU8BigEndian(type)) {
++    return std::nullopt;
++  }
++  SshAgentRequest request;
++  if (type == kListKeys) {
++    if (reader.remaining() != 0) {
++      return std::nullopt;
++    }
++    return request;
++  }
++  if (type != kSign) {
++    return std::nullopt;
++  }
++  request.type = SshAgentRequest::Type::kSign;
++  auto public_key = ReadBytes(reader);
++  auto data = public_key ? ReadBytes(reader) : std::nullopt;
++  if (!data || !reader.ReadU32BigEndian(request.flags) ||
++      reader.remaining() != 0) {
++    return std::nullopt;
++  }
++  request.public_key = *std::move(public_key);
++  request.data = *std::move(data);
++  return request;
++}
++
++std::vector<uint8_t> SshAgentFailure() {
++  return {kFailure};
++}
++
++std::vector<uint8_t> SshAgentKeys(
++    const std::vector<std::pair<std::vector<uint8_t>, std::string>>& keys) {
++  std::vector<uint8_t> message = {kKeys};
++  AddNumber(message, keys.size());
++  for (const auto& [public_key, comment] : keys) {
++    AddBytes(message, public_key);
++    AddBytes(message, base::as_byte_span(comment));
++  }
++  return message;
++}
++
++std::vector<uint8_t> SshAgentSignature(base::span<const uint8_t> signature) {
++  std::vector<uint8_t> message = {kSignature};
++  AddBytes(message, signature);
++  return message;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/ssh_agent.h b/components/stainless_vault/worker/ssh_agent.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f037ccff9cc5906ea225436c729d782ba02b442
+--- /dev/null
++++ b/components/stainless_vault/worker/ssh_agent.h
+@@ -0,0 +1,47 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_WORKER_SSH_AGENT_H_
++#define COMPONENTS_STAINLESS_VAULT_WORKER_SSH_AGENT_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/containers/span.h"
++
++namespace stainless_vault {
++
++// Messages of https://datatracker.ietf.org/doc/draft-ietf-sshm-ssh-agent/,
++// without the size in front.
++
++struct SshAgentRequest {
++  enum class Type { kList, kSign };
++
++  SshAgentRequest();
++  SshAgentRequest(SshAgentRequest&&);
++  SshAgentRequest& operator=(SshAgentRequest&&);
++  ~SshAgentRequest();
++
++  Type type = Type::kList;
++  // Only for kSign.
++  std::vector<uint8_t> public_key;
++  std::vector<uint8_t> data;
++  uint32_t flags = 0;
++};
++
++// Returns nothing for what the vault does not do, such as adding a key. The
++// answer to that is SshAgentFailure().
++std::optional<SshAgentRequest> ReadSshAgentRequest(
++    base::span<const uint8_t> message);
++
++std::vector<uint8_t> SshAgentFailure();
++// The public keys and their comments.
++std::vector<uint8_t> SshAgentKeys(
++    const std::vector<std::pair<std::vector<uint8_t>, std::string>>& keys);
++std::vector<uint8_t> SshAgentSignature(base::span<const uint8_t> signature);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_WORKER_SSH_AGENT_H_
+diff --git a/components/stainless_vault/worker/ssh_agent_unittest.cc b/components/stainless_vault/worker/ssh_agent_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d437efa022436c19223b0709a781e220559af95
+--- /dev/null
++++ b/components/stainless_vault/worker/ssh_agent_unittest.cc
+@@ -0,0 +1,48 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/worker/ssh_agent.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++using Bytes = std::vector<uint8_t>;
++
++TEST(StainlessVaultSshAgentTest, ReadsRequests) {
++  const auto list = ReadSshAgentRequest(Bytes{11});
++  ASSERT_TRUE(list);
++  EXPECT_EQ(list->type, SshAgentRequest::Type::kList);
++
++  const auto sign = ReadSshAgentRequest(
++      Bytes{13, 0, 0, 0, 1, 7, 0, 0, 0, 2, 8, 9, 0, 0, 0, 4});
++  ASSERT_TRUE(sign);
++  EXPECT_EQ(sign->type, SshAgentRequest::Type::kSign);
++  EXPECT_EQ(sign->public_key, Bytes({7}));
++  EXPECT_EQ(sign->data, Bytes({8, 9}));
++  EXPECT_EQ(sign->flags, 4u);
++}
++
++TEST(StainlessVaultSshAgentTest, RefusesTheRest) {
++  for (const Bytes& message :
++       {Bytes{}, Bytes{11, 0},
++        // Adding a key, removing all, and an extension.
++        Bytes{17}, Bytes{19}, Bytes{27, 0, 0, 0, 0},
++        // Too short, too long, and a size that is larger than the message.
++        Bytes{13, 0, 0, 0, 1, 7, 0, 0, 0, 0},
++        Bytes{13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
++        Bytes{13, 255, 255, 255, 255, 7}}) {
++    EXPECT_FALSE(ReadSshAgentRequest(message));
++  }
++}
++
++TEST(StainlessVaultSshAgentTest, WritesAnswers) {
++  EXPECT_EQ(SshAgentFailure(), Bytes({5}));
++  EXPECT_EQ(SshAgentKeys({}), Bytes({12, 0, 0, 0, 0}));
++  EXPECT_EQ(SshAgentKeys({{{7}, "a"}}),
++            Bytes({12, 0, 0, 0, 1, 0, 0, 0, 1, 7, 0, 0, 0, 1, 'a'}));
++  EXPECT_EQ(SshAgentSignature(Bytes{1, 2}), Bytes({14, 0, 0, 0, 2, 1, 2}));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/ssh_key.cc b/components/stainless_vault/worker/ssh_key.cc
+index 352056e4f678c10b1dd5cff797ebe459d61bd19a..da47028dfbc03f2be2717669970706ea2ab460c6 100644
+--- a/components/stainless_vault/worker/ssh_key.cc
++++ b/components/stainless_vault/worker/ssh_key.cc
+@@ -16,9 +16,11 @@
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_util.h"
+ #include "crypto/openssl_util.h"
++#include "crypto/sign.h"
+ #include "third_party/boringssl/src/include/openssl/base.h"
+ #include "third_party/boringssl/src/include/openssl/bn.h"
+ #include "third_party/boringssl/src/include/openssl/bytestring.h"
++#include "third_party/boringssl/src/include/openssl/ecdsa.h"
+ #include "third_party/boringssl/src/include/openssl/evp.h"
+ #include "third_party/boringssl/src/include/openssl/mem.h"
+ #include "third_party/boringssl/src/include/openssl/rsa.h"
+@@ -343,4 +345,39 @@ std::string SshKey::PublicKeyLine() const {
+   return line;
+ }
+ 
++std::optional<std::vector<uint8_t>> SshKey::Sign(base::span<const uint8_t> data,
++                                                 uint32_t flags) const {
++  constexpr uint32_t kRsaSha256 = 2;
++  constexpr uint32_t kRsaSha512 = 4;
++  std::string_view algorithm = type();
++  std::vector<uint8_t> signature;
++  if (key_.IsEd25519()) {
++    signature = crypto::sign::Sign(crypto::sign::ED25519, key_, data);
++  } else if (key_.IsEcP256()) {
++    const std::vector<uint8_t> der =
++        crypto::sign::Sign(crypto::sign::ECDSA_SHA256, key_, data);
++    const bssl::UniquePtr<ECDSA_SIG> parsed(
++        ECDSA_SIG_from_bytes(der.data(), der.size()));
++    CHECK(parsed);
++    bssl::ScopedCBB cbb;
++    CHECK(CBB_init(cbb.get(), 80));
++    AddNumber(*cbb.get(), ECDSA_SIG_get0_r(parsed.get()));
++    AddNumber(*cbb.get(), ECDSA_SIG_get0_s(parsed.get()));
++    signature = Finish(*cbb.get());
++  } else if (flags & kRsaSha512) {
++    algorithm = "rsa-sha2-512";
++    signature = crypto::sign::Sign(crypto::sign::RSA_PKCS1_SHA512, key_, data);
++  } else if (flags & kRsaSha256) {
++    algorithm = "rsa-sha2-256";
++    signature = crypto::sign::Sign(crypto::sign::RSA_PKCS1_SHA256, key_, data);
++  } else {
++    return std::nullopt;
++  }
++  bssl::ScopedCBB cbb;
++  CHECK(CBB_init(cbb.get(), signature.size() + 32));
++  AddString(*cbb.get(), base::as_byte_span(algorithm));
++  AddString(*cbb.get(), signature);
++  return Finish(*cbb.get());
++}
++
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/worker/ssh_key.h b/components/stainless_vault/worker/ssh_key.h
+index 32845bbf1a4a2915028db76657ded2daef8185bf..702c82985f3504bc6545f37e479bf57bee8c2ca1 100644
+--- a/components/stainless_vault/worker/ssh_key.h
++++ b/components/stainless_vault/worker/ssh_key.h
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "base/containers/flat_map.h"
++#include "base/containers/span.h"
+ #include "base/types/expected.h"
+ #include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
+ #include "crypto/keypair.h"
+@@ -51,6 +52,11 @@ class SshKey {
+   // A line for authorized_keys, or for a website.
+   std::string PublicKeyLine() const;
+ 
++  // Signs for SSH. `flags` are those of the agent protocol. Returns nothing if
++  // the program wants RSA with SHA-1.
++  std::optional<std::vector<uint8_t>> Sign(base::span<const uint8_t> data,
++                                           uint32_t flags) const;
++
+   // Usually says whose key it is.
+   std::string comment;
+ 
+diff --git a/components/stainless_vault/worker/ssh_key_unittest.cc b/components/stainless_vault/worker/ssh_key_unittest.cc
+index 4a5e55a8836e0563f64057fa4ec9e5f3ab5c2a98..d2c181f14c59ad64521440ab9fc8e870e6b236de 100644
+--- a/components/stainless_vault/worker/ssh_key_unittest.cc
++++ b/components/stainless_vault/worker/ssh_key_unittest.cc
+@@ -2,6 +2,8 @@
+ 
+ #include "components/stainless_vault/worker/ssh_key.h"
+ 
++#include "base/containers/span.h"
++#include "base/numerics/byte_conversions.h"
+ #include "base/strings/strcat.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -139,6 +141,26 @@ TEST(StainlessVaultSshKeyTest, MakesANewKey) {
+   EXPECT_EQ(key.PublicKeyLine(), line + " assh-ed25519 b");
+ }
+ 
++TEST(StainlessVaultSshKeyTest, Signs) {
++  const std::vector<uint8_t> data = {1, 2, 3};
++  const auto algorithm = [&](const char* file, uint32_t flags) {
++    const auto signature = SshKey::FromFile(Pem(file))->Sign(data, flags);
++    if (!signature) {
++      return std::string();
++    }
++    const auto size =
++        base::U32FromBigEndian(base::span(*signature).first<4u>());
++    return std::string(
++        base::as_string_view(base::span(*signature).subspan(4u, size)));
++  };
++  EXPECT_EQ(algorithm(kEd25519File, 0), "ssh-ed25519");
++  EXPECT_EQ(algorithm(kEcdsaFile, 0), "ecdsa-sha2-nistp256");
++  EXPECT_EQ(algorithm(kRsaFile, 2), "rsa-sha2-256");
++  EXPECT_EQ(algorithm(kRsaFile, 4), "rsa-sha2-512");
++  // SHA-1.
++  EXPECT_EQ(algorithm(kRsaFile, 0), "");
++}
++
+ TEST(StainlessVaultSshKeyTest, RefusesOtherFields) {
+   EXPECT_FALSE(SshKey::FromFields({}));
+   EXPECT_FALSE(SshKey::FromFields({{mojom::Field::kSshKey, "AAAA"}}));
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 80d5f9f2edcb7ef7041e25e8fe0914a6116cbb50..f8041ffbc1cfdd83c04d3c55a7b3df17df5ef5de 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -21,6 +21,7 @@
+ #include "components/stainless_vault/worker/cxf.h"
+ #include "components/stainless_vault/worker/import_file.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
++#include "components/stainless_vault/worker/ssh_agent.h"
+ #include "components/stainless_vault/worker/ssh_key.h"
+ #include "crypto/keypair.h"
+ #include "crypto/random.h"
+@@ -534,6 +535,52 @@ void VaultWorker::CreateSshKey(const std::string& title,
+   std::move(callback).Run(report ? std::move(report->change) : nullptr);
+ }
+ 
++void VaultWorker::AnswerSshRequest(const std::vector<uint8_t>& message,
++                                   bool agreed,
++                                   AnswerSshRequestCallback callback) {
++  const auto request = ReadSshAgentRequest(message);
++  if (!loaded_ || !request) {
++    std::move(callback).Run(SshAgentFailure(), "");
++    return;
++  }
++  std::vector<std::pair<std::vector<uint8_t>, std::string>> keys;
++  for (const auto& [id, entry] : entries_) {
++    if (entry.summary->kind != mojom::ItemKind::kSshKey) {
++      continue;
++    }
++    const std::optional<Item> item = OpenItem(entry.sealed);
++    const auto key =
++        item ? SshKey::FromFields(item->content->fields) : std::nullopt;
++    if (!key) {
++      continue;
++    }
++    const std::string& title = entry.summary->title;
++    if (request->type == SshAgentRequest::Type::kList) {
++      keys.emplace_back(key->PublicKey(),
++                        key->comment.empty() ? title : key->comment);
++      continue;
++    }
++    if (key->PublicKey() != request->public_key) {
++      continue;
++    }
++    // Also without `agreed`, so that nobody is asked for what does not work.
++    const auto signature = key->Sign(request->data, request->flags);
++    if (!signature) {
++      break;
++    }
++    if (!agreed) {
++      std::move(callback).Run(std::nullopt, title);
++      return;
++    }
++    std::move(callback).Run(SshAgentSignature(*signature), title);
++    return;
++  }
++  std::move(callback).Run(request->type == SshAgentRequest::Type::kList
++                              ? SshAgentKeys(keys)
++                              : SshAgentFailure(),
++                          "");
++}
++
+ void VaultWorker::Import(std::vector<mojom::ItemContentPtr> items,
+                          bool write,
+                          ImportCallback callback) {
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index e73a8d87553f74a4b4b90d4ea12a09cd4eb56227..73e9dc7dfc21bf8616ad5d3dd31f9b0cfdce8da2 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -55,6 +55,9 @@ class VaultWorker : public mojom::VaultWorker {
+   void CreateSshKey(const std::string& title,
+                     const std::string& comment,
+                     CreateSshKeyCallback callback) override;
++  void AnswerSshRequest(const std::vector<uint8_t>& request,
++                        bool agreed,
++                        AnswerSshRequestCallback callback) override;
+   void Import(std::vector<mojom::ItemContentPtr> items,
+               bool write,
+               ImportCallback callback) override;
