@@ -1457,6 +1457,7 @@ fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
 }
 
 const VAULT_TITLE: &str = "Synthetic vault note";
+const VAULT_CODE_KEY: &str = "GEZDGNBVGY3TQOJQ";
 const VAULT_TEXT: &str = "MARKED-SECRET-VAULT-TEXT";
 const VAULT_PASSPHRASE: &str = "synthetic smoke passphrase";
 
@@ -1469,7 +1470,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
             "/execute/async",
             json!({
                 "script": format!(r#"
-                    const [title, text, passphrase, site, done] = arguments;
+                    const [title, text, passphrase, site, codeKey, done] = arguments;
                     const $ = id => document.getElementById(id);
                     const deadline = Date.now() + 20000;
                     const state = () => document.body.dataset.state;
@@ -1482,7 +1483,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
                     const submit = form => $(form).requestSubmit();
                     (async () => {{ {script} }})().then(done, error => done({{error: String(error)}}));
                 "#),
-                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, site]
+                "args": [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, site, VAULT_CODE_KEY]
             }),
         )?;
         ensure!(page["error"].is_null(), "Vault, {what}: {page}");
@@ -1545,9 +1546,15 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
         submit('password-editor');
         await until(() => status().includes('need HTTPS'));
         $('sites').value = 'vault.example.test/login\n' + site;
+        $('code-key').value = 'not a key';
+        submit('password-editor');
+        await until(() => status().includes('not a key for one-time codes'));
+        $('code-key').value = codeKey;
         submit('password-editor');
         await until(() => $('items').children.length === 2);
         const saved = [...$('items').children].find(item => item.textContent.includes('synthetic-user'));
+        [...saved.querySelectorAll('button')].find(button => button.textContent === 'Copy code').click();
+        await until(() => status().includes('could not confirm'));
         saved.querySelector('button').click();
         const sites = $('sites').value.split('\n');
         $('show-password').click();
@@ -1566,7 +1573,7 @@ fn check_vault(driver: &Driver, session: &str, profile: &Path, site: &str) -> Re
         if (!$('import-now').hidden || !$('delete-imported').hidden) {
           throw new Error('The import offers something without saved passwords');
         }
-        const refused = $('editor').hidden && !$('password').value && !document.body.innerText.includes(text);
+        const refused = $('editor').hidden && !$('password').value && !$('code-key').value && !document.body.innerText.includes(text);
         $('lock').click();
         await until(() => state() === 'locked');
         return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value,
@@ -1670,7 +1677,7 @@ fn check_vault_storage(profile: &Path) -> Result<()> {
                 // Both encodings are valid UTF-8, because the marks are ASCII.
                 let bytes = fs::read(entry.path())?;
                 let content = String::from_utf8_lossy(&bytes);
-                for marked in [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE] {
+                for marked in [VAULT_TITLE, VAULT_TEXT, VAULT_PASSPHRASE, VAULT_CODE_KEY] {
                     let utf16: String = marked.chars().flat_map(|letter| [letter, '\0']).collect();
                     ensure!(
                         !content.contains(marked) && !content.contains(&utf16),
