@@ -195,7 +195,8 @@ or until the vault locks, because a browser opens several connections to one sit
 - Only after you choose the item. Nothing is filled when a page loads. The browser process reads the passwords for
   that origin when the form appears, because Chromium compares them with what you type. The page's process gets
   one only after the choice.
-- A frame from another origin is not filled. Later: unless you confirm a prompt that names both sites.
+- A form in a frame of another origin is filled only after a prompt that names both sites, every time. Every page
+  around it must be one the vault could fill itself, so not plain HTTP.
 - A site whose address looks like one of your saved sites gets a warning and no suggestion. The check reuses
   Chromium's lookalike code and runs in the worker, on this Mac.
 - If a site has a passkey, it is offered before the password.
@@ -281,7 +282,7 @@ It extends the [architecture threat model](architecture-threat-model.md#threat-m
 | Stolen Mac, disk copy or backup | Items need the enclave with the user's presence, the passphrase or the recovery key | A weak passphrase can be guessed offline. FileVault still matters for everything else |
 | Someone at the unlocked Mac | Idle and screen locks; asks again before values are shown, copied or exported | They can fill sites until the vault locks |
 | Phishing or a lookalike site | Exact origin, lookalike warning, passkeys first | A value you type or paste yourself |
-| Malicious site or script | No fill without a choice, no fill in foreign frames, no way to learn whether an item exists | The page that is filled can read the value, and so can its scripts |
+| Malicious site or script | No fill without a choice, a prompt for foreign frames, no way to learn whether an item exists | The page that is filled can read the value, and so can its scripts |
 | Compromised renderer | No access to the worker. The browser takes the origin from its own records, not from the renderer | It gets the value filled into that site |
 | Malicious extension | No vault interface for extensions | An extension with access to a site can read what is filled there |
 | Taken over browser process | Never holds the vault key; must ask again for sensitive actions | While unlocked it can request items one by one, and it draws the prompts |
@@ -342,8 +343,8 @@ Each step is one pull request that is useful or harmless on its own. Nothing sho
 3. The Secure Enclave slot with a prototype of the prompt. *Done:* `components/stainless_vault/enclave`, except
    that a person still has to [check the prompt](#checking-the-prompt)
 4. Create, unlock, lock, recover and delete a vault, with secure notes. *Done:* `chrome/browser/stainless_vault`
-5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium. *Still open:* the question for
-   frames of other sites
+5. Passwords: saving, exact-origin filling, lookalike warning, import from Chromium, and the question for
+   frames of other sites. *Done*
 6. One-time codes, API tokens, copy and reveal.
 7. CSV and CXF import, encrypted export
 8. Passkeys: [websites can use them](#passkeys-on-websites), they can be imported and exported, and one can be tied

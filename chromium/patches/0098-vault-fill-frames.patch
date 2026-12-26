@@ -1,0 +1,549 @@
+diff --git a/chrome/browser/password_manager/chrome_password_manager_client.cc b/chrome/browser/password_manager/chrome_password_manager_client.cc
+index 05673c247d93fd7fcd52e7c6ffdddab6db1d043a..d7c49160dc7f73a01684b765294249a24dab939a 100644
+--- a/chrome/browser/password_manager/chrome_password_manager_client.cc
++++ b/chrome/browser/password_manager/chrome_password_manager_client.cc
+@@ -567,6 +567,10 @@ void ChromePasswordManagerClient::FocusedInputChanged(
+     PasswordManagerDriver* driver,
+     autofill::FieldRendererId focused_field_id,
+     autofill::mojom::FocusedFieldType focused_field_type) {
++#if BUILDFLAG(IS_MAC)
++  focused_driver_ = driver->AsWeakPtr();
++  focused_field_ = focused_field_id;
++#endif  // BUILDFLAG(IS_MAC)
+ #if BUILDFLAG(IS_ANDROID)
+   // If there was a timer waiting for passkeys before showing a bottom sheet,
+   // cancel it because the original element is no longer focused.
+@@ -1492,17 +1496,38 @@ void ChromePasswordManagerClient::OnVaultChanged() {
+   password_manager_.UpdateFormManagers();
+ }
+ 
++namespace {
++
++// The origins around the frame that are not its own, the outermost last.
++std::vector<url::Origin> OtherSitesAround(PasswordManagerDriver& driver) {
++  std::vector<url::Origin> origins;
++  const url::Origin site = driver.GetLastCommittedOrigin();
++  for (content::RenderFrameHost* frame =
++           static_cast<password_manager::ContentPasswordManagerDriver&>(driver)
++               .render_frame_host()
++               ->GetParentOrOuterDocument();
++       frame; frame = frame->GetParentOrOuterDocument()) {
++    if (!frame->GetLastCommittedOrigin().IsSameOriginWith(site)) {
++      origins.push_back(frame->GetLastCommittedOrigin());
++    }
++  }
++  return origins;
++}
++
++}  // namespace
++
+ std::vector<password_manager::PasswordManagerClient::StainlessVaultHint>
+ ChromePasswordManagerClient::GetStainlessVaultHints(
+     password_manager::PasswordManagerDriver* driver) const {
+   const auto* vault =
+       stainless_vault::VaultServiceFactory::GetForProfile(GetProfile());
+-  if (!vault || !driver || driver->HasCrossOriginAncestor() ||
++  if (!vault || !driver ||
+       !IsFillingEnabled(driver->GetLastCommittedOrigin(),
+                         driver->GetLastCommittedURL())) {
+     return {};
+   }
+-  return stainless_vault::GetHints(*vault, driver->GetLastCommittedOrigin());
++  return stainless_vault::GetHints(*vault, driver->GetLastCommittedOrigin(),
++                                   OtherSitesAround(*driver));
+ }
+ 
+ void ChromePasswordManagerClient::AcceptStainlessVaultHint(
+@@ -1514,7 +1539,7 @@ void ChromePasswordManagerClient::AcceptStainlessVaultHint(
+     return;
+   }
+   stainless_vault::AcceptHint(
+-      *vault, driver->GetLastCommittedOrigin(), id,
++      *vault, driver->GetLastCommittedOrigin(), OtherSitesAround(*driver), id,
+       base::BindOnce(
+           [](base::WeakPtr<content::WebContents> tab) {
+             if (tab) {
+@@ -1527,7 +1552,31 @@ void ChromePasswordManagerClient::AcceptStainlessVaultHint(
+                   {});
+             }
+           },
+-          web_contents()->GetWeakPtr()));
++          web_contents()->GetWeakPtr()),
++      base::BindOnce(&ChromePasswordManagerClient::FillFromStainlessVault,
++                     weak_ptr_factory_.GetWeakPtr(), driver->AsWeakPtr(),
++                     driver->GetLastCommittedOrigin(),
++                     focused_driver_.get() == driver
++                         ? focused_field_
++                         : autofill::FieldRendererId()));
++}
++
++void ChromePasswordManagerClient::FillFromStainlessVault(
++    base::WeakPtr<password_manager::PasswordManagerDriver> driver,
++    const url::Origin& site,
++    autofill::FieldRendererId field,
++    const stainless_vault::VaultService::Login& login) {
++  // The frame may have changed while the user was asked.
++  if (!driver || !driver->GetLastCommittedOrigin().IsSameOriginWith(site)) {
++    return;
++  }
++  if (const PasswordForm* form =
++          password_manager_.GetParsedObservedForm(driver.get(), field)) {
++    driver->FillSuggestionById(
++        form->username_element_renderer_id, form->password_element_renderer_id,
++        base::UTF8ToUTF16(login.username), base::UTF8ToUTF16(login.password),
++        autofill::AutofillSuggestionTriggerSource::kFormControlElementClicked);
++  }
+ }
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+diff --git a/chrome/browser/password_manager/chrome_password_manager_client.h b/chrome/browser/password_manager/chrome_password_manager_client.h
+index 9f074a1d63e3343578578f55306abad858ea4b93..036bf8653d13e08020cf7380fbd5b0272c44409c 100644
+--- a/chrome/browser/password_manager/chrome_password_manager_client.h
++++ b/chrome/browser/password_manager/chrome_password_manager_client.h
+@@ -160,6 +160,11 @@ class ChromePasswordManagerClient
+ #if BUILDFLAG(IS_MAC)
+   std::vector<StainlessVaultHint> GetStainlessVaultHints(
+       password_manager::PasswordManagerDriver* driver) const override;
++  void FillFromStainlessVault(
++      base::WeakPtr<password_manager::PasswordManagerDriver> driver,
++      const url::Origin& site,
++      autofill::FieldRendererId field,
++      const stainless_vault::VaultService::Login& login);
+   void AcceptStainlessVaultHint(password_manager::PasswordManagerDriver* driver,
+                                 const std::string& id) override;
+ #endif  // BUILDFLAG(IS_MAC)
+@@ -671,6 +676,9 @@ class ChromePasswordManagerClient
+   base::ScopedObservation<stainless_vault::VaultService,
+                           stainless_vault::VaultService::Observer>
+       vault_observation_{this};
++  // The login field that a row of the vault belongs to.
++  base::WeakPtr<password_manager::PasswordManagerDriver> focused_driver_;
++  autofill::FieldRendererId focused_field_;
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+   // Observes `AutofillManager`s of the `WebContents` that `this` belongs to.
+diff --git a/chrome/browser/stainless_vault/vault_hints.cc b/chrome/browser/stainless_vault/vault_hints.cc
+index c9c548bb6b2b6cc60bdf52102e6994c5941e0e24..6a904439c56072b2f5589561a18b250c5fd21290 100644
+--- a/chrome/browser/stainless_vault/vault_hints.cc
++++ b/chrome/browser/stainless_vault/vault_hints.cc
+@@ -23,21 +23,35 @@ namespace {
+ constexpr char kUnlock[] = "unlock";
+ constexpr char kWarning[] = "warning";
+ constexpr std::string_view kAdd = "add:";
++constexpr std::string_view kFill = "fill:";
+ constexpr size_t kMaxRelated = 3;
+ 
+ }  // namespace
+ 
+ std::vector<password_manager::PasswordManagerClient::StainlessVaultHint>
+-GetHints(const VaultService& vault, const url::Origin& site) {
+-  if (!IsOriginAllowed(site)) {
++GetHints(const VaultService& vault,
++         const url::Origin& site,
++         const std::vector<url::Origin>& ancestors) {
++  if (!IsOriginAllowed(site) ||
++      !std::ranges::all_of(ancestors, IsOriginAllowed)) {
+     return {};
+   }
+   if (vault.state() == VaultState::kLocked) {
+     return {{kUnlock, u"Unlock vault"}};
+   }
++  std::vector<password_manager::PasswordManagerClient::StainlessVaultHint> rows;
++  if (!ancestors.empty()) {
++    for (const std::string& username : vault.GetUsernames(site)) {
++      rows.push_back(
++          {base::StrCat({kFill, username}),
++           base::UTF8ToUTF16(base::StrCat(
++               {"Fill ", username.empty() ? "your password" : username, " for ",
++                site.host(), ", inside ", ancestors.back().host()}))});
++    }
++  }
+   const mojom::SiteHints* hints = vault.GetSiteHints(site);
+   if (vault.state() != VaultState::kUnlocked || !hints) {
+-    return {};
++    return rows;
+   }
+   if (hints->lookalike) {
+     return {
+@@ -45,7 +59,10 @@ GetHints(const VaultService& vault, const url::Origin& site) {
+                                  url_formatter::IDNToUnicode(*hints->lookalike),
+                                  u", which has a password in your vault"})}};
+   }
+-  std::vector<password_manager::PasswordManagerClient::StainlessVaultHint> rows;
++  if (!ancestors.empty()) {
++    // Adding a site is for its own pages.
++    return rows;
++  }
+   for (const mojom::RelatedItemPtr& item : hints->related) {
+     if (rows.size() == kMaxRelated) {
+       break;
+@@ -63,8 +80,10 @@ GetHints(const VaultService& vault, const url::Origin& site) {
+ 
+ void AcceptHint(VaultService& vault,
+                 const url::Origin& site,
++                const std::vector<url::Origin>& ancestors,
+                 const std::string& id,
+-                base::OnceClosure open_page) {
++                base::OnceClosure open_page,
++                base::OnceCallback<void(const VaultService::Login&)> fill) {
+   if (id == kUnlock) {
+     if (!vault.HasSlot(SlotType::kEnclave)) {
+       std::move(open_page).Run();
+@@ -79,6 +98,23 @@ void AcceptHint(VaultService& vault,
+         std::move(open_page)));
+     return;
+   }
++  if (const auto username = base::RemovePrefix(id, kFill)) {
++    if (ancestors.empty() ||
++        !std::ranges::contains(vault.GetUsernames(site), *username)) {
++      return;
++    }
++    vault.ReadPasswordForFrame(
++        site, std::string(*username), ancestors.back(),
++        base::BindOnce(
++            [](base::OnceCallback<void(const VaultService::Login&)> fill,
++               std::optional<VaultService::Login> login) {
++              if (login) {
++                std::move(fill).Run(*login);
++              }
++            },
++            std::move(fill)));
++    return;
++  }
+   const std::optional<std::string_view> hex = base::RemovePrefix(id, kAdd);
+   ItemId item;
+   if (hex && base::HexStringToSpan(*hex, item)) {
+diff --git a/chrome/browser/stainless_vault/vault_hints.h b/chrome/browser/stainless_vault/vault_hints.h
+index 82e9a350a1d87eaff1bb7e456e6bf1765d439889..ed4399b17e66c5b86e4500bc4a0f5b3fb7be16a5 100644
+--- a/chrome/browser/stainless_vault/vault_hints.h
++++ b/chrome/browser/stainless_vault/vault_hints.h
+@@ -7,25 +7,32 @@
+ #include <vector>
+ 
+ #include "base/functional/callback_forward.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
+ #include "components/password_manager/core/browser/password_manager_client.h"
+ #include "url/origin.h"
+ 
+ namespace stainless_vault {
+ 
+-class VaultService;
+-
+ // The rows that the vault adds to the list of a login field on `site`: to
+ // unlock it, to use the password of a related address, or a warning that the
+-// address looks like another one. No row fills anything.
++// address looks like another one.
++// `ancestors` are the other sites around the frame with the form, the outermost
++// last. If there are any, each password has a row too, because the list of the
++// form does not offer it.
+ std::vector<password_manager::PasswordManagerClient::StainlessVaultHint>
+-GetHints(const VaultService& vault, const url::Origin& site);
++GetHints(const VaultService& vault,
++         const url::Origin& site,
++         const std::vector<url::Origin>& ancestors);
+ 
+ // The user chose the row with this id. `open_page` shows the vault's page, for
+-// what cannot be asked for here.
++// what cannot be asked for here. `fill` gets a password that the user agreed to
++// fill.
+ void AcceptHint(VaultService& vault,
+                 const url::Origin& site,
++                const std::vector<url::Origin>& ancestors,
+                 const std::string& id,
+-                base::OnceClosure open_page);
++                base::OnceClosure open_page,
++                base::OnceCallback<void(const VaultService::Login&)> fill);
+ 
+ }  // namespace stainless_vault
+ 
+diff --git a/chrome/browser/stainless_vault/vault_password_backend_unittest.cc b/chrome/browser/stainless_vault/vault_password_backend_unittest.cc
+index c8cfdb4f79e96cff02ae7a85289fef9bab3b5d1d..7ccc6e7dbe981e749948990e6b443dd94231603a 100644
+--- a/chrome/browser/stainless_vault/vault_password_backend_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_password_backend_unittest.cc
+@@ -9,8 +9,10 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/test/bind.h"
+ #include "base/test/run_until.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+@@ -247,20 +249,21 @@ TEST_F(StainlessVaultPasswordBackendTest, LoadingAPageDoesNotKeepItOpen) {
+ TEST_F(StainlessVaultPasswordBackendTest, OffersToUnlockIt) {
+   const url::Origin site = url::Origin::Create(GURL(kSite));
+   base::test::TestFuture<void> page;
+-  EXPECT_TRUE(GetHints(*service_, site).empty());
++  EXPECT_TRUE(GetHints(*service_, site, {}).empty());
+   MakeVault();
+   EXPECT_TRUE(Add(Typed(kSite, u"user", u"first")));
+   EXPECT_EQ(Find(kSite).size(), 1u);
+-  EXPECT_TRUE(GetHints(*service_, site).empty());
++  EXPECT_TRUE(GetHints(*service_, site, {}).empty());
+   service_->Lock();
+-  ASSERT_EQ(GetHints(*service_, site).size(), 1u);
+-  EXPECT_EQ(GetHints(*service_, site)[0].text, u"Unlock vault");
++  ASSERT_EQ(GetHints(*service_, site, {}).size(), 1u);
++  EXPECT_EQ(GetHints(*service_, site, {})[0].text, u"Unlock vault");
+   EXPECT_TRUE(
+-      GetHints(*service_, url::Origin::Create(GURL("http://example.test")))
++      GetHints(*service_, url::Origin::Create(GURL("http://example.test")), {})
+           .empty());
+ 
+   // A passphrase needs the vault's page.
+-  AcceptHint(*service_, site, "unlock", page.GetCallback());
++  AcceptHint(*service_, site, {}, "unlock", page.GetCallback(),
++             base::DoNothing());
+   EXPECT_TRUE(page.IsReady());
+   page.Clear();
+   EXPECT_EQ(Unlock(), VaultResult::kOk);
+@@ -268,7 +271,8 @@ TEST_F(StainlessVaultPasswordBackendTest, OffersToUnlockIt) {
+   changes.enclave = VaultService::SlotChanges::Change::kReplace;
+   EXPECT_EQ(Change(changes).result, VaultResult::kOk);
+   service_->Lock();
+-  AcceptHint(*service_, site, "unlock", page.GetCallback());
++  AcceptHint(*service_, site, {}, "unlock", page.GetCallback(),
++             base::DoNothing());
+   // Not RunUntil(): it moves the clock, and the vault locks again.
+   environment_.RunUntilIdle();
+   EXPECT_EQ(service_->state(), VaultState::kUnlocked);
+@@ -280,23 +284,24 @@ TEST_F(StainlessVaultPasswordBackendTest, AddsTheSiteToARelatedItem) {
+   const url::Origin other = url::Origin::Create(GURL(kOther));
+   MakeVault();
+   EXPECT_TRUE(Add(Typed(kSite, u"user", u"first")));
+-  EXPECT_TRUE(GetHints(*service_, other).empty());
++  EXPECT_TRUE(GetHints(*service_, other, {}).empty());
+   EXPECT_TRUE(Find(kOther).empty());
+-  auto hints = GetHints(*service_, other);
++  auto hints = GetHints(*service_, other, {});
+   ASSERT_EQ(hints.size(), 1u);
+   EXPECT_EQ(hints[0].text,
+             u"Add this site to login.example.test (user) in your vault");
+ 
+   // An id that is not one of the rows does nothing.
+   for (const char* id : {"", "add:", "add:00", "warning"}) {
+-    AcceptHint(*service_, other, id, base::DoNothing());
++    AcceptHint(*service_, other, {}, id, base::DoNothing(), base::DoNothing());
+   }
+   EXPECT_TRUE(Find(kOther).empty());
+-  AcceptHint(*service_, other, hints[0].id, base::DoNothing());
++  AcceptHint(*service_, other, {}, hints[0].id, base::DoNothing(),
++             base::DoNothing());
+   EXPECT_TRUE(base::test::RunUntil([&] { return Find(kOther).size() == 1; }));
+   EXPECT_EQ(Find(kOther), Found({{"user*", "first"}}));
+   EXPECT_EQ(Find(kSite), Found({{"user*", "first"}}));
+-  EXPECT_TRUE(GetHints(*service_, other).empty());
++  EXPECT_TRUE(GetHints(*service_, other, {}).empty());
+   EXPECT_EQ(List().size(), 1u);
+ }
+ 
+@@ -306,14 +311,60 @@ TEST_F(StainlessVaultPasswordBackendTest, WarnsAndForgetsWhenLocked) {
+   MakeVault();
+   EXPECT_TRUE(Add(Typed("https://syntheticbank.com/", u"user", u"first")));
+   EXPECT_TRUE(Find(kFake).empty());
+-  ASSERT_EQ(GetHints(*service_, fake).size(), 1u);
+-  EXPECT_EQ(GetHints(*service_, fake)[0].text,
++  ASSERT_EQ(GetHints(*service_, fake, {}).size(), 1u);
++  EXPECT_EQ(GetHints(*service_, fake, {})[0].text,
+             u"Check the address: this site is not syntheticbank.com, which has "
+             u"a password in your vault");
+   service_->Lock();
+   EXPECT_FALSE(service_->GetSiteHints(fake));
+ }
+ 
++TEST_F(StainlessVaultPasswordBackendTest, AsksBeforeItFillsAFrame) {
++  const url::Origin site = url::Origin::Create(GURL(kSite));
++  const url::Origin inner = url::Origin::Create(GURL("https://inner.test"));
++  const url::Origin shop = url::Origin::Create(GURL("https://shop.test"));
++  const std::vector<url::Origin> around = {inner, shop};
++  MakeVault();
++  EXPECT_TRUE(Add(Typed(kSite, u"user", u"first")));
++  EXPECT_EQ(Find(kSite).size(), 1u);
++  const auto hints = GetHints(*service_, site, around);
++  ASSERT_EQ(hints.size(), 1u);
++  EXPECT_EQ(hints[0].text,
++            u"Fill user for login.example.test, inside shop.test");
++  EXPECT_TRUE(GetHints(*service_, site,
++                       {url::Origin::Create(GURL("http://plain.test")), shop})
++                  .empty());
++
++  std::vector<std::string> filled;
++  const auto accept = [&](const std::string& id,
++                          const std::vector<url::Origin>& ancestors) {
++    AcceptHint(
++        *service_, site, ancestors, id, base::DoNothing(),
++        base::BindLambdaForTesting([&](const VaultService::Login& login) {
++          filled.push_back(login.username + " " + login.password);
++        }));
++    environment_.RunUntilIdle();
++  };
++  const int prompts = platform_->prompts;
++  accept("fill:another", around);
++  accept(hints[0].id, {});
++  EXPECT_EQ(platform_->prompts, prompts);
++  accept(hints[0].id, around);
++  EXPECT_EQ(platform_->reason,
++            u"fill your password for login.example.test into a form that "
++            u"shop.test shows inside its own page");
++  EXPECT_EQ(filled, std::vector<std::string>({"user first"}));
++  // Every time.
++  platform_->answer = base::unexpected(EnclaveError::kCancelled);
++  accept(hints[0].id, around);
++  EXPECT_EQ(platform_->prompts, prompts + 2);
++  EXPECT_EQ(filled.size(), 1u);
++
++  service_->Lock();
++  EXPECT_EQ(GetHints(*service_, site, around)[0].text, u"Unlock vault");
++  EXPECT_TRUE(service_->GetUsernames(site).empty());
++}
++
+ class FakeDriver : public password_manager::StubPasswordManagerDriver {
+  public:
+   void PropagateFillDataOnParsingCompletion(
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 0ae3dc4a281d2c9dae322a36db911f5d7a620116..9d2afc815f747ce3c9fc55c051ee275e8157865a 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -221,6 +221,7 @@ void VaultService::WhenLoaded(base::OnceClosure done) {
+ 
+ void VaultService::NotifyChanged() {
+   site_hints_.clear();
++  usernames_.clear();
+   observers_.Notify(&Observer::OnVaultChanged);
+ }
+ 
+@@ -712,6 +713,7 @@ void VaultService::OnPasswordsFound(
+     const url::Origin& origin,
+     base::OnceCallback<void(std::vector<Login>)> callback,
+     std::vector<mojom::MatchPtr> matches) {
++  usernames_.erase(origin);
+   if (matches.empty()) {
+     worker_->GetSiteHints(
+         origin, base::BindOnce(&VaultService::OnSiteHints,
+@@ -721,6 +723,15 @@ void VaultService::OnPasswordsFound(
+     return;
+   }
+   site_hints_.erase(origin);
++  if (usernames_.size() >= kMaxSiteHints) {
++    usernames_.clear();
++  }
++  for (const mojom::MatchPtr& match : matches) {
++    std::vector<std::string>& usernames = usernames_[origin];
++    if (!std::ranges::contains(usernames, match->username)) {
++      usernames.push_back(match->username);
++    }
++  }
+   const auto collect = base::BarrierCallback<Login>(
+       matches.size(),
+       base::BindOnce(
+@@ -775,6 +786,56 @@ const mojom::SiteHints* VaultService::GetSiteHints(
+   return hints == site_hints_.end() ? nullptr : hints->second.get();
+ }
+ 
++std::vector<std::string> VaultService::GetUsernames(
++    const url::Origin& origin) const {
++  const auto usernames = usernames_.find(origin);
++  return usernames == usernames_.end() ? std::vector<std::string>()
++                                       : usernames->second;
++}
++
++void VaultService::ReadPasswordForFrame(
++    const url::Origin& origin,
++    const std::string& username,
++    const url::Origin& shown_by,
++    base::OnceCallback<void(std::optional<Login>)> callback) {
++  if (!Begin({VaultState::kUnlocked})) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  platform_->AskForUser(
++      base::UTF8ToUTF16(base::StrCat({"fill your password for ", origin.host(),
++                                      " into a form that ", shown_by.host(),
++                                      " shows inside its own page"})),
++      base::BindOnce(&VaultService::OnFrameAllowed,
++                     session_factory_.GetWeakPtr(), origin, username,
++                     mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                         std::move(callback), std::nullopt)));
++}
++
++void VaultService::OnFrameAllowed(
++    const url::Origin& origin,
++    const std::string& username,
++    base::OnceCallback<void(std::optional<Login>)> callback,
++    base::expected<void, EnclaveError> allowed) {
++  busy_ = false;
++  if (!allowed.has_value()) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  OnUsed();
++  FindPasswords(origin,
++                base::BindOnce(
++                    [](const std::string& username,
++                       std::vector<Login> logins) -> std::optional<Login> {
++                      const auto login =
++                          std::ranges::find(logins, username, &Login::username);
++                      return login == logins.end() ? std::nullopt
++                                                   : std::optional(*login);
++                    },
++                    username)
++                    .Then(std::move(callback)));
++}
++
+ void VaultService::AddOrigin(const ItemId& id,
+                              const url::Origin& origin,
+                              ResultCallback callback) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 6f3f499d88bee006ec6f9f2155ed00825be47dd0..288b4234ac415a204062526addd541c4ced811c5 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -209,6 +209,15 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   // What FindPasswords() found instead of passwords, for as long as the vault
+   // is open and does not change. Null if there is nothing to say.
+   const mojom::SiteHints* GetSiteHints(const url::Origin& origin) const;
++  // The user names that FindPasswords() found, for just as long.
++  std::vector<std::string> GetUsernames(const url::Origin& origin) const;
++  // One of these passwords, for a form that a page of `shown_by` has in a
++  // frame. Asks the user every time and names both sites.
++  void ReadPasswordForFrame(
++      const url::Origin& origin,
++      const std::string& username,
++      const url::Origin& shown_by,
++      base::OnceCallback<void(std::optional<Login>)> callback);
+   // Lets a related item be used on `origin` too.
+   void AddOrigin(const ItemId& id,
+                  const url::Origin& origin,
+@@ -394,6 +403,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void OnPasswordsFound(const url::Origin& origin,
+                         base::OnceCallback<void(std::vector<Login>)> callback,
+                         std::vector<mojom::MatchPtr> matches);
++  void OnFrameAllowed(const url::Origin& origin,
++                      const std::string& username,
++                      base::OnceCallback<void(std::optional<Login>)> callback,
++                      base::expected<void, EnclaveError> allowed);
+   void OnSiteHints(const url::Origin& origin,
+                    base::OnceCallback<void(std::vector<Login>)> callback,
+                    mojom::SiteHintsPtr hints);
+@@ -515,6 +528,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   base::SequenceBound<VaultFile> file_;
+   VaultState state_ = VaultState::kLoading;
+   std::map<url::Origin, mojom::SiteHintsPtr> site_hints_;
++  std::map<url::Origin, std::vector<std::string>> usernames_;
+   Header header_;
+   bool busy_ = false;
+   // A question for a passkey is open, or its answer is used to sign.
+diff --git a/components/password_manager/core/browser/password_manager_client.h b/components/password_manager/core/browser/password_manager_client.h
+index b93125033525a79747ab8de02a86375a188caa72..add163c54dbe62c49c34856ddcc40121e30543c0 100644
+--- a/components/password_manager/core/browser/password_manager_client.h
++++ b/components/password_manager/core/browser/password_manager_client.h
+@@ -387,7 +387,7 @@ class PasswordManagerClient {
+   virtual ActionableError GetActionableError() const;
+ 
+   // A row that the profile's Stainless vault adds to the list of a login field.
+-  // It never fills anything.
++  // It fills nothing before the user agreed to a question.
+   struct StainlessVaultHint {
+     std::string id;
+     std::u16string text;
