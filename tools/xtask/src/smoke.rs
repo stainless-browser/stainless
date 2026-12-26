@@ -1591,7 +1591,7 @@ fn check_vault(
             $('file').dispatchEvent(new Event('change'));
         };
         choose('not a list');
-        await until(() => status().includes('cannot read passwords'));
+        await until(() => status().includes('cannot read that file'));
         choose('name,url,username,password\nFrom a file,https://csv.example.test,csv-user,' + text + '\nOld,http://csv.example.test,csv-user,x\n');
         await until(() => $('file-summary').textContent.includes('1 new, 0 already in the vault, 1 cannot'));
         $('import-file-now').click();
@@ -1643,6 +1643,14 @@ fn check_vault(
         const home = [...$('items').children].find(item => item.textContent.includes('Synthetic home'));
         home.querySelector('button').click();
         await until(() => $('address-street').value === text && $('address-country').value === 'IT');
+        $('new-ssh-key').click();
+        $('ssh-key-title').value = 'Synthetic server';
+        $('ssh-key-comment').value = 'synthetic@example.test';
+        submit('ssh-key-editor');
+        await until(() => $('items').children.length === 8);
+        const sshKey = [...$('items').children].find(item => item.textContent.includes('Synthetic server'));
+        sshKey.querySelector('button').click();
+        await until(() => /^ssh-ed25519 AAAA\S+ synthetic@example\.test$/.test($('ssh-key-public').value));
         const encoded = Uint8Array.fromBase64(ageFile);
         choose(encoded);
         await until(() => !$('open-file').hidden);
@@ -1726,7 +1734,7 @@ fn check_vault(
     let unlocked = run(
         "using it again",
         r#"
-        await until(() => state() === 'unlocked' && $('items').children.length === 7);
+        await until(() => state() === 'unlocked' && $('items').children.length === 8);
         $('lock-after').value = '60';
         $('lock-after').dispatchEvent(new Event('change'));
         $('new-recovery').click();
@@ -1742,7 +1750,7 @@ fn check_vault(
     )?;
     ensure!(
         unlocked
-            == json!({"titles": ["From a file", "Synthetic card", "Synthetic home", "Synthetic passkey", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
+            == json!({"titles": ["From a file", "Synthetic card", "Synthetic home", "Synthetic passkey", "Synthetic server", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
         "The vault lost an item or its lock time: {unlocked}"
     );
     Ok(())
