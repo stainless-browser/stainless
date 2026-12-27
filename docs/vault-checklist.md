@@ -18,6 +18,7 @@ password, a recovery key or a screenshot that shows one.
 | 5 | Import a CSV file with made-up passwords | A preview first. Nothing is saved before you agree |
 | 6 | Copy a password and wait one minute | A prompt before copying. Afterwards the clipboard is empty |
 | 6a | In builds after preview.18: add a key for one-time codes to the test account, sign in and click the code field | **Fill one-time code** is offered. Choosing it fills the current code |
+| 6b | In builds after preview.18: open the login page in Incognito. Then turn on **Fill in Incognito windows too** in the vault and open it again | At first the vault offers nothing. Afterwards it offers the account, and does not offer to save |
 
 ## Passkeys
 

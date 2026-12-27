@@ -61,7 +61,7 @@ filled until you choose one.
   user for login.example, inside shop.example". Choosing it asks for Touch ID or your password every time and names both
   sites. There is no row if a page around the form is plain HTTP. A user name field has room for one account; click the
   password field to see all of them.
-- **Not after a certificate warning,** and not in Incognito.
+- **Not after a certificate warning,** and [in Incognito](#in-incognito) only if you turn that on.
 - **New passwords go only to the vault** once you have one. If it is locked, saving asks for Touch ID or your
   password first. Without Touch ID, saving is offered only while the vault is unlocked. For plain HTTP sites and
   server prompts it is not offered at all.
@@ -272,9 +272,22 @@ copy apart. The [threat model](vault-design.md#threat-model) lists every case.
 The [audit log](audit-log.md) of the installed app records that a vault was created, deleted or opens in another way,
 and each import and export. It never records which item you used.
 
+## In Incognito
+
+Incognito windows do not use the vault. To change that, open `chrome://vault` in a normal window, unlock it and turn on
+**Fill in Incognito windows too**. Incognito windows of this profile can then fill its passwords, one-time codes, cards
+and addresses, and sign in with its passkeys.
+
+- Nothing is filled before you choose it, and the prompts are the same as in a normal window.
+- Incognito never changes the vault. It does not offer to save a password, to make a passkey or to add a site to an
+  item.
+- **Signing in tells the site who you are,** also in Incognito.
+- The vault is one for all windows of the profile. If you unlock it in Incognito, it is open in the normal windows too.
+- Client certificates are not offered in Incognito.
+
 ## Where it is not available
 
-Incognito, managed Incognito and Guest have no vault. Passwords you saved before are still in Chromium's password
+Managed Incognito, Guest and Hardened Onion have no vault. Passwords you saved before are still in Chromium's password
 manager. The vault reads them only when you open the import.
 
 ## Backups and other Macs
@@ -299,7 +312,6 @@ unlock it; click the field again afterwards.
 
 - Checkup in the password manager looks only at Chromium's own passwords, and the vault's check only at its own. A
   password that is in both is not reported as used twice.
-- Incognito cannot use the vault of its profile.
 - One-time codes for a field inside a frame, or for a field that Stainless does not recognize, are copied by hand.
 - Sync between devices, and handles for agents. Both wait until Stainless has sync and agents.
 - A recovery key split into shares.
