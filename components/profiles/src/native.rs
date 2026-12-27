@@ -1,11 +1,13 @@
+use crate::archive::{self, ArchivePreview, ArchiveSource};
 use crate::modes::{LaunchRequest, Mode};
 use crate::protocol::{MAX_REQUEST_BYTES, MetadataOperation, MetadataRequest, MetadataResponse};
-use crate::{BackupCatalog, BackupId, ProfileId, REGISTRY_VERSION, Store, app};
+use crate::{BackupCatalog, BackupId, ProfileId, REGISTRY_VERSION, Store, age, app, safe_storage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const RECOVERY_VERSION: u32 = 1;
@@ -89,6 +91,24 @@ enum RecoveryOperation {
         label: String,
         confirmed: bool,
     },
+    /// Without an ID it is the profile that Stainless uses without the chooser.
+    Export {
+        profile_id: Option<ProfileId>,
+        file: PathBuf,
+        passphrase: Zeroizing<String>,
+        keychain_keys: bool,
+        confirmed: bool,
+    },
+    Inspect {
+        file: PathBuf,
+        passphrase: Zeroizing<String>,
+    },
+    Import {
+        file: PathBuf,
+        passphrase: Zeroizing<String>,
+        label: String,
+        confirmed: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -103,6 +123,8 @@ struct Reply<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     backup_id: Option<BackupId>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    archive: Option<ArchivePreview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     safe_mode: Option<bool>,
 }
 
@@ -115,6 +137,7 @@ impl<'a> Reply<'a> {
             metadata: None,
             catalog: None,
             backup_id: None,
+            archive: None,
             safe_mode: None,
         }
     }
@@ -147,7 +170,7 @@ pub fn execute(
     output: &mut impl Write,
     decision: &mut Option<Decision>,
 ) -> Result<()> {
-    let mut bytes = Vec::new();
+    let mut bytes = Zeroizing::new(Vec::new());
     input
         .take(MAX_REQUEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -200,14 +223,24 @@ pub fn execute(
             );
             match &recovery.request {
                 RecoveryOperation::Backup { confirmed, .. }
-                | RecoveryOperation::Restore { confirmed, .. } => ensure!(
+                | RecoveryOperation::Restore { confirmed, .. }
+                | RecoveryOperation::Export { confirmed, .. }
+                | RecoveryOperation::Import { confirmed, .. } => ensure!(
                     *confirmed,
                     "Backup and clone-restore require explicit confirmation"
                 ),
-                RecoveryOperation::List { .. } => {}
+                RecoveryOperation::List { .. } | RecoveryOperation::Inspect { .. } => {}
             }
-            if let RecoveryOperation::Restore { label, .. } = &recovery.request {
+            if let RecoveryOperation::Restore { label, .. }
+            | RecoveryOperation::Import { label, .. } = &recovery.request
+            {
                 crate::validate_label(label)?;
+            }
+            if let RecoveryOperation::Export { file, .. }
+            | RecoveryOperation::Inspect { file, .. }
+            | RecoveryOperation::Import { file, .. } = &recovery.request
+            {
+                ensure!(file.is_absolute(), "Use an absolute path for the backup");
             }
             Some(recovery.request)
         }
@@ -217,14 +250,23 @@ pub fn execute(
         (Some(request), _) if matches!(request.request, MetadataOperation::Create { .. }) => {
             Decision::requested("create-profile")
         }
-        (_, Some(RecoveryOperation::Backup { .. })) => Decision::requested("back-up-profile"),
-        (_, Some(RecoveryOperation::Restore { .. })) => Decision::requested("restore-profile"),
+        (_, Some(RecoveryOperation::Backup { .. } | RecoveryOperation::Export { .. })) => {
+            Decision::requested("back-up-profile")
+        }
+        (_, Some(RecoveryOperation::Restore { .. } | RecoveryOperation::Import { .. })) => {
+            Decision::requested("restore-profile")
+        }
         _ => None,
     };
     let store = Store::at_home(home)?;
     let exclusive = matches!(
         recovery,
-        Some(RecoveryOperation::Backup { .. } | RecoveryOperation::Restore { .. })
+        Some(
+            RecoveryOperation::Backup { .. }
+                | RecoveryOperation::Restore { .. }
+                | RecoveryOperation::Export { .. }
+                | RecoveryOperation::Import { .. }
+        )
     );
     let _installation = store.installation_lock(exclusive)?;
     let (app, browser) = app::identity(app_path)?;
@@ -349,6 +391,77 @@ pub fn execute(
                             profiles: vec![profile],
                         }),
                         ..Reply::new("restored", "A new managed identity was registered. Existing roots and backup were retained; no app or Keychain item was restored.")
+                    },
+                ).with_context(|| format!(
+                    "Restored profile {committed} was registered but its acknowledgement failed; refresh profiles before retrying"
+                ))?;
+            }
+            RecoveryOperation::Export {
+                profile_id,
+                file,
+                passphrase,
+                keychain_keys,
+                ..
+            } => {
+                let name = profile_id.as_ref().map_or_else(
+                    || "the main profile".to_owned(),
+                    |id| format!("profile {id}"),
+                );
+                let source = profile_id
+                    .map_or_else(|| ArchiveSource::Main(app.clone()), ArchiveSource::Managed);
+                let keychain = safe_storage::keychain(home);
+                let archive = store.export_locked(
+                    &source,
+                    &file,
+                    &passphrase,
+                    keychain_keys.then_some(&keychain),
+                    age::WORK_FACTOR,
+                )?;
+                commit(decision, format!("Saved {name} to an encrypted file."));
+                write_reply(
+                    output,
+                    Reply {
+                        archive: Some(archive),
+                        ..Reply::new("exported", "The encrypted file was saved and checked.")
+                    },
+                )
+                .context("The encrypted file was saved, but reporting it failed")?;
+            }
+            RecoveryOperation::Inspect { file, passphrase } => write_reply(
+                output,
+                Reply {
+                    archive: Some(archive::preview(&file, &passphrase)?),
+                    ..Reply::new("inspected", "Restoring checks every file.")
+                },
+            )?,
+            RecoveryOperation::Import {
+                file,
+                passphrase,
+                label,
+                ..
+            } => {
+                let profile = store.import_locked(
+                    &file,
+                    &passphrase,
+                    &label,
+                    Some(&browser),
+                    &safe_storage::keychain(home),
+                    archive::ASK_FIRST,
+                )?;
+                let committed = profile.id.to_string();
+                commit(
+                    decision,
+                    format!("Restored an encrypted file as new profile {committed}."),
+                );
+                write_reply(
+                    output,
+                    Reply {
+                        metadata: Some(MetadataResponse {
+                            protocol_version: crate::protocol::PROTOCOL_VERSION,
+                            registry_version: REGISTRY_VERSION,
+                            profiles: vec![profile],
+                        }),
+                        ..Reply::new("imported", "The encrypted file was restored as a new profile.")
                     },
                 ).with_context(|| format!(
                     "Restored profile {committed} was registered but its acknowledgement failed; refresh profiles before retrying"

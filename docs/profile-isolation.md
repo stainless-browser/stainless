@@ -522,11 +522,16 @@ Recovery uses a separate bundled `profile-recovery` command with helper capabili
 {"protocol_version":1,"request":{"operation":"list"}}
 {"protocol_version":1,"request":{"operation":"backup","profile_id":"p-IDENTIFIER000000","confirmed":true}}
 {"protocol_version":1,"request":{"operation":"restore","backup_id":"b-IDENTIFIER000000","label":"Recovered copy","confirmed":true}}
+{"protocol_version":1,"request":{"operation":"export","profile_id":"p-IDENTIFIER000000","file":"/PATH/work.age","passphrase":"...","keychain_keys":true,"confirmed":true}}
+{"protocol_version":1,"request":{"operation":"inspect","file":"/PATH/work.age","passphrase":"..."}}
+{"protocol_version":1,"request":{"operation":"import","file":"/PATH/work.age","passphrase":"...","label":"Restored","confirmed":true}}
 ```
 
 Use the actual generated 18-character IDs, not these illustrative identifiers. Listing accepts
 an optional `after` backup-ID cursor and returns up to 64 records plus `next_after`.
-Unknown fields/versions/operations, absent/false confirmation and arbitrary paths/arguments
+The last three are for [encrypted files](#encrypted-backup-files); an `export` without `profile_id` saves the profile
+used without the chooser. Requests come on standard input, so other processes cannot see the passphrase.
+Unknown fields/versions/operations, absent/false confirmation, relative paths and extra arguments
 are rejected. App/helper identity is revalidated under the appropriate installation lock;
 the same production backup/restore implementation serves developer and native callers.
 This trusted local operator command is not an exposed renderer, IPC or network capability.
@@ -620,8 +625,16 @@ host paths. These backups contain sensitive plaintext. For a copy that leaves th
 
 ## Encrypted backup files
 
-*Current source*, developer tool only. One file holds a whole profile, encrypted with a passphrase
-you choose. Quit every Stainless browser first.
+*After preview.18.* One file holds a whole profile, encrypted with a passphrase you choose.
+
+In the app, open **Managed Profiles... > Backup / Restore...** and quit every Stainless browser:
+
+- **Save Encrypted File...** asks for the profile, a new passphrase twice and where to save the file. The
+  profile that Stainless uses without the chooser is in the list too.
+- **Restore Encrypted File...** asks for the file and its passphrase, shows what is in it and asks for a name.
+  Then it makes a new profile. Open it from the chooser.
+
+The developer tool does the same:
 
 ```sh
 ./tools/stainless profiles export p-IDENTIFIER ~/Desktop/work.age
@@ -635,8 +648,8 @@ you choose. Quit every Stainless browser first.
 date, browser version, size and Chromium profiles in the file, and whether there is a vault. It does not
 check the files; `import` does. `import` always makes a new profile and never changes an existing one.
 
-- **The passphrase** needs at least 12 characters and is only asked for in the terminal, never taken
-  from arguments or the environment. Nobody can open the file without it, and there is no reset.
+- **The passphrase** needs at least 12 characters and is only asked for in the dialog or terminal, never
+  taken from arguments or the environment. Nobody can open the file without it, and there is no reset.
 - **Keychain keys:** cookies, passwords and cards saved in Chromium's own manager and Web Push state are
   encrypted with keys in the [login Keychain](#per-root-safe-storage-keys). The file includes those keys, so
   that everything works on another Mac too. macOS asks before the tool may read each key: answer **Allow**.
@@ -660,7 +673,8 @@ check the files; `import` does. `import` always makes a new profile and never ch
   removes its unfinished copy, because that is decrypted.
 - A profile that was restored needs a Stainless at least as new as the one that made the backup.
 
-There is no choice of parts yet, such as only bookmarks, and no button in the app.
+There is no choice of parts yet, such as only bookmarks. The [activity log](audit-log.md) records that a file was
+saved or restored, never its name, the profile's name or the passphrase.
 
 ## Native multi-root update recovery
 

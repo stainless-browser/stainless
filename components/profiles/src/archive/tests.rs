@@ -50,7 +50,7 @@ impl Fixture {
     }
 
     fn export(&self) -> Result<ArchivePreview> {
-        self.store.export_with(
+        self.store.export_locked(
             &ArchiveSource::Managed(self.profile.id.clone()),
             &self.file(),
             PASSPHRASE,
@@ -155,7 +155,7 @@ fn restores_a_whole_profile_from_one_encrypted_file() {
 fn backs_up_the_profile_without_the_chooser() {
     let fixture = fixture();
     let main = |build| {
-        fixture.store.export_with(
+        fixture.store.export_locked(
             &ArchiveSource::Main(synthetic_app(fixture.home.path(), &browser(build))),
             &fixture.file(),
             PASSPHRASE,
@@ -180,7 +180,7 @@ fn keeps_other_files_and_leaves_nothing_behind_after_a_failure() {
     let export = |file: &Path, passphrase| {
         fixture
             .store
-            .export_with(&source, file, passphrase, None, FAST)
+            .export_locked(&source, file, passphrase, None, FAST)
             .map(|_| ())
     };
     assert!(export(&fixture.file(), "too short").is_err());
@@ -306,7 +306,7 @@ fn moves_the_keychain_keys_without_replacing_any() {
     )
     .unwrap();
     let export = |keychain| {
-        fixture.store.export_with(
+        fixture.store.export_locked(
             &ArchiveSource::Managed(fixture.profile.id.clone()),
             &fixture.file(),
             PASSPHRASE,
@@ -329,7 +329,7 @@ fn moves_the_keychain_keys_without_replacing_any() {
     let other = tempfile::tempdir().unwrap();
     let store = Store::for_home(other.path()).unwrap();
     let import = |keychain| {
-        store.import_with(
+        store.import_locked(
             &fixture.file(),
             PASSPHRASE,
             "Restored",

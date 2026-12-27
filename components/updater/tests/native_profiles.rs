@@ -1279,6 +1279,72 @@ fn native_guest_needs_no_profile_runs_from_a_ram_disk_and_erases_it_on_exit() {
 }
 
 #[test]
+fn encrypted_files_save_and_restore_a_profile_and_the_main_one() {
+    const PASSPHRASE: &str = "synthetic passphrase";
+    let fixture = Fixture::new();
+    let _keychain = TestKeychain::new(fixture.home.path());
+    let id = fixture.seeded_profile("Synthetic private name");
+    let home = fixture.home.path().canonicalize().unwrap();
+    let file = home.join("work.age");
+    let export = json!({
+        "operation":"export","profile_id":id,"file":file,"passphrase":PASSPHRASE,
+        "keychain_keys":true,"confirmed":true
+    });
+    for (field, value) in [
+        ("confirmed", json!(false)),
+        ("passphrase", json!("short")),
+        ("file", json!("work.age")),
+    ] {
+        let mut refused = export.clone();
+        refused[field] = value;
+        assert!(!fixture.recovery(refused).status.success(), "{field}");
+        assert!(!file.exists());
+    }
+    let exported = succeeded(fixture.recovery(export.clone()));
+    assert_eq!(exported["state"], "exported");
+    assert_eq!(exported["archive"]["label"], "Synthetic private name");
+    // The seeded profile never had a key.
+    assert_eq!(exported["archive"]["missing_keychain_keys"], 1);
+    failed(fixture.recovery(export), "Choose a new file");
+
+    let inspect = |passphrase| {
+        fixture.recovery(json!({"operation":"inspect","file":file,"passphrase":passphrase}))
+    };
+    failed(inspect("another passphrase"), "Wrong passphrase");
+    assert_eq!(
+        succeeded(inspect(PASSPHRASE))["archive"],
+        exported["archive"]
+    );
+    let imported = succeeded(fixture.recovery(json!({
+        "operation":"import","file":file,"passphrase":PASSPHRASE,"label":"Restored","confirmed":true
+    })));
+    assert_eq!(imported["state"], "imported");
+    let restored = imported["metadata"]["profiles"][0]["id"].as_str().unwrap();
+    assert_ne!(restored, id);
+    assert_eq!(
+        fs::read(fixture.data(restored).join("Default/Bookmarks")).unwrap(),
+        b"synthetic saved browsing content"
+    );
+
+    let main = home.join("Library/Application Support/Stainless");
+    fs::create_dir_all(&main).unwrap();
+    fs::write(main.join("Last Version"), b"157.0.8103.2").unwrap();
+    let main_file = home.join("main.age");
+    let exported = succeeded(fixture.recovery(json!({
+        "operation":"export","file":main_file,"passphrase":PASSPHRASE,
+        "keychain_keys":false,"confirmed":true
+    })));
+    assert_eq!(exported["archive"]["label"], "Stainless");
+
+    let activity = fixture.invoke("activity", &json!({"operation":"show"}));
+    let text = String::from_utf8(activity.stdout).unwrap();
+    assert!(text.contains("to an encrypted file."), "{text}");
+    for private in [PASSPHRASE, "work.age", "Synthetic private name"] {
+        assert!(!text.contains(private), "{private} in {text}");
+    }
+}
+
+#[test]
 fn profile_changes_are_recorded_by_id_but_names_and_launches_are_not() {
     let fixture = Fixture::new();
     let _keychain = TestKeychain::new(fixture.home.path());
