@@ -1,0 +1,529 @@
+//! Devices with synthetic data against the real server on localhost.
+
+use reqwest::blocking::{Client, Response};
+use reqwest::{Method, StatusCode};
+use stainless_sync::{
+    Authorization, Change, Entry, Group, GroupKeys, Kind, Opened, Page, Position, Progress,
+    Request, Sealed, SecretKeys, decode_list,
+};
+use stainless_sync_server::{Limits, Settings, Store, serve, unix_seconds};
+use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const MARKER: &[u8] = b"https://synthetic.example/marker";
+
+struct Server {
+    url: String,
+    folder: tempfile::TempDir,
+}
+
+impl Server {
+    /// Runs until the test process ends.
+    fn start(limits: Limits) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let store = Store::open(&folder.path().join("sync.db")).unwrap();
+        let settings = Settings {
+            url: url.clone(),
+            limits,
+        };
+        std::thread::spawn(move || serve(store, settings, listener).unwrap());
+        Self { url, folder }
+    }
+
+    fn database(&self) -> PathBuf {
+        self.folder.path().join("sync.db")
+    }
+
+    fn invite(&self, now: u64) -> String {
+        Store::open(&self.database()).unwrap().invite(now).unwrap()
+    }
+
+    fn create(&self, invitation: &str, entry: &Entry) -> StatusCode {
+        Client::new()
+            .post(format!("{}/v1/group", self.url))
+            .header(
+                "Authorization",
+                format!("Stainless-Invitation {invitation}"),
+            )
+            .body(entry.to_bytes())
+            .send()
+            .unwrap()
+            .status()
+    }
+
+    /// A group with one device.
+    fn device(&self) -> Device {
+        let keys = SecretKeys::generate_device().unwrap();
+        let mut secret = [0; 32];
+        secret[..16].copy_from_slice(&keys.id());
+        let recovery = SecretKeys::from_recovery_key(&secret).unwrap();
+        let (group, entry) = Group::create(&keys, &recovery, unix_seconds()).unwrap();
+        let invitation = self.invite(unix_seconds());
+        assert_eq!(self.create(&invitation, &entry), StatusCode::CREATED);
+        Device::new(&self.url, keys, group)
+    }
+}
+
+struct Device {
+    url: String,
+    client: Client,
+    keys: SecretKeys,
+    group: Group,
+    sent: u64,
+    last_of_kind: BTreeMap<Kind, u64>,
+    progress: Progress,
+    position: u64,
+}
+
+impl Device {
+    fn new(url: &str, keys: SecretKeys, group: Group) -> Self {
+        Self {
+            url: url.into(),
+            client: Client::new(),
+            keys,
+            group,
+            sent: 0,
+            last_of_kind: BTreeMap::new(),
+            progress: Progress::default(),
+            position: 0,
+        }
+    }
+
+    fn request(&self, method: Method, path: &str, body: Vec<u8>) -> Response {
+        let request = Request {
+            server: &self.url,
+            method: method.as_str(),
+            path,
+            body: &body,
+        };
+        let authorization = Authorization::new(&self.keys, &request, unix_seconds()).unwrap();
+        self.client
+            .request(method, format!("{}{path}", self.url))
+            .header("Authorization", authorization.to_header())
+            .body(body)
+            .send()
+            .unwrap()
+    }
+
+    fn get(&self, path: &str) -> Response {
+        self.request(Method::GET, path, Vec::new())
+    }
+
+    fn post(&self, path: &str, body: Vec<u8>) -> StatusCode {
+        self.request(Method::POST, path, body).status()
+    }
+
+    /// Adds another device to the group, which reads the list from the server.
+    fn add(&mut self) -> Device {
+        let keys = SecretKeys::generate_device().unwrap();
+        let added = [keys.member().clone()];
+        self.change(&Change {
+            add_devices: &added,
+            ..Change::default()
+        });
+        let mut device = Device::new(&self.url, keys, self.group.clone());
+        device.read_entries();
+        device
+    }
+
+    fn entry(&self, change: &Change) -> Entry {
+        let keys = GroupKeys::unlock(&self.group, &self.keys).unwrap();
+        self.group
+            .next_entry(&self.keys, &keys, change, unix_seconds())
+            .unwrap()
+    }
+
+    fn change(&mut self, change: &Change) {
+        let entry = self.entry(change);
+        let status = self.post("/v1/entries", entry.to_bytes());
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        self.group.apply(&entry).unwrap();
+    }
+
+    fn read_entries(&mut self) {
+        let entries = decode_list(&self.get("/v1/entries").bytes().unwrap()).unwrap();
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| Entry::from_bytes(entry).unwrap())
+            .collect();
+        let group = Group::replay(&entries).unwrap();
+        let (number, hash) = self.group.head();
+        assert!(group.contains(number, &hash));
+        self.group = group;
+    }
+
+    fn seal(&self, kind: Kind, position: &Position, data: &[u8]) -> Vec<u8> {
+        let keys = GroupKeys::unlock(&self.group, &self.keys).unwrap();
+        Sealed::new(&self.group, &keys, &self.keys, kind, position, data)
+            .unwrap()
+            .to_bytes()
+    }
+
+    fn next_batch(&self, kind: Kind, data: &[u8]) -> Vec<u8> {
+        let position = Position::Batch {
+            number: self.sent + 1,
+            previous: self.last_of_kind.get(&kind).copied().unwrap_or_default(),
+        };
+        self.seal(kind, &position, data)
+    }
+
+    fn send(&mut self, kind: Kind, data: &[u8]) {
+        let batch = self.next_batch(kind, data);
+        assert_eq!(self.post("/v1/batches", batch), StatusCode::NO_CONTENT);
+        self.sent += 1;
+        self.last_of_kind.insert(kind, self.sent);
+    }
+
+    fn snapshot(&self, kind: Kind, covers: &[(&Device, u64)]) -> StatusCode {
+        let covers = covers
+            .iter()
+            .map(|(device, number)| (device.keys.id(), *number));
+        let snapshot = self.seal(kind, &Position::Snapshot(covers.collect()), b"snapshot");
+        self.post("/v1/snapshots", snapshot)
+    }
+
+    fn page(&self) -> Page {
+        let path = format!("/v1/batches?after={}", self.position);
+        Page::from_bytes(&self.get(&path).bytes().unwrap()).unwrap()
+    }
+
+    fn apply(&mut self, sealed: &[u8]) -> Option<Vec<u8>> {
+        let keys = GroupKeys::unlock(&self.group, &self.keys).unwrap();
+        let sealed = Sealed::from_bytes(sealed).unwrap();
+        let opened: Opened = sealed.check(&self.group).unwrap().open(&keys).unwrap();
+        let new = self.progress.is_new(&opened).unwrap();
+        self.progress.advance(&opened);
+        new.then(|| opened.content.unwrap().1.to_vec())
+    }
+
+    /// Reads everything new, as a browser would.
+    fn receive(&mut self) -> Vec<Vec<u8>> {
+        let mut contents = Vec::new();
+        loop {
+            let page = self.page();
+            for snapshot in page.snapshots {
+                let path = format!("/v1/snapshots/{snapshot}");
+                contents.extend(self.apply(&self.get(&path).bytes().unwrap()));
+            }
+            for batch in page.batches {
+                contents.extend(self.apply(&batch.sealed));
+                self.position = batch.position;
+            }
+            if page.more == 0 {
+                return contents;
+            }
+        }
+    }
+}
+
+/// All bytes of the database, also those that SQLite has not moved to the main file.
+fn files(folder: &Path) -> Vec<u8> {
+    std::fs::read_dir(folder)
+        .unwrap()
+        .flat_map(|file| std::fs::read(file.unwrap().path()).unwrap())
+        .collect()
+}
+
+fn contains(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|window| window == part)
+}
+
+#[test]
+fn two_devices_sync_and_the_server_learns_nothing() {
+    let server = Server::start(Limits {
+        page_bytes: 1500,
+        ..Limits::default()
+    });
+    let mut first = server.device();
+    let mut second = first.add();
+    first.send(Kind::Bookmarks, MARKER);
+    first.send(Kind::Settings, b"setting");
+    second.send(Kind::Bookmarks, b"other");
+    first.send(Kind::Bookmarks, b"third");
+    let expected = [MARKER, b"setting", b"other", b"third"];
+    // One page is not enough.
+    assert_eq!(second.page().more, 1);
+    assert_eq!(second.receive(), expected);
+    assert_eq!(second.receive(), Vec::<Vec<u8>>::new());
+    assert_eq!(first.receive(), expected);
+
+    let stored = files(server.folder.path());
+    assert!(contains(&stored, &first.keys.id()));
+    assert!(!contains(&stored, MARKER));
+    assert!(!contains(&stored, b"synthetic"));
+}
+
+#[test]
+fn a_snapshot_replaces_batches() {
+    let server = Server::start(Limits::default());
+    let mut first = server.device();
+    let mut second = first.add();
+    first.send(Kind::Bookmarks, b"one");
+    second.send(Kind::Bookmarks, b"two");
+    first.send(Kind::Settings, b"setting");
+    second.receive();
+    first.send(Kind::Bookmarks, b"three");
+
+    // What does not exist cannot be in it.
+    assert_eq!(
+        first.snapshot(Kind::Bookmarks, &[(&second, 2)]),
+        StatusCode::BAD_REQUEST
+    );
+    let status = first.snapshot(Kind::Bookmarks, &[(&first, 1), (&second, 1)]);
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // One that has less would lose data.
+    assert_eq!(
+        second.snapshot(Kind::Bookmarks, &[(&first, 1)]),
+        StatusCode::CONFLICT
+    );
+
+    // A new device needs the snapshot first, and one that has everything does not.
+    let mut third = first.add();
+    assert_eq!(
+        third.receive(),
+        [b"snapshot".as_slice(), b"setting", b"three"]
+    );
+    second.read_entries();
+    assert_eq!(second.page().snapshots, [] as [u64; 0]);
+    assert_eq!(second.receive(), [b"three"]);
+
+    // The next snapshot replaces this one.
+    let covers = [(&first, 3), (&second, 1)];
+    assert_eq!(
+        second.snapshot(Kind::Bookmarks, &covers),
+        StatusCode::NO_CONTENT
+    );
+    let mut fourth = first.add();
+    let page = fourth.page();
+    assert_eq!((page.snapshots.len(), page.batches.len()), (1, 1));
+    assert_eq!(fourth.receive(), [b"snapshot".as_slice(), b"setting"]);
+}
+
+#[test]
+fn a_removed_device_gets_no_answer() {
+    let server = Server::start(Limits::default());
+    let mut first = server.device();
+    let mut second = first.add();
+    second.send(Kind::Bookmarks, b"counts");
+    second.send(Kind::Bookmarks, b"too late");
+    let covers = [(&second, 2)];
+    assert_eq!(
+        first.snapshot(Kind::Bookmarks, &covers),
+        StatusCode::NO_CONTENT
+    );
+    let old = first.next_batch(Kind::Settings, b"old key");
+    first.change(&Change {
+        remove_devices: &[(second.keys.id(), 1)],
+        ..Change::default()
+    });
+
+    for path in ["/v1/entries", "/v1/batches", "/v1/snapshots/1"] {
+        assert_eq!(second.get(path).status(), StatusCode::UNAUTHORIZED);
+    }
+    let batch = second.next_batch(Kind::Bookmarks, b"");
+    assert_eq!(second.post("/v1/batches", batch), StatusCode::UNAUTHORIZED);
+
+    // New data needs the new key, and a snapshot can replace the one that had too much.
+    assert_eq!(first.post("/v1/batches", old), StatusCode::CONFLICT);
+    first.send(Kind::Settings, b"new key");
+    let covers = [(&second, 1)];
+    assert_eq!(
+        first.snapshot(Kind::Bookmarks, &covers),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(first.add().receive(), [b"snapshot".as_slice(), b"new key"]);
+}
+
+#[test]
+fn a_lost_answer_does_no_harm() {
+    let server = Server::start(Limits::default());
+    let mut first = server.device();
+    let second = first.add();
+    let batch = first.next_batch(Kind::Bookmarks, b"once");
+    for _ in 0..2 {
+        assert_eq!(
+            first.post("/v1/batches", batch.clone()),
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(second.page().batches.len(), 1);
+    // Another batch with the same number, a gap, and the batch of someone else.
+    let other = first.next_batch(Kind::Bookmarks, b"twice");
+    assert_eq!(first.post("/v1/batches", other), StatusCode::CONFLICT);
+    first.sent = 5;
+    let gap = first.next_batch(Kind::Bookmarks, b"gap");
+    assert_eq!(first.post("/v1/batches", gap), StatusCode::CONFLICT);
+    assert_eq!(second.post("/v1/batches", batch), StatusCode::UNAUTHORIZED);
+
+    // Two devices change the list at the same time.
+    let added = [SecretKeys::generate_device().unwrap().member().clone()];
+    let change = Change {
+        add_devices: &added,
+        ..Change::default()
+    };
+    let (one, two) = (first.entry(&change), second.entry(&change));
+    for _ in 0..2 {
+        assert_eq!(
+            first.post("/v1/entries", one.to_bytes()),
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(
+        second.post("/v1/entries", two.to_bytes()),
+        StatusCode::CONFLICT
+    );
+}
+
+#[test]
+fn waiting_ends_with_news() {
+    let server = Server::start(Limits::default());
+    let mut first = server.device();
+    let second = first.add();
+    let wait = |path: &'static str| {
+        let start = Instant::now();
+        let page = Page::from_bytes(&second.get(path).bytes().unwrap()).unwrap();
+        (page.batches.len(), start.elapsed())
+    };
+    let (batches, time) = wait("/v1/batches?entries=2&wait=1");
+    assert_eq!(batches, 0);
+    assert!(time >= Duration::from_secs(1));
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| wait("/v1/batches?entries=2&wait=30"));
+        std::thread::sleep(Duration::from_millis(300));
+        first.send(Kind::Bookmarks, b"news");
+        let (batches, time) = waiting.join().unwrap();
+        assert_eq!(batches, 1);
+        assert!(time < Duration::from_secs(10));
+    });
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| wait("/v1/batches?after=1&entries=2&wait=30"));
+        std::thread::sleep(Duration::from_millis(300));
+        first.add();
+        let (batches, time) = waiting.join().unwrap();
+        assert_eq!(batches, 0);
+        assert!(time < Duration::from_secs(10));
+    });
+}
+
+#[test]
+fn only_invited_groups_and_members_get_in() {
+    let server = Server::start(Limits::default());
+    let device = server.device();
+    let keys = SecretKeys::generate_device().unwrap();
+    let recovery = SecretKeys::from_recovery_key(&[7; 32]).unwrap();
+    let (_, entry) = Group::create(&keys, &recovery, unix_seconds()).unwrap();
+    assert_eq!(server.create("0000", &entry), StatusCode::FORBIDDEN);
+    let old = server.invite(unix_seconds() - 8 * 24 * 60 * 60);
+    assert_eq!(server.create(&old, &entry), StatusCode::FORBIDDEN);
+    let invitation = server.invite(unix_seconds());
+    assert_eq!(server.create(&invitation, &entry), StatusCode::CREATED);
+    assert_eq!(server.create(&invitation, &entry), StatusCode::FORBIDDEN);
+    // The same members in another group.
+    let (_, entry) = Group::create(&keys, &recovery, unix_seconds()).unwrap();
+    let invitation = server.invite(unix_seconds());
+    assert_eq!(server.create(&invitation, &entry), StatusCode::CONFLICT);
+
+    let stranger = SecretKeys::generate_device().unwrap();
+    let stranger = Device::new(&server.url, stranger, device.group.clone());
+    assert_eq!(
+        stranger.get("/v1/entries").status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let other_url = Device {
+        url: server.url.replace("127.0.0.1", "localhost"),
+        ..Device::new(&server.url, device.keys, device.group)
+    };
+    assert_eq!(
+        other_url.get("/v1/entries").status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let bare = Client::new().get(format!("{}/v1/entries", server.url));
+    assert_eq!(bare.send().unwrap().status(), StatusCode::UNAUTHORIZED);
+    let health = Client::new().get(format!("{}/v1/health", server.url));
+    assert_eq!(health.send().unwrap().status(), StatusCode::NO_CONTENT);
+}
+
+#[test]
+fn limits_hold() {
+    let server = Server::start(Limits {
+        bytes: 2000,
+        devices: 2,
+        ..Limits::default()
+    });
+    let mut first = server.device();
+    let second = first.add();
+    let added = [SecretKeys::generate_device().unwrap().member().clone()];
+    let third = first.entry(&Change {
+        add_devices: &added,
+        ..Change::default()
+    });
+    assert_eq!(
+        first.post("/v1/entries", third.to_bytes()),
+        StatusCode::FORBIDDEN
+    );
+
+    first.send(Kind::Bookmarks, b"one");
+    first.send(Kind::Bookmarks, b"two");
+    let batch = first.next_batch(Kind::Bookmarks, b"three");
+    let status = first.post("/v1/batches", batch);
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    // A snapshot makes room, although the storage is full.
+    let covers = [(&first, 2)];
+    assert_eq!(
+        second.snapshot(Kind::Bookmarks, &covers),
+        StatusCode::NO_CONTENT
+    );
+    first.send(Kind::Bookmarks, b"three");
+    let too_long = vec![0; 2 * stainless_sync::MAX_BATCH];
+    assert_eq!(
+        first.post("/v1/batches", too_long),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    let server = Server::start(Limits {
+        requests: 3,
+        ..Limits::default()
+    });
+    let device = server.device();
+    let mut statuses: Vec<_> = (0..8).map(|_| device.get("/v1/entries").status()).collect();
+    statuses.retain(|&status| status == StatusCode::TOO_MANY_REQUESTS);
+    // Two when a new minute starts in between.
+    assert!(statuses.len() >= 2);
+}
+
+#[test]
+fn a_deleted_group_leaves_nothing() {
+    let server = Server::start(Limits::default());
+    let mut device = server.device();
+    device.send(Kind::Bookmarks, b"gone");
+    let status = device.snapshot(Kind::Bookmarks, &[(&device, 1)]);
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let id = *device.group.id();
+    assert!(contains(&files(server.folder.path()), &id));
+    let status = device
+        .request(Method::DELETE, "/v1/group", Vec::new())
+        .status();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(device.get("/v1/entries").status(), StatusCode::UNAUTHORIZED);
+    assert!(!contains(&files(server.folder.path()), &id));
+}
+
+#[test]
+fn the_database_is_private_and_not_from_a_newer_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = Server::start(Limits::default());
+    let mode = server.database().metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("newer.db");
+    drop(Store::open(&path).unwrap());
+    assert!(Store::open(&path).is_ok());
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database.pragma_update(None, "user_version", 99).unwrap();
+    assert!(Store::open(&path).is_err());
+}

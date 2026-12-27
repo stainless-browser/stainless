@@ -650,3 +650,56 @@ fn progress_notices_missing_and_repeated_batches() {
     progress.advance(&opened(Kind::Bookmarks, older));
     assert_eq!(progress.applied(Kind::Bookmarks, &first), 3);
 }
+
+#[test]
+fn requests_work_once_here_and_now() {
+    let mut fixture = Fixture::new();
+    let request = Request {
+        server: "https://sync.example",
+        method: "POST",
+        path: "/v1/batches",
+        body: b"body",
+    };
+    let sent = Authorization::new(&fixture.second, &request, NOW).unwrap();
+    let header = sent.to_header();
+    let received = Authorization::from_header(&header).unwrap();
+    assert_eq!(received, sent);
+    let check = |request, now| received.check(&fixture.group, &request, now);
+    assert_eq!(check(Request { ..request }, NOW + 300), Ok(()));
+    assert_eq!(
+        check(Request { ..request }, NOW + 301),
+        Err(Error::WrongTime)
+    );
+    for changed in [
+        Request {
+            server: "https://other.example",
+            ..request
+        },
+        Request {
+            method: "GET",
+            ..request
+        },
+        Request {
+            path: "/v1/batches?after=1",
+            ..request
+        },
+        Request {
+            body: b"",
+            ..request
+        },
+    ] {
+        assert_eq!(check(changed, NOW), Err(Error::BadSignature));
+    }
+    for damaged in [
+        "",
+        "Basic 00",
+        &header[..header.len() - 1],
+        &format!("{header}é"),
+    ] {
+        assert_eq!(Authorization::from_header(damaged), Err(Error::Damaged));
+    }
+
+    fixture.add(fixture.remove_second(0));
+    let result = received.check(&fixture.group, &request, NOW);
+    assert_eq!(result, Err(Error::NotAMember));
+}

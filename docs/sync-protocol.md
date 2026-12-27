@@ -1,11 +1,12 @@
 # Sync protocol
 
 The bytes behind the [sync design](sync-design.md), for anyone who writes a client or a server. Nothing in the app syncs
-yet. The code is the Rust library [`components/sync`](../components/sync/), and
+yet. The code is the Rust library [`components/sync`](../components/sync/) with the server
+[`components/sync-server`](../components/sync-server/), and
 [`tests/vectors.py`](../components/sync/tests/vectors.py) is a second implementation that makes the test vectors.
 
-Ready: members, group keys, batches and snapshots. Not decided yet: the content of a batch, pairing and the requests to
-the server. Until a release syncs, all of this can change without a new version number.
+Ready: members, group keys, batches, snapshots and the requests to the server. Not decided yet: the content of a batch
+and pairing. Until a release syncs, all of this can change without a new version number.
 
 ## Building blocks
 
@@ -90,12 +91,13 @@ Both are `[header, ciphertext, signature]`. The header is itself encoded:
 | Kind | 8 bytes, see below |
 | Number | Counts all batches of the device from 1. For a snapshot 0 |
 | Previous | The device's batch of the same kind before this one, or 0 |
-| Covers | For a snapshot, a list of `[device ID, number of its last batch in it]`, sorted by ID. Otherwise empty |
+| Covers | For a snapshot, a list of `[device ID, number of its last batch in it]`, sorted by ID and not empty. Otherwise empty |
 | Salt | 32 random bytes |
 
 The number of a kind is 1 for the names of devices, 2 for bookmarks, 3 for settings and 4 for the vault, in one byte.
 
-- **Kind in the header:** the first 8 bytes of `hkdf(group key, group, "Stainless sync name 1" + kind)`
+- **Kind in the header:** the first 8 bytes of `hkdf(group key of epoch 1, group, "Stainless sync name 1" + kind)`. It
+  stays the same in new epochs, so that the server knows what a snapshot replaces
 - **Key of the kind:** `hkdf(group key, group, "Stainless sync kind 1" + kind)`
 - **Key of the batch:** `hkdf(key of the kind, salt, "Stainless sync batch key 1")`
 - **Plaintext:** the content, the byte `80`, and zeros up to a size of at least 512 bytes that
@@ -110,6 +112,52 @@ all of this without a key.
 
 A device remembers for each kind and device the number of the last batch it applied. The next one must name it as the
 previous one. If it names a later one, something is missing. A snapshot moves these numbers forward, never back.
+
+## Requests
+
+Over HTTPS. Bodies are CBOR in the same form, and errors are plain text.
+
+| Request | Body | Answer |
+| --- | --- | --- |
+| `POST /v1/group` | The first entry | 201. Needs an invitation |
+| `DELETE /v1/group` | | 204. Deletes everything of the group |
+| `GET /v1/entries?from=N` | | List of entries as byte strings, from number N |
+| `POST /v1/entries` | An entry | 204. 409 if it does not follow the last one |
+| `GET /v1/batches?after=P&entries=N&wait=S` | | `[snapshots, batches, more]`, see below |
+| `POST /v1/batches` | A batch | 204, also if it was sent before. 409 if its number is not the next one of the device or its epoch is old |
+| `GET /v1/snapshots/ID` | | A snapshot. 404 if another one replaced it |
+| `POST /v1/snapshots` | A snapshot | 204. 409 if it has less than the one before or its epoch is old |
+| `GET /v1/health` | | 204, for everyone |
+
+**Batches** have positions on the server, which only go up. In the answer they are `[position, batch]`, and `more` is 1
+if there are more after them. `snapshots` are the IDs of those that replaced something after P. A device applies them
+first, or something would be missing. With `wait`, the server answers once there is something new or an entry with
+number N or higher, at the latest after S seconds and never after more than 50.
+
+**A snapshot** covers batches of its kind. The server deletes them and the snapshot before.
+
+**Errors:**
+
+- 401: a wrong signature, a wrong clock, or a device that does not belong to the group
+- 403: a wrong invitation or too many devices
+- 409: the device first has to fetch what is new
+- 413: too large
+- 429: too many requests
+- 507: the storage is full. A snapshot can make room
+
+### Who may ask
+
+`POST /v1/group` has the header `Authorization: Stainless-Invitation CODE`. All others, except for the health check, have
+`Authorization: Stainless-Sync` with `[member ID, Unix seconds, signature]` in hexadecimal digits. The signature covers
+`"Stainless sync request 1"` and an encoded list of these, where 1 to 3 are byte strings:
+
+1. The address of the server: scheme, host in lower case, and the port unless it is the usual one. No slash at the end
+2. The method
+3. The path with its query
+4. The Unix seconds, at most 5 minutes from the server's clock
+5. SHA-256 of the body
+
+The server finds the group by the member, so a member belongs to one group only.
 
 ## Test vectors
 

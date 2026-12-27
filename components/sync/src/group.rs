@@ -433,6 +433,13 @@ impl Group {
             .map(|record| (&record.member, record.added_unix_seconds))
     }
 
+    /// The removed members, each with its last batch that counts.
+    pub fn removed(&self) -> impl Iterator<Item = (&Id, u64)> {
+        self.members
+            .iter()
+            .filter_map(|(id, record)| Some((id, record.removed?.1)))
+    }
+
     pub fn is_member(&self, id: &Id) -> bool {
         self.member(id).is_some()
     }

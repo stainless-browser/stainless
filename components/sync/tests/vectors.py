@@ -151,7 +151,7 @@ class Group:
         key, salt = self.keys[-1], fixed(f"salt {len(self.entries)} {kind} {number}")
         header = cbor([
             1, self.id, author.id, len(self.entries) - 1, self.hashes[-1], len(self.keys),
-            hkdf(key, self.id, b"Stainless sync name 1" + bytes([kind]))[:8], number, previous,
+            hkdf(self.keys[0], self.id, b"Stainless sync name 1" + bytes([kind]))[:8], number, previous,
             sorted([member.id, last] for member, last in covers), salt
         ])
         kind_key = hkdf(key, self.id, b"Stainless sync kind 1" + bytes([kind]))

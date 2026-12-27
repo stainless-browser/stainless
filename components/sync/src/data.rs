@@ -20,7 +20,7 @@ const NAME_LABEL: &[u8] = b"Stainless sync name 1";
 const KEY_LABEL: &[u8] = b"Stainless sync batch key 1";
 const KIND_LABEL: &[u8] = b"Stainless sync kind 1";
 
-type KindName = [u8; 8];
+pub type KindName = [u8; 8];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -39,12 +39,13 @@ impl Kind {
         crypto::hkdf(epoch.as_slice(), group, &[KIND_LABEL, &[self as u8]])
     }
 
-    /// What the server sees instead of the kind. It differs for each group and epoch.
-    fn name(self, group: &Id, epoch: &Key) -> KindName {
-        let hash = crypto::hkdf(epoch.as_slice(), group, &[NAME_LABEL, &[self as u8]]);
+    /// What the server sees instead of the kind. It differs for each group, and stays the same in
+    /// new epochs, so that the server knows what a snapshot replaces.
+    fn name(self, group: &Id, keys: &GroupKeys) -> Result<KindName> {
+        let hash = crypto::hkdf(keys.get(1)?.as_slice(), group, &[NAME_LABEL, &[self as u8]]);
         let mut name = KindName::default();
         name.copy_from_slice(&hash[..8]);
-        name
+        Ok(name)
     }
 }
 
@@ -161,7 +162,7 @@ impl Sealed {
             entry,
             entry_hash,
             epoch: group.epoch(),
-            kind: kind.name(group.id(), epoch),
+            kind: kind.name(group.id(), keys)?,
             number,
             previous,
             covers,
@@ -228,7 +229,10 @@ impl Sealed {
 }
 
 fn check_covers(header: &Header, group: &Group) -> Result<BTreeMap<Id, u64>> {
-    if header.previous != 0 || !header.covers.is_sorted_by(|a, b| a.device < b.device) {
+    if header.previous != 0
+        || header.covers.is_empty()
+        || !header.covers.is_sorted_by(|a, b| a.device < b.device)
+    {
         return Err(Error::Damaged);
     }
     for cover in &header.covers {
@@ -295,8 +299,8 @@ impl Checked<'_> {
         self.header.epoch
     }
 
-    /// Tells the kinds of an epoch apart, and nothing else.
-    pub fn kind_name(&self) -> &[u8] {
+    /// Tells the kinds of a group apart, and nothing else.
+    pub fn kind_name(&self) -> &KindName {
         &self.header.kind
     }
 
@@ -307,9 +311,12 @@ impl Checked<'_> {
     pub fn open(&self, keys: &GroupKeys) -> Result<Opened> {
         let header = &self.header;
         let epoch = keys.get(header.epoch)?;
-        let kind = Kind::ALL
-            .into_iter()
-            .find(|kind| kind.name(&header.group, epoch) == header.kind);
+        let mut kind = None;
+        for known in Kind::ALL {
+            if known.name(&header.group, keys)? == header.kind {
+                kind = Some(known);
+            }
+        }
         let content = match kind {
             Some(kind) => {
                 let key = batch_key(&kind.key(&header.group, epoch), &header.salt);

@@ -1,7 +1,7 @@
 # Sync: design and threat model
 
 *Design reviewed on 27 December 2026. Nothing in the app syncs yet. Step 1 of the
-[order of work](#order-of-work) is in the source.* It covers the sync part of
+[order of work](#order-of-work) and the server of step 2 are in the source.* It covers the sync part of
 [#12](https://github.com/stainless-browser/stainless/issues/12). The [decisions](#decisions-from-the-review) are at the
 end. Backups are separate and already started:
 [encrypted backup files](profile-isolation.md#encrypted-backup-files). The exact bytes are in the
