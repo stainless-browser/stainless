@@ -71,6 +71,14 @@ pub(crate) enum Entry {
     File { path: PathBuf, sha256: String },
 }
 
+impl Entry {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Directory { path } | Self::File { path, .. } => path,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
@@ -87,13 +95,7 @@ impl Store {
         let (_, browser) = app::identity(app_path)?;
         let _registry = self.registry_lock(true)?;
         let registry = self.registry_for_creation()?;
-        let source = self.root.with_file_name("Stainless");
-        files::existing_directory(&source)?;
-        process::check_singleton(&source)?;
-        ensure!(
-            process::last_version(&source)?.as_deref() == Some(&browser.chromium_version),
-            "Preview migration requires the matching Stainless app and its exact Chromium Last Version"
-        );
+        let source = self.main_data(&browser)?;
         let (mut profile, directory) = self.allocate_profile(label)?;
         profile.last_browser = Some(browser);
         let result = (|| {
@@ -114,6 +116,18 @@ impl Store {
                 directory.display()
             )
         })
+    }
+
+    /// The profile that Stainless uses without the chooser, if this browser used it last.
+    pub(crate) fn main_data(&self, browser: &BrowserIdentity) -> Result<PathBuf> {
+        let source = self.root.with_file_name("Stainless");
+        files::existing_directory(&source)?;
+        process::check_singleton(&source)?;
+        ensure!(
+            process::last_version(&source)?.as_deref() == Some(&browser.chromium_version),
+            "This profile needs the matching Stainless app and its exact Chromium Last Version"
+        );
+        Ok(source)
     }
 
     pub fn backup(&self, id: &ProfileId) -> Result<BackupId> {

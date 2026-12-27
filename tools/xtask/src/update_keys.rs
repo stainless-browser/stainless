@@ -151,7 +151,7 @@ fn pair(seed: &[u8]) -> Result<Ed25519KeyPair> {
 
 /// Asks on the terminal without echo. The passphrase never comes from arguments, the
 /// environment or a pipe, where logs and other processes could see it.
-fn ask(prompt: &str) -> Result<Zeroizing<String>> {
+pub(crate) fn ask(prompt: &str) -> Result<Zeroizing<String>> {
     const REQUIRE_TTY: libc::c_int = 0x02;
     unsafe extern "C" {
         fn readpassphrase(

@@ -412,7 +412,8 @@ keep the profile untouched and install the latest working DMG instead.
 
 If staging is corrupt, use **Check for Updates** to retry. Keep copies of releases/build
 manifests and do not delete the previous app or snapshots until you have a healthy replacement.
-Backups contain sensitive plaintext Chromium profile data and are not an encrypted vault.
+Backups contain sensitive plaintext Chromium profile data. The developer tool can also save a profile
+to one [encrypted file](profile-isolation.md#encrypted-backup-files).
 
 ## Trust and current limitations
 

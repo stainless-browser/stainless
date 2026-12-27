@@ -22,7 +22,7 @@ windows: run it only in the
 `./tools/stainless smoke APP` ([`tools/xtask/src/smoke.rs`](../tools/xtask/src/smoke.rs)).
 "Rust" tests run in `./tools/stainless test` and CI.
 
-## Architecture version 6
+## Architecture version 9
 
 ```mermaid
 flowchart LR
@@ -154,6 +154,7 @@ its own keys. No encrypted-database key exists. See
 | Managed roots | `~/Library/Application Support/Stainless Profiles/profiles/p-ID/{data,cache}` | Same contents per root. Owner-only `0700` directories and `0600` files. | Browser; Rust runtime for create, restore and rollback |
 | Registry and locks | `Stainless Profiles/registry.json`, `registry.lock`, `profiles/p-ID/owner.lock` | IDs, plaintext labels, schema and compatibility floors. No browsing data or keys. | Rust runtime, updater |
 | Manual backups | `Stainless Profiles/backups/b-ID/` | Plaintext cold copies with a SHA-256 inventory | Rust runtime |
+| Encrypted backup files | Where the user saves them | One age file with a whole profile, opened with a passphrase ([format](profile-isolation.md#encrypted-backup-files)). Without Keychain keys | Rust runtime; the user |
 | Managed Incognito session | `Stainless Profiles/profiles/p-ID/incognito/s-ID/{data,cache}` | Fresh temporary root on disk, removed after an observed exit | Browser; Rust runtime |
 | Guest session | RAM disk at `Stainless Profiles/guest/g-ID/volume` | Root, cache, temp files and crash dumps in memory; ejected on exit | Browser; Rust runtime |
 | Disk caches | `~/Library/Caches/Stainless` or a managed `cache/` | HTTP and other caches; not backed up | Browser |
@@ -248,7 +249,7 @@ This page covers #4's first two acceptance criteria. Still open:
   The browser processes are unsandboxed, so between them separate roots remain a routing and
   ownership boundary.
 - Encryption at rest for profile-sensitive stores (SQLCipher or application encryption with
-  platform cryptography), retiring old Safe Storage keys after a rotation, encrypted backups and migration from the plaintext preview root.
+  platform cryptography), retiring old Safe Storage keys after a rotation and migration from the plaintext preview root.
 - The vault's passwords, filling and agent handles (#11). Its worker is isolated, overwrites its keys and turns off
   its crash dumps.
 - A sandboxed metadata-only coordinator that cannot request plaintext browsing or vault data.
@@ -282,3 +283,4 @@ This page covers #4's first two acceptance criteria. Still open:
 | 6 | 2026-12-24 | User-chosen update mirrors: a new egress row, a threat row and the updater's `mirrors.json` |
 | 7 | 2026-12-24 | Encrypted audit log with its Keychain item, evidence and signed bundles; threat row for shared bundles |
 | 8 | 2026-12-25 | The browser starts the updater's helper to record a changed privacy setting, from a fixed set of values without sites (patch 0064) |
+| 9 | 2026-12-27 | Encrypted backup files that the user saves anywhere, without Keychain keys |
