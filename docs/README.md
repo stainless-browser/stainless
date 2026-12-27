@@ -54,7 +54,7 @@ from which preview a newer feature is available.
 | [Phase 1 contract](phase-one.md) | Baseline architecture, process and storage boundaries, release evidence |
 | [Architecture and threat model](architecture-threat-model.md) | Versioned map of processes, IPC, keys and data stores; threats with mitigations, tests and residual risks |
 | [Vault checklist](vault-checklist.md) | What a person checks in real windows, about 20 minutes |
-| [Sync design](sync-design.md) | Draft for review: encrypted sync between your own devices through a server you run. No code yet |
+| [Sync design](sync-design.md) | Reviewed design of encrypted sync between your own devices through a server you run. Not in the app yet |
 | [Vault design](vault-design.md) | Reviewed design, threat model and order of work of the [vault](vault.md) |
 | [Update verification](update-verification.md) | Clean-user procedure for installed automatic updates |
 | [Local services](local-services.md) | Local runtime integration, including page and search-result summaries, model status and build-only probes (*experimental*) |

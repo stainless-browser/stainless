@@ -1,9 +1,8 @@
 # Sync: design and threat model
 
-*Draft for review, 27 December 2026. No code exists.* It covers the sync part of
-[#12](https://github.com/stainless-browser/stainless/issues/12). Start
-with the [questions for the review](#questions-for-the-review) at the end: each has a proposed answer, which the text
-assumes. Backups are separate and already started:
+*Design reviewed on 27 December 2026. Nothing in the app syncs yet.* It covers the sync part of
+[#12](https://github.com/stainless-browser/stainless/issues/12). The [decisions](#decisions-from-the-review) are at the
+end. Backups are separate and already started:
 [encrypted backup files](profile-isolation.md#encrypted-backup-files).
 
 Sync keeps chosen data of one profile the same on your own devices. A server you run passes on encrypted data that it
@@ -32,9 +31,10 @@ cannot read. Sync is off until you set it up, needs no Stainless account, and br
 | Spaces | Later | On | Today a [space](spaces.md) is only a named window of the session. It needs a store of its own first |
 | Extension list | Later | On | Names and versions, not data. Waits for [#15](https://github.com/stainless-browser/stainless/issues/15) |
 | Workspace state | Later | Off | Waits for [#18](https://github.com/stainless-browser/stainless/issues/18) |
+| History and open tabs | Later | Off | Not in this design. Each gets its own switch and needs its own rules for size and deletion |
 | Audit log | Later | Off | Each device keeps its own log; others get a copy to read. Waits for logs per profile |
 
-Never synced: history, open tabs, cookies and sign-ins, passwords outside the vault, site permissions, certificates and
+Never synced: cookies and sign-ins, passwords outside the vault, site permissions, certificates and
 anything that protects you or decides where traffic goes: cookie blocking, threat lists, breach checks, proxy, DNS,
 firewall rules, blocking exceptions, update mirrors and local models. Otherwise one taken over device could weaken all others.
 
@@ -155,7 +155,22 @@ logical time (a hybrid logical clock), and which version of the record it saw.
 | Two moves that would put folders inside each other | The earlier one counts, the other is listed |
 | A setting this version does not know | Kept and passed on, not applied |
 
-Nothing asks while you browse. A mark in the S menu says that there are conflicts. They stay for 90 days.
+Nothing asks while you browse. A mark in the S menu says that there are conflicts. They stay for 90 days, within the [storage limits](#storage).
+
+### Storage
+
+Sync should stay small, on the server and on each device. These are the defaults:
+
+| What | Limit |
+| --- | --- |
+| Everything of one group on the server | 50 MB. The administrator can change it |
+| Batches since the last snapshot | A device writes a new snapshot once they are larger than the last one, and at least 1 MB. The server then deletes them |
+| Deletion marks | Without content after 30 days, about 100 bytes each. 180 days |
+| Conflicts | Only the field that lost, not the whole record. 90 days, at most 500 |
+
+- When the list of conflicts is full, the oldest one goes first, and **Conflicts** says that this happened.
+- When the server is full, it refuses new batches. Changes wait on the device, and the S menu says so. Nothing is
+  deleted to make room.
 
 ### Deleting
 
@@ -275,15 +290,17 @@ Before step 5 ships in a release, someone other than its author should review th
 **Not in this design:** portable profiles on a removable drive, which #12 also asks for. They are encrypted storage, not
 sync, and get a design of their own.
 
-## Questions for the review
+## Decisions from the review
 
-| # | Question | Proposed answer | Alternative |
-| --- | --- | --- | --- |
-| 1 | Does Stainless run a server? | No. Everyone runs their own | A paid or free Stainless server later. The protocol allows it, as the server is not trusted |
-| 2 | Does sync also work without a server, through a shared folder such as iCloud Drive or Syncthing? | Not at first. Such folders make their own conflict copies and cannot refuse a removed device | Add it later as a second way to move batches. It would spare most people the server |
-| 3 | What happens with a conflict? | One value is used and the other is listed. Nothing asks while you browse | Ask at once |
-| 4 | Do protections, proxy and firewall settings sync? | Never | A separate switch, off, with a yes on each device |
-| 5 | Do history and open tabs sync? | No. #12 does not ask for them, and history stays [local](history-privacy.md) | Later, each with its own switch |
-| 6 | Is the recovery key required? | Yes, as for the vault | Optional, with a warning |
-| 7 | One recovery key for sync and vault? | No. Whoever finds the one for sync should not get the passwords | One key: less to keep safe, more to lose at once |
-| 8 | How long do deletion marks and conflicts stay? | 180 and 90 days | Shorter: less on the server, more questions for devices that were away |
+Answered on 27 December 2026.
+
+| # | Question | Decision |
+| --- | --- | --- |
+| 1 | Does Stainless run a server? | No. Whoever wants sync runs their own. There might be a paid Stainless server later |
+| 2 | Does sync also work without a server, through a shared folder such as iCloud Drive or Syncthing? | Not now |
+| 3 | What happens with a conflict? | One value is used and the other is listed. Nothing asks while you browse |
+| 4 | Do protections, proxy and firewall settings sync? | Never |
+| 5 | Do history and open tabs sync? | Not now, but later |
+| 6 | Is the recovery key required? | Yes, as for the vault |
+| 7 | One recovery key for sync and vault? | No. Whoever finds the one for sync should not get the passwords |
+| 8 | How long do deletion marks and conflicts stay? | 180 and 90 days, within the [storage limits](#storage) |
