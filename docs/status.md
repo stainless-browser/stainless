@@ -190,6 +190,8 @@ Open for the current source:
   that macOS asks only once for it. Also `ssh` and `git` with a key of the vault, with a real prompt, and a website that asks for one of its client certificates. These need a person: [the checklist](vault-checklist.md). The
   vault's menu items and locking when the Mac sleeps, the screen locks or the user switches need one too; tests
   send those events themselves.
+- An [encrypted backup](profile-isolation.md#encrypted-backup-files) of a real profile: the macOS question for its
+  Keychain keys, and saved passwords and cookies in the browser after a restore, best on another Mac.
 
 ## Open release gates
 

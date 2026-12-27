@@ -22,7 +22,7 @@ windows: run it only in the
 `./tools/stainless smoke APP` ([`tools/xtask/src/smoke.rs`](../tools/xtask/src/smoke.rs)).
 "Rust" tests run in `./tools/stainless test` and CI.
 
-## Architecture version 9
+## Architecture version 10
 
 ```mermaid
 flowchart LR
@@ -133,7 +133,7 @@ only; this whole-system map has its own version.
 
 | Key or secret | Location | Used by | Protects | Does not protect |
 | --- | --- | --- | --- | --- |
-| `Stainless Safe Storage` / `Stainless KEY-ID` | Login Keychain, one item per persistent root, plus one per [rotation](profile-isolation.md#moving-to-a-new-key) ([per-root keys](profile-isolation.md#per-root-safe-storage-keys)) | Chromium OSCrypt in that root's browser process only | That root's encrypted values, such as cookies and saved passwords; Web Push state | History, bookmarks, preferences, sessions, Local State, caches, backups, snapshots. Same-user processes the Keychain trusts can still read the item. |
+| `Stainless Safe Storage` / `Stainless KEY-ID` | Login Keychain, one item per persistent root, plus one per [rotation](profile-isolation.md#moving-to-a-new-key) ([per-root keys](profile-isolation.md#per-root-safe-storage-keys)) | Chromium OSCrypt in that root's browser process; the backup tool, after macOS asked the user | That root's encrypted values, such as cookies and saved passwords; Web Push state | History, bookmarks, preferences, sessions, Local State, caches, backups, snapshots. Same-user processes the Keychain trusts can still read the item. |
 | `Stainless Safe Storage` / `Stainless` | Login Keychain, one per macOS user | Managed Incognito and Guest; roots that held data before per-root keys, to read old values only | Those sessions' values and old values not yet rewritten | The same, and it is shared by all of them |
 | `dev.stainless.browser.preview-updates` / `github-read-token` | Login Keychain, optional | `stainless-update` only, in zeroizing memory | Read-only GitHub access | Nothing about browsing. Never in arguments, feeds or logs. |
 | `Stainless Audit Log` / `app` | Login Keychain, one per macOS user, held by Apple's `security` tool | `stainless-update`, and any program of this user without a prompt | The [audit log](audit-log.md#storage), its evidence, its signing key and bundles encrypted for this Mac | Anything from a program running as this user. Never in arguments. |
@@ -154,7 +154,7 @@ its own keys. No encrypted-database key exists. See
 | Managed roots | `~/Library/Application Support/Stainless Profiles/profiles/p-ID/{data,cache}` | Same contents per root. Owner-only `0700` directories and `0600` files. | Browser; Rust runtime for create, restore and rollback |
 | Registry and locks | `Stainless Profiles/registry.json`, `registry.lock`, `profiles/p-ID/owner.lock` | IDs, plaintext labels, schema and compatibility floors. No browsing data or keys. | Rust runtime, updater |
 | Manual backups | `Stainless Profiles/backups/b-ID/` | Plaintext cold copies with a SHA-256 inventory | Rust runtime |
-| Encrypted backup files | Where the user saves them | One age file with a whole profile, opened with a passphrase ([format](profile-isolation.md#encrypted-backup-files)). Without Keychain keys | Rust runtime; the user |
+| Encrypted backup files | Where the user saves them | One age file with a whole profile, opened with a passphrase ([format](profile-isolation.md#encrypted-backup-files)), including its Safe Storage keys unless left out | Rust runtime; the user |
 | Managed Incognito session | `Stainless Profiles/profiles/p-ID/incognito/s-ID/{data,cache}` | Fresh temporary root on disk, removed after an observed exit | Browser; Rust runtime |
 | Guest session | RAM disk at `Stainless Profiles/guest/g-ID/volume` | Root, cache, temp files and crash dumps in memory; ejected on exit | Browser; Rust runtime |
 | Disk caches | `~/Library/Caches/Stainless` or a managed `cache/` | HTTP and other caches; not backed up | Browser |
@@ -283,4 +283,5 @@ This page covers #4's first two acceptance criteria. Still open:
 | 6 | 2026-12-24 | User-chosen update mirrors: a new egress row, a threat row and the updater's `mirrors.json` |
 | 7 | 2026-12-24 | Encrypted audit log with its Keychain item, evidence and signed bundles; threat row for shared bundles |
 | 8 | 2026-12-25 | The browser starts the updater's helper to record a changed privacy setting, from a fixed set of values without sites (patch 0064) |
-| 9 | 2026-12-27 | Encrypted backup files that the user saves anywhere, without Keychain keys |
+| 9 | 2026-12-27 | Encrypted backup files that the user saves anywhere |
+| 10 | 2026-12-27 | Backup files include the profile's Safe Storage keys, and a restore adds them to the Keychain |

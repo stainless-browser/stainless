@@ -4,7 +4,7 @@ use serde::Serialize;
 use stainless_profiles::archive::{self, ArchiveSource, MIN_PASSPHRASE};
 use stainless_profiles::modes::{LaunchRequest, Mode};
 use stainless_profiles::protocol::{MAX_REQUEST_BYTES, MetadataRequest};
-use stainless_profiles::{BackupId, ProfileId, Store};
+use stainless_profiles::{BackupId, ProfileId, Store, safe_storage};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -22,12 +22,16 @@ Usage: ./tools/stainless profiles COMMAND
   import-preview APP LABEL      Back up/copy the default preview; leave it untouched
   backup PROFILE_ID             Snapshot a closed managed profile
   restore BACKUP_ID LABEL       Verify/copy a backup into a NEW profile
-  export PROFILE_ID FILE        Save a closed managed profile to one ENCRYPTED file
-  export-main APP FILE          The same for the profile used without the chooser
+  export PROFILE_ID FILE [without-keys]
+                                Save a closed managed profile to one ENCRYPTED file
+  export-main APP FILE [without-keys]
+                                The same for the profile used without the chooser
   inspect FILE                  Show what an encrypted file contains
   import FILE LABEL             Verify/copy an encrypted file into a NEW profile
 
 Encrypted files ask for a passphrase in the terminal. Nobody can open one without it.
+They include the Keychain keys of the profile's cookies and saved passwords, for which macOS
+asks. Use without-keys to leave them out; those values then stay readable only on this Mac.
 APP is an explicit Stainless.app path. Close every Stainless browser and finish
 pending updates before import, export, backup or restore. This developer tool is not
 installed-profile onboarding, a sandboxed IPC service, or whole-profile encryption.
@@ -37,6 +41,12 @@ Downloads remain on disk. A killed supervisor can leave temporary session files.
 Guest keeps its whole root on a hidden RAM disk, blocks downloads and ejects it on exit.
 Opening a URL does not move a live tab or copy storage, credentials or other artifacts.
 See docs/profile-isolation.md.";
+
+#[derive(PartialEq, Eq)]
+enum KeychainKeys {
+    Included,
+    LeftOut,
+}
 
 enum Operation {
     Modes,
@@ -48,7 +58,7 @@ enum Operation {
     Import(PathBuf, String),
     Backup(ProfileId),
     Restore(BackupId, String),
-    Export(ArchiveSource, PathBuf),
+    Export(ArchiveSource, PathBuf, KeychainKeys),
     Inspect(PathBuf),
     ImportFile(PathBuf, String),
 }
@@ -66,6 +76,11 @@ impl Operation {
                 bail!("Guest needs no managed profile; use `profiles guest APP [URL]`");
             }
             Ok(mode)
+        };
+        let keychain_keys = || match args.get(3).map(|value| value.to_str()) {
+            None => Ok(KeychainKeys::Included),
+            Some(Some("without-keys")) => Ok(KeychainKeys::LeftOut),
+            Some(_) => bail!("The only option of an export is without-keys"),
         };
         Ok(
             match (args.first().and_then(|value| value.to_str()), args.len()) {
@@ -114,13 +129,15 @@ impl Operation {
                     BackupId::try_from(text(1)?.to_owned())?,
                     text(2)?.to_owned(),
                 ),
-                (Some("export"), 3) => Self::Export(
+                (Some("export"), 3 | 4) => Self::Export(
                     ArchiveSource::Managed(ProfileId::try_from(text(1)?.to_owned())?),
                     PathBuf::from(&args[2]),
+                    keychain_keys()?,
                 ),
-                (Some("export-main"), 3) => Self::Export(
+                (Some("export-main"), 3 | 4) => Self::Export(
                     ArchiveSource::Main(PathBuf::from(&args[1])),
                     PathBuf::from(&args[2]),
+                    keychain_keys()?,
                 ),
                 (Some("inspect"), 2) => Self::Inspect(PathBuf::from(&args[1])),
                 (Some("import"), 3) => {
@@ -172,7 +189,7 @@ pub(super) fn execute(args: &[OsString]) -> Result<()> {
         Operation::Import(app, label) => report(&store.import_preview(&label, &app)?),
         Operation::Backup(id) => report(&store.backup(&id)?),
         Operation::Restore(id, label) => report(&store.restore(&id, &label)?),
-        Operation::Export(source, file) => {
+        Operation::Export(source, file, keys) => {
             let passphrase = ask(&format!(
                 "New passphrase, at least {MIN_PASSPHRASE} characters: "
             ))?;
@@ -180,11 +197,21 @@ pub(super) fn execute(args: &[OsString]) -> Result<()> {
                 *passphrase == *ask("The same passphrase again: ")?,
                 "The two passphrases are not the same"
             );
-            report(&store.export(&source, &file, &passphrase)?)
+            let keychain = safe_storage::keychain(&home);
+            report(&store.export(
+                &source,
+                &file,
+                &passphrase,
+                (keys == KeychainKeys::Included).then_some(&keychain),
+            )?)
         }
-        Operation::ImportFile(file, label) => {
-            report(&store.import(&file, &ask("Passphrase of the backup: ")?, &label, None)?)
-        }
+        Operation::ImportFile(file, label) => report(&store.import(
+            &file,
+            &ask("Passphrase of the backup: ")?,
+            &label,
+            None,
+            &safe_storage::keychain(&home),
+        )?),
     }
 }
 
@@ -211,6 +238,12 @@ mod tests {
             vec!["run", "/Applications/Stainless.app", "../another-profile"],
             vec!["restore", "/tmp/backup", "Synthetic"],
             vec!["export", "../another-profile", "/tmp/backup.age"],
+            vec![
+                "export",
+                "p-1234567890123456",
+                "/tmp/backup.age",
+                "passphrase",
+            ],
             // The passphrase is only asked for.
             vec!["import", "/tmp/backup.age", "Synthetic", "passphrase"],
             vec![

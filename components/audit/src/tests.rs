@@ -658,9 +658,13 @@ fn the_keychain_keeps_one_secret_for_each_scope() -> Result<()> {
     let keychain = Keychain::login(home.path());
     assert!(keychain.load("app")?.is_none());
     assert!(keychain.load_or_create("app").is_err());
-    let path = keychain::create_for_test(home.path())?;
+    let _file = keychain::TestKeychain::new(home.path());
     let secret = keychain.load_or_create("app")?;
     assert_eq!(*keychain.load_or_create("app")?.hex(), *secret.hex());
     assert_ne!(*keychain.load_or_create("profile")?.hex(), *secret.hex());
-    keychain::delete_for_test(home.path(), &path)
+    // An item that no program may read without a question.
+    keychain.add("asks", "synthetic", "")?;
+    assert!(keychain.contains("asks")?);
+    assert!(keychain.add("bad", "quo\"te", "").is_err());
+    Ok(())
 }

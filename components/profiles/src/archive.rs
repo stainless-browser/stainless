@@ -2,15 +2,17 @@
 //! everything with its SHA-256, then the files in that order.
 
 use crate::backups::{Entry, MAX_BACKUP_METADATA_BYTES, inventory};
-use crate::{BrowserIdentity, ProfileId, ProfileMetadata, Store, age, app, files};
+use crate::{BrowserIdentity, ProfileId, ProfileMetadata, Store, age, app, files, safe_storage};
 use anyhow::{Context, Result, ensure};
 use aws_lc_rs::digest;
 use serde::{Deserialize, Serialize};
+use stainless_audit::Keychain;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 const ARCHIVE_VERSION: u32 = 1;
 const MANIFEST: &str = "stainless-backup.json";
@@ -33,6 +35,7 @@ struct Manifest {
     label: String,
     browser: BrowserIdentity,
     bytes: u64,
+    keychain_keys: Vec<safe_storage::Key>,
     entries: Vec<Entry>,
 }
 
@@ -47,12 +50,18 @@ pub struct ArchivePreview {
     /// The folders of Chromium's own profiles in it.
     pub chromium_profiles: Vec<String>,
     pub has_vault: bool,
+    /// The Keychain keys of its cookies and saved passwords, and how many are not in it.
+    pub keychain_keys: usize,
+    pub missing_keychain_keys: usize,
 }
 
 impl Manifest {
     fn validate(&self) -> Result<()> {
         crate::validate_label(&self.label)?;
         self.browser.validate()?;
+        for key in &self.keychain_keys {
+            key.validate()?;
+        }
         for entry in &self.entries {
             ensure!(
                 entry.path().components().next().is_some()
@@ -67,6 +76,11 @@ impl Manifest {
     }
 
     fn preview(&self) -> ArchivePreview {
+        let included = self
+            .keychain_keys
+            .iter()
+            .filter(|key| key.is_included())
+            .count();
         let paths = || self.files().map(|(path, _)| path);
         ArchivePreview {
             created_unix_seconds: self.created_unix_seconds,
@@ -79,6 +93,8 @@ impl Manifest {
                 .filter_map(|path| Some(path.parent()?.to_str()?.to_owned()))
                 .filter(|folder| !folder.is_empty() && !folder.contains('/'))
                 .collect(),
+            keychain_keys: included,
+            missing_keychain_keys: self.keychain_keys.len() - included,
             has_vault: paths().any(|path| {
                 path.file_name()
                     .is_some_and(|name| name == "Stainless Vault")
@@ -141,7 +157,8 @@ fn header(kind: tar::EntryType, size: u64, modified: u64) -> tar::Header {
 fn write(output: impl Write, manifest: &Manifest, source: &Path) -> Result<()> {
     let mut archive = tar::Builder::new(output);
     let modified = manifest.created_unix_seconds;
-    let text = serde_json::to_vec(manifest)?;
+    // It may have the Keychain keys.
+    let text = Zeroizing::new(serde_json::to_vec(manifest)?);
     ensure!(
         text.len() as u64 <= MAX_BACKUP_METADATA_BYTES,
         "The profile has too many files for one backup"
@@ -215,7 +232,7 @@ fn read_manifest(entries: &mut tar::Entries<'_, impl Read>) -> Result<Manifest> 
             && entry.size() <= MAX_BACKUP_METADATA_BYTES,
         "This is not a backup of a Stainless profile"
     );
-    let mut text = Vec::new();
+    let mut text = Zeroizing::new(Vec::new());
     entry
         .take(MAX_BACKUP_METADATA_BYTES)
         .read_to_end(&mut text)?;
@@ -317,14 +334,16 @@ pub fn preview(file: &Path, passphrase: &str) -> Result<ArchivePreview> {
 }
 
 impl Store {
-    /// Writes a new encrypted file with the whole profile, and reads it back to check it.
+    /// Writes a new encrypted file with the whole profile, and reads it back to check it. With a
+    /// Keychain it also has the keys of the cookies and saved passwords.
     pub fn export(
         &self,
         source: &ArchiveSource,
         file: &Path,
         passphrase: &str,
+        keychain: Option<&Keychain>,
     ) -> Result<ArchivePreview> {
-        self.export_with(source, file, passphrase, age::WORK_FACTOR)
+        self.export_with(source, file, passphrase, keychain, age::WORK_FACTOR)
     }
 
     fn export_with(
@@ -332,6 +351,7 @@ impl Store {
         source: &ArchiveSource,
         file: &Path,
         passphrase: &str,
+        keychain: Option<&Keychain>,
         work_factor: u8,
     ) -> Result<ArchivePreview> {
         ensure!(
@@ -394,6 +414,7 @@ impl Store {
                 .filter(|entry| matches!(entry, Entry::File { .. }))
                 .map(|entry| Ok(fs::symlink_metadata(data.join(entry.path()))?.len()))
                 .sum::<Result<u64>>()?,
+            keychain_keys: safe_storage::collect(&data, keychain)?,
             entries,
         };
         manifest.validate()?;
@@ -427,13 +448,28 @@ impl Store {
         Ok(manifest.preview())
     }
 
-    /// Restores a backup as a new profile. Existing profiles are not changed.
+    /// Restores a backup as a new profile, and adds its keys to the Keychain. Existing profiles
+    /// and keys are not changed.
     pub fn import(
         &self,
         file: &Path,
         passphrase: &str,
         label: &str,
         browser: Option<&BrowserIdentity>,
+        keychain: &Keychain,
+    ) -> Result<ProfileMetadata> {
+        // macOS asks when the browser reads a key for the first time.
+        self.import_with(file, passphrase, label, browser, keychain, "")
+    }
+
+    fn import_with(
+        &self,
+        file: &Path,
+        passphrase: &str,
+        label: &str,
+        browser: Option<&BrowserIdentity>,
+        keychain: &Keychain,
+        trusted: &str,
     ) -> Result<ProfileMetadata> {
         crate::validate_label(label)?;
         let _installation = self.installation_lock(true)?;
@@ -456,6 +492,12 @@ impl Store {
                 inventory(&directory.join(DATA), false)? == manifest.entries,
                 "The restored profile does not match its backup"
             );
+            safe_storage::restore(
+                &directory.join(DATA),
+                &manifest.keychain_keys,
+                keychain,
+                trusted,
+            )?;
             for entry in &manifest.entries {
                 if matches!(entry, Entry::Directory { .. }) {
                     File::open(directory.join(DATA).join(entry.path()))?.sync_all()?;

@@ -4,7 +4,7 @@ mod adapters;
 pub mod bundle;
 mod crypto;
 mod event;
-mod keychain;
+pub mod keychain;
 pub mod otlp;
 mod redact;
 mod settings;

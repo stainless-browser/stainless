@@ -1,5 +1,6 @@
 use fs2::FileExt;
 use serde_json::{Value, json};
+use stainless_audit::keychain::TestKeychain;
 use stainless_profiles::{Store, files, native::HELPER_PATH};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1277,41 +1278,10 @@ fn native_guest_needs_no_profile_runs_from_a_ram_disk_and_erases_it_on_exit() {
     );
 }
 
-/// A Keychain file inside the fixture's home. The helper never looks for another one.
-struct TestKeychain<'a>(&'a Fixture);
-
-impl<'a> TestKeychain<'a> {
-    fn new(fixture: &'a Fixture) -> Self {
-        for folder in ["Library/Keychains", "Library/Preferences"] {
-            fs::create_dir_all(fixture.home.path().join(folder)).unwrap();
-        }
-        let keychain = Self(fixture);
-        keychain.security(&["create-keychain", "-p", "synthetic"]);
-        keychain
-    }
-
-    fn security(&self, arguments: &[&str]) {
-        let home = self.0.home.path();
-        let status = Command::new("/usr/bin/security")
-            .args(arguments)
-            .arg(home.join("Library/Keychains/login.keychain-db"))
-            .env("HOME", home)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-}
-
-impl Drop for TestKeychain<'_> {
-    fn drop(&mut self) {
-        self.security(&["delete-keychain"]);
-    }
-}
-
 #[test]
 fn profile_changes_are_recorded_by_id_but_names_and_launches_are_not() {
     let fixture = Fixture::new();
-    let _keychain = TestKeychain::new(&fixture);
+    let _keychain = TestKeychain::new(fixture.home.path());
     let activity = |request: Value| {
         let output = fixture.invoke("activity", &request);
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
