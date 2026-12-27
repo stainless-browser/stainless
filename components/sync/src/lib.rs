@@ -3,6 +3,7 @@
 //!
 //! A server only needs [`Group`] and [`Sealed`], which hold nothing secret.
 
+mod base32;
 mod crypto;
 mod data;
 mod group;
@@ -16,7 +17,7 @@ pub use data::{
     Checked, Kind, KindName, MAX_BATCH, MAX_SNAPSHOT, Opened, Position, Progress, Sealed,
 };
 pub use group::{Change, Entry, Group, MAX_ENTRY, MAX_MEMBERS};
-pub use keys::{GroupKeys, Member, Role, SecretKeys};
+pub use keys::{GroupKeys, Member, RecoveryKey, Role, SecretKeys};
 pub use pairing::{JoinAnswer, JoinRequest, MAX_DEVICE_NAME, MAX_PAIRING, PairingCode};
 pub use request::{
     Authorization, Page, Request, StoredBatch, decode_list, encode_list, from_hex, to_hex,

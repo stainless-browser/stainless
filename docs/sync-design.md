@@ -285,7 +285,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
 
 1. *In the source:* the [format](sync-protocol.md) and keys as a Rust library with test vectors: members, epochs, batches,
    snapshots
-2. The server with SQLite, limits and Docker Compose, and a command-line client that syncs test data
+2. *In the source:* the [server](sync-server.md) with SQLite, limits and Docker Compose, and a command-line client that
+   syncs test data
 3. The same format in the sandboxed worker in C++, checked against the vectors, and the device keys
 4. Merging: records, conflicts and deletions, with random tests on many devices
 5. Setup, pairing, **Devices** and bookmarks

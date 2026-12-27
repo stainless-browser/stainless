@@ -17,7 +17,7 @@ fn fixed<const N: usize>(text: &str) -> [u8; N] {
 }
 
 fn device() -> SecretKeys {
-    SecretKeys::generate_device().unwrap()
+    SecretKeys::from_device_secret(&crypto::random().unwrap()).unwrap()
 }
 
 fn recovery(byte: u8) -> SecretKeys {
@@ -121,6 +121,7 @@ struct DeviceVector {
 struct RecoveryVector {
     id: String,
     key: String,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -147,7 +148,11 @@ fn reads_the_vectors_of_another_program() {
         })
         .collect();
     for vector in &vectors.recovery_keys {
-        let keys = SecretKeys::from_recovery_key(&fixed(&vector.key)).unwrap();
+        let key = RecoveryKey::from_text(&vector.text).unwrap();
+        assert_eq!(*key.to_text(), vector.text);
+        let keys = key.keys().unwrap();
+        let same = SecretKeys::from_recovery_key(&fixed(&vector.key)).unwrap();
+        assert_eq!(keys.member(), same.member());
         assert_eq!(keys.id(), fixed(&vector.id));
         members.push(keys);
     }
@@ -804,4 +809,22 @@ fn the_server_cannot_join_or_send_someone_elsewhere() {
     assert_eq!(answer.check(&forked, &new.id()), Err(Error::Forked));
     let other = Fixture::new().group;
     assert_eq!(answer.check(&other, &new.id()), Err(Error::OtherGroup));
+}
+
+#[test]
+fn a_mistyped_recovery_key_is_noticed() {
+    let text = RecoveryKey::generate().unwrap().to_text();
+    assert_eq!(text.len(), 14 * 5 - 1);
+    assert!(RecoveryKey::from_text(&text.to_lowercase()).is_ok());
+    for (index, character) in text
+        .char_indices()
+        .filter(|(_, character)| *character != '-')
+    {
+        let other = if character == '7' { "8" } else { "7" };
+        let mut typed = text.to_string();
+        typed.replace_range(index..=index, other);
+        let error = RecoveryKey::from_text(&typed).err();
+        assert_eq!(error, Some(Error::Damaged));
+    }
+    assert!(RecoveryKey::from_text(&text[5..]).is_err());
 }

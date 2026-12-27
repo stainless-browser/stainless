@@ -32,6 +32,9 @@ The two private keys of the recovery key come from its 32 bytes, each with `Deri
 - Signing: from `hkdf(recovery key, "", "Stainless sync recovery sign 1")`
 - Agreement: from `hkdf(recovery key, "", "Stainless sync recovery agree 1")`
 
+As text, the recovery key has 14 groups of 4 letters and digits: the [Base32](#pairing) of the 32 bytes and of the first 3
+bytes of `SHA-256("Stainless sync recovery key 1" + recovery key)`.
+
 ## List of members
 
 An entry is `[content, signature of the author, signature of an added recovery key or empty]`, at most 64 KiB. The content
@@ -64,6 +67,10 @@ An entry is valid if all of this is true:
   someone into it who has only the recovery key.
 - The epoch goes up by one when someone is removed, and stays otherwise. A new epoch has keys for all members, and others
   have them for the added members only.
+
+**Before removing a device,** the author applies everything that is on the server, and afterwards it writes new snapshots.
+Snapshots of a removed device do not count any more. With the recovery key, a new device therefore reads everything as
+the recovery key first, and then adds itself and removes the others.
 
 **Who joins checks one thing more:** a paired device has sent the hash of an entry, which must be in the list. With the
 recovery key, that key must be a current member.
@@ -123,7 +130,7 @@ Over HTTPS. Bodies are CBOR in the same form, and errors are plain text.
 | `DELETE /v1/group` | | 204. Deletes everything of the group |
 | `GET /v1/entries?from=N` | | List of entries as byte strings, from number N |
 | `POST /v1/entries` | An entry | 204. 409 if it does not follow the last one |
-| `GET /v1/batches?after=P&entries=N&wait=S` | | `[snapshots, batches, more]`, see below |
+| `GET /v1/batches?after=P&entries=N&wait=S` | | `[snapshots, batches, more, position]`, see below |
 | `POST /v1/batches` | A batch | 204, also if it was sent before. 409 if its number is not the next one of the device or its epoch is old |
 | `GET /v1/snapshots/ID` | | A snapshot. 404 if another one replaced it |
 | `POST /v1/snapshots` | A snapshot | 204. 409 if it has less than the one before or its epoch is old |
@@ -134,7 +141,7 @@ Over HTTPS. Bodies are CBOR in the same form, and errors are plain text.
 
 **Batches** have positions on the server, which only go up. In the answer they are `[position, batch]`, and `more` is 1
 if there are more after them. `snapshots` are the IDs of those that replaced something after P. A device applies them
-first, or something would be missing. With `wait`, the server answers once there is something new or an entry with
+first, or something would be missing. `position` is the P for the next request once all of the answer is applied. With `wait`, the server answers once there is something new or an entry with
 number N or higher, at the latest after S seconds and never after more than 50.
 
 **A snapshot** covers batches of its kind. The server deletes them and the snapshot before.

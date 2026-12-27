@@ -35,6 +35,10 @@ pub enum Kind {
 impl Kind {
     const ALL: [Self; 4] = [Self::Devices, Self::Bookmarks, Self::Settings, Self::Vault];
 
+    pub fn from_number(number: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|&kind| kind as u8 == number)
+    }
+
     fn key(self, group: &Id, epoch: &Key) -> Key {
         crypto::hkdf(epoch.as_slice(), group, &[KIND_LABEL, &[self as u8]])
     }
@@ -388,7 +392,18 @@ impl Progress {
         }
     }
 
+    /// To store it, and with `collect()` to read it again.
+    pub fn iter(&self) -> impl Iterator<Item = ((Kind, Id), u64)> {
+        self.0.iter().map(|(&key, &number)| (key, number))
+    }
+
     pub fn applied(&self, kind: Kind, device: &Id) -> u64 {
         self.0.get(&(kind, *device)).copied().unwrap_or_default()
+    }
+}
+
+impl FromIterator<((Kind, Id), u64)> for Progress {
+    fn from_iter<T: IntoIterator<Item = ((Kind, Id), u64)>>(items: T) -> Self {
+        Self(items.into_iter().collect())
     }
 }
