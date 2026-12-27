@@ -1,9 +1,11 @@
 # Sync: design and threat model
 
-*Design reviewed on 27 December 2026. Nothing in the app syncs yet.* It covers the sync part of
+*Design reviewed on 27 December 2026. Nothing in the app syncs yet. Step 1 of the
+[order of work](#order-of-work) is in the source.* It covers the sync part of
 [#12](https://github.com/stainless-browser/stainless/issues/12). The [decisions](#decisions-from-the-review) are at the
 end. Backups are separate and already started:
-[encrypted backup files](profile-isolation.md#encrypted-backup-files).
+[encrypted backup files](profile-isolation.md#encrypted-backup-files). The exact bytes are in the
+[sync protocol](sync-protocol.md).
 
 Sync keeps chosen data of one profile the same on your own devices. A server you run passes on encrypted data that it
 cannot read. Sync is off until you set it up, needs no Stainless account, and browsing works the same without it.
@@ -79,14 +81,15 @@ flowchart LR
 ```text
 Device A: enclave keys (sign, agree) ─┐
 Device B: enclave keys (sign, agree) ─┼─ each opens ─> group key, epoch N ─ HKDF ─┬─> one key per kind of data
-Recovery key (sign, agree) ───────────┘                                           └─> key for record names
+Recovery key (sign, agree) ───────────┘                                           └─> what the server sees as the kind
 ```
 
 - **Device keys:** two P-256 keys made in the Secure Enclave, one to sign and one to agree on keys. They cannot be
   copied, so a stolen copy or a backup of the profile is not a device. They work without a prompt, or sync could not run
   in the background. A Mac without a Secure Enclave cannot sync at first.
 - **Group key:** 32 random bytes. It has a number, the epoch, and is replaced whenever a device is removed. Each member
-  gets it wrapped with HPKE (RFC 9180) for its own key.
+  gets it wrapped with HPKE (RFC 9180) for its own key. The key before is encrypted with the new one, so that a device
+  that joins later can read what is still on the server.
 - **Batches:** each batch of changes has its own key, derived with HKDF-SHA-256 from the key of its kind of data and 32 random bytes, and is
   encrypted with AES-256-GCM. Group, epoch, kind, device and number are authenticated. The sending device signs the
   result.
@@ -100,6 +103,7 @@ Who belongs to the group is a signed list that only grows: device added, device 
 Each entry has the hash of the one before and the signature of a member. Every device checks the whole list itself.
 
 - The server cannot add a device, because it cannot sign an entry.
+- It cannot make up a group for someone who has only the recovery key, because that key signs the entry that adds it.
 - It cannot take back a removal from a device that saw it, because that device remembers the last entry.
 - It could show two devices different lists. Every batch names the last entry its sender knows, so devices that still
   get each other's batches notice, stop and say so.
@@ -248,6 +252,7 @@ It extends the [architecture threat model](architecture-threat-model.md#threat-m
 | Malicious server | Signed batches and members; refuses changed, repeated, reordered and missing batches | It can stop delivering. Devices show the last activity of the others |
 | Server shows an old state | A device never goes back behind what it saw | A device that joins, or was reset, cannot know that newer data exists until another device connects |
 | Server splits the devices | Batches name the last member entry | If it hides them from each other completely, each just looks inactive |
+| Server works with a removed device | Devices remember the removal | Someone who joins with only the recovery key could be shown a list from before the removal, continued by the removed device. **Devices** then lists it |
 | Someone gets the pairing code | Works once, for 10 minutes, and needs approval on the paired Mac | Approving a device that is not yours |
 | Lost or stolen device | Removing it; new keys for everything new | What it already has. FileVault and the vault's lock protect that |
 | Taken over paired device | Cannot change protections or where traffic goes; mass deletion waits for a yes | It reads and changes all synced data until it is removed |
@@ -276,7 +281,8 @@ Macs need a person.
 
 Each step is one or a few pull requests that are useful or harmless on their own. Nothing shows in the app before step 5.
 
-1. The format and keys as a Rust library with test vectors: members, epochs, batches, snapshots
+1. *In the source:* the [format](sync-protocol.md) and keys as a Rust library with test vectors: members, epochs, batches,
+   snapshots
 2. The server with SQLite, limits and Docker Compose, and a command-line client that syncs test data
 3. The same format in the sandboxed worker in C++, checked against the vectors, and the device keys
 4. Merging: records, conflicts and deletions, with random tests on many devices
