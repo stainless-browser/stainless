@@ -342,7 +342,8 @@ ordinary browser usable when these optional tools are disabled and ship the next
    An early aggregation slice for #61 exists in source: [Stainless Search](search-aggregator.md)
    merges results from Wikimedia projects and a user-run SearXNG instance, fetched directly,
    with per-source failures shown. It does not clean provider pages; that stays in #13.
-2. Ship optional E2EE sync/backups/restore in #12 after the vault and audit foundations. Validate
+2. Ship optional E2EE sync/backups/restore in #12 after the vault and audit foundations
+   ([sync design](sync-design.md), reviewed). Validate
    two-device pairing, conflict handling, revocation, offline use, and recovery without a
    server-side reset. Later workspace/extension data integrates only when implemented.
 3. Implement #14 after the mode, network, audit, and clean-search foundations. Clearly separate
