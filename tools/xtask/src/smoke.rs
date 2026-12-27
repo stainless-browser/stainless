@@ -1550,6 +1550,7 @@ fn check_vault(
         await until(() => state() === 'none');
         $('passphrase').value = passphrase;
         $('passphrase-again').value = passphrase;
+        $('create-recovery-kind').value = '2of3';
         submit('create');
         await until(() => $('groups').querySelector('input'));
         return {};
@@ -1563,12 +1564,15 @@ fn check_vault(
     let created = run(
         "confirming the recovery key",
         r#"
-        const key = $('recovery-key').textContent.split(/[ -]+/);
+        // Kept in the page for the next steps.
+        window.parts = [...$('recovery-key').querySelectorAll('div')].map(part => part.textContent);
+        const key = parts.map(part => part.split('-'));
         const fields = [...$('groups').querySelectorAll('label')];
         submit('confirm');
-        await until(() => status().includes('do not match'));
+        await until(() => status().includes('does not match'));
         for (const field of fields) {
-            field.querySelector('input').value = key[parseInt(field.textContent.slice(5)) - 1].toLowerCase();
+            const [part, group] = field.textContent.match(/\d+/g);
+            field.querySelector('input').value = key[part - 1][group - 1].toLowerCase();
         }
         submit('confirm');
         await until(() => state() === 'unlocked');
@@ -1735,13 +1739,13 @@ fn check_vault(
         const refused = $('editor').hidden && !$('password').value && !$('code-key').value && !$('card-number').value && !document.body.innerText.includes(text);
         $('lock').click();
         await until(() => state() === 'locked');
-        return {groups: key.length, refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value && !$('address-street').value && !$('file').files.length && !$('export-passphrase').value && !$('file-list').children.length && !$('check-list').children.length,
+        return {groups: key.map(part => part.length), refused, sites, forgotten: $('items').children.length === 0 && !$('recovery-key').textContent && !$('sites').value && !$('address-street').value && !$('file').files.length && !$('export-passphrase').value && !$('file-list').children.length && !$('check-list').children.length,
             remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name))};
     "#,
     )?;
     ensure!(
         created
-            == json!({"groups": 14, "refused": true, "sites": ["https://vault.example.test", site],
+            == json!({"groups": [16, 16, 16], "refused": true, "sites": ["https://vault.example.test", site],
                 "forgotten": true, "remote": []}),
         "The vault page is wrong: {created}"
     );
@@ -1781,6 +1785,19 @@ fn check_vault(
         };
         unlock('not the passphrase');
         await until(() => status().includes('did not open'));
+        const recover = secret => {
+            $('unlock-recovery-text').value = secret;
+            submit('unlock-recovery');
+        };
+        recover(parts[0].slice(1));
+        await until(() => status().includes('typing mistake'));
+        recover(parts[1]);
+        await until(() => status().includes('not enough parts'));
+        recover(parts[2] + '\n' + parts[0]);
+        await until(() => state() === 'unlocked');
+        const forgotten = !$('unlock-recovery-text').value;
+        $('lock').click();
+        await until(() => forgotten && state() === 'locked');
         unlock(passphrase);
         await until(() => state() === 'unlocked');
         return {};

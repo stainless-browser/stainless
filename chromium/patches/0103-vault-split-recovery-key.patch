@@ -1,0 +1,1235 @@
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 41e62c363d22672d9fd180815cf066dfad7e3ee0..c625cfe61af0f6df4dacba0fae9719fe1767aa22 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -41,6 +41,12 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <input id="passphrase-again" type="password" autocomplete="off">
+     <p id="passphrase-help">At least 12 characters. Several random words are
+     best: someone who has the vault file can try many passphrases.</p>
++    <label for="create-recovery-kind">Recovery key</label>
++    <select id="create-recovery-kind">
++      <option value="one">One key</option>
++      <option value="2of3">3 parts, any 2 open the vault</option>
++      <option value="3of5">5 parts, any 3 open the vault</option>
++    </select>
+     <h2>What it does not protect from</h2>
+     <p>A program that runs under your macOS account can imitate Stainless or read
+     its memory while the vault is open. This preview is not signed with an Apple
+@@ -56,9 +62,12 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   somewhere else that is not this Mac.</p>
+   <p id="replacing" hidden>Until you save it, the old recovery key stays valid.
+   Cancel locks the vault and keeps the old one.</p>
+-  <p id="recovery-key"></p>
++  <p id="split" hidden>Keep each part in another place, or give it to someone you
++  trust. A single part tells nothing about the key. Whoever has enough parts and
++  the vault file can open the vault.</p>
++  <div id="recovery-key"></div>
+   <form id="confirm">
+-    <p>Type these parts of it.</p>
++    <p>Type these groups of 4 characters.</p>
+     <div id="groups"></div>
+     <button>Save</button>
+     <button id="cancel" type="button">Cancel</button>
+@@ -77,9 +86,10 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   <details>
+     <summary>Use the recovery key</summary>
+     <form id="unlock-recovery">
+-      <label for="unlock-recovery-text">Recovery key</label>
+-      <input id="unlock-recovery-text" type="text" autocomplete="off"
+-          autocapitalize="characters" spellcheck="false">
++      <label for="unlock-recovery-text">Recovery key, or enough of its parts in
++        any order</label>
++      <textarea id="unlock-recovery-text" rows="3" autocomplete="off"
++          autocapitalize="characters" spellcheck="false"></textarea>
+       <button>Unlock</button>
+     </form>
+   </details>
+@@ -327,6 +337,12 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+       <button id="remove-passphrase" type="button">Remove passphrase</button>
+     </form>
+     <h2>Recovery key</h2>
++    <label for="recovery-kind">Kind</label>
++    <select id="recovery-kind">
++      <option value="one">One key</option>
++      <option value="2of3">3 parts, any 2 open the vault</option>
++      <option value="3of5">5 parts, any 3 open the vault</option>
++    </select>
+     <button id="new-recovery" type="button">Make a new recovery key</button>
+   </details>
+ </section>
+@@ -378,7 +394,10 @@ button { margin-top: .75rem; }
+ #status { min-height: 1.5rem; font-weight: 600; }
+ #recovery-key { font: 1.2rem/1.8 ui-monospace, monospace; border: 1px solid;
+   border-radius: .5rem; padding: .75rem 1rem; }
+-#groups { display: flex; gap: 1rem; }
++#recovery-key h3 { font: 600 1rem/1.5 system-ui, sans-serif;
++  margin: .75rem 0 0; }
++#recovery-key h3:first-child { margin-top: 0; }
++#groups { display: flex; flex-wrap: wrap; gap: 1rem; }
+ #groups input { font-family: ui-monospace, monospace; }
+ #item-note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+ ul { padding: 0; list-style: none; }
+@@ -403,7 +422,8 @@ const failures = {
+   other_mac: 'This vault was made on another Mac. Use the passphrase or the ' +
+       'recovery key.',
+   wrong_secret: 'That did not open the vault.',
+-  mistyped: 'The recovery key has a typing mistake.',
++  mistyped: 'The recovery key or a part of it has a typing mistake.',
++  missing_parts: 'That is not enough parts, or they are of different keys.',
+   weak_passphrase: 'The passphrase needs at least 12 characters.',
+   no_method: 'The vault needs Touch ID or this Mac\'s password, or a ' +
+       'passphrase.',
+@@ -445,7 +465,7 @@ function clearFields() {
+   for (const field of document.querySelectorAll('input, textarea')) {
+     if (field.type !== 'checkbox') field.value = '';
+   }
+-  $('recovery-key').textContent = '';
++  $('recovery-key').replaceChildren();
+   $('groups').replaceChildren();
+   $('check').open = false;
+   clearCheck();
+@@ -896,7 +916,8 @@ onSubmit('create', async () => {
+     say('The two passphrases are different.');
+     return;
+   }
+-  const reply = await ask('create', passphrase, $('use-enclave').checked);
++  const reply = await ask('create', passphrase, $('use-enclave').checked,
++                          $('create-recovery-kind').value);
+   if (!reply) return;
+   $('passphrase').value = '';
+   $('passphrase-again').value = '';
+@@ -905,7 +926,17 @@ onSubmit('create', async () => {
+ 
+ function showRecoveryKey(reply, replacing) {
+   $('replacing').hidden = !replacing;
+-  $('recovery-key').textContent = reply.recoveryKey;
++  const parts = reply.recoveryKey.split('\n');
++  const size = parts[0].split('-').length;
++  $('split').hidden = parts.length === 1;
++  $('recovery-key').replaceChildren(...parts.flatMap((part, index) => {
++    const text = document.createElement('div');
++    text.textContent = part;
++    if (parts.length === 1) return [text];
++    const title = document.createElement('h3');
++    title.textContent = 'Part ' + (index + 1) + ' of ' + parts.length;
++    return [title, text];
++  }));
+   $('groups').replaceChildren(...reply.groups.map(group => {
+     const label = document.createElement('label');
+     const input = document.createElement('input');
+@@ -913,13 +944,17 @@ function showRecoveryKey(reply, replacing) {
+     input.maxLength = 8;
+     input.autocomplete = 'off';
+     input.spellcheck = false;
+-    label.append('Part ' + (group + 1), input);
++    label.append(
++        (parts.length === 1 ? 'Group ' :
++             'Part ' + (Math.floor(group / size) + 1) + ', group ') +
++            (group % size + 1),
++        input);
+     return label;
+   }));
+ }
+ 
+-async function changeSlot(change, passphrase = '') {
+-  const reply = await ask('changeSlot', change, passphrase);
++async function changeSlot(change, value = '') {
++  const reply = await ask('changeSlot', change, value);
+   if (!reply) return;
+   if (reply.recoveryKey) {
+     showRecoveryKey(reply, true);
+@@ -934,7 +969,7 @@ onSubmit('confirm', async () => {
+   say('');
+   const {result} = await sendWithPromise('confirmRecoveryKey', groups);
+   say(result === 'ok' ? 'Saved.' :
+-      result === 'wrong_secret' ? 'Those parts do not match the recovery key.' :
++      result === 'wrong_secret' ? 'That does not match the recovery key.' :
+       failures[result]);
+ });
+ $('cancel').addEventListener('click', () => ask('lock'));
+@@ -960,7 +995,8 @@ $('remove-enclave').addEventListener(
+     'click', () => changeSlot('removeEnclave'));
+ $('remove-passphrase').addEventListener(
+     'click', () => changeSlot('passphrase'));
+-$('new-recovery').addEventListener('click', () => changeSlot('recovery'));
++$('new-recovery').addEventListener(
++    'click', () => changeSlot('recovery', $('recovery-kind').value));
+ onSubmit('change-passphrase', async () => {
+   const passphrase = $('new-passphrase').value;
+   if (passphrase !== $('new-passphrase-again').value) {
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 3dc95c1869c537157b0153296c8e26d2f6420933..2cdc8159c4578ec775ede47a617016284db97ca6 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -43,7 +43,7 @@ void Wipe(std::string& text) {
+ }
+ 
+ std::vector<std::string> Groups(std::string_view recovery_key) {
+-  return base::SplitString(recovery_key, " -", base::TRIM_WHITESPACE,
++  return base::SplitString(recovery_key, " -\n", base::TRIM_WHITESPACE,
+                            base::SPLIT_WANT_NONEMPTY);
+ }
+ 
+@@ -116,6 +116,8 @@ VaultResult ToResult(mojom::UnlockResult result) {
+       return VaultResult::kWrongSecret;
+     case mojom::UnlockResult::kMistypedRecoveryKey:
+       return VaultResult::kMistypedRecoveryKey;
++    case mojom::UnlockResult::kMissingRecoveryParts:
++      return VaultResult::kMissingRecoveryParts;
+     case mojom::UnlockResult::kDamaged:
+       return VaultResult::kDamaged;
+     case mojom::UnlockResult::kNewerFormat:
+@@ -321,6 +323,7 @@ void VaultService::OnUsed() {
+ 
+ void VaultService::Create(std::optional<std::string> passphrase,
+                           bool use_enclave,
++                          mojom::RecoveryKind recovery_kind,
+                           base::OnceCallback<void(Setup)> callback) {
+   const auto fail = [&callback](VaultResult result) {
+     Setup setup;
+@@ -348,7 +351,7 @@ void VaultService::Create(std::optional<std::string> passphrase,
+   }
+   StartWorker();
+   worker_->Create(
+-      passphrase, std::move(enclave),
++      passphrase, std::move(enclave), recovery_kind,
+       base::BindOnce(&VaultService::OnCreated, session_factory_.GetWeakPtr(),
+                      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+                          std::move(callback), Setup())));
+@@ -377,6 +380,14 @@ VaultService::Setup VaultService::ShowRecoveryKey(std::string recovery_key,
+   Setup setup;
+   const std::vector<std::string> groups = Groups(recovery_key);
+   CHECK_GT(groups.size(), kGroupsToConfirm);
++  const size_t parts = 1 + std::ranges::count(recovery_key, '\n');
++  if (parts > 1) {
++    // One of each part, so that none is forgotten.
++    const size_t size = groups.size() / parts;
++    for (size_t part = 0; part < parts; ++part) {
++      setup.groups.push_back(part * size + base::RandGenerator(size));
++    }
++  }
+   while (setup.groups.size() < kGroupsToConfirm) {
+     const size_t group = base::RandGenerator(groups.size());
+     if (!std::ranges::contains(setup.groups, group)) {
+@@ -1645,7 +1656,8 @@ void VaultService::ChangeSlots(const SlotChanges& changes,
+     return change == Change::kReplace ||
+            (change == Change::kKeep && HasSlot(type));
+   };
+-  CHECK_EQ(1, changes.new_recovery_key + (changes.passphrase != Change::kKeep) +
++  CHECK_EQ(1, changes.new_recovery_key.has_value() +
++                  (changes.passphrase != Change::kKeep) +
+                   (changes.enclave != Change::kKeep));
+   VaultResult refused = VaultResult::kOk;
+   if (changes.passphrase == Change::kReplace &&
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 6a73b62f72f044381ddbc4b48bffd680492be35f..60a7ecde7f4f1a38cba3b408a63cc3be7debf7a4 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -63,6 +63,7 @@ enum class VaultResult {
+   kOtherMac,
+   kWrongSecret,
+   kMistypedRecoveryKey,
++  kMissingRecoveryParts,
+   kWeakPassphrase,
+   // Nothing to unlock it with except the recovery key.
+   kNeedsUnlockMethod,
+@@ -121,7 +122,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+ 
+     enum class Change { kKeep, kReplace, kRemove };
+ 
+-    bool new_recovery_key = false;
++    std::optional<mojom::RecoveryKind> new_recovery_key;
+     Change passphrase = Change::kKeep;
+     std::string new_passphrase;
+     // kReplace makes a new key in this Mac's enclave.
+@@ -137,7 +138,8 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+     ~Setup();
+ 
+     VaultResult result = VaultResult::kCancelled;
+-    // To show once. Empty if ChangeSlots() did not make a new one.
++    // To show once, a split one with a part on each line. Empty if
++    // ChangeSlots() did not make a new one.
+     std::string recovery_key;
+     // The groups of it that ConfirmRecoveryKey() wants, counted from 0.
+     std::vector<size_t> groups;
+@@ -163,6 +165,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   // Every callback runs, also if the vault is locked in the meantime.
+   void Create(std::optional<std::string> passphrase,
+               bool use_enclave,
++              mojom::RecoveryKind recovery_kind,
+               base::OnceCallback<void(Setup)> callback);
+   // Writes the new vault or recovery key if `groups` are the right parts of the
+   // recovery key.
+@@ -172,6 +175,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void UnlockWithEnclave(ResultCallback callback);
+   void UnlockWithPassphrase(const std::string& passphrase,
+                             ResultCallback callback);
++  // `recovery_key` can also be enough of its parts.
+   void UnlockWithRecoveryKey(const std::string& recovery_key,
+                              ResultCallback callback);
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service_test_base.cc b/chrome/browser/stainless_vault/vault_service_test_base.cc
+index fdaf8215b35703004d44e641a57bb1d5783aa28c..f75de3fd1e9797dba0742d87cd671451d30bae7e 100644
+--- a/chrome/browser/stainless_vault/vault_service_test_base.cc
++++ b/chrome/browser/stainless_vault/vault_service_test_base.cc
+@@ -128,14 +128,15 @@ VaultService::Setup StainlessVaultServiceTest::Create(
+     std::optional<std::string> passphrase,
+     bool use_enclave) {
+   base::test::TestFuture<VaultService::Setup> setup;
+-  service_->Create(std::move(passphrase), use_enclave, setup.GetCallback());
++  service_->Create(std::move(passphrase), use_enclave,
++                   mojom::RecoveryKind::kOneKey, setup.GetCallback());
+   return setup.Take();
+ }
+ 
+ std::vector<std::string> StainlessVaultServiceTest::AskedGroups(
+     const VaultService::Setup& setup) {
+   const auto all =
+-      base::SplitString(setup.recovery_key, " -", base::TRIM_WHITESPACE,
++      base::SplitString(setup.recovery_key, " -\n", base::TRIM_WHITESPACE,
+                         base::SPLIT_WANT_NONEMPTY);
+   std::vector<std::string> asked;
+   for (size_t group : setup.groups) {
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index 867cee679f5552fd7f4c0cecd3baae585ed76257..0d1e6c0964874a5abcf2dbb423385a52194f5cba 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -487,7 +487,7 @@ TEST_F(StainlessVaultServiceTest, ReplacesTheRecoveryKeyOnlyOnceItIsSaved) {
+   const std::string first = MakeVault();
+   EXPECT_EQ(SaveNote("Synthetic", kSecret), VaultResult::kOk);
+   VaultService::SlotChanges changes;
+-  changes.new_recovery_key = true;
++  changes.new_recovery_key = mojom::RecoveryKind::kOneKey;
+ 
+   const VaultService::Setup abandoned = Change(changes);
+   EXPECT_EQ(service_->state(), VaultState::kConfirmingRecoveryKey);
+@@ -509,6 +509,29 @@ TEST_F(StainlessVaultServiceTest, ReplacesTheRecoveryKeyOnlyOnceItIsSaved) {
+   EXPECT_EQ(List().size(), 1u);
+ }
+ 
++TEST_F(StainlessVaultServiceTest, SplitsTheRecoveryKey) {
++  const std::string first = MakeVault();
++  VaultService::SlotChanges changes;
++  changes.new_recovery_key = mojom::RecoveryKind::kThreeOfFiveParts;
++  const VaultService::Setup split = Change(changes);
++  const std::vector<std::string> parts = base::SplitString(
++      split.recovery_key, "\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  ASSERT_EQ(parts.size(), 5u);
++  // One group of each part.
++  ASSERT_EQ(split.groups.size(), 5u);
++  for (size_t i = 0; i < split.groups.size(); ++i) {
++    EXPECT_EQ(split.groups[i] / 16, i);
++  }
++  EXPECT_EQ(Confirm(split), VaultResult::kOk);
++
++  service_->Lock();
++  EXPECT_EQ(UnlockWithRecoveryKey(first), VaultResult::kWrongSecret);
++  EXPECT_EQ(UnlockWithRecoveryKey(parts[3] + "\n" + parts[1]),
++            VaultResult::kMissingRecoveryParts);
++  EXPECT_EQ(UnlockWithRecoveryKey(parts[3] + "\n" + parts[1] + "\n" + parts[4]),
++            VaultResult::kOk);
++}
++
+ password_manager::StoredCredential Saved(const std::string& site,
+                                          const std::u16string& username,
+                                          const std::u16string& password) {
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index f70b9c4bb3e93bff166e06cf7bce81e5ff40b937..02b9ef217618fb35a87a11cbc87781966946d9b4 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -67,6 +67,14 @@ const char* StateName(VaultState state) {
+   }
+ }
+ 
++mojom::RecoveryKind ParseRecoveryKind(std::string_view name) {
++  if (name == "2of3") {
++    return mojom::RecoveryKind::kTwoOfThreeParts;
++  }
++  return name == "3of5" ? mojom::RecoveryKind::kThreeOfFiveParts
++                        : mojom::RecoveryKind::kOneKey;
++}
++
+ const char* ResultName(VaultResult result) {
+   switch (result) {
+     case VaultResult::kOk:
+@@ -83,6 +91,8 @@ const char* ResultName(VaultResult result) {
+       return "wrong_secret";
+     case VaultResult::kMistypedRecoveryKey:
+       return "mistyped";
++    case VaultResult::kMissingRecoveryParts:
++      return "missing_parts";
+     case VaultResult::kWeakPassphrase:
+       return "weak_passphrase";
+     case VaultResult::kNeedsUnlockMethod:
+@@ -190,7 +200,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+ 
+   void RegisterMessages() override {
+     Register("getState", 1, &VaultHandler::GetState);
+-    Register("create", 3, &VaultHandler::Create);
++    Register("create", 4, &VaultHandler::Create);
+     Register("confirmRecoveryKey", 2, &VaultHandler::ConfirmRecoveryKey);
+     Register("unlock", 3, &VaultHandler::Unlock);
+     Register("lock", 1, &VaultHandler::Lock);
+@@ -351,7 +361,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+               const base::ListValue& args) {
+     const std::string& passphrase = args[1].GetString();
+     vault.Create(passphrase.empty() ? std::nullopt : std::optional(passphrase),
+-                 args[2].GetBool(),
++                 args[2].GetBool(), ParseRecoveryKind(args[3].GetString()),
+                  base::BindOnce(&VaultHandler::SendSetup, weak_.GetWeakPtr(),
+                                 callback.Clone()));
+   }
+@@ -776,7 +786,8 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     vault.Delete(Reply(callback));
+   }
+ 
+-  // The passphrase is empty if there is none or it is removed.
++  // The last argument is a passphrase, empty if it is removed, or the kind of
++  // recovery key.
+   void ChangeSlot(VaultService& vault,
+                   const base::Value& callback,
+                   const base::ListValue& args) {
+@@ -784,7 +795,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     const std::string& change = args[1].GetString();
+     VaultService::SlotChanges changes;
+     if (change == "recovery") {
+-      changes.new_recovery_key = true;
++      changes.new_recovery_key = ParseRecoveryKind(args[2].GetString());
+     } else if (change == "passphrase") {
+       changes.new_passphrase = args[2].GetString();
+       changes.passphrase =
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index df3e419c3dcc10c2f86631f4948dc4bf086d724f..2607a2a7b71e29deede1ca9ce60f02d4c4c8fd4f 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -16,7 +16,7 @@ struct ItemId {
+ union SlotSecret {
+   // What the Secure Enclave agreed on with the slot's peer key.
+   array<uint8, 32> enclave;
+-  // As the user typed it.
++  // As the user typed it: the key, or enough of its parts.
+   string recovery_key;
+   string passphrase;
+ };
+@@ -224,13 +224,22 @@ enum UnlockResult {
+   kOk,
+   // Also if there is no such slot.
+   kWrongSecret,
+-  // The recovery key has a typing mistake. It was not tried.
++  // The recovery key or a part has a typing mistake. It was not tried.
+   kMistypedRecoveryKey,
++  // Too few parts, or of different keys.
++  kMissingRecoveryParts,
+   // The header or the index is damaged or does not belong to the vault.
+   kDamaged,
+   kNewerFormat,
+ };
+ 
++enum RecoveryKind {
++  kOneKey,
++  // Only its parts are shown, one on each line.
++  kTwoOfThreeParts,
++  kThreeOfFiveParts,
++};
++
+ struct NewPassphrase {
+   // None removes the slot.
+   string? passphrase;
+@@ -334,7 +343,8 @@ struct OneTimeCode {
+ interface VaultWorker {
+   // Exactly one of Create() and a successful Unlock() is possible. Create()
+   // returns nothing if the passphrase or the enclave key cannot be used.
+-  Create(string? passphrase, EnclaveKey? enclave) => (NewVault? vault);
++  Create(string? passphrase, EnclaveKey? enclave, RecoveryKind recovery_key)
++      => (NewVault? vault);
+   Unlock(SlotSecret secret, array<uint8> header, array<uint8> index)
+       => (UnlockResult result);
+ 
+@@ -379,7 +389,8 @@ interface VaultWorker {
+ 
+   // Every change makes a new vault key. Returns nothing if the passphrase or
+   // the enclave key cannot be used.
+-  ReplaceSlots(bool new_recovery_key,
++  // None keeps the recovery key there is.
++  ReplaceSlots(RecoveryKind? recovery_key,
+                NewPassphrase? passphrase,
+                NewEnclaveKey? enclave) => (ReplacedSlots? slots);
+ 
+diff --git a/components/stainless_vault/recovery_key.cc b/components/stainless_vault/recovery_key.cc
+index 27bc767cd80134f9c654c91e8beed92bce8571c6..ce67671249c61477cdfc6af663e0f8d09407fb9e 100644
+--- a/components/stainless_vault/recovery_key.cc
++++ b/components/stainless_vault/recovery_key.cc
+@@ -2,8 +2,15 @@
+ 
+ #include "components/stainless_vault/recovery_key.h"
+ 
++#include <algorithm>
++#include <array>
++#include <vector>
++
++#include "base/check_op.h"
++#include "base/containers/span.h"
+ #include "base/strings/string_util.h"
+ #include "crypto/hash.h"
++#include "crypto/random.h"
+ #include "crypto/secure_util.h"
+ 
+ namespace stainless_vault {
+@@ -12,32 +19,44 @@ namespace {
+ 
+ // Crockford's Base32.
+ constexpr std::string_view kAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+-constexpr std::string_view kChecksumLabel = "Stainless Vault recovery key 1";
+-constexpr size_t kChecksumSize = 3;
+-constexpr size_t kDataSize = SecretKey::kSize + kChecksumSize;
+-constexpr size_t kTextSize = kDataSize * 8 / 5;
+-static_assert(kDataSize * 8 % 5 == 0);
+ 
+-std::array<uint8_t, kChecksumSize> Checksum(const SecretKey& key) {
++constexpr std::string_view kKeyLabel = "Stainless Vault recovery key 1";
++constexpr size_t kKeyChecksumSize = 3;
++constexpr size_t kKeyDataSize = SecretKey::kSize + kKeyChecksumSize;
++
++// A part is: how many are needed and its number, in 4 bits each; a random
++// number that all parts of one key have; the share; a checksum.
++constexpr std::string_view kPartLabel = "Stainless Vault recovery part 1";
++constexpr size_t kSetSize = 3;
++constexpr size_t kPartChecksumSize = 4;
++constexpr size_t kShareOffset = 1 + kSetSize;
++constexpr size_t kPartDataSize =
++    kShareOffset + SecretKey::kSize + kPartChecksumSize;
++constexpr uint8_t kMaxParts = 15;
++
++// Both fill whole characters.
++static_assert(kKeyDataSize % 5 == 0 && kPartDataSize % 5 == 0);
++
++void AppendChecksum(std::string_view label, size_t size, SecretBytes& data) {
+   crypto::hash::Hasher hasher(crypto::hash::kSha256);
+-  hasher.Update(base::as_byte_span(kChecksumLabel));
+-  hasher.Update(key.bytes());
++  hasher.Update(base::as_byte_span(label));
++  hasher.Update(data);
+   std::array<uint8_t, crypto::hash::kSha256Size> digest;
+   hasher.Finish(digest);
+-  std::array<uint8_t, kChecksumSize> checksum;
+-  base::span(checksum).copy_from(base::span(digest).first<kChecksumSize>());
+-  return checksum;
++  const auto checksum = base::span(digest).first(size);
++  data.insert(data.end(), checksum.begin(), checksum.end());
+ }
+ 
+-}  // namespace
+-
+-SecretText RecoveryKeyToText(const SecretKey& key) {
+-  SecretBytes data(key.bytes().begin(), key.bytes().end());
+-  const auto checksum = Checksum(key);
+-  data.insert(data.end(), checksum.begin(), checksum.end());
++bool HasChecksum(std::string_view label,
++                 size_t size,
++                 base::span<const uint8_t> data) {
++  const auto content = data.first(data.size() - size);
++  SecretBytes expected(content.begin(), content.end());
++  AppendChecksum(label, size, expected);
++  return crypto::SecureMemEqual(data, expected);
++}
+ 
+-  SecretText text;
+-  text.reserve(kTextSize + kTextSize / 4);
++void AppendText(base::span<const uint8_t> data, SecretText& text) {
+   uint32_t buffer = 0;
+   int bits = 0;
+   size_t written = 0;
+@@ -53,15 +72,14 @@ SecretText RecoveryKeyToText(const SecretKey& key) {
+       ++written;
+     }
+   }
+-  return text;
+ }
+ 
+-std::optional<SecretKey> RecoveryKeyFromText(std::string_view text) {
++// Empty if a character is wrong or the end is missing.
++SecretBytes ReadText(std::string_view text) {
+   SecretBytes data;
+-  data.reserve(kDataSize);
++  data.reserve(kMaxParts * kPartDataSize);
+   uint32_t buffer = 0;
+   int bits = 0;
+-  size_t read = 0;
+   for (char c : text) {
+     if (c == '-' || base::IsAsciiWhitespace(c)) {
+       continue;
+@@ -73,8 +91,9 @@ std::optional<SecretKey> RecoveryKeyFromText(std::string_view text) {
+       c = '1';
+     }
+     const size_t value = kAlphabet.find(c);
+-    if (value == std::string_view::npos || ++read > kTextSize) {
+-      return std::nullopt;
++    if (value == std::string_view::npos ||
++        data.size() == kMaxParts * kPartDataSize) {
++      return {};
+     }
+     buffer = (buffer << 5) | static_cast<uint32_t>(value);
+     bits += 5;
+@@ -83,15 +102,135 @@ std::optional<SecretKey> RecoveryKeyFromText(std::string_view text) {
+       data.push_back(static_cast<uint8_t>(buffer >> bits));
+     }
+   }
+-  if (read != kTextSize) {
+-    return std::nullopt;
++  return bits == 0 ? std::move(data) : SecretBytes();
++}
++
++// In GF(2^8) with the polynomial of AES. Takes the same time for all values.
++uint8_t Multiply(uint8_t a, uint8_t b) {
++  uint8_t product = 0;
++  for (int i = 0; i < 8; ++i) {
++    product ^= static_cast<uint8_t>(-(b & 1)) & a;
++    a = static_cast<uint8_t>(a << 1) ^ (static_cast<uint8_t>(-(a >> 7)) & 0x1b);
++    b >>= 1;
++  }
++  return product;
++}
++
++uint8_t Invert(uint8_t a) {
++  // a^254.
++  uint8_t result = 1;
++  for (int i = 0; i < 7; ++i) {
++    a = Multiply(a, a);
++    result = Multiply(result, a);
++  }
++  return result;
++}
++
++base::expected<SecretKey, RecoveryKeyError> CombineParts(
++    base::span<const uint8_t> data) {
++  std::vector<base::span<const uint8_t>> parts;
++  while (!data.empty()) {
++    const auto part = data.take_first(kPartDataSize);
++    if (!HasChecksum(kPartLabel, kPartChecksumSize, part)) {
++      return base::unexpected(RecoveryKeyError::kMistyped);
++    }
++    // The same part twice counts once.
++    if (!std::ranges::contains(parts, part[0],
++                               [](const auto& other) { return other[0]; })) {
++      parts.push_back(part);
++    }
++    if ((part[0] >> 4) != (parts[0][0] >> 4) ||
++        part.subspan<1, kSetSize>() != parts[0].subspan<1, kSetSize>()) {
++      return base::unexpected(RecoveryKeyError::kMissingParts);
++    }
++  }
++  const size_t needed = parts[0][0] >> 4;
++  if (needed < 2 ||
++      std::ranges::contains(
++          parts, 0, [](const auto& part) { return part[0] & 15; })) {
++    return base::unexpected(RecoveryKeyError::kMistyped);
++  }
++  if (parts.size() < needed) {
++    return base::unexpected(RecoveryKeyError::kMissingParts);
++  }
++  parts.resize(needed);
++
++  // The value at 0 of the polynomial through the parts.
++  SecretBytes secret(SecretKey::kSize);
++  for (const auto& part : parts) {
++    const uint8_t x = part[0] & 15;
++    uint8_t weight = 1;
++    for (const auto& other : parts) {
++      const uint8_t other_x = other[0] & 15;
++      if (other_x != x) {
++        weight = Multiply(weight, Multiply(other_x, Invert(other_x ^ x)));
++      }
++    }
++    for (size_t i = 0; i < secret.size(); ++i) {
++      secret[i] ^= Multiply(weight, part[kShareOffset + i]);
++    }
++  }
++  return SecretKey(
++      base::span(secret).to_fixed_extent<SecretKey::kSize>().value());
++}
++
++}  // namespace
++
++SecretText RecoveryKeyToText(const SecretKey& key) {
++  SecretBytes data(key.bytes().begin(), key.bytes().end());
++  AppendChecksum(kKeyLabel, kKeyChecksumSize, data);
++  SecretText text;
++  AppendText(data, text);
++  return text;
++}
++
++SecretText RecoveryKeyToParts(const SecretKey& key,
++                              uint8_t needed,
++                              uint8_t parts) {
++  CHECK_GE(needed, 2);
++  CHECK_LE(needed, parts);
++  CHECK_LE(parts, kMaxParts);
++  std::array<uint8_t, kSetSize> set;
++  crypto::RandBytes(set);
++  // For each byte of the key a polynomial with it at 0.
++  std::vector<SecretKey> coefficients;
++  for (uint8_t i = 1; i < needed; ++i) {
++    coefficients.push_back(SecretKey::Random());
++  }
++
++  SecretText text;
++  for (uint8_t x = 1; x <= parts; ++x) {
++    SecretBytes data;
++    data.reserve(kPartDataSize);
++    data.push_back(static_cast<uint8_t>(needed << 4 | x));
++    data.insert(data.end(), set.begin(), set.end());
++    for (size_t i = 0; i < SecretKey::kSize; ++i) {
++      uint8_t share = 0;
++      for (const SecretKey& coefficient : coefficients) {
++        share = Multiply(share ^ coefficient.bytes()[i], x);
++      }
++      data.push_back(share ^ key.bytes()[i]);
++    }
++    AppendChecksum(kPartLabel, kPartChecksumSize, data);
++    if (!text.empty()) {
++      text.push_back('\n');
++    }
++    AppendText(data, text);
++  }
++  return text;
++}
++
++base::expected<SecretKey, RecoveryKeyError> RecoveryKeyFromText(
++    std::string_view text) {
++  const SecretBytes data = ReadText(text);
++  if (data.size() == kKeyDataSize &&
++      HasChecksum(kKeyLabel, kKeyChecksumSize, data)) {
++    return SecretKey(base::span(data).first<SecretKey::kSize>());
+   }
+-  const auto bytes = base::span(data).to_fixed_extent<kDataSize>().value();
+-  SecretKey key(bytes.first<SecretKey::kSize>());
+-  if (!crypto::SecureMemEqual(bytes.last<kChecksumSize>(), Checksum(key))) {
+-    return std::nullopt;
++  if (data.empty() || data.size() % kPartDataSize != 0) {
++    return base::unexpected(RecoveryKeyError::kMistyped);
+   }
+-  return key;
++  return CombineParts(data);
+ }
+ 
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/recovery_key.h b/components/stainless_vault/recovery_key.h
+index a78052b3093bd58c24fa49040b529c2eb772024f..4cfb191f2d35a4e0f4350f743c1054291eae39db 100644
+--- a/components/stainless_vault/recovery_key.h
++++ b/components/stainless_vault/recovery_key.h
+@@ -6,6 +6,7 @@
+ #include <optional>
+ #include <string_view>
+ 
++#include "base/types/expected.h"
+ #include "components/stainless_vault/secret.h"
+ #include "crypto/process_bound_string.h"
+ 
+@@ -18,9 +19,24 @@ using SecretText = std::
+ // without I, L, O and U. The last 24 bits are a checksum.
+ SecretText RecoveryKeyToText(const SecretKey& key);
+ 
+-// Reads the text back. Accepts lower case, any spaces or dashes, and the
+-// letters people confuse with digits. Returns nothing if a character is wrong.
+-std::optional<SecretKey> RecoveryKeyFromText(std::string_view text);
++// The key as `parts` lines, 16 groups each. Any `needed` of them give the key,
++// and fewer say nothing about it (Shamir's secret sharing over GF(2^8)).
++// Needs 2 <= `needed` <= `parts` <= 15.
++SecretText RecoveryKeyToParts(const SecretKey& key,
++                              uint8_t needed,
++                              uint8_t parts);
++
++enum class RecoveryKeyError {
++  // A character is wrong, missing or too many.
++  kMistyped,
++  // Too few parts, or they are not all from the same key.
++  kMissingParts,
++};
++
++// Reads the key, or enough of its parts in any order. Accepts lower case, any
++// spaces, lines or dashes, and the letters people confuse with digits.
++base::expected<SecretKey, RecoveryKeyError> RecoveryKeyFromText(
++    std::string_view text);
+ 
+ }  // namespace stainless_vault
+ 
+diff --git a/components/stainless_vault/recovery_key_unittest.cc b/components/stainless_vault/recovery_key_unittest.cc
+index a7233aeedf7de03eda111e9c83edf78e76f04213..296ae1f855b4098fb960f208d1b4c3908cba67bb 100644
+--- a/components/stainless_vault/recovery_key_unittest.cc
++++ b/components/stainless_vault/recovery_key_unittest.cc
+@@ -3,8 +3,11 @@
+ #include "components/stainless_vault/recovery_key.h"
+ 
+ #include <string>
++#include <vector>
+ 
++#include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "components/stainless_vault/vault_test_vectors.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -12,13 +15,20 @@
+ namespace stainless_vault {
+ namespace {
+ 
+-std::string Hex(const std::optional<SecretKey>& key) {
+-  return key ? base::ToLowerASCII(base::HexEncode(key->bytes())) : "none";
++std::string Hex(const base::expected<SecretKey, RecoveryKeyError>& key) {
++  if (!key.has_value()) {
++    return key.error() == RecoveryKeyError::kMistyped ? "mistyped" : "missing";
++  }
++  return base::ToLowerASCII(base::HexEncode(key->bytes()));
++}
++
++std::string Read(const std::vector<std::string_view>& parts) {
++  return Hex(RecoveryKeyFromText(base::JoinString(parts, "\n")));
+ }
+ 
+ TEST(StainlessVaultRecoveryKeyTest, KnownAnswer) {
+   const auto key = RecoveryKeyFromText(vectors::kRecoveryText);
+-  ASSERT_TRUE(key);
++  ASSERT_TRUE(key.has_value());
+   EXPECT_EQ(Hex(key), vectors::kRecoveryKey);
+   EXPECT_EQ(RecoveryKeyToText(*key), vectors::kRecoveryText);
+ }
+@@ -39,17 +49,74 @@ TEST(StainlessVaultRecoveryKeyTest, FindsEveryWrongCharacter) {
+     }
+     std::string wrong = text;
+     wrong[i] = text[i] == '7' ? '8' : '7';
+-    EXPECT_FALSE(RecoveryKeyFromText(wrong)) << i;
++    EXPECT_FALSE(RecoveryKeyFromText(wrong).has_value()) << i;
+   }
+ }
+ 
+ TEST(StainlessVaultRecoveryKeyTest, RefusesOtherText) {
+   const std::string text(vectors::kRecoveryText);
+-  EXPECT_FALSE(RecoveryKeyFromText(""));
+-  EXPECT_FALSE(RecoveryKeyFromText(text.substr(0, text.size() - 1)));
+-  EXPECT_FALSE(RecoveryKeyFromText(text + "0"));
+-  EXPECT_FALSE(RecoveryKeyFromText(text + "U"));
+-  EXPECT_FALSE(RecoveryKeyFromText("\xff" + text));
++  for (const std::string& other :
++       {std::string(), text.substr(0, text.size() - 1), text + "0", text + "U",
++        "\xff" + text, text + text}) {
++    EXPECT_EQ(Hex(RecoveryKeyFromText(other)), "mistyped") << other;
++  }
++}
++
++TEST(StainlessVaultRecoveryKeyTest, EnoughKnownPartsGiveTheKey) {
++  const auto& parts = vectors::kRecoveryParts;
++  for (size_t a = 0; a < parts.size(); ++a) {
++    for (size_t b = 0; b < parts.size(); ++b) {
++      for (size_t c = 0; c < parts.size(); ++c) {
++        const bool different = a != b && b != c && a != c;
++        EXPECT_EQ(Read({parts[a], parts[b], parts[c]}),
++                  different ? vectors::kRecoveryKey : "missing")
++            << a << b << c;
++      }
++    }
++  }
++  // More than enough, one twice, and typed badly.
++  EXPECT_EQ(Read({parts[4], parts[0], parts[0], parts[2], parts[1]}),
++            vectors::kRecoveryKey);
++  std::string typed = base::ToLowerASCII(
++      base::StrCat({parts[3], parts[1], " \r\n\n", parts[0]}));
++  base::ReplaceChars(typed, "0", "o", &typed);
++  EXPECT_EQ(Hex(RecoveryKeyFromText(typed)), vectors::kRecoveryKey);
++}
++
++TEST(StainlessVaultRecoveryKeyTest, FindsMistakesInParts) {
++  const auto& parts = vectors::kRecoveryParts;
++  EXPECT_EQ(Read({parts[0]}), "missing");
++  EXPECT_EQ(Read({parts[0], vectors::kRecoveryText}), "mistyped");
++  for (size_t i = 0; i < parts[1].size(); ++i) {
++    if (parts[1][i] == '-') {
++      continue;
++    }
++    std::string wrong(parts[1]);
++    wrong[i] = wrong[i] == '7' ? '8' : '7';
++    EXPECT_EQ(Read({parts[0], wrong, parts[2]}), "mistyped") << i;
++  }
++}
++
++TEST(StainlessVaultRecoveryKeyTest, SplitsAndCombines) {
++  const SecretKey key = SecretKey::Random();
++  const std::string expected = base::ToLowerASCII(base::HexEncode(key.bytes()));
++  for (const auto& [needed, count] :
++       std::vector<std::pair<uint8_t, uint8_t>>{{2, 3}, {3, 5}, {15, 15}}) {
++    const SecretText text = RecoveryKeyToParts(key, needed, count);
++    const std::vector<std::string_view> parts = base::SplitStringPiece(
++        text, "\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++    ASSERT_EQ(parts.size(), count);
++    EXPECT_EQ(parts[0].size(), 16u * 5 - 1);
++    EXPECT_EQ(Read(parts), expected);
++    EXPECT_EQ(Read({parts.end() - needed, parts.end()}), expected);
++    EXPECT_EQ(Read({parts.begin(), parts.begin() + needed - 1}), "missing");
++  }
++  // Parts of two splits do not mix, even of the same key.
++  const SecretText first = RecoveryKeyToParts(key, 2, 2);
++  const SecretText second = RecoveryKeyToParts(key, 2, 2);
++  EXPECT_EQ(Read({std::string_view(first).substr(0, 79),
++                  std::string_view(second).substr(80)}),
++            "missing");
+ }
+ 
+ }  // namespace
+diff --git a/components/stainless_vault/vault_fuzz_unittest.cc b/components/stainless_vault/vault_fuzz_unittest.cc
+index 836b435f141bcdb53b8a0f90bd444792da6a70f2..5e60666a33659de55be2a43fbec944b814bf3364 100644
+--- a/components/stainless_vault/vault_fuzz_unittest.cc
++++ b/components/stainless_vault/vault_fuzz_unittest.cc
+@@ -58,11 +58,16 @@ FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyItem);
+ 
+ void ReadsAnyRecoveryKey(const std::string& text) {
+   const auto key = RecoveryKeyFromText(text);
+-  if (key) {
+-    EXPECT_TRUE(RecoveryKeyFromText(RecoveryKeyToText(*key)));
++  if (key.has_value()) {
++    EXPECT_TRUE(RecoveryKeyFromText(RecoveryKeyToText(*key)).has_value());
+   }
+ }
+-FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyRecoveryKey);
++FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyRecoveryKey)
++    .WithSeeds([]() -> std::vector<std::tuple<std::string>> {
++      const SecretKey& key = TestVault::Get().recovery;
++      return {{std::string(std::string_view(RecoveryKeyToText(key)))},
++              {std::string(std::string_view(RecoveryKeyToParts(key, 2, 3)))}};
++    });
+ 
+ // Items are authenticated, but a later step reads some from other programs.
+ void ReadsAnyItemContent(const std::vector<uint8_t>& bytes) {
+diff --git a/components/stainless_vault/vault_test_vectors.h b/components/stainless_vault/vault_test_vectors.h
+index 328028105f93e97e8c370f03221e27c942c94e25..c5e08fabf56d76cde217a54edf349c344c1f9388 100644
+--- a/components/stainless_vault/vault_test_vectors.h
++++ b/components/stainless_vault/vault_test_vectors.h
+@@ -5,12 +5,26 @@
+ #ifndef COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_
+ #define COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_
+ 
++#include <array>
+ #include <string_view>
+ 
+ namespace stainless_vault::vectors {
+ 
+ inline constexpr std::string_view kRecoveryText =
+     "45CE-S92S-A4Z6-X21H-MV0J-JNP1-0H6J-PFF5-T9EV-TBVG-JE9P-T71P-6SFA-9GBX";
++// Any 3 of them.
++inline constexpr std::array<std::string_view, 5> kRecoveryParts = {
++    "64X7-J6V9-7TK9-YBVB-EFXK-44PV-S4Y2-W7WB-"
++    "DEC1-P4MH-1EYQ-QW1Z-K7RG-GW68-73RZ-N50A",
++    "68X7-J6XK-Z03P-2NDR-FS2F-P5ZE-375Y-ACNE-"
++    "TFFP-ZNJK-PQM9-C524-4MZZ-Q7GF-FDCH-NFXD",
++    "6CX7-J6ZV-KS6N-M8W2-6F8M-2D4K-27F9-VV11-"
++    "YNP4-J88G-WFMC-5578-5YHY-ZP7H-3QGX-XYMT",
++    "6GX7-J6RP-N33C-ZV6T-ZDB1-XSP8-CZXK-RXY1-"
++    "1Z5E-3DPQ-KNC0-4QT0-B8BD-HV8H-KPR3-VMKW",
++    "6MX7-J6TY-ST6F-96Q0-PV1T-9HDN-DZQ4-9AAE-"
++    "55WW-EGCM-SDC5-DQZC-A25C-SAZF-ZC4Q-DFY3",
++};
+ inline constexpr std::string_view kRecoveryKey =
+     "2158eca459513e6e8831a6c12956c1044d2b3de5d25dbd2f7093936d1c36365e";
+ inline constexpr std::string_view kSalt = "df78e3e5ba90348fbe926b2adb0915d6";
+diff --git a/components/stainless_vault/vault_test_vectors.py b/components/stainless_vault/vault_test_vectors.py
+index 6012f45c9c78d955647de67c1f9d049219b60533..88618fe33d394ec72c3c94f4ea20cd0e2b71ad40 100644
+--- a/components/stainless_vault/vault_test_vectors.py
++++ b/components/stainless_vault/vault_test_vectors.py
+@@ -91,15 +91,42 @@ def pad(content):
+   return data + bytes(-len(data) % 256)
+ 
+ 
+-def recovery_text(key):
++def grouped(data):
+   alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+-  data = key + hashlib.sha256(b"Stainless Vault recovery key 1" +
+-                              key).digest()[:3]
+   number, text = int.from_bytes(data, "big"), ""
+-  for _ in range(56):
++  size = len(data) * 8 // 5
++  for _ in range(size):
+     number, digit = divmod(number, 32)
+     text = alphabet[digit] + text
+-  return "-".join(text[i:i + 4] for i in range(0, 56, 4))
++  return "-".join(text[i:i + 4] for i in range(0, size, 4))
++
++
++def recovery_text(key):
++  return grouped(key + hashlib.sha256(b"Stainless Vault recovery key 1" +
++                                      key).digest()[:3])
++
++
++def recovery_parts(key, needed, count):
++  # Powers of 3 reach every element but 0 in GF(2^8) with x^8+x^4+x^3+x+1.
++  powers = [1]
++  for _ in range(254):
++    double = powers[-1] << 1
++    powers.append((double ^ 0x11b if double > 255 else double) ^ powers[-1])
++
++  def times(a, b):
++    return a and b and powers[(powers.index(a) + powers.index(b)) % 255]
++
++  coefficients = [key] + [fixed(f"coefficient {i}") for i in range(1, needed)]
++  parts = []
++  for x in range(1, count + 1):
++    share, power = bytes(32), 1
++    for coefficient in coefficients:
++      share = bytes(s ^ times(c, power) for s, c in zip(share, coefficient))
++      power = times(power, x)
++    data = bytes([needed << 4 | x]) + fixed("set", 3) + share
++    parts.append(grouped(data + hashlib.sha256(
++        b"Stainless Vault recovery part 1" + data).digest()[:4]))
++  return parts
+ 
+ 
+ def main():
+@@ -164,10 +191,15 @@ def main():
+       "// Written by vault_test_vectors.py. Every value is made up.", "",
+       "#ifndef COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_",
+       "#define COMPONENTS_STAINLESS_VAULT_VAULT_TEST_VECTORS_H_", "",
+-      "#include <string_view>", "", "namespace stainless_vault::vectors {", "",
++      "#include <array>", "#include <string_view>", "", "namespace stainless_vault::vectors {", "",
+       f"inline constexpr std::string_view kRecoveryText =\n"
+-      f'    "{recovery_text(recovery)}";'
++      f'    "{recovery_text(recovery)}";',
++      "// Any 3 of them.\n"
++      "inline constexpr std::array<std::string_view, 5> kRecoveryParts = {"
+   ]
++  for part in recovery_parts(recovery, 3, 5):
++    out.append(f'    "{part[:40]}"\n    "{part[40:]}",')
++  out.append("};")
+   for name, value in (("RecoveryKey", recovery), ("Salt", salt),
+                       ("PassphraseSecret", scrypt), ("EnclaveAgreed", agreed),
+                       ("EnclavePeer", peer_point), ("Header", header),
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 253fa237eab8763f1b9d4aaa89c300420ae36f9e..f712e2d2a1f99b216542fd43a3b141d69609df45 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -113,6 +113,17 @@ std::string ToString(const SecretText& text) {
+   return std::string(text.begin(), text.end());
+ }
+ 
++SecretText ToText(const SecretKey& key, mojom::RecoveryKind kind) {
++  switch (kind) {
++    case mojom::RecoveryKind::kOneKey:
++      return RecoveryKeyToText(key);
++    case mojom::RecoveryKind::kTwoOfThreeParts:
++      return RecoveryKeyToParts(key, 2, 3);
++    case mojom::RecoveryKind::kThreeOfFiveParts:
++      return RecoveryKeyToParts(key, 3, 5);
++  }
++}
++
+ // Returns false if the key cannot be used.
+ bool AddEnclaveSlot(const mojom::EnclaveKey& key, std::vector<SlotKey>& slots) {
+   std::optional<SlotKey> slot =
+@@ -188,6 +199,7 @@ VaultWorker::~VaultWorker() = default;
+ 
+ void VaultWorker::Create(const std::optional<std::string>& passphrase,
+                          mojom::EnclaveKeyPtr enclave,
++                         mojom::RecoveryKind recovery_kind,
+                          CreateCallback callback) {
+   if (vault_) {
+     std::move(callback).Run(nullptr);
+@@ -209,7 +221,7 @@ void VaultWorker::Create(const std::optional<std::string>& passphrase,
+   }
+   loaded_ = true;
+   std::move(callback).Run(
+-      mojom::NewVault::New(ToString(RecoveryKeyToText(recovery_key)),
++      mojom::NewVault::New(ToString(ToText(recovery_key, recovery_kind)),
+                            vault_->header(), vault_->SealIndex(index_)));
+ }
+ 
+@@ -245,9 +257,13 @@ mojom::UnlockResult VaultWorker::DoUnlock(const mojom::SlotSecret& secret,
+       break;
+     case mojom::SlotSecret::Tag::kRecoveryKey:
+       type = SlotType::kRecovery;
+-      key = RecoveryKeyFromText(secret.get_recovery_key());
+-      if (!key) {
+-        return mojom::UnlockResult::kMistypedRecoveryKey;
++      if (auto read = RecoveryKeyFromText(secret.get_recovery_key());
++          read.has_value()) {
++        key = std::move(*read);
++      } else {
++        return read.error() == RecoveryKeyError::kMissingParts
++                   ? mojom::UnlockResult::kMissingRecoveryParts
++                   : mojom::UnlockResult::kMistypedRecoveryKey;
+       }
+       break;
+     case mojom::SlotSecret::Tag::kPassphrase: {
+@@ -786,19 +802,19 @@ void VaultWorker::Remove(const ItemId& id, RemoveCallback callback) {
+   std::move(callback).Run(std::move(change));
+ }
+ 
+-void VaultWorker::ReplaceSlots(bool new_recovery_key,
++void VaultWorker::ReplaceSlots(std::optional<mojom::RecoveryKind> recovery_kind,
+                                mojom::NewPassphrasePtr passphrase,
+                                mojom::NewEnclaveKeyPtr enclave,
+                                ReplaceSlotsCallback callback) {
+-  std::move(callback).Run(DoReplaceSlots(
+-      new_recovery_key, std::move(passphrase), std::move(enclave)));
++  std::move(callback).Run(
++      DoReplaceSlots(recovery_kind, std::move(passphrase), std::move(enclave)));
+ }
+ 
+ mojom::ReplacedSlotsPtr VaultWorker::DoReplaceSlots(
+-    bool new_recovery_key,
++    std::optional<mojom::RecoveryKind> recovery_kind,
+     mojom::NewPassphrasePtr passphrase,
+     mojom::NewEnclaveKeyPtr enclave) {
+-  if (!loaded_ || (!new_recovery_key && !passphrase && !enclave)) {
++  if (!loaded_ || (!recovery_kind && !passphrase && !enclave)) {
+     return nullptr;
+   }
+   std::vector<SlotKey> slots = vault_->slot_keys();
+@@ -807,11 +823,11 @@ mojom::ReplacedSlotsPtr VaultWorker::DoReplaceSlots(
+                   [type](const SlotKey& slot) { return slot.type == type; });
+   };
+   auto result = mojom::ReplacedSlots::New();
+-  if (new_recovery_key) {
++  if (recovery_kind) {
+     remove(SlotType::kRecovery);
+     const SecretKey key = SecretKey::Random();
+     slots.push_back(MakeRecoverySlotKey(vault_id_, key));
+-    result->recovery_key = ToString(RecoveryKeyToText(key));
++    result->recovery_key = ToString(ToText(key, *recovery_kind));
+   }
+   if (passphrase) {
+     remove(SlotType::kPassphrase);
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 0ced3d1c189de0ad8ab2e5d2099eae8b1cb19069..26bfab21f4714991b308a821c0aae9b3ce7d4faa 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -32,6 +32,7 @@ class VaultWorker : public mojom::VaultWorker {
+   // mojom::VaultWorker:
+   void Create(const std::optional<std::string>& passphrase,
+               mojom::EnclaveKeyPtr enclave,
++              mojom::RecoveryKind recovery_kind,
+               CreateCallback callback) override;
+   void Unlock(mojom::SlotSecretPtr secret,
+               const std::vector<uint8_t>& header,
+@@ -62,7 +63,7 @@ class VaultWorker : public mojom::VaultWorker {
+               bool write,
+               ImportCallback callback) override;
+   void Remove(const ItemId& id, RemoveCallback callback) override;
+-  void ReplaceSlots(bool new_recovery_key,
++  void ReplaceSlots(std::optional<mojom::RecoveryKind> recovery_kind,
+                     mojom::NewPassphrasePtr passphrase,
+                     mojom::NewEnclaveKeyPtr enclave,
+                     ReplaceSlotsCallback callback) override;
+@@ -136,9 +137,10 @@ class VaultWorker : public mojom::VaultWorker {
+   // Seals and keeps the item, whose content must be allowed. The index still
+   // has to be written. Returns nothing if it is too large.
+   mojom::SealedItemPtr Store(const ItemId& id, uint64_t version, Item item);
+-  mojom::ReplacedSlotsPtr DoReplaceSlots(bool new_recovery_key,
+-                                         mojom::NewPassphrasePtr passphrase,
+-                                         mojom::NewEnclaveKeyPtr enclave);
++  mojom::ReplacedSlotsPtr DoReplaceSlots(
++      std::optional<mojom::RecoveryKind> recovery_kind,
++      mojom::NewPassphrasePtr passphrase,
++      mojom::NewEnclaveKeyPtr enclave);
+   std::optional<base::flat_map<mojom::Field, std::string>> ReadFields(
+       const HandleTarget& target) const;
+ 
+diff --git a/components/stainless_vault/worker/vault_worker_unittest.cc b/components/stainless_vault/worker/vault_worker_unittest.cc
+index 349b914715a6a87875f1cb93e41833abf070c257..1cae47d80b86d0e8def65c22193701dac354d364 100644
+--- a/components/stainless_vault/worker/vault_worker_unittest.cc
++++ b/components/stainless_vault/worker/vault_worker_unittest.cc
+@@ -10,6 +10,8 @@
+ 
+ #include "base/containers/extend.h"
+ #include "base/containers/to_vector.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
+@@ -87,7 +89,7 @@ struct Client {
+                             mojom::EnclaveKeyPtr enclave = nullptr) {
+     base::test::TestFuture<mojom::NewVaultPtr> future;
+     remote->Create(std::move(passphrase), std::move(enclave),
+-                   future.GetCallback());
++                   mojom::RecoveryKind::kOneKey, future.GetCallback());
+     return future.Take();
+   }
+ 
+@@ -130,7 +132,7 @@ struct Client {
+   }
+ 
+   mojom::ReplacedSlotsPtr ReplaceSlots(
+-      bool recovery,
++      std::optional<mojom::RecoveryKind> recovery,
+       mojom::NewPassphrasePtr passphrase = nullptr,
+       mojom::NewEnclaveKeyPtr enclave = nullptr) {
+     base::test::TestFuture<mojom::ReplacedSlotsPtr> future;
+@@ -283,7 +285,7 @@ TEST_F(StainlessVaultWorkerTest, GivesNothingBeforeItIsLoaded) {
+     EXPECT_FALSE(locked.GetHandle(id, Field::kPassword, Action::kReveal));
+     EXPECT_FALSE(locked.Put(std::nullopt, Note("a", "b")));
+     EXPECT_FALSE(locked.Remove(id));
+-    EXPECT_FALSE(locked.ReplaceSlots(true));
++    EXPECT_FALSE(locked.ReplaceSlots(mojom::RecoveryKind::kOneKey));
+   };
+   EXPECT_TRUE(locked.Load(file_).empty());
+   refuses();
+@@ -397,19 +399,20 @@ TEST_F(StainlessVaultWorkerTest, ReportsItemsThatCannotBeRead) {
+ 
+ TEST_F(StainlessVaultWorkerTest, ReplacesSlots) {
+   const ItemId id = Add(Note("Synthetic title", kSecret));
+-  EXPECT_FALSE(client_.ReplaceSlots(false));
+-  EXPECT_FALSE(client_.ReplaceSlots(false, mojom::NewPassphrase::New("")));
++  EXPECT_FALSE(client_.ReplaceSlots(std::nullopt));
++  EXPECT_FALSE(
++      client_.ReplaceSlots(std::nullopt, mojom::NewPassphrase::New("")));
+ 
+   // Adding a passphrase keeps the recovery key.
+-  auto added =
+-      client_.ReplaceSlots(false, mojom::NewPassphrase::New(kPassphrase));
++  auto added = client_.ReplaceSlots(std::nullopt,
++                                    mojom::NewPassphrase::New(kPassphrase));
+   ASSERT_TRUE(added);
+   EXPECT_FALSE(added->recovery_key);
+   file_.Apply(*added->change);
+   EXPECT_EQ(Client().Unlock(Recovery(), file_), UnlockResult::kOk);
+ 
+   // A new recovery key keeps the passphrase.
+-  auto replaced = client_.ReplaceSlots(true);
++  auto replaced = client_.ReplaceSlots(mojom::RecoveryKind::kOneKey);
+   ASSERT_TRUE(replaced && replaced->recovery_key);
+   file_.Apply(*replaced->change);
+   EXPECT_EQ(Client().Unlock(Recovery(), file_), UnlockResult::kWrongSecret);
+@@ -422,7 +425,8 @@ TEST_F(StainlessVaultWorkerTest, ReplacesSlots) {
+ 
+   // Removing the passphrase. The worker goes on with the new key.
+   file_.Apply(
+-      *client.ReplaceSlots(false, mojom::NewPassphrase::New(std::nullopt))
++      *client
++           .ReplaceSlots(std::nullopt, mojom::NewPassphrase::New(std::nullopt))
+            ->change);
+   EXPECT_EQ(
+       Client().Unlock(mojom::SlotSecret::NewPassphrase(kPassphrase), file_),
+@@ -435,6 +439,27 @@ TEST_F(StainlessVaultWorkerTest, ReplacesSlots) {
+   EXPECT_EQ(last.Reveal(id, Field::kNote), "changed");
+ }
+ 
++TEST_F(StainlessVaultWorkerTest, SplitsTheRecoveryKey) {
++  for (const auto& [kind, needed, count] :
++       {std::tuple(mojom::RecoveryKind::kTwoOfThreeParts, 2u, 3u),
++        std::tuple(mojom::RecoveryKind::kThreeOfFiveParts, 3u, 5u)}) {
++    auto split = client_.ReplaceSlots(kind);
++    ASSERT_TRUE(split && split->recovery_key);
++    file_.Apply(*split->change);
++    EXPECT_EQ(Client().Unlock(Recovery(), file_), UnlockResult::kWrongSecret);
++    std::vector<std::string> parts =
++        base::SplitString(*split->recovery_key, "\n", base::KEEP_WHITESPACE,
++                          base::SPLIT_WANT_ALL);
++    ASSERT_EQ(parts.size(), count);
++    parts.erase(parts.begin(), parts.end() - needed);
++    recovery_key_ = base::JoinString(parts, "\n");
++    EXPECT_EQ(Client().Unlock(Recovery(), file_), UnlockResult::kOk);
++    EXPECT_EQ(
++        Client().Unlock(mojom::SlotSecret::NewRecoveryKey(parts[0]), file_),
++        UnlockResult::kMissingRecoveryParts);
++  }
++}
++
+ TEST_F(StainlessVaultWorkerTest, FindsPasswordsForExactlyOneOrigin) {
+   const url::Origin site = Site("https://login.example.test");
+   Add(Password("https://login.example.test"));

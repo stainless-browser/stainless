@@ -152,6 +152,7 @@ New since preview.18:
 
 - The vault [fills one-time codes](vault.md#one-time-codes-on-websites) into the pages of the item's exact address.
 - Incognito windows can [fill from the vault](vault.md#in-incognito) if you turn that on. They never save to it.
+- The vault's recovery key can be [split into parts](vault.md#a-recovery-key-in-parts): any 2 of 3, or any 3 of 5.
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
 27 December 2026, and unlocking the vault with Touch ID was checked by hand. What was not run is
