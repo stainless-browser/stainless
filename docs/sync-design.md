@@ -69,6 +69,8 @@ flowchart LR
 
 - **The sync worker** is a sandboxed utility process, like the vault's. It encrypts, decrypts, checks and parses. What
   comes from the server is untrusted, so it is parsed there and never in the browser process.
+  The browser process signs for it, but only batches, and one change to the list of devices each time you agree to one.
+  So a flaw in the worker is not enough to add a device.
 - **The browser process** applies changes to bookmarks and settings, which it holds in plaintext anyway. It checks each
   change once more: known kind, known field, valid address, within limits.
 - **Chromium's own sync** is not used for the protocol, keys or server. Its conflict handling picks the local or the remote value
@@ -289,7 +291,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
 2. *In the source:* the [server](sync-server.md) with SQLite, limits and Docker Compose, and a command-line client that
    syncs test data
 3. The same format in C++ for the sandboxed worker, checked against the vectors (*in the source*), then the device
-   keys (*in the source*) and the worker itself
+   keys and the worker itself for groups and batches (*in the source*), then pairing, removing and recovery in the worker
 4. Merging: records, conflicts and deletions, with random tests on many devices
 5. Setup, pairing, **Devices** and bookmarks
 6. Settings, **Conflicts** and **Recently deleted**
