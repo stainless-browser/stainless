@@ -29,7 +29,8 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 - For **one-time codes**, paste the key that a site shows when you set up an authenticator app into the password's
   item. **Copy code** then copies the current code and says how long the site takes it. The key itself is never
   shown again, so keep the site's recovery codes. If the password and the key are in the same vault, somebody who
-  opens it has both. Codes that count uses instead of time are not supported, and codes are not filled in yet.
+  opens it has both. Codes that count uses instead of time are not supported. Stainless can also
+  [fill in the code on a login page](#one-time-codes-on-websites).
 - An **API token** can be shown and copied. Websites you note for it are only a reminder for now.
 - A **card** keeps the number, the name and the month it expires. The list shows the last four digits; showing or
   copying the number asks every time. **The security code and the PIN are never saved**, also not from an import.
@@ -281,12 +282,25 @@ manager. The vault reads them only when you open the import.
 A profile backup contains the vault as it is, encrypted. On another Mac, Touch ID does not open it, because its key
 stays in the Secure Enclave of the Mac that made it. Use the passphrase or the recovery key there.
 
+## One-time codes on websites
+
+Click the field for the code. If an item of the unlocked vault has a key for codes and lists exactly this address, the
+list offers **Fill one-time code** with its user name. The code is made when you choose it, not before, and the page gets
+nothing until then. Pages with one box for each digit are filled at once. If the vault is locked, the list offers to
+unlock it; click the field again afterwards.
+
+- You are not asked before a code is filled on the site's own page, as for its password.
+- Fields inside a frame are not offered a code, because another site could show the frame to trick you.
+- Stainless finds the field by the page's own mark (`autocomplete="one-time-code"`) or by names such as "OTP", "2FA" or
+  "verification code". It does this on your Mac.
+- If a site takes the code too late, clear the field or click it again for the next one.
+
 ## Not there yet
 
 - Checkup in the password manager looks only at Chromium's own passwords, and the vault's check only at its own. A
   password that is in both is not reported as used twice.
 - Incognito cannot use the vault of its profile.
-- One-time codes are copied by hand; the vault does not fill them into pages.
+- One-time codes for a field inside a frame, or for a field that Stainless does not recognize, are copied by hand.
 - Sync between devices, and handles for agents. Both wait until Stainless has sync and agents.
 - A recovery key split into shares.
 - Signing Stainless with an Apple Developer ID, which would make attacks by other programs on this Mac harder. To be

@@ -238,7 +238,7 @@ read the clipboard until then. Universal Clipboard does not get the copy.
 | Kind | First version | Notes |
 | --- | --- | --- |
 | Password | Yes | Through Chromium's `PasswordStoreBackend` |
-| One-time code | Yes | Shown and copied; filling later |
+| One-time code | Yes | Copied, or filled into the site's own pages. The worker makes a code for a page only if the item lists its exact origin |
 | Secure note, API token | Yes | Tokens can be injected once developer tools need them |
 | Passkey | Second | Portable by default: recovered and exported with the vault. When you create one you can tie it to this Mac instead; it is then lost with the Mac |
 | Card, address, persona | Third | Card security codes and PINs are never saved. An address has a name, email and phone too, so each one is a persona |
