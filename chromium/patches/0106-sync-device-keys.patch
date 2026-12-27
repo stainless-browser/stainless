@@ -1,0 +1,420 @@
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 6df3d2b46e26182909db1f201d5b490b472a1e05..71cbd12bfc029b9ecb866ff18414b52d6aa86119 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1485,6 +1485,7 @@ if (!is_android) {
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
+         "//components/stainless_sync:unit_tests",
++        "//components/stainless_sync/enclave:unit_tests",
+         "//components/stainless_vault:unit_tests",
+         "//components/stainless_vault/enclave:unit_tests",
+         "//chrome/browser/stainless_connection:unit_tests",
+diff --git a/components/stainless_sync/enclave/BUILD.gn b/components/stainless_sync/enclave/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..98bd87f50854000a480fe3e33c1c4b874c52779e
+--- /dev/null
++++ b/components/stainless_sync/enclave/BUILD.gn
+@@ -0,0 +1,26 @@
++# Copyright 2026 Synctune Open
++
++# The keys of this device. For the browser process.
++source_set("enclave") {
++  sources = [
++    "device_keys.cc",
++    "device_keys.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/stainless_sync",
++    "//components/stainless_vault/enclave",
++  ]
++  deps = [ "//crypto" ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "device_keys_unittest.cc" ]
++  deps = [
++    ":enclave",
++    "//base/test:test_support",
++    "//components/stainless_sync",
++    "//testing/gtest",
++  ]
++}
+diff --git a/components/stainless_sync/enclave/DEPS b/components/stainless_sync/enclave/DEPS
+new file mode 100644
+index 0000000000000000000000000000000000000000..c401832571f6bfc43ecab61a331d29332092c458
+--- /dev/null
++++ b/components/stainless_sync/enclave/DEPS
+@@ -0,0 +1,3 @@
++include_rules = [
++  "+components/stainless_vault/enclave",
++]
+diff --git a/components/stainless_sync/enclave/device_keys.cc b/components/stainless_sync/enclave/device_keys.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..824d791a584cd8ecf50a39d891306e566eb129ed
+--- /dev/null
++++ b/components/stainless_sync/enclave/device_keys.cc
+@@ -0,0 +1,85 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/enclave/device_keys.h"
++
++#include <optional>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/memory/ptr_util.h"
++#include "crypto/ecdsa_utils.h"
++#include "crypto/keypair.h"
++
++namespace stainless_sync {
++
++namespace {
++
++using stainless_vault::EnclaveError;
++using stainless_vault::EnclaveUse;
++
++base::expected<Signature, EnclaveError> ToSignature(
++    const Point& public_key,
++    base::expected<std::vector<uint8_t>, EnclaveError> der) {
++  if (!der.has_value()) {
++    return base::unexpected(der.error());
++  }
++  const auto key = crypto::keypair::PublicKey::FromEcP256Point(public_key);
++  const auto raw =
++      key ? crypto::ConvertEcdsaDerSignatureToRaw(*key, *der) : std::nullopt;
++  Signature signature;
++  if (!raw || raw->size() != signature.size()) {
++    return base::unexpected(EnclaveError::kFailed);
++  }
++  base::span(signature).copy_from(*raw);
++  return signature;
++}
++
++}  // namespace
++
++// static
++std::unique_ptr<DeviceKeys> DeviceKeys::Create() {
++  auto sign =
++      stainless_vault::CreateEnclaveSigningKey(EnclaveUse::kInBackground);
++  auto agree = stainless_vault::CreateEnclaveKey(EnclaveUse::kInBackground);
++  if (!sign || !agree) {
++    return nullptr;
++  }
++  return Load({*std::move(sign), *std::move(agree)});
++}
++
++// static
++std::unique_ptr<DeviceKeys> DeviceKeys::Load(Saved saved) {
++  Member member;
++  if (saved.sign.public_key.size() != member.sign.size() ||
++      saved.agree.public_key.size() != member.agree.size()) {
++    return nullptr;
++  }
++  base::span(member.sign).copy_from(saved.sign.public_key);
++  base::span(member.agree).copy_from(saved.agree.public_key);
++  if (!member.IsValid()) {
++    return nullptr;
++  }
++  return base::WrapUnique(new DeviceKeys(std::move(saved), member));
++}
++
++DeviceKeys::DeviceKeys(Saved saved, const Member& member)
++    : saved_(std::move(saved)), member_(member), enclave_(u"sync") {
++  // These keys do not need it, and others must not be used here.
++  enclave_.ForbidInteraction();
++}
++
++DeviceKeys::~DeviceKeys() = default;
++
++void DeviceKeys::Sign(base::span<const uint8_t> message,
++                      SignCallback callback) {
++  enclave_.Sign(
++      saved_.sign.saved_key, message,
++      base::BindOnce(&ToSignature, member_.sign).Then(std::move(callback)));
++}
++
++void DeviceKeys::Agree(base::span<const uint8_t> peer_key,
++                       AgreeCallback callback) {
++  enclave_.Agree(saved_.agree.saved_key, peer_key, std::move(callback));
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/enclave/device_keys.h b/components/stainless_sync/enclave/device_keys.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ccb8640e68d74a66d19e763b25060f5437ce9ba
+--- /dev/null
++++ b/components/stainless_sync/enclave/device_keys.h
+@@ -0,0 +1,61 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_ENCLAVE_DEVICE_KEYS_H_
++#define COMPONENTS_STAINLESS_SYNC_ENCLAVE_DEVICE_KEYS_H_
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/functional/callback.h"
++#include "base/types/expected.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/types.h"
++#include "components/stainless_vault/enclave/enclave_key.h"
++
++namespace stainless_sync {
++
++// The two private keys of this device. They never leave the Secure Enclave, so
++// a copy of the profile is not a device. Using them never asks for anything.
++class DeviceKeys {
++ public:
++  // To keep them. Useless without the Secure Enclave of this Mac.
++  struct Saved {
++    stainless_vault::EnclaveKeyPair sign;
++    stainless_vault::EnclaveKeyPair agree;
++  };
++
++  // Null without a Secure Enclave.
++  static std::unique_ptr<DeviceKeys> Create();
++  // Null if the public keys are damaged. Keys of another Mac are only noticed
++  // when they are used.
++  static std::unique_ptr<DeviceKeys> Load(Saved saved);
++
++  DeviceKeys(const DeviceKeys&) = delete;
++  DeviceKeys& operator=(const DeviceKeys&) = delete;
++  ~DeviceKeys();
++
++  const Saved& saved() const { return saved_; }
++  const Member& member() const { return member_; }
++
++  // The callbacks do not run after this is destroyed.
++  using SignCallback = base::OnceCallback<void(
++      base::expected<Signature, stainless_vault::EnclaveError>)>;
++  void Sign(base::span<const uint8_t> message, SignCallback callback);
++
++  // For GroupKeys::PeerKey().
++  using AgreeCallback = stainless_vault::EnclavePrompt::Callback;
++  void Agree(base::span<const uint8_t> peer_key, AgreeCallback callback);
++
++ private:
++  DeviceKeys(Saved saved, const Member& member);
++
++  const Saved saved_;
++  const Member member_;
++  stainless_vault::EnclavePrompt enclave_;
++};
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_ENCLAVE_DEVICE_KEYS_H_
+diff --git a/components/stainless_sync/enclave/device_keys_unittest.cc b/components/stainless_sync/enclave/device_keys_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5374e044ef7d4a74a113f13172085be66644c2e4
+--- /dev/null
++++ b/components/stainless_sync/enclave/device_keys_unittest.cc
+@@ -0,0 +1,117 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/enclave/device_keys.h"
++
++#include <utility>
++#include <vector>
++
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/stainless_sync/data.h"
++#include "components/stainless_sync/group.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using stainless_vault::EnclaveError;
++
++constexpr uint64_t kNow = 1800000000;
++
++class StainlessSyncDeviceKeysTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    if (!stainless_vault::IsEnclaveAvailable()) {
++      GTEST_SKIP() << "This Mac has no Secure Enclave";
++    }
++    keys_ = DeviceKeys::Create();
++    ASSERT_TRUE(keys_);
++  }
++
++  base::expected<Signature, EnclaveError> Sign(
++      DeviceKeys& keys,
++      base::span<const uint8_t> message) {
++    base::test::TestFuture<base::expected<Signature, EnclaveError>> future;
++    keys.Sign(message, future.GetCallback());
++    return future.Take();
++  }
++
++  base::expected<SecretKey, EnclaveError> Agree(
++      DeviceKeys& keys,
++      base::span<const uint8_t> peer_key) {
++    base::test::TestFuture<base::expected<SecretKey, EnclaveError>> future;
++    keys.Agree(peer_key, future.GetCallback());
++    return future.Take();
++  }
++
++  base::test::TaskEnvironment environment_;
++  std::unique_ptr<DeviceKeys> keys_;
++};
++
++TEST_F(StainlessSyncDeviceKeysTest, SyncsWithAGroup) {
++  const auto recovery = SecretKeys::FromRecoveryKey(SecretKey::Random());
++  auto entry = Group::Create(keys_->member(), recovery, kNow);
++  ASSERT_TRUE(entry.has_value());
++  const auto entry_signature = Sign(*keys_, entry->Message());
++  ASSERT_TRUE(entry_signature.has_value());
++  entry->signature = *entry_signature;
++  const std::vector<Entry> entries = {*entry};
++  const auto group = Group::Replay(entries);
++  ASSERT_TRUE(group.has_value());
++
++  // After a restart.
++  const auto& saved = keys_->saved();
++  DeviceKeys::Saved copy;
++  copy.sign.public_key = saved.sign.public_key;
++  copy.sign.saved_key = saved.sign.saved_key;
++  copy.agree.public_key = saved.agree.public_key;
++  copy.agree.saved_key = saved.agree.saved_key;
++  const auto loaded = DeviceKeys::Load(std::move(copy));
++  ASSERT_TRUE(loaded);
++  EXPECT_EQ(loaded->member(), keys_->member());
++
++  const Id id = loaded->member().id();
++  const auto peer_key = GroupKeys::PeerKey(*group, id);
++  ASSERT_TRUE(peer_key.has_value());
++  const auto agreed = Agree(*loaded, *peer_key);
++  ASSERT_TRUE(agreed.has_value());
++  const auto group_keys = GroupKeys::Unlock(*group, id, *agreed);
++  ASSERT_TRUE(group_keys.has_value());
++
++  const auto content = base::byte_span_from_cstring("synthetic bookmark");
++  const auto data = SealData(*group, *group_keys, id, Kind::kBookmarks,
++                             Position::Batch(1, 0), content);
++  ASSERT_TRUE(data.has_value());
++  const auto signature = Sign(*loaded, data->Message());
++  ASSERT_TRUE(signature.has_value());
++  const auto opened = OpenData(*group, *group_keys, data->Finish(*signature));
++  ASSERT_TRUE(opened.has_value());
++  EXPECT_EQ(opened->author, id);
++  EXPECT_EQ(base::span(*opened->content), content);
++}
++
++TEST_F(StainlessSyncDeviceKeysTest, RefusesOtherKeys) {
++  EXPECT_FALSE(DeviceKeys::Load({}));
++
++  DeviceKeys::Saved other_mac;
++  other_mac.sign.public_key = keys_->saved().sign.public_key;
++  other_mac.agree.public_key = keys_->saved().agree.public_key;
++  other_mac.sign.saved_key = std::vector<uint8_t>(200, 1);
++  other_mac.agree.saved_key = std::vector<uint8_t>(200, 1);
++  const auto loaded = DeviceKeys::Load(std::move(other_mac));
++  ASSERT_TRUE(loaded);
++  EXPECT_EQ(Sign(*loaded, {}).error(), EnclaveError::kOtherMac);
++  EXPECT_EQ(Agree(*loaded, keys_->member().agree).error(),
++            EnclaveError::kOtherMac);
++
++  // One that asks for the user fails instead of showing a prompt.
++  DeviceKeys::Saved asking;
++  asking.sign = *stainless_vault::CreateEnclaveSigningKey();
++  asking.agree = *stainless_vault::CreateEnclaveKey();
++  const auto silent = DeviceKeys::Load(std::move(asking));
++  ASSERT_TRUE(silent);
++  EXPECT_EQ(Sign(*silent, {}).error(), EnclaveError::kNeedsUser);
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/components/stainless_vault/enclave/enclave_key.h b/components/stainless_vault/enclave/enclave_key.h
+index 72390f71e51bbcca5febcb90b2932a68e0c89dbc..098277ab62387ea3b2bca75ddab9db2e685b6c45 100644
+--- a/components/stainless_vault/enclave/enclave_key.h
++++ b/components/stainless_vault/enclave/enclave_key.h
+@@ -33,9 +33,12 @@ struct EnclaveKeyPair {
+ };
+ 
+ enum class EnclaveUse {
+-  // Every use asks for Touch ID or the login password.
++  // Every use asks for Touch ID or the login password. Not while the screen is
++  // locked.
+   kAskForUser,
+-  kWithoutAskingForTesting,
++  // Never asks, and also works with a locked screen once someone logged in
++  // after a start of the Mac. Never for the vault.
++  kInBackground,
+ };
+ 
+ // False in most virtual machines.
+diff --git a/components/stainless_vault/enclave/enclave_key_unittest.cc b/components/stainless_vault/enclave/enclave_key_unittest.cc
+index 527fa7f96319aa7727dff5a8546cbc8ccc55c8b7..a8a99e1b6cc158ebab2f78bb16802a4aeb879c29 100644
+--- a/components/stainless_vault/enclave/enclave_key_unittest.cc
++++ b/components/stainless_vault/enclave/enclave_key_unittest.cc
+@@ -61,7 +61,7 @@ class StainlessVaultEnclaveTest : public testing::Test {
+ };
+ 
+ TEST_F(StainlessVaultEnclaveTest, OpensTheVault) {
+-  const auto key = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
++  const auto key = CreateEnclaveKey(EnclaveUse::kInBackground);
+   ASSERT_TRUE(key);
+   const Vault vault = MakeVault(*key);
+   const auto header = ParseHeader(vault.header());
+@@ -71,7 +71,7 @@ TEST_F(StainlessVaultEnclaveTest, OpensTheVault) {
+   EXPECT_TRUE(Vault::Unlock(vault.header(), SlotType::kEnclave, *secret));
+ 
+   // Another key of the same enclave does not.
+-  const auto other = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
++  const auto other = CreateEnclaveKey(EnclaveUse::kInBackground);
+   const auto wrong = Agree(other->saved_key, EnclavePeerKey(slot));
+   ASSERT_TRUE(wrong.has_value());
+   EXPECT_FALSE(Vault::Unlock(vault.header(), SlotType::kEnclave, *wrong));
+@@ -89,8 +89,7 @@ TEST_F(StainlessVaultEnclaveTest, DoesNothingWithoutTheUser) {
+ }
+ 
+ TEST_F(StainlessVaultEnclaveTest, SignsWithItsOwnKeysOnly) {
+-  const auto key =
+-      CreateEnclaveSigningKey(EnclaveUse::kWithoutAskingForTesting);
++  const auto key = CreateEnclaveSigningKey(EnclaveUse::kInBackground);
+   ASSERT_TRUE(key);
+   const auto signature = Sign(key->saved_key);
+   ASSERT_TRUE(signature.has_value());
+@@ -118,7 +117,7 @@ TEST_F(StainlessVaultEnclaveTest, NobodyConfirmsWithoutAPrompt) {
+ }
+ 
+ TEST_F(StainlessVaultEnclaveTest, RefusesKeysItDidNotMake) {
+-  auto key = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
++  auto key = CreateEnclaveKey(EnclaveUse::kInBackground);
+   const std::vector<uint8_t> peer = key->public_key;
+   const std::vector<uint8_t> noise(200, 1);
+   EXPECT_EQ(Agree(noise, peer).error(), EnclaveError::kOtherMac);
+@@ -127,7 +126,7 @@ TEST_F(StainlessVaultEnclaveTest, RefusesKeysItDidNotMake) {
+ }
+ 
+ TEST_F(StainlessVaultEnclaveTest, ClosingThePromptDropsTheAnswer) {
+-  const auto key = CreateEnclaveKey(EnclaveUse::kWithoutAskingForTesting);
++  const auto key = CreateEnclaveKey(EnclaveUse::kInBackground);
+   {
+     EnclavePrompt prompt(u"test the vault");
+     prompt.ForbidInteraction();
+diff --git a/components/stainless_vault/enclave/secure_enclave.swift b/components/stainless_vault/enclave/secure_enclave.swift
+index dab91fff58ff9d910b9dff30d1cd2bdb78853ded..7046c801b47cedda6d138a2f06fb1884961d5ec7 100644
+--- a/components/stainless_vault/enclave/secure_enclave.swift
++++ b/components/stainless_vault/enclave/secure_enclave.swift
+@@ -56,7 +56,11 @@ public func createKey(
+   }
+   guard
+     let access = SecAccessControlCreateWithFlags(
+-      nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, nil)
++      nil,
++      askForUser
++        ? kSecAttrAccessibleWhenUnlockedThisDeviceOnly
++        : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
++      flags, nil)
+   else { return failed }
+   do {
+     let point: Data
