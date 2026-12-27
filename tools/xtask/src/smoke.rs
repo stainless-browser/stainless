@@ -1810,6 +1810,8 @@ fn check_vault(
         await until(() => state() === 'unlocked' && $('items').children.length === 9);
         $('lock-after').value = '60';
         $('lock-after').dispatchEvent(new Event('change'));
+        const inIncognito = $('fill-incognito').checked;
+        $('fill-incognito').click();
         $('new-recovery').click();
         await until(() => status().includes('could not confirm'));
         const titles = [...$('items').querySelectorAll('span')].map(row => row.textContent);
@@ -1818,13 +1820,13 @@ fn check_vault(
         await until(() => status().includes('could not confirm'));
         $('lock').click();
         await until(() => state() === 'locked');
-        return {titles, lockAfter: $('lock-after').value};
+        return {titles, lockAfter: $('lock-after').value, inIncognito};
     "#,
     )?;
     ensure!(
         unlocked
-            == json!({"titles": ["From a file", "Synthetic card", "Synthetic certificate", "Synthetic home", "Synthetic passkey", "Synthetic server", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60"}),
-        "The vault lost an item or its lock time: {unlocked}"
+            == json!({"titles": ["From a file", "Synthetic card", "Synthetic certificate", "Synthetic home", "Synthetic passkey", "Synthetic server", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60", "inIncognito": false}),
+        "The vault lost an item or a setting: {unlocked}"
     );
     Ok(())
 }
@@ -1836,6 +1838,10 @@ fn check_vault_storage(profile: &Path) -> Result<()> {
     ensure!(
         preferences["stainless"]["vault"]["lock_after_minutes"] == 60,
         "The profile does not have the chosen lock time"
+    );
+    ensure!(
+        preferences["stainless"]["vault"]["fill_incognito"] == true,
+        "The profile did not keep that Incognito may fill from the vault"
     );
     ensure!(
         profile.join("Default/Stainless Vault").is_file(),

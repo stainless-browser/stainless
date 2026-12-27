@@ -261,8 +261,9 @@ N = 2^20 are refused.
 
 ## Other parts of Stainless
 
-- **Incognito:** has no vault for now. Using the vault of its profile after you ask for it, without saving to it,
-  is not built. Managed Incognito profiles, Guest and Hardened Onion never have a vault.
+- **Incognito:** has no vault of its own. The user can turn on that it fills from the vault of its profile, which is
+  off by default. It gets the vault only where something is filled or signed; every place that saves asks for the
+  vault of the window's own profile, and Incognito has none. Managed Incognito profiles, Guest and Hardened Onion never have a vault.
 - **Audit log:** records that a vault was created, a slot changed, or an export or import happened. By default it
   records no use of an item, because that would reveal browsing. Never a site, title or value.
 - **Breach checks:** the existing opt-in check can also run on unlocked items, and sends the same five characters

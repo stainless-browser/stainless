@@ -1,0 +1,664 @@
+diff --git a/chrome/browser/password_manager/chrome_password_manager_client.cc b/chrome/browser/password_manager/chrome_password_manager_client.cc
+index 88cd69f35fa26315d505dd11168b1c0238488156..60e4622bc036061b61eb994bb4fd9892ed3573b2 100644
+--- a/chrome/browser/password_manager/chrome_password_manager_client.cc
++++ b/chrome/browser/password_manager/chrome_password_manager_client.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/password_manager/chrome_password_manager_client.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -1520,22 +1521,29 @@ std::vector<password_manager::PasswordManagerClient::StainlessVaultHint>
+ ChromePasswordManagerClient::GetStainlessVaultHints(
+     password_manager::PasswordManagerDriver* driver) const {
+   const auto* vault =
+-      stainless_vault::VaultServiceFactory::GetForProfile(GetProfile());
++      stainless_vault::VaultServiceFactory::GetForFilling(GetProfile());
+   if (!vault || !driver ||
+       !IsFillingEnabled(driver->GetLastCommittedOrigin(),
+                         driver->GetLastCommittedURL())) {
+     return {};
+   }
+   return stainless_vault::GetHints(*vault, driver->GetLastCommittedOrigin(),
+-                                   OtherSitesAround(*driver));
++                                   OtherSitesAround(*driver),
++                                   /*can_change=*/!IsOffTheRecord());
++}
++
++bool ChromePasswordManagerClient::CanFillFromStainlessVault() const {
++  return stainless_vault::VaultServiceFactory::GetForFilling(GetProfile());
+ }
+ 
+ void ChromePasswordManagerClient::AcceptStainlessVaultHint(
+     password_manager::PasswordManagerDriver* driver,
+     const std::string& id) {
+   auto* vault =
+-      stainless_vault::VaultServiceFactory::GetForProfile(GetProfile());
+-  if (!vault || !driver || GetStainlessVaultHints(driver).empty()) {
++      stainless_vault::VaultServiceFactory::GetForFilling(GetProfile());
++  if (!vault || !driver ||
++      !std::ranges::contains(GetStainlessVaultHints(driver), id,
++                             &StainlessVaultHint::id)) {
+     return;
+   }
+   stainless_vault::AcceptHint(
+@@ -1572,7 +1580,7 @@ void ChromePasswordManagerClient::OnPasswordFilled(
+     password_manager::PasswordManagerDriver* driver) {
+ #if BUILDFLAG(IS_MAC)
+   if (auto* vault =
+-          stainless_vault::VaultServiceFactory::GetForProfile(GetProfile())) {
++          stainless_vault::VaultServiceFactory::GetForFilling(GetProfile())) {
+     vault->OnFilled();
+   }
+ #endif  // BUILDFLAG(IS_MAC)
+@@ -2114,8 +2122,9 @@ ChromePasswordManagerClient::ChromePasswordManagerClient(
+   }
+ 
+ #if BUILDFLAG(IS_MAC)
+-  if (auto* vault =
+-          stainless_vault::VaultServiceFactory::GetForProfile(GetProfile())) {
++  if (auto* vault = stainless_vault::VaultServiceFactory::GetForProfile(
++          GetProfile()->GetOriginalProfile())) {
++    // Also in Incognito, where the user can turn it on later.
+     vault_observation_.Observe(vault);
+   }
+ #endif  // BUILDFLAG(IS_MAC)
+diff --git a/chrome/browser/password_manager/chrome_password_manager_client.h b/chrome/browser/password_manager/chrome_password_manager_client.h
+index 036bf8653d13e08020cf7380fbd5b0272c44409c..973b8a00ce782b74cae4df78a8afd261c0e13be8 100644
+--- a/chrome/browser/password_manager/chrome_password_manager_client.h
++++ b/chrome/browser/password_manager/chrome_password_manager_client.h
+@@ -165,6 +165,7 @@ class ChromePasswordManagerClient
+       const url::Origin& site,
+       autofill::FieldRendererId field,
+       const stainless_vault::VaultService::Login& login);
++  bool CanFillFromStainlessVault() const override;
+   void AcceptStainlessVaultHint(password_manager::PasswordManagerDriver* driver,
+                                 const std::string& id) override;
+ #endif  // BUILDFLAG(IS_MAC)
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index ffdf2c9b67f2aab1a7e66ef122259d8cf7a6e04f..10b9227275c92f3682bd303159bdca5499b4ba48 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -243,15 +243,21 @@ source_set("autofill_unit_tests") {
+     "vault_addresses_unittest.cc",
+     "vault_cards_unittest.cc",
+     "vault_codes_unittest.cc",
++    "vault_service_factory_unittest.cc",
+   ]
+   deps = [
+     ":autofill",
++    ":factory",
+     ":test_support",
+     "//base/test:test_support",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/ui:incognito_allowed_url",
++    "//chrome/test:test_support",
+     "//components/autofill/core/browser",
+     "//components/autofill/core/browser:test_support",
+     "//components/autofill/core/common",
+     "//components/autofill/core/common:credit_card_number_validation",
++    "//content/test:test_support",
+     "//testing/gmock",
+     "//testing/gtest",
+     "//ui/gfx/geometry",
+diff --git a/chrome/browser/stainless_vault/vault_cards_unittest.cc b/chrome/browser/stainless_vault/vault_cards_unittest.cc
+index b9ed87d9622e1e4be4eed4dde4b84abbe4b07c1a..f9befe8d2d376c843ca1263476dfd568fccbdaca 100644
+--- a/chrome/browser/stainless_vault/vault_cards_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_cards_unittest.cc
+@@ -30,9 +30,18 @@ using autofill::CreditCard;
+ // Public test number.
+ constexpr char kNumber[] = "4111111111111111";
+ 
++class CardsClient : public autofill::TestAutofillClient {
++ public:
++  bool CanFillFromStainlessVault() const override {
++    return !IsOffTheRecord() || fills_incognito;
++  }
++
++  bool fills_incognito = false;
++};
++
+ class StainlessVaultCardsTest
+     : public StainlessVaultServiceTest,
+-      public autofill::WithTestAutofillClientDriverManager<> {
++      public autofill::WithTestAutofillClientDriverManager<CardsClient> {
+  protected:
+   StainlessVaultCardsTest() : StainlessVaultServiceTest(/*start_mojo=*/false) {}
+ 
+@@ -128,6 +137,8 @@ TEST_F(StainlessVaultCardsTest, OffersOnlyTheLastDigits) {
+ 
+   autofill_client().set_is_off_the_record(true);
+   EXPECT_TRUE(Suggested().empty());
++  autofill_client().fills_incognito = true;
++  EXPECT_EQ(Suggested().size(), 1u);
+   autofill_client().set_is_off_the_record(false);
+ 
+   service_->Lock();
+diff --git a/chrome/browser/stainless_vault/vault_hints.cc b/chrome/browser/stainless_vault/vault_hints.cc
+index b25b31358a13a68138b4b69436b4f6b2ad9c5588..9bd520d8245a47ffc5bf697bdb58b2da25647b43 100644
+--- a/chrome/browser/stainless_vault/vault_hints.cc
++++ b/chrome/browser/stainless_vault/vault_hints.cc
+@@ -30,7 +30,8 @@ constexpr size_t kMaxRelated = 3;
+ std::vector<password_manager::PasswordManagerClient::StainlessVaultHint>
+ GetHints(const VaultService& vault,
+          const url::Origin& site,
+-         const std::vector<url::Origin>& ancestors) {
++         const std::vector<url::Origin>& ancestors,
++         bool can_change) {
+   if (!IsOriginAllowed(site) ||
+       !std::ranges::all_of(ancestors, IsOriginAllowed)) {
+     return {};
+@@ -58,7 +59,7 @@ GetHints(const VaultService& vault,
+                                  url_formatter::IDNToUnicode(*hints->lookalike),
+                                  u", which has a password in your vault"})}};
+   }
+-  if (!ancestors.empty()) {
++  if (!ancestors.empty() || !can_change) {
+     // Adding a site is for its own pages.
+     return rows;
+   }
+diff --git a/chrome/browser/stainless_vault/vault_hints.h b/chrome/browser/stainless_vault/vault_hints.h
+index d8aa5b60254f2f01300d5259e9cc7da64e4d77c9..9052af50692f06796014b0c59e353481c70c783c 100644
+--- a/chrome/browser/stainless_vault/vault_hints.h
++++ b/chrome/browser/stainless_vault/vault_hints.h
+@@ -23,10 +23,12 @@ inline constexpr char16_t kUnlockText[] = u"Unlock vault";
+ // `ancestors` are the other sites around the frame with the form, the outermost
+ // last. If there are any, each password has a row too, because the list of the
+ // form does not offer it.
++// Without `can_change` there is no row that would change the vault.
+ std::vector<password_manager::PasswordManagerClient::StainlessVaultHint>
+ GetHints(const VaultService& vault,
+          const url::Origin& site,
+-         const std::vector<url::Origin>& ancestors);
++         const std::vector<url::Origin>& ancestors,
++         bool can_change = true);
+ 
+ // The user chose kUnlockHint. `open_page` shows the vault's page if a prompt is
+ // not enough.
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 9cbcae4689fd24d64d1ab46fc1be339cb4a146ce..41e62c363d22672d9fd180815cf066dfad7e3ee0 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -20,8 +20,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ <p id="status" role="status" aria-live="polite"></p>
+ 
+ <section data-state="elsewhere" hidden>
+-  <p>Incognito and Guest windows have no vault. Open this page in a normal
+-  window.</p>
++  <p>Incognito and Guest windows have no vault of their own. Open this page in
++  a normal window.</p>
+ </section>
+ 
+ <section data-state="none" hidden>
+@@ -224,6 +224,12 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   </select></p>
+   <p>It also locks when the Mac sleeps, the screen locks or another user takes
+   over.</p>
++  <p><label><input id="fill-incognito" type="checkbox"
++      aria-describedby="fill-incognito-help"> Fill in Incognito windows
++      too</label></p>
++  <p id="fill-incognito-help">Nothing is filled before you choose it, and
++  Incognito never saves to the vault. A site you sign in to knows it is you, also
++  in Incognito.</p>
+   <details id="check">
+     <summary>Check passwords</summary>
+     <p>This finds passwords of the vault that are easy to guess, used for more
+@@ -859,6 +865,7 @@ function render(state) {
+       (id, index) => row(id, 'Unreadable item ' + (index + 1), '',
+                          removeButton(id, 'unreadable item ' + (index + 1)))));
+   $('lock-after').value = state.lockAfter;
++  $('fill-incognito').checked = state.fillIncognito;
+   $('ssh-agent-on').checked = state.sshAgent;
+   $('ssh-agent-setup').hidden = !state.sshAgent;
+   $('ssh-agent-config').textContent =
+@@ -946,6 +953,8 @@ $('ssh-agent-on').addEventListener('change', async () => {
+ });
+ $('lock-after').addEventListener('change',
+     () => ask('setLockAfter', Number($('lock-after').value)));
++$('fill-incognito').addEventListener('change',
++    () => ask('setFillIncognito', $('fill-incognito').checked));
+ $('add-enclave').addEventListener('click', () => changeSlot('enclave'));
+ $('remove-enclave').addEventListener(
+     'click', () => changeSlot('removeEnclave'));
+diff --git a/chrome/browser/stainless_vault/vault_password_backend_unittest.cc b/chrome/browser/stainless_vault/vault_password_backend_unittest.cc
+index 7ccc6e7dbe981e749948990e6b443dd94231603a..ae1a639a09d57b66e93a1fb3eb3ade11890c2c36 100644
+--- a/chrome/browser/stainless_vault/vault_password_backend_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_password_backend_unittest.cc
+@@ -290,6 +290,7 @@ TEST_F(StainlessVaultPasswordBackendTest, AddsTheSiteToARelatedItem) {
+   ASSERT_EQ(hints.size(), 1u);
+   EXPECT_EQ(hints[0].text,
+             u"Add this site to login.example.test (user) in your vault");
++  EXPECT_TRUE(GetHints(*service_, other, {}, /*can_change=*/false).empty());
+ 
+   // An id that is not one of the rows does nothing.
+   for (const char* id : {"", "add:", "add:00", "warning"}) {
+@@ -383,6 +384,9 @@ class FakeClient : public password_manager::StubPasswordManagerClient {
+  public:
+   bool IsCommittedMainFrameSecure() const override { return true; }
+   bool IsOffTheRecord() const override { return incognito; }
++  bool CanFillFromStainlessVault() const override {
++    return !incognito || fills_incognito;
++  }
+   const password_manager::MockPasswordFeatureManager*
+   GetPasswordFeatureManager() const override {
+     return &features;
+@@ -396,6 +400,7 @@ class FakeClient : public password_manager::StubPasswordManagerClient {
+   testing::NiceMock<password_manager::MockPasswordFeatureManager> features;
+   std::vector<StainlessVaultHint> hints;
+   bool incognito = false;
++  bool fills_incognito = false;
+ };
+ 
+ TEST(StainlessVaultFillingTest, NeedsTheUserAndNeverFillsFramesOfOthers) {
+@@ -462,6 +467,13 @@ TEST(StainlessVaultFillingTest, NeedsTheUserAndNeverFillsFramesOfOthers) {
+   ASSERT_TRUE(incognito.filled);
+   EXPECT_EQ(incognito.filled->preferred_login.username_value, u"saved");
+   EXPECT_TRUE(incognito.filled->additional_logins.empty());
++
++  client.fills_incognito = true;
++  FakeDriver turned_on;
++  fill(turned_on, true);
++  ASSERT_TRUE(turned_on.filled);
++  EXPECT_TRUE(turned_on.filled->wait_for_username);
++  EXPECT_EQ(turned_on.filled->preferred_login.username_value, u"vault");
+ }
+ 
+ }  // namespace
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 594e530bff12efe6e0a92270b05a2c5d1a86a7cb..3dc95c1869c537157b0153296c8e26d2f6420933 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -154,6 +154,7 @@ struct VaultService::UnconfirmedKey {
+ 
+ void RegisterVaultPrefs(PrefRegistrySimple* registry) {
+   registry->RegisterIntegerPref(kLockAfterMinutesPref, 15);
++  registry->RegisterBooleanPref(kFillIncognitoPref, false);
+   registry->RegisterBooleanPref(kSshAgentPref, false);
+ }
+ 
+@@ -298,6 +299,15 @@ void VaultService::SetLockAfterMinutes(int minutes) {
+   NotifyChanged();
+ }
+ 
++bool VaultService::fills_incognito() const {
++  return prefs_->GetBoolean(kFillIncognitoPref);
++}
++
++void VaultService::SetFillsIncognito(bool fills) {
++  prefs_->SetBoolean(kFillIncognitoPref, fills);
++  NotifyChanged();
++}
++
+ void VaultService::OnUsed() {
+   const int minutes = lock_after_minutes();
+   if (minutes == 0) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 1bbc977b01d3bbfe905ae56f68bf95e0ca34fd96..6a73b62f72f044381ddbc4b48bffd680492be35f 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -94,6 +94,9 @@ inline constexpr char kLockAfterMinutesPref[] =
+ inline constexpr int kLockAfterMinutesChoices[] = {1,  5,   15,  30,
+                                                    60, 240, 480, 0};
+ 
++// Whether Incognito windows can fill from the vault. They never change it.
++inline constexpr char kFillIncognitoPref[] = "stainless.vault.fill_incognito";
++
+ // Whether programs can use the SSH keys.
+ inline constexpr char kSshAgentPref[] = "stainless.vault.ssh_agent";
+ 
+@@ -176,6 +179,9 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   // Ignores what is not in kLockAfterMinutesChoices.
+   void SetLockAfterMinutes(int minutes);
+ 
++  bool fills_incognito() const;
++  void SetFillsIncognito(bool fills);
++
+   // Looks at the file again if it could not be read.
+   void Retry();
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service_factory.cc b/chrome/browser/stainless_vault/vault_service_factory.cc
+index 2ebf3eea23c98c7b5a6fcd1beccb6f91621c20ff..41d01f86127e47c23dd582bc0dcafdb2bb9fee43 100644
+--- a/chrome/browser/stainless_vault/vault_service_factory.cc
++++ b/chrome/browser/stainless_vault/vault_service_factory.cc
+@@ -29,6 +29,15 @@ VaultService* VaultServiceFactory::GetForProfile(Profile* profile) {
+       GetInstance()->GetServiceForBrowserContext(profile, /*create=*/true));
+ }
+ 
++// static
++VaultService* VaultServiceFactory::GetForFilling(Profile* profile) {
++  if (!profile->IsIncognitoProfile()) {
++    return GetForProfile(profile);
++  }
++  VaultService* vault = GetForProfile(profile->GetOriginalProfile());
++  return vault && vault->fills_incognito() ? vault : nullptr;
++}
++
+ // static
+ VaultService* VaultServiceFactory::GetForProfileIfExists(Profile* profile) {
+   return static_cast<VaultService*>(
+diff --git a/chrome/browser/stainless_vault/vault_service_factory.h b/chrome/browser/stainless_vault/vault_service_factory.h
+index e4f8144942f86b72dd9533bc1d249e22802ed6f8..658e540428ead589a863982f2a70e9add6d64100 100644
+--- a/chrome/browser/stainless_vault/vault_service_factory.h
++++ b/chrome/browser/stainless_vault/vault_service_factory.h
+@@ -12,11 +12,14 @@ namespace stainless_vault {
+ 
+ class VaultService;
+ 
+-// Incognito and Guest have no vault.
++// Incognito and Guest have no vault of their own.
+ class VaultServiceFactory final : public ProfileKeyedServiceFactory {
+  public:
+   static VaultServiceFactory* GetInstance();
+   static VaultService* GetForProfile(Profile* profile);
++  // For filling only. Incognito gets the vault of its profile if the user
++  // turned that on. It must not change that vault.
++  static VaultService* GetForFilling(Profile* profile);
+   // Null also if nothing used the vault yet. It is then not unlocked.
+   static VaultService* GetForProfileIfExists(Profile* profile);
+ 
+diff --git a/chrome/browser/stainless_vault/vault_service_factory_unittest.cc b/chrome/browser/stainless_vault/vault_service_factory_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4171ebfd53a2fbd29841cc7e87a397802aa75d17
+--- /dev/null
++++ b/chrome/browser/stainless_vault/vault_service_factory_unittest.cc
+@@ -0,0 +1,55 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
++
++#include <memory>
++
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "chrome/browser/ui/incognito_allowed_url.h"
++#include "chrome/test/base/testing_profile.h"
++#include "content/public/test/browser_task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_vault {
++namespace {
++
++TEST(StainlessVaultServiceFactoryTest, FillsInIncognitoOnlyIfTurnedOn) {
++  content::BrowserTaskEnvironment environment;
++  TestingProfile profile;
++  Profile* incognito = profile.GetPrimaryOTRProfile(/*create_if_needed=*/true);
++  VaultService* vault = VaultServiceFactory::GetForProfile(&profile);
++  ASSERT_TRUE(vault);
++  EXPECT_EQ(VaultServiceFactory::GetForFilling(&profile), vault);
++  EXPECT_FALSE(VaultServiceFactory::GetForFilling(incognito));
++
++  vault->SetFillsIncognito(true);
++  EXPECT_EQ(VaultServiceFactory::GetForFilling(incognito), vault);
++  // For everything that saves.
++  EXPECT_FALSE(VaultServiceFactory::GetForProfile(incognito));
++  EXPECT_FALSE(
++      VaultServiceFactory::GetForFilling(profile.GetOffTheRecordProfile(
++          Profile::OTRProfileID::CreateUniqueForTesting(),
++          /*create_if_needed=*/true)));
++
++  vault->SetFillsIncognito(false);
++  EXPECT_FALSE(VaultServiceFactory::GetForFilling(incognito));
++}
++
++TEST(StainlessVaultServiceFactoryTest, HasNothingForGuests) {
++  content::BrowserTaskEnvironment environment;
++  TestingProfile::Builder builder;
++  builder.SetGuestSession();
++  const std::unique_ptr<TestingProfile> guest = builder.Build();
++  EXPECT_FALSE(VaultServiceFactory::GetForFilling(guest.get()));
++  EXPECT_FALSE(VaultServiceFactory::GetForFilling(
++      guest->GetPrimaryOTRProfile(/*create_if_needed=*/true)));
++}
++
++TEST(StainlessVaultServiceFactoryTest, OpensThePageInANormalWindow) {
++  EXPECT_FALSE(IsURLAllowedInIncognito(GURL("chrome://vault")));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index d8df8f9ece326ffdd3017c6238c7eb98f0ba5bdc..f70b9c4bb3e93bff166e06cf7bce81e5ff40b937 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -214,6 +214,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("deleteVault", 1, &VaultHandler::DeleteVault);
+     Register("changeSlot", 3, &VaultHandler::ChangeSlot);
+     Register("setLockAfter", 2, &VaultHandler::SetLockAfter);
++    Register("setFillIncognito", 2, &VaultHandler::SetFillIncognito);
+     Register("setSshAgent", 2, &VaultHandler::SetSshAgent);
+   }
+ 
+@@ -336,6 +337,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+             .Set("state", StateName(vault.state()))
+             .Set("hasEnclave", vault.HasEnclave())
+             .Set("lockAfter", vault.lock_after_minutes())
++            .Set("fillIncognito", vault.fills_incognito())
+             .Set("sshAgent", agent.state() == SshAgentService::State::kOn)
+             .Set("sshSocket", agent.socket_path().value())
+             .Set("enclaveSlot", vault.HasSlot(SlotType::kEnclave))
+@@ -803,6 +805,13 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Resolve(callback.Clone(), VaultResult::kOk);
+   }
+ 
++  void SetFillIncognito(VaultService& vault,
++                        const base::Value& callback,
++                        const base::ListValue& args) {
++    vault.SetFillsIncognito(args[1].GetBool());
++    Resolve(callback.Clone(), VaultResult::kOk);
++  }
++
+   void SetSshAgent(VaultService&,
+                    const base::Value& callback,
+                    const base::ListValue& args) {
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 1d38735095c7bf73b09d0195b8beb7d379f09c61..f40f612f5cc1bf264e8dccad4aed3d36c596c430 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -990,6 +990,9 @@ source_set("incognito_allowed_url") {
+   if (is_chromeos) {
+     deps += [ "//ash/constants" ]
+   }
++  if (is_mac) {
++    deps += [ "//chrome/browser/stainless_vault:core" ]
++  }
+ }
+ 
+ source_set("browser_ui_prefs") {
+diff --git a/chrome/browser/ui/autofill/chrome_autofill_client.cc b/chrome/browser/ui/autofill/chrome_autofill_client.cc
+index 699dc05ecbf215ce4fbadd666f5f5304e421380a..d2f3344f87ff9a41ffc501b3459cd2653b183cd8 100644
+--- a/chrome/browser/ui/autofill/chrome_autofill_client.cc
++++ b/chrome/browser/ui/autofill/chrome_autofill_client.cc
+@@ -1629,6 +1629,10 @@ one_time_tokens::SmsOtpService* ChromeAutofillClient::GetSmsOtpService() const {
+ }
+ 
+ #if BUILDFLAG(IS_MAC)
++bool ChromeAutofillClient::CanFillFromStainlessVault() const {
++  return stainless_vault::VaultServiceFactory::GetForFilling(GetProfile());
++}
++
+ VaultCodes* ChromeAutofillClient::GetVaultCodes(const FormFieldData& field) {
+   // Another site could show a frame to trick the user.
+   if (field.host_frame() !=
+@@ -1636,12 +1640,12 @@ VaultCodes* ChromeAutofillClient::GetVaultCodes(const FormFieldData& field) {
+           GetWebContents().GetPrimaryMainFrame()->GetFrameToken().value())) {
+     return nullptr;
+   }
++  auto* vault =
++      stainless_vault::VaultServiceFactory::GetForFilling(GetProfile());
++  if (!vault) {
++    return nullptr;
++  }
+   if (!vault_codes_) {
+-    auto* vault =
+-        stainless_vault::VaultServiceFactory::GetForProfile(GetProfile());
+-    if (!vault) {
+-      return nullptr;
+-    }
+     vault_codes_ = std::make_unique<stainless_vault::VaultCodes>(
+         *vault, stainless_vault::OpenVaultPageFrom(GetWebContents()));
+   }
+diff --git a/chrome/browser/ui/autofill/chrome_autofill_client.h b/chrome/browser/ui/autofill/chrome_autofill_client.h
+index d387e9970128b60243cd515510349a603e3d05b8..1a507036d1a2262303a921640e5ec8090df507b1 100644
+--- a/chrome/browser/ui/autofill/chrome_autofill_client.h
++++ b/chrome/browser/ui/autofill/chrome_autofill_client.h
+@@ -351,6 +351,7 @@ class ChromeAutofillClient : public ContentAutofillClient {
+ 
+   one_time_tokens::SmsOtpService* GetSmsOtpService() const final;
+ #if BUILDFLAG(IS_MAC)
++  bool CanFillFromStainlessVault() const override;
+   VaultCodes* GetVaultCodes(const FormFieldData& field) override;
+ #endif
+   one_time_tokens::GmailOtpService* GetGmailOtpService() override;
+diff --git a/chrome/browser/ui/incognito_allowed_url.cc b/chrome/browser/ui/incognito_allowed_url.cc
+index 1d23031b3d35084f26ba3c84a403d9ebb07047c2..89d4afa788e5c2cd3bccc425acf765965b8e21fb 100644
+--- a/chrome/browser/ui/incognito_allowed_url.cc
++++ b/chrome/browser/ui/incognito_allowed_url.cc
+@@ -14,6 +14,10 @@
+ #include "components/signin/public/base/signin_metrics.h"
+ #include "url/gurl.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_vault/vault_url.h"
++#endif  // BUILDFLAG(IS_MAC)
++
+ #if BUILDFLAG(IS_CHROMEOS)
+ #include "ash/constants/webui_url_constants.h"
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+@@ -47,6 +51,9 @@ bool IsHostAllowedInIncognito(const GURL& url) {
+          host != chrome::kChromeUISettingsHost &&
+ #if BUILDFLAG(IS_CHROMEOS)
+          host != ash::kChromeUIOSSettingsHost &&
++#endif
++#if BUILDFLAG(IS_MAC)
++         host != stainless_vault::kVaultHost &&
+ #endif
+          host != chrome::kChromeUIHelpHost &&
+          host != chrome::kChromeUIHistoryHost &&
+diff --git a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+index 5c2915ace9f61c406811f0709d15b6ddccfd778c..91f919abca2c46cc0703e9b3dc896a7d06cd7313 100644
+--- a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
++++ b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+@@ -764,8 +764,12 @@ void ChromeAuthenticatorRequestDelegate::ConfigureDiscoveries(
+       !IsVirtualEnvironmentEnabled() &&
+       dialog_controller_->ui_presentation() !=
+           UIPresentation::kPasskeyUpgrade) {
++    // Incognito can sign in with a passkey, but not save one.
+     if (auto* vault =
+-            stainless_vault::VaultServiceFactory::GetForProfile(profile())) {
++            request_type == device::FidoRequestType::kGetAssertion
++                ? stainless_vault::VaultServiceFactory::GetForFilling(profile())
++                : stainless_vault::VaultServiceFactory::GetForProfile(
++                      profile())) {
+       platform_discoveries_.push_back(
+           std::make_unique<stainless_vault::VaultAuthenticatorDiscovery>(
+               vault->AsWeakPtr(), request_type));
+diff --git a/components/autofill/core/browser/foundations/autofill_client.cc b/components/autofill/core/browser/foundations/autofill_client.cc
+index 526f20bc5418efd3b4108b8718bda5a939cd69ef..d59bfb172de9d42eb13aa1d2bd8673ac4f28c9ad 100644
+--- a/components/autofill/core/browser/foundations/autofill_client.cc
++++ b/components/autofill/core/browser/foundations/autofill_client.cc
+@@ -537,6 +537,10 @@ one_time_tokens::SmsOtpService* AutofillClient::GetSmsOtpService() const {
+   return nullptr;
+ }
+ 
++bool AutofillClient::CanFillFromStainlessVault() const {
++  return !IsOffTheRecord();
++}
++
+ VaultCodes* AutofillClient::GetVaultCodes(const FormFieldData& field) {
+   return nullptr;
+ }
+diff --git a/components/autofill/core/browser/foundations/autofill_client.h b/components/autofill/core/browser/foundations/autofill_client.h
+index 7236ba700b5e8a4359d5205322f8d05fa96803da..de6916b9c0bda284f31ae3e4326e82fe655d1890 100644
+--- a/components/autofill/core/browser/foundations/autofill_client.h
++++ b/components/autofill/core/browser/foundations/autofill_client.h
+@@ -1086,6 +1086,9 @@ class AutofillClient {
+   // May return null on platforms where no SmsOtpService is supported.
+   virtual one_time_tokens::SmsOtpService* GetSmsOtpService() const;
+ 
++  // Whether this window may use the addresses and cards of the Stainless vault.
++  virtual bool CanFillFromStainlessVault() const;
++
+   // The Stainless vault's one-time codes, or null if none may be filled into
+   // `field`.
+   virtual VaultCodes* GetVaultCodes(const FormFieldData& field);
+diff --git a/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc b/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc
+index b2cea494401c7776c09362b9a738bc10989b5e2c..e51c3458b7e6b54737136577be3135ed322fa8fb 100644
+--- a/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc
++++ b/components/autofill/core/browser/suggestions/addresses/address_suggestion_generator.cc
+@@ -953,10 +953,10 @@ std::vector<AutofillProfile> MaybeFetchRegularAddressSuggestionData(
+   std::vector<AutofillProfile> profiles_to_suggest = GetProfilesToSuggest(
+       client.GetPersonalDataManager().address_data_manager(), trigger_field,
+       trigger_autofill_field->Type().GetAddressType(), field_types,
+-      // Private windows do not use the vault, but share the data manager.
+-      client.IsOffTheRecord()
+-          ? std::nullopt
+-          : std::optional(client.GetLastCommittedPrimaryMainFrameURL()));
++      // Private windows share the data manager, but may not use the vault.
++      client.CanFillFromStainlessVault()
++          ? std::optional(client.GetLastCommittedPrimaryMainFrameURL())
++          : std::nullopt);
+ 
+   // Add devtools test addresses if it exists. A test addresses will
+   // exist if devtools is open and therefore test addresses were set.
+diff --git a/components/autofill/core/browser/suggestions/payments/payments_suggestion_generator_util.cc b/components/autofill/core/browser/suggestions/payments/payments_suggestion_generator_util.cc
+index c7c78b78253e237a1a603dab0e7c11dd83ed9a1f..afbf8afcfc2ba60208bd499d69d2ecad2978c68f 100644
+--- a/components/autofill/core/browser/suggestions/payments/payments_suggestion_generator_util.cc
++++ b/components/autofill/core/browser/suggestions/payments/payments_suggestion_generator_util.cc
+@@ -1275,7 +1275,7 @@ std::vector<CreditCard> GetOrderedCardsToSuggest(
+     RemoveExpiredLocalCreditCardsNotUsedSinceTimestamp(min_last_used,
+                                                        available_cards);
+   }
+-  if (!client.IsOffTheRecord()) {
++  if (client.CanFillFromStainlessVault()) {
+     AddVaultCards(client.GetPersonalDataManager().payments_data_manager(),
+                   available_cards);
+   }
+diff --git a/components/password_manager/core/browser/password_form_filling.cc b/components/password_manager/core/browser/password_form_filling.cc
+index 2b0b73c4064edae4d6e88440364b75f4f3da12c5..b0920d2471edbe25267aa9fe710585dd7ca3d6a5 100644
+--- a/components/password_manager/core/browser/password_form_filling.cc
++++ b/components/password_manager/core/browser/password_form_filling.cc
+@@ -170,10 +170,10 @@ LikelyFormFilling SendFillInformationToRenderer(
+     return match.in_stainless_vault;
+   };
+   const bool uses_vault = std::ranges::any_of(best_matches, in_vault);
+-  if (uses_vault &&
+-      (driver->HasCrossOriginAncestor() || client->IsOffTheRecord())) {
++  if (uses_vault && (driver->HasCrossOriginAncestor() ||
++                     !client->CanFillFromStainlessVault())) {
+     // Another site shows this form, so the user cannot see whose it is.
+-    // Incognito windows have no vault.
++    // Incognito windows use the vault only if the user turned that on.
+     std::vector<StoredCredential> allowed;
+     for (const StoredCredential& match : best_matches) {
+       if (!in_vault(match)) {
+diff --git a/components/password_manager/core/browser/password_manager_client.cc b/components/password_manager/core/browser/password_manager_client.cc
+index 580c085f2d1eb61b88f57e922cc772333c2759bf..18b37428f9622e74ed076fc39ff169034ad2a9f7 100644
+--- a/components/password_manager/core/browser/password_manager_client.cc
++++ b/components/password_manager/core/browser/password_manager_client.cc
+@@ -257,6 +257,10 @@ PasswordManagerClient::GetStainlessVaultHints(
+   return {};
+ }
+ 
++bool PasswordManagerClient::CanFillFromStainlessVault() const {
++  return !IsOffTheRecord();
++}
++
+ void PasswordManagerClient::AcceptStainlessVaultHint(
+     PasswordManagerDriver* driver,
+     const std::string& id) {}
+diff --git a/components/password_manager/core/browser/password_manager_client.h b/components/password_manager/core/browser/password_manager_client.h
+index add163c54dbe62c49c34856ddcc40121e30543c0..abb4f302ff74fd8bb3e763a0866181e9e72fbaf5 100644
+--- a/components/password_manager/core/browser/password_manager_client.h
++++ b/components/password_manager/core/browser/password_manager_client.h
+@@ -394,6 +394,8 @@ class PasswordManagerClient {
+   };
+   virtual std::vector<StainlessVaultHint> GetStainlessVaultHints(
+       PasswordManagerDriver* driver) const;
++  // Whether this window may use passwords of the vault.
++  virtual bool CanFillFromStainlessVault() const;
+   virtual void AcceptStainlessVaultHint(PasswordManagerDriver* driver,
+                                         const std::string& id);
+ 
