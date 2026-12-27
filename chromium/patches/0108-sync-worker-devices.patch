@@ -1,0 +1,805 @@
+diff --git a/components/stainless_sync/enclave/device_signer_unittest.cc b/components/stainless_sync/enclave/device_signer_unittest.cc
+index 3eecf0c16c065b980adf7c9ed8e41a74d3ec6006..c25fe700c1b1cbe2f2ba442c04a1430ef3b5c3da 100644
+--- a/components/stainless_sync/enclave/device_signer_unittest.cc
++++ b/components/stainless_sync/enclave/device_signer_unittest.cc
+@@ -64,7 +64,9 @@ TEST_F(StainlessSyncDeviceSignerTest, WorksWithTheWorker) {
+       mojom::PublicKeys::New(keys_->member().sign, keys_->member().agree),
+       signer_->BindNewRemote());
+ 
+-  base::test::TestFuture<base::expected<mojom::NewGroupPtr, SyncError>> created;
++  base::test::TestFuture<
++      base::expected<mojom::EntryWithRecoveryKeyPtr, SyncError>>
++      created;
+   remote->CreateGroup(1800000000, created.GetCallback());
+   EXPECT_EQ(created.Take().error(), SyncError::kDeviceKeys);
+   signer_->AllowOneEntry();
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index 04643bf63462ffbd9eab06569486c18475dc16ed..42de9c0b6123d4936792664aeeda7aaf44e097db 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -27,6 +27,8 @@ enum SyncError {
+   kNoKey,
+   // The Secure Enclave did not sign or agree, or with other keys.
+   kDeviceKeys,
++  // The recovery key or the pairing code.
++  kMistyped,
+   // The calls came in the wrong order.
+   kNotReady,
+ };
+@@ -81,13 +83,32 @@ struct GroupState {
+   array<GroupMember> members;
+ };
+ 
+-struct NewGroup {
+-  // The first entry of the list. It counts once the server took it.
++struct EntryWithRecoveryKey {
++  // The next entry of the list. It counts once the server took it.
+   array<uint8> entry;
+   // For the user to write down. Nothing keeps it.
+   string recovery_key;
+ };
+ 
++struct PairingCode {
++  // For the user to enter on the new device.
++  string text;
++  // Where the server keeps the messages of both devices.
++  Id mailbox;
++};
++
++struct JoinRequest {
++  Id device;
++  // Without control characters. The other device chose it, so nothing proves it.
++  string name;
++};
++
++struct JoinStart {
++  Id mailbox;
++  // For the mailbox.
++  array<uint8> request;
++};
++
+ struct NewEntries {
+   // To keep them.
+   array<array<uint8>> entries;
+@@ -148,7 +169,7 @@ interface SyncWorker {
+ 
+   // Makes a group with this device and a new recovery key. Once the server took
+   // the entry, LoadEntries() opens the group.
+-  CreateGroup(uint64 unix_seconds) => result<NewGroup, SyncError>;
++  CreateGroup(uint64 unix_seconds) => result<EntryWithRecoveryKey, SyncError>;
+ 
+   // Checks the whole list, which the browser kept, and opens the group.
+   LoadEntries(array<array<uint8>> entries) => result<GroupState, SyncError>;
+@@ -157,6 +178,45 @@ interface SyncWorker {
+   // valid.
+   AddEntries(mojo_base.mojom.BigBuffer answer) => result<NewEntries, SyncError>;
+ 
++  // A paired device makes a code, reads the request of the new one, and accepts
++  // it after the user said yes. Once the server took the entry and AddEntries()
++  // added it, GetJoinAnswer() returns the message for the mailbox.
++  // If another device was faster, add its entries and accept again.
++  CreatePairingCode() => (PairingCode code);
++  ReadJoinRequest(mojo_base.mojom.BigBuffer message)
++      => result<JoinRequest, SyncError>;
++  AcceptJoinRequest(uint64 unix_seconds) => result<array<uint8>, SyncError>;
++  GetJoinAnswer() => result<array<uint8>, SyncError>;
++
++  // The new device: `code` is what the user entered. FinishJoining() opens the
++  // group if the list of the server is the one of the paired device.
++  StartJoining(string code, string name) => result<JoinStart, SyncError>;
++  FinishJoining(mojo_base.mojom.BigBuffer message,
++                mojo_base.mojom.BigBuffer entries)
++      => result<NewEntries, SyncError>;
++
++  // Makes the next entry of the list. `last_batch` is the last one that counts.
++  RemoveDevice(CoveredBatch last_batch, uint64 unix_seconds)
++      => result<array<uint8>, SyncError>;
++  ReplaceRecoveryKey(uint64 unix_seconds)
++      => result<EntryWithRecoveryKey, SyncError>;
++
++  // For a device that has only the recovery key. It asks the server with
++  // SignAsRecoveryKey(), which returns the Authorization header, and first reads
++  // everything: snapshots of removed devices do not count any more.
++  // FinishRecovery() makes the entry that adds this device and removes all
++  // others. After AddEntries() with it, the recovery key is forgotten.
++  StartRecovery(string recovery_key) => (SyncError? error);
++  SignAsRecoveryKey(string server,
++                    string method,
++                    string path,
++                    uint64 unix_seconds,
++                    array<uint8> body) => (string? authorization);
++  LoadEntriesForRecovery(mojo_base.mojom.BigBuffer entries)
++      => result<NewEntries, SyncError>;
++  FinishRecovery(array<CoveredBatch> last_batches, uint64 unix_seconds)
++      => result<array<uint8>, SyncError>;
++
+   // Encrypts and signs a batch or a snapshot for all members.
+   Seal(Kind kind, Position position, mojo_base.mojom.BigBuffer content)
+       => result<mojo_base.mojom.BigBuffer, SyncError>;
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index e93dcf72b7a6e181c2159250c0d6edd7706a4658..30ef0e57d6a31b8f866af42ceefdc90f81e0193b 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -3,6 +3,7 @@
+ #include "components/stainless_sync/worker/sync_worker.h"
+ 
+ #include <array>
++#include <map>
+ #include <string>
+ #include <utility>
+ 
+@@ -123,12 +124,12 @@ void SyncWorker::CreateGroup(uint64_t unix_seconds,
+     std::move(callback).Run(Failed(entry.error()));
+     return;
+   }
+-  auto result = mojom::NewGroup::New();
++  auto result = mojom::EntryWithRecoveryKey::New();
+   result->recovery_key = std::string(SyncRecoveryKeyToText(key));
+   std::vector<uint8_t> message = entry->Message();
+   Sign(std::move(message),
+        base::BindOnce(
+-           [](Entry entry, mojom::NewGroupPtr result,
++           [](Entry entry, mojom::EntryWithRecoveryKeyPtr result,
+               CreateGroupCallback callback,
+               base::expected<Signature, SyncError> signature) {
+              if (!signature.has_value()) {
+@@ -192,28 +193,219 @@ void SyncWorker::AddEntries(mojo_base::BigBuffer answer,
+     return;
+   }
+   Group group = *group_;
+-  auto added = mojom::NewEntries::New();
+   for (const Entry& entry : *entries) {
+     if (auto applied = group.Apply(entry); !applied.has_value()) {
+       std::move(callback).Run(Failed(applied.error()));
+       return;
+     }
+-    added->entries.push_back(entry.Serialize());
+   }
+-  SetGroup(std::move(group),
+-           base::BindOnce(
+-               // `this` runs the callback.
+-               [](SyncWorker* worker, mojom::NewEntriesPtr added,
+-                  AddEntriesCallback callback,
+-                  base::expected<void, SyncError> result) {
+-                 if (!result.has_value()) {
+-                   std::move(callback).Run(base::unexpected(result.error()));
+-                   return;
+-                 }
+-                 added->group = worker->GetState();
+-                 std::move(callback).Run(std::move(added));
+-               },
+-               base::Unretained(this), std::move(added), std::move(callback)));
++  AdoptGroup(std::move(group), *entries, std::move(callback));
++}
++
++void SyncWorker::CreatePairingCode(CreatePairingCodeCallback callback) {
++  joining_.reset();
++  pairing_code_.emplace(PairingCode::Random());
++  std::move(callback).Run(mojom::PairingCode::New(
++      std::string(pairing_code_->ToText()), pairing_code_->mailbox()));
++}
++
++void SyncWorker::ReadJoinRequest(mojo_base::BigBuffer message,
++                                 ReadJoinRequestCallback callback) {
++  if (!group_ || !pairing_code_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const auto request = pairing_code_->OpenRequest(message);
++  if (!request.has_value()) {
++    std::move(callback).Run(Failed(request.error()));
++    return;
++  }
++  joining_ = request->member;
++  std::move(callback).Run(
++      mojom::JoinRequest::New(joining_->id(), request->name));
++}
++
++void SyncWorker::AcceptJoinRequest(uint64_t unix_seconds,
++                                   AcceptJoinRequestCallback callback) {
++  if (!joining_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  Change change;
++  change.add_devices = {*joining_};
++  MakeEntry(change, unix_seconds, std::move(callback));
++}
++
++void SyncWorker::GetJoinAnswer(GetJoinAnswerCallback callback) {
++  if (!joining_ || !group_->IsMember(joining_->id())) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  std::move(callback).Run(pairing_code_->SealAnswer(JoinAnswer::For(*group_)));
++  joining_.reset();
++  pairing_code_.reset();
++}
++
++void SyncWorker::StartJoining(const std::string& code,
++                              const std::string& name,
++                              StartJoiningCallback callback) {
++  if (!device_ || group_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  auto parsed = PairingCode::FromText(code);
++  if (!parsed) {
++    std::move(callback).Run(base::unexpected(SyncError::kMistyped));
++    return;
++  }
++  auto request = parsed->SealRequest({.member = *device_, .name = name});
++  if (!request.has_value()) {
++    std::move(callback).Run(Failed(request.error()));
++    return;
++  }
++  pairing_code_.emplace(*std::move(parsed));
++  std::move(callback).Run(
++      mojom::JoinStart::New(pairing_code_->mailbox(), *std::move(request)));
++}
++
++void SyncWorker::FinishJoining(mojo_base::BigBuffer message,
++                               mojo_base::BigBuffer entries,
++                               FinishJoiningCallback callback) {
++  if (group_ || !pairing_code_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const auto answer = pairing_code_->OpenAnswer(message);
++  if (!answer.has_value()) {
++    std::move(callback).Run(Failed(answer.error()));
++    return;
++  }
++  const auto parsed = ParseEntries(entries);
++  if (!parsed.has_value()) {
++    std::move(callback).Run(Failed(parsed.error()));
++    return;
++  }
++  auto group = Group::Replay(*parsed);
++  if (!group.has_value()) {
++    std::move(callback).Run(Failed(group.error()));
++    return;
++  }
++  if (auto checked = answer->Check(*group, device_->id());
++      !checked.has_value()) {
++    std::move(callback).Run(Failed(checked.error()));
++    return;
++  }
++  AdoptGroup(*std::move(group), *parsed, std::move(callback));
++}
++
++void SyncWorker::RemoveDevice(mojom::CoveredBatchPtr last_batch,
++                              uint64_t unix_seconds,
++                              RemoveDeviceCallback callback) {
++  Change change;
++  change.remove_devices = {{last_batch->device, last_batch->number}};
++  MakeEntry(change, unix_seconds, std::move(callback));
++}
++
++void SyncWorker::ReplaceRecoveryKey(uint64_t unix_seconds,
++                                    ReplaceRecoveryKeyCallback callback) {
++  const SecretKey key = SecretKey::Random();
++  const SecretKeys recovery = SecretKeys::FromRecoveryKey(key);
++  Change change;
++  change.new_recovery = &recovery;
++  auto result = mojom::EntryWithRecoveryKey::New();
++  result->recovery_key = std::string(SyncRecoveryKeyToText(key));
++  MakeEntry(change, unix_seconds,
++            base::BindOnce(
++                [](mojom::EntryWithRecoveryKeyPtr result,
++                   ReplaceRecoveryKeyCallback callback,
++                   base::expected<std::vector<uint8_t>, SyncError> entry) {
++                  if (!entry.has_value()) {
++                    std::move(callback).Run(base::unexpected(entry.error()));
++                    return;
++                  }
++                  result->entry = *std::move(entry);
++                  std::move(callback).Run(std::move(result));
++                },
++                std::move(result), std::move(callback)));
++}
++
++void SyncWorker::StartRecovery(const std::string& recovery_key,
++                               StartRecoveryCallback callback) {
++  if (!device_ || group_) {
++    std::move(callback).Run(SyncError::kNotReady);
++    return;
++  }
++  const auto key = SyncRecoveryKeyFromText(recovery_key);
++  if (!key) {
++    std::move(callback).Run(SyncError::kMistyped);
++    return;
++  }
++  recovery_ = SecretKeys::FromRecoveryKey(*key);
++  std::move(callback).Run(std::nullopt);
++}
++
++void SyncWorker::SignAsRecoveryKey(const std::string& server,
++                                   const std::string& method,
++                                   const std::string& path,
++                                   uint64_t unix_seconds,
++                                   const std::vector<uint8_t>& body,
++                                   SignAsRecoveryKeyCallback callback) {
++  if (!recovery_) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  std::move(callback).Run(
++      AuthorizationHeader(recovery_->id(), unix_seconds,
++                          recovery_->Sign(RequestMessage(server, method, path,
++                                                         unix_seconds, body))));
++}
++
++void SyncWorker::LoadEntriesForRecovery(
++    mojo_base::BigBuffer entries,
++    LoadEntriesForRecoveryCallback callback) {
++  if (group_ || !recovery_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const auto parsed = ParseEntries(entries);
++  if (!parsed.has_value()) {
++    std::move(callback).Run(Failed(parsed.error()));
++    return;
++  }
++  auto group = Group::Replay(*parsed);
++  if (!group.has_value()) {
++    std::move(callback).Run(Failed(group.error()));
++    return;
++  }
++  AdoptGroup(*std::move(group), *parsed, std::move(callback));
++}
++
++void SyncWorker::FinishRecovery(
++    std::vector<mojom::CoveredBatchPtr> last_batches,
++    uint64_t unix_seconds,
++    FinishRecoveryCallback callback) {
++  if (!group_ || !recovery_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  std::map<Id, uint64_t> numbers;
++  for (const auto& last : last_batches) {
++    numbers[last->device] = last->number;
++  }
++  Change change;
++  change.add_devices = {*device_};
++  for (const auto& [id, record] : group_->records()) {
++    if (!record.removed && record.member.role == Role::kDevice) {
++      change.remove_devices.emplace_back(id, numbers[id]);
++    }
++  }
++  auto entry = group_->NextEntry(recovery_->id(), *keys_, change, unix_seconds);
++  if (!entry.has_value()) {
++    std::move(callback).Run(Failed(entry.error()));
++    return;
++  }
++  const Signature signature = recovery_->Sign(entry->Message());
++  std::move(callback).Run(Finish(*std::move(entry), signature));
+ }
+ 
+ void SyncWorker::Seal(mojom::Kind kind,
+@@ -298,8 +490,90 @@ void SyncWorker::OnSigned(const std::vector<uint8_t>& message,
+   std::move(callback).Run(*signature);
+ }
+ 
++void SyncWorker::MakeEntry(const Change& change,
++                           uint64_t unix_seconds,
++                           EntryCallback callback) {
++  if (!group_ || !keys_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  auto entry = group_->NextEntry(device_->id(), *keys_, change, unix_seconds);
++  if (!entry.has_value()) {
++    std::move(callback).Run(Failed(entry.error()));
++    return;
++  }
++  std::vector<uint8_t> message = entry->Message();
++  Sign(std::move(message),
++       base::BindOnce(
++           // `this` runs the callback.
++           [](SyncWorker* worker, Entry entry, EntryCallback callback,
++              base::expected<Signature, SyncError> signature) {
++             if (!signature.has_value()) {
++               std::move(callback).Run(base::unexpected(signature.error()));
++               return;
++             }
++             std::move(callback).Run(
++                 worker->Finish(std::move(entry), *signature));
++           },
++           base::Unretained(this), *std::move(entry), std::move(callback)));
++}
++
++base::expected<std::vector<uint8_t>, SyncError> SyncWorker::Finish(
++    Entry entry,
++    const Signature& signature) const {
++  entry.signature = signature;
++  Group next = *group_;
++  if (auto applied = next.Apply(entry); !applied.has_value()) {
++    return Failed(applied.error());
++  }
++  return entry.Serialize();
++}
++
++void SyncWorker::AdoptGroup(Group group,
++                            const std::vector<Entry>& entries,
++                            NewEntriesCallback callback) {
++  auto added = mojom::NewEntries::New();
++  for (const Entry& entry : entries) {
++    added->entries.push_back(entry.Serialize());
++  }
++  SetGroup(std::move(group),
++           base::BindOnce(
++               // `this` runs the callback.
++               [](SyncWorker* worker, mojom::NewEntriesPtr added,
++                  NewEntriesCallback callback,
++                  base::expected<void, SyncError> result) {
++                 if (!result.has_value()) {
++                   std::move(callback).Run(base::unexpected(result.error()));
++                   return;
++                 }
++                 added->group = worker->GetState();
++                 std::move(callback).Run(std::move(added));
++               },
++               base::Unretained(this), std::move(added), std::move(callback)));
++}
++
+ void SyncWorker::SetGroup(Group group, GroupCallback callback) {
+   const Id id = device_->id();
++  if (recovery_ && !group.IsMember(id)) {
++    if (!group.IsMember(recovery_->id())) {
++      std::move(callback).Run(base::unexpected(SyncError::kNotAMember));
++      return;
++    }
++    const auto peer = GroupKeys::PeerKey(group, recovery_->id());
++    const auto agreed = peer.has_value() ? recovery_->Agree(*peer)
++                                         : base::unexpected(peer.error());
++    auto keys = agreed.has_value()
++                    ? GroupKeys::Unlock(group, recovery_->id(), *agreed)
++                    : base::unexpected(agreed.error());
++    if (!keys.has_value()) {
++      std::move(callback).Run(Failed(keys.error()));
++      return;
++    }
++    group_ = std::move(group);
++    keys_ = *std::move(keys);
++    std::move(callback).Run(base::ok());
++    return;
++  }
+   const uint64_t epoch = group.LastEpochFor(id);
+   if (epoch == 0 || (keys_ && keys_->Get(epoch))) {
+     group_ = std::move(group);
+@@ -338,6 +612,7 @@ void SyncWorker::OnAgreed(
+   }
+   group_ = std::move(group);
+   keys_ = *std::move(keys);
++  recovery_.reset();
+   std::move(callback).Run(base::ok());
+ }
+ 
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index 43fa94a264983236c9f6cd251734f05fc5d0c6a4..7d45ede6d0580ccda4f5ef208feed4b0b9927d4e 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -5,6 +5,7 @@
+ 
+ #include <cstdint>
+ #include <optional>
++#include <string>
+ #include <vector>
+ 
+ #include "base/functional/callback.h"
+@@ -13,6 +14,7 @@
+ #include "components/stainless_sync/data.h"
+ #include "components/stainless_sync/group.h"
+ #include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/pairing.h"
+ #include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+@@ -37,6 +39,36 @@ class SyncWorker : public mojom::SyncWorker {
+                    LoadEntriesCallback callback) override;
+   void AddEntries(mojo_base::BigBuffer answer,
+                   AddEntriesCallback callback) override;
++  void CreatePairingCode(CreatePairingCodeCallback callback) override;
++  void ReadJoinRequest(mojo_base::BigBuffer message,
++                       ReadJoinRequestCallback callback) override;
++  void AcceptJoinRequest(uint64_t unix_seconds,
++                         AcceptJoinRequestCallback callback) override;
++  void GetJoinAnswer(GetJoinAnswerCallback callback) override;
++  void StartJoining(const std::string& code,
++                    const std::string& name,
++                    StartJoiningCallback callback) override;
++  void FinishJoining(mojo_base::BigBuffer message,
++                     mojo_base::BigBuffer entries,
++                     FinishJoiningCallback callback) override;
++  void RemoveDevice(mojom::CoveredBatchPtr last_batch,
++                    uint64_t unix_seconds,
++                    RemoveDeviceCallback callback) override;
++  void ReplaceRecoveryKey(uint64_t unix_seconds,
++                          ReplaceRecoveryKeyCallback callback) override;
++  void StartRecovery(const std::string& recovery_key,
++                     StartRecoveryCallback callback) override;
++  void SignAsRecoveryKey(const std::string& server,
++                         const std::string& method,
++                         const std::string& path,
++                         uint64_t unix_seconds,
++                         const std::vector<uint8_t>& body,
++                         SignAsRecoveryKeyCallback callback) override;
++  void LoadEntriesForRecovery(mojo_base::BigBuffer entries,
++                              LoadEntriesForRecoveryCallback callback) override;
++  void FinishRecovery(std::vector<mojom::CoveredBatchPtr> last_batches,
++                      uint64_t unix_seconds,
++                      FinishRecoveryCallback callback) override;
+   void Seal(mojom::Kind kind,
+             mojom::PositionPtr position,
+             mojo_base::BigBuffer content,
+@@ -46,6 +78,10 @@ class SyncWorker : public mojom::SyncWorker {
+  private:
+   using SignCallback =
+       base::OnceCallback<void(base::expected<Signature, mojom::SyncError>)>;
++  using EntryCallback = base::OnceCallback<void(
++      base::expected<std::vector<uint8_t>, mojom::SyncError>)>;
++  using NewEntriesCallback = base::OnceCallback<void(
++      base::expected<mojom::NewEntriesPtr, mojom::SyncError>)>;
+   using GroupCallback =
+       base::OnceCallback<void(base::expected<void, mojom::SyncError>)>;
+ 
+@@ -56,6 +92,19 @@ class SyncWorker : public mojom::SyncWorker {
+                 SignCallback callback,
+                 const std::optional<Signature>& signature);
+ 
++  // Makes the next entry of the list, signed by this device.
++  void MakeEntry(const Change& change,
++                 uint64_t unix_seconds,
++                 EntryCallback callback);
++  // Nothing goes to the server that the list would not take.
++  base::expected<std::vector<uint8_t>, mojom::SyncError> Finish(
++      Entry entry,
++      const Signature& signature) const;
++
++  // SetGroup(), and returns the entries to keep.
++  void AdoptGroup(Group group,
++                  const std::vector<Entry>& entries,
++                  NewEntriesCallback callback);
+   // Changes to this list once its last key for this device is open.
+   void SetGroup(Group group, GroupCallback callback);
+   void OnAgreed(Group group,
+@@ -69,6 +118,12 @@ class SyncWorker : public mojom::SyncWorker {
+   // Nothing if the device never got a key.
+   std::optional<GroupKeys> keys_;
+ 
++  std::optional<PairingCode> pairing_code_;
++  // On the paired device, until it answered.
++  std::optional<Member> joining_;
++  // Until this device belongs to the group.
++  std::optional<SecretKeys> recovery_;
++
+   mojo::Remote<mojom::DeviceSigner> signer_;
+   mojo::Receiver<mojom::SyncWorker> receiver_;
+   base::WeakPtrFactory<SyncWorker> weak_factory_{this};
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index 17679896dee45555751496bf304aafb6b9621fb3..e85a78516774f9ffa08b2d06a6e154b8dedddb87 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -2,7 +2,9 @@
+ 
+ #include "components/stainless_sync/worker/sync_worker.h"
+ 
++#include <algorithm>
+ #include <memory>
++#include <string>
+ #include <utility>
+ 
+ #include "base/test/task_environment.h"
+@@ -54,8 +56,10 @@ struct Device {
+                   signer.receiver.BindNewPipeAndPassRemote());
+   }
+ 
+-  base::expected<mojom::NewGroupPtr, SyncError> Create() {
+-    base::test::TestFuture<base::expected<mojom::NewGroupPtr, SyncError>> f;
++  base::expected<mojom::EntryWithRecoveryKeyPtr, SyncError> Create() {
++    base::test::TestFuture<
++        base::expected<mojom::EntryWithRecoveryKeyPtr, SyncError>>
++        f;
+     remote->CreateGroup(kNow, f.GetCallback());
+     return f.Take();
+   }
+@@ -96,6 +100,15 @@ struct Device {
+   SyncWorker worker{remote.BindNewPipeAndPassReceiver()};
+ };
+ 
++// Runs `call` with a callback and returns what the callback gets.
++template <typename T, typename Call>
++base::expected<T, SyncError> Get(Call call) {
++  base::test::TestFuture<base::expected<T, SyncError>> future;
++  call(future.GetCallback());
++  return future.Take();
++}
++using Bytes = std::vector<uint8_t>;
++
+ std::vector<uint8_t> EntriesAnswer(
+     const std::vector<std::vector<uint8_t>>& entries) {
+   CborWriter writer;
+@@ -133,6 +146,7 @@ class StainlessSyncWorkerTest : public testing::Test {
+     ASSERT_TRUE(created.has_value());
+     EXPECT_TRUE(SyncRecoveryKeyFromText((*created)->recovery_key));
+     entries_ = {(*created)->entry};
++    recovery_key_ = (*created)->recovery_key;
+     const auto state = first_.Load(entries_);
+     ASSERT_TRUE(state.has_value());
+     EXPECT_TRUE((*state)->is_member);
+@@ -172,6 +186,7 @@ class StainlessSyncWorkerTest : public testing::Test {
+   Device first_;
+   Device second_;
+   std::vector<std::vector<uint8_t>> entries_;
++  std::string recovery_key_;
+ };
+ 
+ TEST_F(StainlessSyncWorkerTest, DevicesReadEachOther) {
+@@ -270,6 +285,164 @@ TEST_F(StainlessSyncWorkerTest, HandlesOneCallAfterTheOther) {
+   EXPECT_TRUE(seal.Take().has_value());
+ }
+ 
++TEST_F(StainlessSyncWorkerTest, PairsANewDevice) {
++  base::test::TestFuture<mojom::PairingCodePtr> code_future;
++  first_.remote->CreatePairingCode(code_future.GetCallback());
++  const auto code = code_future.Take();
++  const auto mistyped = Get<mojom::JoinStartPtr>([&](auto callback) {
++    second_.remote->StartJoining(code->text.substr(1), "Synthetic Mac",
++                                 std::move(callback));
++  });
++  EXPECT_EQ(mistyped.error(), SyncError::kMistyped);
++  const auto start = Get<mojom::JoinStartPtr>([&](auto callback) {
++    second_.remote->StartJoining(code->text, "Synthetic Mac",
++                                 std::move(callback));
++  });
++  ASSERT_TRUE(start.has_value());
++  EXPECT_EQ((*start)->mailbox, code->mailbox);
++
++  const auto accept = [&] {
++    return Get<Bytes>([&](auto callback) {
++      first_.remote->AcceptJoinRequest(kNow, std::move(callback));
++    });
++  };
++  const auto get_answer = [&] {
++    return Get<Bytes>([&](auto callback) {
++      first_.remote->GetJoinAnswer(std::move(callback));
++    });
++  };
++  EXPECT_EQ(accept().error(), SyncError::kNotReady);
++  const auto request = Get<mojom::JoinRequestPtr>([&](auto callback) {
++    first_.remote->ReadJoinRequest(mojo_base::BigBuffer((*start)->request),
++                                   std::move(callback));
++  });
++  ASSERT_TRUE(request.has_value());
++  EXPECT_EQ((*request)->name, "Synthetic Mac");
++  EXPECT_EQ((*request)->device, second_.keys.id());
++
++  // Another device was faster, so the first entry comes too late.
++  ASSERT_TRUE(accept().has_value());
++  const Device third;
++  Change change;
++  change.add_devices = {third.keys.member()};
++  const auto other = NextEntry(change);
++  ASSERT_TRUE(first_.Add(EntriesAnswer({other})).has_value());
++  EXPECT_EQ(get_answer().error(), SyncError::kNotReady);
++  const auto entry = accept();
++  ASSERT_TRUE(entry.has_value());
++  ASSERT_TRUE(first_.Add(EntriesAnswer({*entry})).has_value());
++  const auto answer = get_answer();
++  ASSERT_TRUE(answer.has_value());
++
++  const auto finish = [&](const std::vector<Bytes>& entries) {
++    return Get<mojom::NewEntriesPtr>([&](auto callback) {
++      second_.remote->FinishJoining(
++          mojo_base::BigBuffer(*answer),
++          mojo_base::BigBuffer(EntriesAnswer(entries)), std::move(callback));
++    });
++  };
++  // The server cannot hide the end of the list.
++  EXPECT_EQ(finish({entries_[0], other}).error(), SyncError::kMissingEntries);
++  const auto joined = finish({entries_[0], other, *entry});
++  ASSERT_TRUE(joined.has_value());
++  EXPECT_TRUE((*joined)->group->is_member);
++  EXPECT_EQ((*joined)->entries.size(), 3u);
++
++  const auto content = base::byte_span_from_cstring("synthetic bookmark");
++  const auto page =
++      first_.Open(PageAnswer({ToVector(*second_.Seal(1, content))}));
++  EXPECT_EQ((*page)->data.size(), 1u);
++}
++
++TEST_F(StainlessSyncWorkerTest, RemovesDevicesAndReplacesTheRecoveryKey) {
++  AddSecond();
++  const auto remove = [&](const Id& id) {
++    return Get<Bytes>([&](auto callback) {
++      first_.remote->RemoveDevice(mojom::CoveredBatch::New(id, 0), kNow,
++                                  std::move(callback));
++    });
++  };
++  EXPECT_EQ(remove(first_.keys.id()).error(), SyncError::kNotAllowed);
++  const auto removal = remove(second_.keys.id());
++  ASSERT_TRUE(removal.has_value());
++  auto added = first_.Add(EntriesAnswer({*removal}));
++  ASSERT_TRUE(added.has_value());
++  EXPECT_EQ((*added)->group->members.size(), 2u);
++  EXPECT_EQ(remove(second_.keys.id()).error(), SyncError::kNotAllowed);
++
++  const auto replaced = Get<mojom::EntryWithRecoveryKeyPtr>([&](auto callback) {
++    first_.remote->ReplaceRecoveryKey(kNow, std::move(callback));
++  });
++  ASSERT_TRUE(replaced.has_value());
++  added = first_.Add(EntriesAnswer({(*replaced)->entry}));
++  ASSERT_TRUE(added.has_value());
++  const auto key = SyncRecoveryKeyFromText((*replaced)->recovery_key);
++  ASSERT_TRUE(key);
++  const Id id = SecretKeys::FromRecoveryKey(*key).id();
++  EXPECT_TRUE(std::ranges::any_of((*added)->group->members, [&](auto& member) {
++    return member->is_recovery_key && member->id == id;
++  }));
++}
++
++TEST_F(StainlessSyncWorkerTest, RecoversWithoutAnyDevice) {
++  AddSecond();
++  const auto content = base::byte_span_from_cstring("synthetic bookmark");
++  const auto sealed = ToVector(*first_.Seal(1, content));
++
++  Device third;
++  const auto start = [&](const std::string& key) {
++    base::test::TestFuture<std::optional<SyncError>> future;
++    third.remote->StartRecovery(key, future.GetCallback());
++    return future.Take();
++  };
++  const auto load = [&] {
++    return Get<mojom::NewEntriesPtr>([&](auto callback) {
++      third.remote->LoadEntriesForRecovery(
++          mojo_base::BigBuffer(EntriesAnswer(entries_)), std::move(callback));
++    });
++  };
++  const auto sign = [&] {
++    base::test::TestFuture<const std::optional<std::string>&> future;
++    third.remote->SignAsRecoveryKey("https://sync.example.com", "GET",
++                                    "/v1/entries", kNow, Bytes(),
++                                    future.GetCallback());
++    return future.Take();
++  };
++  EXPECT_EQ(start("synthetic"), SyncError::kMistyped);
++  EXPECT_FALSE(sign());
++  // The key of another group.
++  EXPECT_FALSE(start(std::string(SyncRecoveryKeyToText(SecretKey::Random()))));
++  EXPECT_EQ(load().error(), SyncError::kNotAMember);
++
++  EXPECT_FALSE(start(recovery_key_));
++  EXPECT_TRUE(sign()->starts_with("Stainless-Sync "));
++  const auto loaded = load();
++  ASSERT_TRUE(loaded.has_value());
++  EXPECT_FALSE((*loaded)->group->is_member);
++  EXPECT_EQ((*third.Open(PageAnswer({sealed})))->data.size(), 1u);
++  EXPECT_FALSE(third.Seal(1, content).has_value());
++
++  const auto entry = Get<Bytes>([&](auto callback) {
++    std::vector<mojom::CoveredBatchPtr> last;
++    last.push_back(mojom::CoveredBatch::New(first_.keys.id(), 1));
++    third.remote->FinishRecovery(std::move(last), kNow, std::move(callback));
++  });
++  ASSERT_TRUE(entry.has_value());
++  const auto added = third.Add(EntriesAnswer({*entry}));
++  ASSERT_TRUE(added.has_value());
++  EXPECT_TRUE((*added)->group->is_member);
++  // This device and the recovery key.
++  EXPECT_EQ((*added)->group->members.size(), 2u);
++  EXPECT_FALSE(sign());
++
++  EXPECT_TRUE(third.Seal(1, content).has_value());
++  EXPECT_EQ((*third.Open(PageAnswer({sealed})))->data.size(), 1u);
++  // The old ones are out.
++  const auto after = ToVector(*third.Seal(2, content));
++  ASSERT_TRUE(first_.Add(EntriesAnswer({*entry})).has_value());
++  EXPECT_EQ((*first_.Open(PageAnswer({after})))->error, SyncError::kNoKey);
++}
++
+ TEST_F(StainlessSyncWorkerTest, RefusesCallsInTheWrongOrder) {
+   EXPECT_EQ(first_.Create().error(), SyncError::kNotReady);
+   EXPECT_EQ(first_.Load(entries_).error(), SyncError::kNotReady);
