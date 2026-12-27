@@ -14,10 +14,23 @@ Open it with **Vault** in the app menu or the [command palette](build-macos.md#b
 
 1. Choose how to unlock it: Touch ID or this Mac's password, a passphrase of at least 12 characters, or both. A
    Mac without a usable Secure Enclave needs the passphrase.
-2. Write down the **recovery key** and type three parts of it back. Nothing is saved before that.
+2. Choose the kind of **recovery key**: one key, or [parts](#a-recovery-key-in-parts).
+3. Write it down and type the groups of it that the page asks for. Nothing is saved before that.
 
 Keep the recovery key somewhere that is not this Mac. It is the only way in if the Mac is gone and you set no
 passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its contents are lost.**
+
+### A recovery key in parts
+
+*After preview.18.* Instead of one key you can get 3 parts, of which any 2 open the vault, or 5 parts, of which any 3
+do. Then no single place or person can open it, and you can lose a part.
+
+- Keep each part in another place, or give it to someone you trust. A single part tells nothing about the key.
+- Whoever has enough parts **and the vault file** can open the vault. Nobody can take a part back: if you no longer trust
+  someone, make a new recovery key.
+- Each part says how many are needed. To open the vault, choose **Use the recovery key** and enter enough parts, one
+  after another, in any order.
+- Parts of different recovery keys do not work together, and the whole key is never shown.
 
 ## Use it
 
@@ -250,7 +263,8 @@ because it shows no password.
 Unlock the vault and open **Ways to unlock**. You can renew or turn off Touch ID, set, change or remove the passphrase,
 and make a new recovery key. Each change asks for Touch ID or your password. Touch ID or a passphrase must remain.
 
-A new recovery key counts only after you typed three parts of it back. If you cancel, the vault locks and the old
+A new recovery key is one key or [parts](#a-recovery-key-in-parts), as you choose, and replaces the old one. It counts
+only after you typed the groups that the page asks for. If you cancel, the vault locks and the old
 key stays valid.
 
 Every change makes a new key for the whole vault. An old copy of the vault file, for example in a backup, still opens
@@ -314,6 +328,5 @@ unlock it; click the field again afterwards.
   password that is in both is not reported as used twice.
 - One-time codes for a field inside a frame, or for a field that Stainless does not recognize, are copied by hand.
 - Sync between devices, and handles for agents. Both wait until Stainless has sync and agents.
-- A recovery key split into shares.
 - Signing Stainless with an Apple Developer ID, which would make attacks by other programs on this Mac harder. To be
   decided before a stable release.

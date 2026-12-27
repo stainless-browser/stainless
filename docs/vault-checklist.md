@@ -19,6 +19,7 @@ password, a recovery key or a screenshot that shows one.
 | 6 | Copy a password and wait one minute | A prompt before copying. Afterwards the clipboard is empty |
 | 6a | In builds after preview.18: add a key for one-time codes to the test account, sign in and click the code field | **Fill one-time code** is offered. Choosing it fills the current code |
 | 6b | In builds after preview.18: open the login page in Incognito. Then turn on **Fill in Incognito windows too** in the vault and open it again | At first the vault offers nothing. Afterwards it offers the account, and does not offer to save |
+| 6c | In builds after preview.18: under **Ways to unlock**, choose **3 parts, any 2 open the vault** and make a new recovery key. Type the groups back, lock the vault and open it with two of the parts | One prompt. The old recovery key no longer opens the vault, a single part does not either, and two do |
 
 ## Passkeys
 
