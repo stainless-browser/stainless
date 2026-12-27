@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use aws_lc_rs::{digest, rand};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use stainless_sync::{
-    Authorization, Entry, Error, Group, Id, Page, Position, Request, Sealed, StoredBatch,
+    Authorization, Entry, Error, Group, Id, Page, Position, Request, Sealed, StoredBatch, to_hex,
 };
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -94,7 +94,7 @@ impl Store {
         rand::fill(&mut code)
             .ok()
             .context("No random numbers are available")?;
-        let code: String = code.iter().map(|byte| format!("{byte:02x}")).collect();
+        let code = to_hex(&code);
         self.database.execute(
             "DELETE FROM invitations WHERE expires <= ?1",
             params![number(now)?],

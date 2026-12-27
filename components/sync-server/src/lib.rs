@@ -2,6 +2,7 @@
 //! It has no key, and the devices check everything that it sends. docs/sync-protocol.md describes
 //! the requests.
 
+mod mailbox;
 mod server;
 mod store;
 

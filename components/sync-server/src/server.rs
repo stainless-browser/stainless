@@ -1,3 +1,4 @@
+use crate::mailbox::{Mailboxes, Side};
 use crate::{Refusal, Store, unix_seconds};
 use actix_web::http::StatusCode;
 use actix_web::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
@@ -6,7 +7,8 @@ use actix_web::{App, HttpRequest, HttpResponse, HttpServer, ResponseError};
 use anyhow::{Context, anyhow};
 use serde::Deserialize;
 use stainless_sync::{
-    Authorization, Error, Id, MAX_BATCH, MAX_ENTRY, MAX_SNAPSHOT, Request, encode_list,
+    Authorization, Error, Id, MAX_BATCH, MAX_ENTRY, MAX_PAIRING, MAX_SNAPSHOT, Request,
+    encode_list, from_hex,
 };
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -67,6 +69,7 @@ struct Server {
     settings: Settings,
     minute: Mutex<Minute>,
     waiting: Mutex<HashMap<Id, Arc<Notify>>>,
+    mailboxes: Mutex<Mailboxes>,
 }
 
 type Answer<T> = Result<T, Refusal>;
@@ -349,6 +352,68 @@ async fn add_snapshot(
     Ok(HttpResponse::NoContent().finish())
 }
 
+async fn open_mailbox(
+    server: Shared,
+    request: HttpRequest,
+    payload: Payload,
+) -> Answer<HttpResponse> {
+    let (group, _, body) = server.receive(&request, payload, size_of::<Id>()).await?;
+    let mailbox = Id::try_from(body.as_ref()).map_err(|_| Error::Damaged)?;
+    lock(&server.mailboxes).open(group, mailbox, Instant::now())?;
+    Ok(HttpResponse::Created().finish())
+}
+
+/// Knowing the mailbox is enough here: the new device does not belong to the group yet.
+async fn put_message(
+    server: Shared,
+    path: web::Path<(String, Side)>,
+    payload: Payload,
+) -> Answer<HttpResponse> {
+    let (mailbox, side) = path.into_inner();
+    let mailbox = mailbox_id(&mailbox)?;
+    lock(&server.mailboxes).get(&mailbox, side, Instant::now())?;
+    let message = read(payload, MAX_PAIRING).await?;
+    lock(&server.mailboxes).put(&mailbox, side, message, Instant::now())?;
+    Ok(HttpResponse::NoContent().finish())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageQuery {
+    /// How many seconds to wait for the message.
+    #[serde(default)]
+    wait: u64,
+}
+
+async fn read_message(
+    server: Shared,
+    path: web::Path<(String, Side)>,
+    query: Query<MessageQuery>,
+) -> Answer<HttpResponse> {
+    let (mailbox, side) = path.into_inner();
+    let mailbox = mailbox_id(&mailbox)?;
+    let end = Instant::now() + Duration::from_secs(query.wait.min(MAX_WAIT_SECONDS));
+    loop {
+        let (_, news) = lock(&server.mailboxes).get(&mailbox, side, Instant::now())?;
+        // Listens before it looks, so that nothing gets lost in between.
+        let mut news = std::pin::pin!(news.notified());
+        news.as_mut().enable();
+        let (message, _) = lock(&server.mailboxes).get(&mailbox, side, Instant::now())?;
+        if let Some(message) = message {
+            return Ok(bytes(message.into()));
+        }
+        if tokio::time::timeout_at(end, news).await.is_err() {
+            return Ok(HttpResponse::NoContent().finish());
+        }
+    }
+}
+
+fn mailbox_id(text: &str) -> Answer<Id> {
+    from_hex(text)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(Refusal::NotFound)
+}
+
 /// Answers requests until the process is asked to stop.
 #[actix_web::main]
 pub async fn serve(store: Store, settings: Settings, listener: TcpListener) -> anyhow::Result<()> {
@@ -357,6 +422,7 @@ pub async fn serve(store: Store, settings: Settings, listener: TcpListener) -> a
         settings,
         minute: Mutex::default(),
         waiting: Mutex::default(),
+        mailboxes: Mutex::default(),
     });
     HttpServer::new(move || {
         App::new()
@@ -370,6 +436,9 @@ pub async fn serve(store: Store, settings: Settings, listener: TcpListener) -> a
             .route("/v1/batches", web::post().to(add_batch))
             .route("/v1/snapshots", web::post().to(add_snapshot))
             .route("/v1/snapshots/{id}", web::get().to(read_snapshot))
+            .route("/v1/pairing", web::post().to(open_mailbox))
+            .route("/v1/pairing/{mailbox}/{side}", web::put().to(put_message))
+            .route("/v1/pairing/{mailbox}/{side}", web::get().to(read_message))
     })
     .listen(listener)
     .context("Cannot listen")?

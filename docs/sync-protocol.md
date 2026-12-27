@@ -5,14 +5,14 @@ yet. The code is the Rust library [`components/sync`](../components/sync/) with 
 [`components/sync-server`](../components/sync-server/), and
 [`tests/vectors.py`](../components/sync/tests/vectors.py) is a second implementation that makes the test vectors.
 
-Ready: members, group keys, batches, snapshots and the requests to the server. Not decided yet: the content of a batch
-and pairing. Until a release syncs, all of this can change without a new version number.
+Ready: members, group keys, batches, snapshots, the requests to the server and pairing. Not decided yet: the content of
+a batch. Until a release syncs, all of this can change without a new version number.
 
 ## Building blocks
 
 | What | Which |
 | --- | --- |
-| Encoding | CBOR in the deterministic form of RFC 8949. Only arrays, byte strings and unsigned numbers. Readers refuse any other form of the same value |
+| Encoding | CBOR in the deterministic form of RFC 8949. Only arrays, byte strings, unsigned numbers, and text for the name of a device. Readers refuse any other form of the same value |
 | Signatures | ECDSA with P-256 and SHA-256, as 64 bytes: r, then s |
 | Public keys | P-256 points, 65 bytes, uncompressed |
 | Key for one member | HPKE (RFC 9180) in base mode: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM. The one-time public key comes first, then the ciphertext |
@@ -127,6 +127,9 @@ Over HTTPS. Bodies are CBOR in the same form, and errors are plain text.
 | `POST /v1/batches` | A batch | 204, also if it was sent before. 409 if its number is not the next one of the device or its epoch is old |
 | `GET /v1/snapshots/ID` | | A snapshot. 404 if another one replaced it |
 | `POST /v1/snapshots` | A snapshot | 204. 409 if it has less than the one before or its epoch is old |
+| `POST /v1/pairing` | A mailbox ID, 16 bytes | 201. Opens it for 10 minutes. 429 if the group has 5 |
+| `PUT /v1/pairing/MAILBOX/SIDE` | A message, at most 1 KiB | 204. 409 if there is another one |
+| `GET /v1/pairing/MAILBOX/SIDE?wait=S` | | The message, or 204 if there is none after S seconds |
 | `GET /v1/health` | | 204, for everyone |
 
 **Batches** have positions on the server, which only go up. In the answer they are `[position, batch]`, and `more` is 1
@@ -147,7 +150,8 @@ number N or higher, at the latest after S seconds and never after more than 50.
 
 ### Who may ask
 
-`POST /v1/group` has the header `Authorization: Stainless-Invitation CODE`. All others, except for the health check, have
+`POST /v1/group` has the header `Authorization: Stainless-Invitation CODE`. All others, except for messages of
+pairing and the health check, have
 `Authorization: Stainless-Sync` with `[member ID, Unix seconds, signature]` in hexadecimal digits. The signature covers
 `"Stainless sync request 1"` and an encoded list of these, where 1 to 3 are byte strings:
 
@@ -159,10 +163,31 @@ number N or higher, at the latest after S seconds and never after more than 50.
 
 The server finds the group by the member, so a member belongs to one group only.
 
+## Pairing
+
+A paired device makes a code of 16 random bytes and opens the mailbox `hkdf(code, "", "Stainless sync mailbox 1")`, first
+16 bytes. In the address the ID has hexadecimal digits. The user enters the code on the new device.
+
+**The code as text** is Crockford's Base32 of the 128 bits and two zero bits: 26 letters and digits, shown in groups of 4
+with dashes. Readers accept lower case, spaces and no dashes, `O` for `0`, and `I` or `L` for `1`.
+
+| Side | From | Content |
+| --- | --- | --- |
+| `request` | The new device | `[1, member, name]`. The name has 1 to 100 bytes and no control characters |
+| `answer` | The paired one | `[1, group ID, number of an entry, hash of the entry]` |
+
+A message is `[salt, ciphertext]` with 32 random bytes of salt. The key is
+`hkdf(code, salt, "Stainless sync join request 1")`, or with `answer`, and there is no additional data. So the server can neither
+read nor change a message, nor send one back as the other.
+
+1. The paired device reads the request, shows the name and asks the user.
+2. After a yes it adds the entry with the new member to the list and sends the answer.
+3. The new device reads the list as a member. It must have the entry of the answer, and the new device as a member.
+
 ## Test vectors
 
 [`vectors.json`](../components/sync/tests/vectors.json) has a group with three devices, two recovery keys and three epochs,
-with all secrets. All of them are made up. To make it again (it needs the Python package `cryptography`):
+and a pairing, with all secrets. All of them are made up. To make it again (it needs the Python package `cryptography`):
 
 ```sh
 python3 components/sync/tests/vectors.py

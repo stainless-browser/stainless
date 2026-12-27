@@ -99,6 +99,16 @@ struct Vectors {
     head: String,
     group_keys: Vec<String>,
     data: Vec<DataVector>,
+    pairing: PairingVector,
+}
+
+#[derive(Deserialize)]
+struct PairingVector {
+    code: String,
+    mailbox: String,
+    name: String,
+    request: String,
+    answer: String,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +204,16 @@ fn reads_the_vectors_of_another_program() {
     }
     // The batch after the last one that counts, and the snapshot of a removed device.
     assert_eq!(refused, [2, 4]);
+
+    let vector = &vectors.pairing;
+    let code = PairingCode::from_text(&vector.code).unwrap();
+    assert_eq!(*code.to_text(), vector.code);
+    assert_eq!(code.mailbox(), fixed(&vector.mailbox));
+    let request = code.open_request(&hex(&vector.request)).unwrap();
+    assert_eq!(request, JoinRequest::new(third, &vector.name).unwrap());
+    let answer = code.open_answer(&hex(&vector.answer)).unwrap();
+    assert_eq!(answer, JoinAnswer::new(&group));
+    assert_eq!(answer.check(&group, &third.id()), Ok(()));
 }
 
 /// From the test vectors of RFC 9180, for the suite in use.
@@ -702,4 +722,86 @@ fn requests_work_once_here_and_now() {
     fixture.add(fixture.remove_second(0));
     let result = received.check(&fixture.group, &request, NOW);
     assert_eq!(result, Err(Error::NotAMember));
+}
+
+#[test]
+fn pairing_codes_are_read_as_people_type_them() {
+    for _ in 0..50 {
+        let code = PairingCode::generate().unwrap();
+        let text = code.to_text();
+        assert_eq!(text.len(), 32);
+        let typed = text.to_lowercase().replace('-', " ").replace('0', "o");
+        let typed = typed.replace('1', "l");
+        let read = PairingCode::from_text(&typed).unwrap();
+        assert_eq!(*read.to_text(), *text);
+    }
+    let text = PairingCode::generate().unwrap().to_text();
+    let wrong_end = format!("{}Z", &text[..text.len() - 1]);
+    for wrong in [
+        "",
+        &text[1..],
+        &format!("{}0", *text),
+        &text.replace('-', "U"),
+        &wrong_end,
+    ] {
+        assert_eq!(PairingCode::from_text(wrong).err(), Some(Error::Damaged));
+    }
+}
+
+#[test]
+fn the_server_cannot_join_or_send_someone_elsewhere() {
+    let mut fixture = Fixture::new();
+    let code = PairingCode::generate().unwrap();
+    let new = device();
+    let request = JoinRequest::new(&new, " Synthetic Mac ").unwrap();
+    assert_eq!(request.name, "Synthetic Mac");
+    let sealed = code.seal_request(&request).unwrap();
+    assert_eq!(code.open_request(&sealed), Ok(request));
+    let other = PairingCode::generate().unwrap();
+    assert_eq!(other.open_request(&sealed), Err(Error::Damaged));
+    // A message cannot be sent back as the other one.
+    assert_eq!(code.open_answer(&sealed), Err(Error::Damaged));
+    for index in 0..sealed.len() {
+        let mut changed = sealed.clone();
+        changed[index] ^= 1;
+        assert!(code.open_request(&changed).is_err());
+    }
+    for name in ["", " ", "two\nlines", &"x".repeat(MAX_DEVICE_NAME + 1)] {
+        assert_eq!(JoinRequest::new(&new, name), Err(Error::NotAllowed));
+    }
+    let longest = JoinRequest::new(&new, &"x".repeat(MAX_DEVICE_NAME)).unwrap();
+    assert!(code.seal_request(&longest).unwrap().len() <= MAX_PAIRING);
+    // The recovery key joins in another way.
+    assert_eq!(
+        JoinRequest::new(&recovery(1), "name"),
+        Err(Error::NotAllowed)
+    );
+
+    let before = fixture.group.clone();
+    let added = [new.member().clone()];
+    let change = Change {
+        add_devices: &added,
+        ..Change::default()
+    };
+    fixture.add(fixture.next(&fixture.first, &change).unwrap());
+    let answer = JoinAnswer::new(&fixture.group);
+    assert_eq!(answer.check(&fixture.group, &new.id()), Ok(()));
+    assert_eq!(answer.check(&before, &new.id()), Err(Error::MissingEntries));
+    let stranger = device().id();
+    let result = answer.check(&fixture.group, &stranger);
+    assert_eq!(result, Err(Error::NotAMember));
+    // The same start and then another list, and another group.
+    let mut forked = before;
+    let change = Change {
+        remove_devices: &[(fixture.second.id(), 0)],
+        ..Change::default()
+    };
+    let keys = GroupKeys::unlock(&forked, &fixture.first).unwrap();
+    let entry = forked
+        .next_entry(&fixture.first, &keys, &change, NOW)
+        .unwrap();
+    forked.apply(&entry).unwrap();
+    assert_eq!(answer.check(&forked, &new.id()), Err(Error::Forked));
+    let other = Fixture::new().group;
+    assert_eq!(answer.check(&other, &new.id()), Err(Error::OtherGroup));
 }
