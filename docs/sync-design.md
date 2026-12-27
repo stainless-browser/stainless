@@ -112,10 +112,12 @@ Each entry has the hash of the one before and the signature of a member. Every d
 
 1. On a paired Mac, choose **Add a device**. Stainless asks for Touch ID or the login password and shows a code of 26
    letters and digits, also as a QR code. It works once and for 10 minutes.
-2. On the new Mac, choose **Join** and enter the server's address and the code. The Mac makes its keys and sends the public ones, with an
-   authentication code made from the one-time code. The server never sees the one-time code.
-3. The paired Mac checks it, shows the new device's name and asks **Add this device?** After your yes it signs the
-   entry and wraps the group key for it.
+2. On the new Mac, choose **Join** and enter the server's address and the code. The Mac
+   makes its keys and sends the public ones, encrypted with a key from the one-time code. The server never sees the
+   code.
+3. The paired Mac shows the new device's name and asks **Add this device?** After your yes it signs the
+   entry and wraps the group key for it. It also tells the new Mac, encrypted in the same way, which list of members is the
+   right one.
 4. The new Mac shows what will change before it changes anything: what it gets, what it adds, and duplicates.
 
 The code has 128 random bits, so the server cannot guess it. A shorter code would need another protocol (PAKE). If

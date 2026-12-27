@@ -58,20 +58,11 @@ impl Authorization {
 
     pub fn from_header(value: &str) -> Result<Self> {
         let digits = value.strip_prefix(SCHEME).ok_or(Error::Damaged)?;
-        let bytes: Option<Vec<u8>> = digits
-            .as_bytes()
-            .chunks(2)
-            .map(|pair| {
-                let pair = str::from_utf8(pair).ok().filter(|pair| pair.len() == 2)?;
-                u8::from_str_radix(pair, 16).ok()
-            })
-            .collect();
-        crypto::decode(&bytes.ok_or(Error::Damaged)?)
+        crypto::decode(&from_hex(digits).ok_or(Error::Damaged)?)
     }
 
     pub fn to_header(&self) -> String {
-        let digits = encode(self).into_iter().map(|byte| format!("{byte:02x}"));
-        std::iter::once(SCHEME.to_owned()).chain(digits).collect()
+        format!("{SCHEME}{}", to_hex(&encode(self)))
     }
 
     pub fn member(&self) -> &Id {
@@ -133,4 +124,21 @@ pub fn encode_list(items: Vec<Vec<u8>>) -> Vec<u8> {
 pub fn decode_list(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let items: Vec<ByteVec> = crypto::decode(bytes)?;
     Ok(items.into_iter().map(Vec::from).collect())
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digits: Option<Vec<_>> = text.chars().map(|digit| digit.to_digit(16)).collect();
+    let (pairs, []) = digits.as_deref()?.as_chunks::<2>() else {
+        return None;
+    };
+    Some(
+        pairs
+            .iter()
+            .map(|[high, low]| (high << 4 | low) as u8)
+            .collect(),
+    )
 }

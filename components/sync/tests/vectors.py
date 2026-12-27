@@ -41,6 +41,8 @@ def cbor(value):
         return head(0, value)
     if isinstance(value, bytes):
         return head(2, len(value)) + value
+    if isinstance(value, str):
+        return head(3, len(value.encode())) + value.encode()
     return head(4, len(value)) + b"".join(map(cbor, value))
 
 
@@ -167,6 +169,28 @@ class Group:
         return cbor([header, ciphertext, author.sign(message)])
 
 
+def pairing(group, member):
+    """The code that a device shows, and the two messages."""
+    code = fixed("pairing code", 16)
+    bits = int.from_bytes(code, "big") << 2
+    text = "".join("0123456789ABCDEFGHJKMNPQRSTVWXYZ"[bits >> shift & 31]
+                   for shift in range(125, -1, -5))
+
+    def seal(name, content):
+        salt = fixed("pairing " + name)
+        key = hkdf(code, salt, f"Stainless sync join {name} 1".encode())
+        return cbor([salt, AESGCM(key).encrypt(bytes(12), cbor(content), b"")]).hex()
+
+    head = len(group.entries) - 1
+    return {
+        "code": "-".join(text[start:start + 4] for start in range(0, 26, 4)),
+        "mailbox": hkdf(code, b"", b"Stainless sync mailbox 1")[:16].hex(),
+        "name": "Synthetic Mac \u00e9",
+        "request": seal("request", [1, member.public, "Synthetic Mac \u00e9"]),
+        "answer": seal("answer", [1, group.id, head, group.hashes[head]]),
+    }
+
+
 def main():
     check_hpke()
     first, second, third = Member("first"), Member("second"), Member("third")
@@ -207,6 +231,8 @@ def main():
         "head": group.hashes[-1].hex(),
         "group_keys": [key.hex() for key in group.keys],
         "data": data,
+        # The last device joins.
+        "pairing": pairing(group, third),
     }
     path = pathlib.Path(__file__).with_name("vectors.json")
     path.write_text(json.dumps(vectors, indent=1) + "\n")

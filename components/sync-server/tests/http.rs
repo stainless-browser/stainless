@@ -3,8 +3,9 @@
 use reqwest::blocking::{Client, Response};
 use reqwest::{Method, StatusCode};
 use stainless_sync::{
-    Authorization, Change, Entry, Group, GroupKeys, Kind, Opened, Page, Position, Progress,
-    Request, Sealed, SecretKeys, decode_list,
+    Authorization, Change, Entry, Group, GroupKeys, JoinAnswer, JoinRequest, Kind, MAX_PAIRING,
+    Opened, Page, PairingCode, Position, Progress, Request, Sealed, SecretKeys, decode_list,
+    to_hex,
 };
 use stainless_sync_server::{Limits, Settings, Store, serve, unix_seconds};
 use std::collections::BTreeMap;
@@ -526,4 +527,78 @@ fn the_database_is_private_and_not_from_a_newer_server() {
     let database = rusqlite::Connection::open(&path).unwrap();
     database.pragma_update(None, "user_version", 99).unwrap();
     assert!(Store::open(&path).is_err());
+}
+
+#[test]
+fn a_new_device_joins_with_a_code() {
+    let server = Server::start(Limits::default());
+    let mut paired = server.device();
+    paired.send(Kind::Bookmarks, MARKER);
+    // Only so that the test device has one. It is replaced before it counts.
+    let first_group = paired.group.clone();
+    let code = PairingCode::generate().unwrap();
+    let path = |side| {
+        format!(
+            "{}/v1/pairing/{}/{side}",
+            server.url,
+            to_hex(&code.mailbox())
+        )
+    };
+    let client = Client::new();
+    let read = |side, wait| {
+        let url = format!("{}?wait={wait}", path(side));
+        client.get(url).send().unwrap()
+    };
+    let put = |side, message: Vec<u8>| {
+        let request = client.put(path(side)).body(message);
+        request.send().unwrap().status()
+    };
+
+    // Only a member opens a mailbox.
+    assert_eq!(put("request", vec![1]), StatusCode::NOT_FOUND);
+    let open = client.post(format!("{}/v1/pairing", server.url));
+    let status = open.body(code.mailbox().to_vec()).send().unwrap().status();
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let status = paired.post("/v1/pairing", code.mailbox().to_vec());
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(read("request", 0).status(), StatusCode::NO_CONTENT);
+    assert_eq!(put("other", vec![1]), StatusCode::NOT_FOUND);
+    assert_eq!(
+        put("request", vec![0; MAX_PAIRING + 1]),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    std::thread::scope(|scope| {
+        let joined = scope.spawn(|| {
+            // As the user types it on the new device.
+            let code = PairingCode::from_text(&code.to_text()).unwrap();
+            let keys = SecretKeys::generate_device().unwrap();
+            let request = JoinRequest::new(&keys, "Synthetic Mac").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let request = code.seal_request(&request).unwrap();
+            assert_eq!(put("request", request.clone()), StatusCode::NO_CONTENT);
+            // Again after a lost answer, and someone else with the same code.
+            assert_eq!(put("request", request), StatusCode::NO_CONTENT);
+            assert_eq!(put("request", vec![1]), StatusCode::CONFLICT);
+
+            let answer = code.open_answer(&read("answer", 30).bytes().unwrap());
+            let mut device = Device::new(&server.url, keys, first_group.clone());
+            device.read_entries();
+            let member = device.keys.id();
+            answer.unwrap().check(&device.group, &member).unwrap();
+            device
+        });
+
+        let request = code
+            .open_request(&read("request", 30).bytes().unwrap())
+            .unwrap();
+        assert_eq!(request.name, "Synthetic Mac");
+        paired.change(&Change {
+            add_devices: &[request.member],
+            ..Change::default()
+        });
+        let answer = code.seal_answer(&JoinAnswer::new(&paired.group)).unwrap();
+        assert_eq!(put("answer", answer), StatusCode::NO_CONTENT);
+        assert_eq!(joined.join().unwrap().receive(), [MARKER]);
+    });
 }

@@ -7,6 +7,7 @@ mod crypto;
 mod data;
 mod group;
 mod keys;
+mod pairing;
 mod request;
 #[cfg(test)]
 mod tests;
@@ -16,7 +17,10 @@ pub use data::{
 };
 pub use group::{Change, Entry, Group, MAX_ENTRY, MAX_MEMBERS};
 pub use keys::{GroupKeys, Member, Role, SecretKeys};
-pub use request::{Authorization, Page, Request, StoredBatch, decode_list, encode_list};
+pub use pairing::{JoinAnswer, JoinRequest, MAX_DEVICE_NAME, MAX_PAIRING, PairingCode};
+pub use request::{
+    Authorization, Page, Request, StoredBatch, decode_list, encode_list, from_hex, to_hex,
+};
 
 /// The only version of the format so far.
 pub const VERSION: u64 = 1;
