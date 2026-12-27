@@ -1,5 +1,6 @@
 use super::*;
 use crate::tests::{browser, data, synthetic_app};
+use stainless_audit::keychain::{TOOL, TestKeychain};
 use tempfile::TempDir;
 
 const PASSPHRASE: &str = "synthetic passphrase";
@@ -53,6 +54,7 @@ impl Fixture {
             &ArchiveSource::Managed(self.profile.id.clone()),
             &self.file(),
             PASSPHRASE,
+            None,
             FAST,
         )
     }
@@ -96,6 +98,7 @@ impl Fixture {
             "label": "Synthetic",
             "browser": browser(2),
             "bytes": 4,
+            "keychain_keys": [{"id": "legacy", "value": null}],
             "entries": [{"kind": "file", "path": path,
                 // Of "data".
                 "sha256": "3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7"}],
@@ -131,7 +134,13 @@ fn restores_a_whole_profile_from_one_encrypted_file() {
     let other = tempfile::tempdir().unwrap();
     let store = Store::for_home(other.path()).unwrap();
     let restored = store
-        .import(&fixture.file(), PASSPHRASE, "Restored", Some(&browser(3)))
+        .import(
+            &fixture.file(),
+            PASSPHRASE,
+            "Restored",
+            Some(&browser(3)),
+            &safe_storage::keychain(other.path()),
+        )
         .unwrap();
     assert_eq!(restored.label, "Restored");
     assert_eq!(restored.last_browser, Some(browser(2)));
@@ -150,6 +159,7 @@ fn backs_up_the_profile_without_the_chooser() {
             &ArchiveSource::Main(synthetic_app(fixture.home.path(), &browser(build))),
             &fixture.file(),
             PASSPHRASE,
+            None,
             FAST,
         )
     };
@@ -170,7 +180,7 @@ fn keeps_other_files_and_leaves_nothing_behind_after_a_failure() {
     let export = |file: &Path, passphrase| {
         fixture
             .store
-            .export_with(&source, file, passphrase, FAST)
+            .export_with(&source, file, passphrase, None, FAST)
             .map(|_| ())
     };
     assert!(export(&fixture.file(), "too short").is_err());
@@ -199,6 +209,7 @@ fn a_damaged_backup_restores_nothing() {
             passphrase,
             "Restored",
             build.map(browser).as_ref(),
+            &safe_storage::keychain(fixture.home.path()),
         )
     };
     assert!(import("another passphrase", None).is_err());
@@ -230,6 +241,7 @@ fn a_backup_cannot_write_outside_its_profile_or_add_files() {
     use tar::EntryType::{Regular, Symlink};
     let fixture = fixture();
     let directories = fixture.directories();
+    let keychain = safe_storage::keychain(fixture.home.path());
     let good = fixture.forged_manifest("file");
     let mut newer = good.clone();
     newer["schema_version"] = 2.into();
@@ -260,7 +272,7 @@ fn a_backup_cannot_write_outside_its_profile_or_add_files() {
         fixture.forge(&manifest, &files);
         let error = fixture
             .store
-            .import(&fixture.file(), PASSPHRASE, "Restored", None)
+            .import(&fixture.file(), PASSPHRASE, "Restored", None, &keychain)
             .unwrap_err();
         assert_eq!(fixture.directories(), directories, "{error:#}");
     }
@@ -268,12 +280,105 @@ fn a_backup_cannot_write_outside_its_profile_or_add_files() {
     assert!(
         fixture
             .store
-            .import(&fixture.file(), PASSPHRASE, "Restored", None)
+            .import(&fixture.file(), PASSPHRASE, "Restored", None, &keychain)
             .is_err()
     );
     fixture.forge(&good, &[("data/file", Regular, b"data")]);
     fixture
         .store
-        .import(&fixture.file(), PASSPHRASE, "Restored", None)
+        .import(&fixture.file(), PASSPHRASE, "Restored", None, &keychain)
         .unwrap();
+}
+
+/// The test Keychains let the `security` tool read their items, so macOS never asks.
+#[test]
+fn moves_the_keychain_keys_without_replacing_any() {
+    const RECORD: &str = "Stainless Safe Storage Key";
+    let rotated = "0123456789abcdef0123456789abcdef";
+    let account = format!("Stainless {rotated}");
+    let fixture = fixture();
+    let home = fixture.home.path();
+    let _file = TestKeychain::new(home);
+    let keychain = safe_storage::keychain(home);
+    fs::write(
+        data(home, &fixture.profile.id).join(RECORD),
+        format!(r#"{{"version":2,"key_id":"legacy","rotated":["{rotated}"]}}"#),
+    )
+    .unwrap();
+    let export = |keychain| {
+        fixture.store.export_with(
+            &ArchiveSource::Managed(fixture.profile.id.clone()),
+            &fixture.file(),
+            PASSPHRASE,
+            keychain,
+            FAST,
+        )
+    };
+    let shown = export(None).unwrap();
+    assert_eq!((shown.keychain_keys, shown.missing_keychain_keys), (0, 2));
+    fs::remove_file(fixture.file()).unwrap();
+    // The shared item may be gone.
+    keychain.add(&account, "cm90YXRlZA==", TOOL).unwrap();
+    let shown = export(Some(&keychain)).unwrap();
+    assert_eq!((shown.keychain_keys, shown.missing_keychain_keys), (1, 1));
+    fs::remove_file(fixture.file()).unwrap();
+    keychain.add("Stainless", "c2hhcmVk", TOOL).unwrap();
+    let shown = export(Some(&keychain)).unwrap();
+    assert_eq!((shown.keychain_keys, shown.missing_keychain_keys), (2, 0));
+
+    let other = tempfile::tempdir().unwrap();
+    let store = Store::for_home(other.path()).unwrap();
+    let import = |keychain| {
+        store.import_with(
+            &fixture.file(),
+            PASSPHRASE,
+            "Restored",
+            None,
+            keychain,
+            TOOL,
+        )
+    };
+    let target = safe_storage::keychain(other.path());
+    assert!(import(&target).is_err(), "there is no Keychain");
+    assert!(store.list().unwrap().is_empty());
+    let _other_file = TestKeychain::new(other.path());
+    target.add("Stainless", "YW5vdGhlcg==", TOOL).unwrap();
+    // The second time, the rotated key is already there.
+    for _ in 0..2 {
+        let restored = import(&target).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(data(other.path(), &restored.id).join(RECORD)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["version"], 2);
+        assert_eq!(record["rotated"], serde_json::json!([rotated]));
+        let first = record["key_id"].as_str().unwrap();
+        let read = |account: &str| target.read(account).unwrap().unwrap().to_string();
+        assert_eq!(read(&format!("Stainless {first}")), "c2hhcmVk");
+        assert_eq!(read(&account), "cm90YXRlZA==");
+        assert_eq!(read("Stainless"), "YW5vdGhlcg==");
+    }
+}
+
+#[test]
+fn refuses_damaged_keychain_keys() {
+    let fixture = fixture();
+    let keychain = safe_storage::keychain(fixture.home.path());
+    for keys in [
+        serde_json::json!([]),
+        serde_json::json!([{"id": "0123456789abcdef0123456789abcdef", "value": null}]),
+        serde_json::json!([{"id": "../legacy", "value": null}]),
+        serde_json::json!([{"id": "legacy", "value": "quo\"te"}]),
+    ] {
+        let mut manifest = fixture.forged_manifest("file");
+        manifest["keychain_keys"] = keys;
+        fixture.forge(
+            &manifest,
+            &[("data/file", tar::EntryType::Regular, b"data")],
+        );
+        fixture
+            .store
+            .import(&fixture.file(), PASSPHRASE, "Restored", None, &keychain)
+            .unwrap_err();
+    }
 }

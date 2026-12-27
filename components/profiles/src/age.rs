@@ -24,7 +24,7 @@ const MAX_WORK_FACTOR: u8 = 20;
 
 type Key = Zeroizing<[u8; 32]>;
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     rand::fill(&mut bytes).map_err(|_| anyhow!("No random numbers are available"))?;
     Ok(bytes)

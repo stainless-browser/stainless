@@ -8,6 +8,7 @@ pub mod modes;
 pub mod native;
 mod process;
 pub mod protocol;
+pub mod safe_storage;
 pub mod updates;
 pub use backups::{BackupCatalog, BackupId, BackupMetadata, ImportedProfile};
 

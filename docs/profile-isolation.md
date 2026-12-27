@@ -541,12 +541,12 @@ is still outstanding. This explicit Chromium 158 experiment does not resolve the
 | --- | --- |
 | Each browser process | Owns one managed root and its renderer/utility state. Existing Chromium sandbox/site isolation/TLS stay enabled. Same-user browser processes are not denied each other's files by a new sandbox. |
 | Chromium Safe Storage | Each new persistent root uses its own `Stainless Safe Storage` / `Stainless <key ID>` item; managed Incognito and Guest use the shared `Stainless` account. Older roots [move to their own item](#moving-to-a-new-key) and keep the shared one to read old values ([per-root keys](#per-root-safe-storage-keys)). This protects selected Chromium secrets, not every store. |
-| Updater | Trusted file-level access to the preview and registered roots while browsers are closed; not metadata-only authority. Its GitHub credential remains in `dev.stainless.browser.preview-updates` / `github-read-token`, separate from browsing secrets. The profile crate/tool has no credential-reading, network or Keychain dependency. |
+| Updater | Trusted file-level access to the preview and registered roots while browsers are closed; not metadata-only authority. Its GitHub credential remains in `dev.stainless.browser.preview-updates` / `github-read-token`, separate from browsing secrets. The profile crate has no network dependency. It uses the Keychain only for the keys in [encrypted backup files](#encrypted-backup-files). |
 | Vault worker | Exists for the [vault](vault.md), one process per open vault. It must own per-profile key generation/unlock/rotation, minimize/zeroize key bytes and exclude them from dumps. Only session-bound, profile-scoped, purpose-limited, revocable handles may cross its authenticated IPC boundary; never raw keys. |
 | Future shell/coordinator | Must run with metadata-only authority and no decrypted-store/vault API or shared extension/storage process state. Separate sandboxed workers and versioned Mojo are required before claiming that enforcement. The local tool is not that service. |
 
-No encryption for a profile in use, encrypted database format or export of Keychain keys
-is selected here. [Encrypted backup files](#encrypted-backup-files) protect only the copy. The future migration must explicitly identify plaintext legacy data,
+No encryption for a profile in use or encrypted database format is selected here.
+[Encrypted backup files](#encrypted-backup-files) protect only the copy. The future migration must explicitly identify plaintext legacy data,
 create/verify encrypted stores and backups, define key-loss/rotation behavior, and test that
 the coordinator and other profiles cannot read plaintext. Existing OS administrators/kernel
 compromise are out of scope; malicious sites/extensions/tools/models and compromised same-user
@@ -626,6 +626,7 @@ you choose. Quit every Stainless browser first.
 ```sh
 ./tools/stainless profiles export p-IDENTIFIER ~/Desktop/work.age
 ./tools/stainless profiles export-main /Applications/Stainless.app ~/Desktop/stainless.age
+./tools/stainless profiles export p-IDENTIFIER ~/Desktop/work.age without-keys
 ./tools/stainless profiles inspect ~/Desktop/work.age
 ./tools/stainless profiles import ~/Desktop/work.age "Restored"
 ```
@@ -636,10 +637,16 @@ check the files; `import` does. `import` always makes a new profile and never ch
 
 - **The passphrase** needs at least 12 characters and is only asked for in the terminal, never taken
   from arguments or the environment. Nobody can open the file without it, and there is no reset.
-- **What does not move to another Mac or macOS user:** cookies, passwords and cards saved in Chromium's own
-  manager, and Web Push state. Their key stays in the
-  [login Keychain](#per-root-safe-storage-keys) and is not in the file. On the same Mac and user they
-  keep working. History, bookmarks, settings and sessions are readable everywhere.
+- **Keychain keys:** cookies, passwords and cards saved in Chromium's own manager and Web Push state are
+  encrypted with keys in the [login Keychain](#per-root-safe-storage-keys). The file includes those keys, so
+  that everything works on another Mac too. macOS asks before the tool may read each key: answer **Allow**.
+  Add `without-keys` to leave them out. Then those values stay readable only on this Mac and user;
+  history, bookmarks, settings and sessions move in any case. The output says how many keys are in the file
+  and how many are missing.
+- **Restoring keys:** a key that is already in the Keychain is not replaced. The key that older profiles share
+  gets an item of its own, because the other Mac may have a shared one with another value. No program may
+  read a restored key without a question, so macOS asks once when Stainless first opens the profile.
+  Anyone who can open the file can read the saved passwords in it.
 - **The vault** moves with the profile. On another Mac it opens with its recovery key or passphrase, not with
   Touch ID.
 - **Format:** an [age](https://age-encryption.org/v1) file with a passphrase (scrypt, N = 2^18), so
@@ -732,7 +739,7 @@ repository's pinned Rust toolchain; installed browsers do not gain a compiler de
 | Live/inconsistent migration | Shared updater/browser lock, singleton refusal, pending-transaction checks, verified cold copies. | Unknown/manual browser builds must not bypass the inherited installation lock. |
 | Data loss or incompatible restore | Original and failed roots retained; clone restore, hashes, commit markers, schema/version floors, interrupted-copy/future-format rejection. | Real bookmark/session/native restart and clean-host recovery need candidate-specific evidence. |
 | Partial automatic rollback | Multi-root snapshot rejection, per-root/app exchange interruption, durable registry/floor restoration, permission-repair retry and legacy-coverage refusal. | A previously published helper cannot snapshot managed roots retroactively; real installed multi-root recovery remains an open release gate. |
-| Lost, stolen or changed backup file | [Encrypted backup files](#encrypted-backup-files): authenticated encryption, full read-back, and tests with changed, cut and forged files. | A weak passphrase can be guessed offline. The restored profile is plaintext again. |
+| Lost, stolen or changed backup file | [Encrypted backup files](#encrypted-backup-files): authenticated encryption, full read-back, and tests with changed, cut and forged files. | A weak passphrase can be guessed offline and then gives the saved passwords too. The restored profile is plaintext again. |
 | Filesystem/metadata substitution | Strict IDs/fields, duplicate/path rejection, no-follow regular-file checks, directory/link checks. | Same-user attackers can tamper with files and hashes together; inventories are corruption checks, not authenticated backups. |
 | Confused-deputy/key leakage | Metadata-only request/response shapes reject paths, launch arguments, browsing/key operations and oversized/unknown requests. | No running Mojo service, per-profile key context, encrypted store or sandboxed coordinator yet. |
 
