@@ -160,6 +160,7 @@ logical time (a hybrid logical clock), and which version of the record it saw.
 | Same field, one device had seen the other's change | The later one. This is no conflict |
 | Same field, neither had seen the other's | Every device picks the same value to use, the one with the later logical time. The other goes to **Conflicts**, with device and date, and can be chosen instead |
 | Same new bookmark on two devices | Both stay. The preview when joining offers to merge duplicates |
+| Deleted on one device, changed on another that had not seen the deletion | It stays, and **Conflicts** lists the deletion |
 | Folder deleted, something added to it elsewhere | The folder comes back with only the new things |
 | Two moves that would put folders inside each other | The earlier one counts, the other is listed |
 | A setting this version does not know | Kept and passed on, not applied |
@@ -292,7 +293,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
    syncs test data
 3. The same format in C++ for the sandboxed worker, checked against the vectors (*in the source*), the device keys
    and the worker itself (all *in the source*). The app starts it from step 5 on
-4. Merging: records, conflicts and deletions, with random tests on many devices
+4. Merging, with random tests on many devices: records, conflicts and deletions (*in the source*), then the time limits, the
+   question before large deletions, and folders
 5. Setup, pairing, **Devices** and bookmarks
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard

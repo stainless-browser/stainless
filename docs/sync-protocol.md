@@ -121,6 +121,40 @@ all of this without a key.
 A device remembers for each kind and device the number of the last batch it applied. The next one must name it as the
 previous one. If it names a later one, something is missing. A snapshot moves these numbers forward, never back.
 
+## Records
+
+The content of batches and snapshots of bookmarks and settings. A record has a random ID of 16 bytes and numbered
+fields. So far only the browser's code reads it; for the server and the Rust library it is just bytes.
+
+A **write** is a new value for a field. It has a time, its device, and a list of the writes that its author saw and
+replaces. A field has all writes that no other write replaced. The latest one is used, and others that are left are
+conflicts if their value differs. If two have the same time, the higher device ID counts as later.
+
+- **Time:** Unix milliseconds times 65,536, or one more than the latest time that the device wrote or saw, whichever is
+  higher. Below 2^63. So a write is always later than what it replaces, also with a wrong clock.
+- **Field 0** says whether the record exists: one byte, 1, or 0 for a deletion. A deletion lists all writes of the
+  record that its author saw. The record is deleted if field 0 has only deletions, and each write of the other fields is in
+  the list of one of them. So a change that the deletion did not see keeps the record.
+- **Values** have at most 64 KiB. Their meaning depends on the kind and field.
+
+The content is `[1, devices, seen, records]`:
+
+| Part | Content |
+| --- | --- |
+| Devices | The IDs that the rest names by their position in this list |
+| Seen | For a snapshot, `[device, time]` for the last write of each device that its author applied. Empty in a batch |
+| Records | `[ID, fields]`, with each field as `[number, writes]` |
+| Write | `[device, time, value, saw]`, where `saw` lists `[device, time]`. In a snapshot, only deletions have that list |
+
+All lists are sorted, without duplicates: devices and records by ID, fields by number, writes and `saw` by time, then
+device. Records and fields are never empty.
+
+- **A batch** only has writes of its author, all later than those in the batches before. The author leaves out writes
+  that it replaced itself before sending, and then lists what those saw. A device that has not applied a write of another
+  device in `saw` fetches more first.
+- **A snapshot** is only made when the author has nothing left to send. What it has seen but does not have was replaced.
+  Two devices merge by keeping a write if both have it, or if one has it and the other has not seen it.
+
 ## Requests
 
 Over HTTPS. Bodies are CBOR in the same form, and errors are plain text.
