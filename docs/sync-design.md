@@ -85,8 +85,9 @@ Recovery key (sign, agree) ───────────┘                 
 ```
 
 - **Device keys:** two P-256 keys made in the Secure Enclave, one to sign and one to agree on keys. They cannot be
-  copied, so a stolen copy or a backup of the profile is not a device. They work without a prompt, or sync could not run
-  in the background. A Mac without a Secure Enclave cannot sync at first.
+  copied, so a stolen copy or a backup of the profile is not a device. They work without a prompt and while the screen is
+  locked, or sync could not run in the background. After a start of the Mac, someone has to log in first.
+  A Mac without a Secure Enclave cannot sync at first.
 - **Group key:** 32 random bytes. It has a number, the epoch, and is replaced whenever a device is removed. Each member
   gets it wrapped with HPKE (RFC 9180) for its own key. The key before is encrypted with the new one, so that a device
   that joins later can read what is still on the server.
@@ -287,8 +288,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
    snapshots
 2. *In the source:* the [server](sync-server.md) with SQLite, limits and Docker Compose, and a command-line client that
    syncs test data
-3. The same format in C++ for the sandboxed worker, checked against the vectors (*in the source*), then the device keys and
-   the worker itself
+3. The same format in C++ for the sandboxed worker, checked against the vectors (*in the source*), then the device
+   keys (*in the source*) and the worker itself
 4. Merging: records, conflicts and deletions, with random tests on many devices
 5. Setup, pairing, **Devices** and bookmarks
 6. Settings, **Conflicts** and **Recently deleted**
