@@ -1,0 +1,1514 @@
+diff --git a/chrome/utility/BUILD.gn b/chrome/utility/BUILD.gn
+index e727bc57c105c0b9de7a62c0847ab0b95a8bcf9f..8943032a3fa6b35401a855f53e4a64cb6a505590 100644
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -89,6 +89,7 @@ static_library("utility") {
+     deps += [
+       "//chrome/services/mac_notifications",
+       "//chrome/services/stainless_local:worker",
++      "//components/stainless_sync:worker",
+       "//components/stainless_vault:worker",
+       "//services/proxy_resolver_mac",
+     ]
+diff --git a/chrome/utility/DEPS b/chrome/utility/DEPS
+index 1309a563efef91363e347b0a6a37f06df194efc6..c2cf3446016278fb44328edb628e76c4d8c476d2 100644
+--- a/chrome/utility/DEPS
++++ b/chrome/utility/DEPS
+@@ -70,6 +70,7 @@ include_rules = [
+   "+components/services/print_compositor",
+   "+components/services/quarantine",
+   "+components/services/unzip",
++  "+components/stainless_sync/worker",
+   "+components/stainless_vault/worker",
+   "+components/user_data_importer/mojom",
+   "+components/user_data_importer/content",
+diff --git a/chrome/utility/services.cc b/chrome/utility/services.cc
+index 269b6e87287ff4471bbb05818799634e7e014d15..11276f3294730fed3fbc56cb56669cddd1a64586 100644
+--- a/chrome/utility/services.cc
++++ b/chrome/utility/services.cc
+@@ -60,6 +60,7 @@
+ #include "chrome/services/mac_notifications/mac_notification_provider_impl.h"
+ #include "chrome/services/stainless_local/local_worker.h"
+ #include "chrome/services/system_signals/mac/mac_system_signals_service.h"
++#include "components/stainless_sync/worker/sync_worker.h"
+ #include "components/stainless_vault/worker/process_hardening.h"
+ #include "components/stainless_vault/worker/vault_worker.h"
+ #include "services/proxy_resolver/public/mojom/system_proxy_resolver.mojom.h"
+@@ -230,6 +231,13 @@ auto RunStainlessLocalWorker(
+   return std::make_unique<stainless_local::LocalWorker>(std::move(receiver));
+ }
+ 
++auto RunStainlessSyncWorker(
++    mojo::PendingReceiver<stainless_sync::mojom::SyncWorker> receiver) {
++  // As for the vault: a dump would have the group keys.
++  CHECK(stainless_vault::DisableCrashDumps());
++  return std::make_unique<stainless_sync::SyncWorker>(std::move(receiver));
++}
++
+ auto RunStainlessVaultWorker(
+     mojo::PendingReceiver<stainless_vault::mojom::VaultWorker> receiver) {
+   // Without this, a crash could copy an open vault's memory to a file.
+@@ -506,8 +514,8 @@ auto RunBabelOrcaTachyonParsingService(
+ #if BUILDFLAG(IS_ANDROID)
+ std::unique_ptr<readaloud::ReadAloudPlaybackController>
+ RunReadAloudPlaybackControllerFactory(
+-    mojo::PendingReceiver<
+-        read_aloud::mojom::ReadAloudPlaybackControllerFactory> receiver) {
++    mojo::PendingReceiver<read_aloud::mojom::ReadAloudPlaybackControllerFactory>
++        receiver) {
+   if (!features::IsReadAloudNativeEnabled()) {
+     return nullptr;
+   }
+@@ -569,6 +577,7 @@ void RegisterMainThreadServices(mojo::ServiceFactory& services) {
+ 
+ #if BUILDFLAG(IS_MAC)
+   services.Add(RunStainlessLocalWorker);
++  services.Add(RunStainlessSyncWorker);
+   services.Add(RunStainlessVaultWorker);
+   services.Add(RunMacNotificationService);
+ #endif  // BUILDFLAG(IS_MAC)
+diff --git a/components/stainless_sync/BUILD.gn b/components/stainless_sync/BUILD.gn
+index cfdf6c120f1597b63e9680b1742890d0d88e2766..8c21efdd6c340b143d983114f039bfad7ae8ab09 100644
+--- a/components/stainless_sync/BUILD.gn
++++ b/components/stainless_sync/BUILD.gn
+@@ -34,19 +34,36 @@ source_set("stainless_sync") {
+   ]
+ }
+ 
++# Runs in the sandboxed sync process.
++source_set("worker") {
++  sources = [
++    "worker/sync_worker.cc",
++    "worker/sync_worker.h",
++  ]
++  public_deps = [
++    ":stainless_sync",
++    "//base",
++    "//components/stainless_sync/public/mojom",
++    "//mojo/public/cpp/bindings",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+     "stainless_sync_fuzz_unittest.cc",
+     "stainless_sync_unittest.cc",
++    "worker/sync_worker_unittest.cc",
+   ]
+   data = [ "test_vectors.json" ]
+   deps = [
+     ":stainless_sync",
++    ":worker",
+     "//base",
+     "//base/test:test_support",
+     "//components/stainless_vault",
+     "//crypto",
++    "//mojo/core/test:test_support",
+     "//testing/gtest",
+     "//third_party/fuzztest",
+   ]
+diff --git a/components/stainless_sync/data.cc b/components/stainless_sync/data.cc
+index c96bca3709498be2ec0ccfa63d8b6764cdce3e5c..4dfa3346169390924a268cfc2d54b5f39d5de69f 100644
+--- a/components/stainless_sync/data.cc
++++ b/components/stainless_sync/data.cc
+@@ -14,7 +14,6 @@ namespace stainless_sync {
+ 
+ namespace {
+ 
+-constexpr std::string_view kDataLabel = "Stainless sync data 1";
+ constexpr std::string_view kNameLabel = "Stainless sync name 1";
+ constexpr std::string_view kKindLabel = "Stainless sync kind 1";
+ constexpr std::string_view kBatchLabel = "Stainless sync batch key 1";
+diff --git a/components/stainless_sync/data.h b/components/stainless_sync/data.h
+index 99900685caf6e7abb1efd0148f282496e9e8ffb1..a733181480ae436752e18644d2c75e66b514469d 100644
+--- a/components/stainless_sync/data.h
++++ b/components/stainless_sync/data.h
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <optional>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -16,6 +17,8 @@
+ 
+ namespace stainless_sync {
+ 
++// Before the two hashes that the author of a batch or snapshot signs.
++inline constexpr std::string_view kDataLabel = "Stainless sync data 1";
+ // The most bytes of a batch and of a snapshot, before encryption.
+ inline constexpr size_t kMaxBatchSize = 1024 * 1024;
+ inline constexpr size_t kMaxSnapshotSize = 32 * 1024 * 1024;
+diff --git a/components/stainless_sync/enclave/BUILD.gn b/components/stainless_sync/enclave/BUILD.gn
+index 98bd87f50854000a480fe3e33c1c4b874c52779e..3af93b5653610eac468bad4b85f834c2e8899502 100644
+--- a/components/stainless_sync/enclave/BUILD.gn
++++ b/components/stainless_sync/enclave/BUILD.gn
+@@ -5,22 +5,31 @@ source_set("enclave") {
+   sources = [
+     "device_keys.cc",
+     "device_keys.h",
++    "device_signer.cc",
++    "device_signer.h",
+   ]
+   public_deps = [
+     "//base",
+     "//components/stainless_sync",
++    "//components/stainless_sync/public/mojom",
+     "//components/stainless_vault/enclave",
++    "//mojo/public/cpp/bindings",
+   ]
+   deps = [ "//crypto" ]
+ }
+ 
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "device_keys_unittest.cc" ]
++  sources = [
++    "device_keys_unittest.cc",
++    "device_signer_unittest.cc",
++  ]
+   deps = [
+     ":enclave",
+     "//base/test:test_support",
+     "//components/stainless_sync",
++    "//components/stainless_sync:worker",
++    "//mojo/core/test:test_support",
+     "//testing/gtest",
+   ]
+ }
+diff --git a/components/stainless_sync/enclave/DEPS b/components/stainless_sync/enclave/DEPS
+index c401832571f6bfc43ecab61a331d29332092c458..2aac39d7926c421156f10661d95fd44d5cbbc274 100644
+--- a/components/stainless_sync/enclave/DEPS
++++ b/components/stainless_sync/enclave/DEPS
+@@ -1,3 +1,5 @@
+ include_rules = [
+   "+components/stainless_vault/enclave",
++  "+mojo/core/test",
++  "+mojo/public",
+ ]
+diff --git a/components/stainless_sync/enclave/device_keys_unittest.cc b/components/stainless_sync/enclave/device_keys_unittest.cc
+index 5374e044ef7d4a74a113f13172085be66644c2e4..22f31b9c75f18f941be493bdf6af71200e6cd64f 100644
+--- a/components/stainless_sync/enclave/device_keys_unittest.cc
++++ b/components/stainless_sync/enclave/device_keys_unittest.cc
+@@ -106,8 +106,13 @@ TEST_F(StainlessSyncDeviceKeysTest, RefusesOtherKeys) {
+ 
+   // One that asks for the user fails instead of showing a prompt.
+   DeviceKeys::Saved asking;
+-  asking.sign = *stainless_vault::CreateEnclaveSigningKey();
+-  asking.agree = *stainless_vault::CreateEnclaveKey();
++  auto sign = stainless_vault::CreateEnclaveSigningKey();
++  auto agree = stainless_vault::CreateEnclaveKey();
++  if (!sign || !agree) {
++    GTEST_SKIP() << "macOS makes no such keys while the screen is locked";
++  }
++  asking.sign = *std::move(sign);
++  asking.agree = *std::move(agree);
+   const auto silent = DeviceKeys::Load(std::move(asking));
+   ASSERT_TRUE(silent);
+   EXPECT_EQ(Sign(*silent, {}).error(), EnclaveError::kNeedsUser);
+diff --git a/components/stainless_sync/enclave/device_signer.cc b/components/stainless_sync/enclave/device_signer.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5807d224b454ff86a23c6af55f94ce2e3c59bc4f
+--- /dev/null
++++ b/components/stainless_sync/enclave/device_signer.cc
+@@ -0,0 +1,80 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/enclave/device_signer.h"
++
++#include <array>
++#include <optional>
++#include <string_view>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/strings/string_view_util.h"
++#include "components/stainless_sync/data.h"
++#include "components/stainless_sync/enclave/device_keys.h"
++#include "components/stainless_sync/group.h"
++
++namespace stainless_sync {
++
++namespace {
++
++using stainless_vault::EnclaveError;
++
++template <size_t N>
++std::optional<std::array<uint8_t, N>> ToArray(
++    base::expected<std::array<uint8_t, N>, EnclaveError> result) {
++  if (!result.has_value()) {
++    LOG(ERROR) << "Sync: the device key did not sign, error "
++               << static_cast<int>(result.error());
++    return std::nullopt;
++  }
++  return *result;
++}
++
++std::optional<std::array<uint8_t, 32>> ToAgreed(
++    base::expected<SecretKey, EnclaveError> result) {
++  if (!result.has_value()) {
++    LOG(ERROR) << "Sync: the device key did not agree, error "
++               << static_cast<int>(result.error());
++    return std::nullopt;
++  }
++  std::array<uint8_t, 32> agreed;
++  base::span(agreed).copy_from(result->bytes());
++  return agreed;
++}
++
++}  // namespace
++
++DeviceSigner::DeviceSigner(DeviceKeys& keys) : keys_(keys) {}
++DeviceSigner::~DeviceSigner() = default;
++
++mojo::PendingRemote<mojom::DeviceSigner> DeviceSigner::BindNewRemote() {
++  receiver_.reset();
++  allows_entry_ = false;
++  return receiver_.BindNewPipeAndPassRemote();
++}
++
++void DeviceSigner::Sign(const std::vector<uint8_t>& message,
++                        SignCallback callback) {
++  if (!MaySign(message)) {
++    LOG(ERROR) << "Sync: the worker asked to sign something it may not";
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  keys_->Sign(message, base::BindOnce(&ToArray<64>).Then(std::move(callback)));
++}
++
++void DeviceSigner::Agree(const std::array<uint8_t, 65>& peer_key,
++                         AgreeCallback callback) {
++  keys_->Agree(peer_key, base::BindOnce(&ToAgreed).Then(std::move(callback)));
++}
++
++bool DeviceSigner::MaySign(base::span<const uint8_t> message) {
++  const std::string_view text = base::as_string_view(message);
++  if (text.starts_with(kDataLabel)) {
++    return text.size() == kDataLabel.size() + 2 * sizeof(Hash);
++  }
++  return text.starts_with(kEntryLabel) && std::exchange(allows_entry_, false);
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/enclave/device_signer.h b/components/stainless_sync/enclave/device_signer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8415bdfe7d5d80f294987c82f395db3bae53503d
+--- /dev/null
++++ b/components/stainless_sync/enclave/device_signer.h
+@@ -0,0 +1,51 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_ENCLAVE_DEVICE_SIGNER_H_
++#define COMPONENTS_STAINLESS_SYNC_ENCLAVE_DEVICE_SIGNER_H_
++
++#include <cstdint>
++#include <vector>
++
++#include "base/memory/raw_ref.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++
++namespace stainless_sync {
++
++class DeviceKeys;
++
++// Signs for the sync worker. The worker parses what the server sends, so a flaw
++// in it must not be enough to change who belongs to the group.
++class DeviceSigner : public mojom::DeviceSigner {
++ public:
++  // `keys` must outlive this.
++  explicit DeviceSigner(DeviceKeys& keys);
++  DeviceSigner(const DeviceSigner&) = delete;
++  DeviceSigner& operator=(const DeviceSigner&) = delete;
++  ~DeviceSigner() override;
++
++  // For one worker at a time.
++  mojo::PendingRemote<mojom::DeviceSigner> BindNewRemote();
++
++  // Call it when the user agreed to change the members. Signs one entry of the
++  // list; all others are refused.
++  void AllowOneEntry() { allows_entry_ = true; }
++
++  // mojom::DeviceSigner:
++  void Sign(const std::vector<uint8_t>& message,
++            SignCallback callback) override;
++  void Agree(const std::array<uint8_t, 65>& peer_key,
++             AgreeCallback callback) override;
++
++ private:
++  bool MaySign(base::span<const uint8_t> message);
++
++  const raw_ref<DeviceKeys> keys_;
++  bool allows_entry_ = false;
++  mojo::Receiver<mojom::DeviceSigner> receiver_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_ENCLAVE_DEVICE_SIGNER_H_
+diff --git a/components/stainless_sync/enclave/device_signer_unittest.cc b/components/stainless_sync/enclave/device_signer_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3eecf0c16c065b980adf7c9ed8e41a74d3ec6006
+--- /dev/null
++++ b/components/stainless_sync/enclave/device_signer_unittest.cc
+@@ -0,0 +1,90 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/enclave/device_signer.h"
++
++#include <memory>
++#include <string>
++
++#include "base/containers/to_vector.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/stainless_sync/enclave/device_keys.h"
++#include "components/stainless_sync/worker/sync_worker.h"
++#include "mojo/core/test/scoped_mojo_support.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using mojom::SyncError;
++
++class StainlessSyncDeviceSignerTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    if (!stainless_vault::IsEnclaveAvailable()) {
++      GTEST_SKIP() << "This Mac has no Secure Enclave";
++    }
++    keys_ = DeviceKeys::Create();
++    ASSERT_TRUE(keys_);
++    signer_ = std::make_unique<DeviceSigner>(*keys_);
++  }
++
++  bool Signs(const std::string& message) {
++    const auto bytes = base::ToVector(base::as_byte_span(message));
++    base::test::TestFuture<const std::optional<Signature>&> future;
++    signer_->Sign(bytes, future.GetCallback());
++    const std::optional<Signature> signature = future.Take();
++    return signature && keys_->member().Verify(bytes, *signature);
++  }
++
++  base::test::TaskEnvironment environment_;
++  mojo::core::test::ScopedMojoSupport mojo_support_;
++  std::unique_ptr<DeviceKeys> keys_;
++  std::unique_ptr<DeviceSigner> signer_;
++};
++
++TEST_F(StainlessSyncDeviceSignerTest, SignsOnlyWhatTheWorkerMay) {
++  const std::string data = "Stainless sync data 1" + std::string(64, 'x');
++  EXPECT_TRUE(Signs(data));
++  EXPECT_FALSE(Signs(data + "x"));
++  EXPECT_FALSE(Signs("Stainless sync request 1 synthetic"));
++  EXPECT_FALSE(Signs(""));
++
++  const std::string entry = "Stainless sync entry 1 synthetic";
++  EXPECT_FALSE(Signs(entry));
++  signer_->AllowOneEntry();
++  EXPECT_TRUE(Signs(entry));
++  EXPECT_FALSE(Signs(entry));
++}
++
++TEST_F(StainlessSyncDeviceSignerTest, WorksWithTheWorker) {
++  mojo::Remote<mojom::SyncWorker> remote;
++  SyncWorker worker(remote.BindNewPipeAndPassReceiver());
++  remote->Start(
++      mojom::PublicKeys::New(keys_->member().sign, keys_->member().agree),
++      signer_->BindNewRemote());
++
++  base::test::TestFuture<base::expected<mojom::NewGroupPtr, SyncError>> created;
++  remote->CreateGroup(1800000000, created.GetCallback());
++  EXPECT_EQ(created.Take().error(), SyncError::kDeviceKeys);
++  signer_->AllowOneEntry();
++  remote->CreateGroup(1800000000, created.GetCallback());
++  const auto group = created.Take();
++  ASSERT_TRUE(group.has_value());
++
++  base::test::TestFuture<base::expected<mojom::GroupStatePtr, SyncError>>
++      loaded;
++  remote->LoadEntries({(*group)->entry}, loaded.GetCallback());
++  ASSERT_TRUE(loaded.Take().has_value());
++  base::test::TestFuture<base::expected<mojo_base::BigBuffer, SyncError>>
++      sealed;
++  remote->Seal(
++      mojom::Kind::kSettings,
++      mojom::Position::New(1, 0, std::vector<mojom::CoveredBatchPtr>()),
++      mojo_base::BigBuffer(base::byte_span_from_cstring("synthetic")),
++      sealed.GetCallback());
++  EXPECT_TRUE(sealed.Take().has_value());
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/group.cc b/components/stainless_sync/group.cc
+index 59e4ed7d3ac79e5992e1a73404a679aae2c477d7..6dc8f6bbb29f8543165bba807a5a0c2820a0d7e0 100644
+--- a/components/stainless_sync/group.cc
++++ b/components/stainless_sync/group.cc
+@@ -11,11 +11,7 @@
+ 
+ namespace stainless_sync {
+ 
+-namespace {
+-
+-constexpr std::string_view kEntryLabel = "Stainless sync entry 1";
+-
+-}  // namespace
++namespace {}  // namespace
+ 
+ struct Group::Content {
+   struct Wrapped {
+diff --git a/components/stainless_sync/group.h b/components/stainless_sync/group.h
+index a043f27a7ff6c0cca30ff5198aa34e1d344bba22..2c97fdbc46d83d96301f6ebe794005621f03de5e 100644
+--- a/components/stainless_sync/group.h
++++ b/components/stainless_sync/group.h
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <optional>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -16,6 +17,8 @@
+ 
+ namespace stainless_sync {
+ 
++// Before what the author of an entry signs.
++inline constexpr std::string_view kEntryLabel = "Stainless sync entry 1";
+ // The most bytes of an entry.
+ inline constexpr size_t kMaxEntrySize = 64 * 1024;
+ // The most members at a time, with the recovery key.
+diff --git a/components/stainless_sync/public/mojom/BUILD.gn b/components/stainless_sync/public/mojom/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9ae662cae20c67d8e24ed3e041cd5ebaddebae0
+--- /dev/null
++++ b/components/stainless_sync/public/mojom/BUILD.gn
+@@ -0,0 +1,36 @@
++# Copyright 2026 Synctune Open
++
++import("//mojo/public/tools/bindings/mojom.gni")
++
++mojom("mojom") {
++  sources = [ "sync_worker.mojom" ]
++  public_deps = [
++    "//mojo/public/mojom/base",
++    "//sandbox/policy/mojom",
++  ]
++
++  cpp_typemaps = [
++    {
++      types = [
++        {
++          mojom = "stainless_sync.mojom.Id"
++          cpp = "::stainless_sync::Id"
++        },
++        {
++          mojom = "stainless_sync.mojom.Point"
++          cpp = "::stainless_sync::Point"
++        },
++        {
++          mojom = "stainless_sync.mojom.Signature"
++          cpp = "::stainless_sync::Signature"
++        },
++        {
++          mojom = "stainless_sync.mojom.AgreedSecret"
++          cpp = "::std::array<uint8_t, 32>"
++        },
++      ]
++      traits_headers = [ "sync_mojom_traits.h" ]
++      traits_public_deps = [ "//components/stainless_sync" ]
++    },
++  ]
++}
+diff --git a/components/stainless_sync/public/mojom/DEPS b/components/stainless_sync/public/mojom/DEPS
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef8ad28d9d44b3f4c4f8ce834105d770e17e66c3
+--- /dev/null
++++ b/components/stainless_sync/public/mojom/DEPS
+@@ -0,0 +1,3 @@
++include_rules = [
++  "+mojo/public",
++]
+diff --git a/components/stainless_sync/public/mojom/sync_mojom_traits.h b/components/stainless_sync/public/mojom/sync_mojom_traits.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ee3ef41e3124621106fefeedb03e5ac7554f0b8
+--- /dev/null
++++ b/components/stainless_sync/public/mojom/sync_mojom_traits.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_PUBLIC_MOJOM_SYNC_MOJOM_TRAITS_H_
++#define COMPONENTS_STAINLESS_SYNC_PUBLIC_MOJOM_SYNC_MOJOM_TRAITS_H_
++
++#include <array>
++#include <cstdint>
++
++#include "base/containers/span.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom-shared.h"
++#include "components/stainless_sync/types.h"
++#include "mojo/public/cpp/bindings/struct_traits.h"
++
++namespace mojo {
++
++// For structs that only have `bytes` of a fixed size.
++template <typename DataView, typename Array>
++struct StainlessSyncBytesTraits {
++  static base::span<const uint8_t> bytes(const Array& array) { return array; }
++  static bool Read(DataView data, Array* array) {
++    base::span<uint8_t> bytes(*array);
++    return data.ReadBytes(&bytes);
++  }
++};
++
++template <>
++struct StructTraits<stainless_sync::mojom::IdDataView, stainless_sync::Id>
++    : StainlessSyncBytesTraits<stainless_sync::mojom::IdDataView,
++                               stainless_sync::Id> {};
++
++template <>
++struct StructTraits<stainless_sync::mojom::PointDataView, stainless_sync::Point>
++    : StainlessSyncBytesTraits<stainless_sync::mojom::PointDataView,
++                               stainless_sync::Point> {};
++
++template <>
++struct StructTraits<stainless_sync::mojom::SignatureDataView,
++                    stainless_sync::Signature>
++    : StainlessSyncBytesTraits<stainless_sync::mojom::SignatureDataView,
++                               stainless_sync::Signature> {};
++
++template <>
++struct StructTraits<stainless_sync::mojom::AgreedSecretDataView,
++                    std::array<uint8_t, 32>>
++    : StainlessSyncBytesTraits<stainless_sync::mojom::AgreedSecretDataView,
++                               std::array<uint8_t, 32>> {};
++
++}  // namespace mojo
++
++#endif  // COMPONENTS_STAINLESS_SYNC_PUBLIC_MOJOM_SYNC_MOJOM_TRAITS_H_
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+new file mode 100644
+index 0000000000000000000000000000000000000000..04643bf63462ffbd9eab06569486c18475dc16ed
+--- /dev/null
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -0,0 +1,166 @@
++// Copyright 2026 Synctune Open
++
++module stainless_sync.mojom;
++
++import "mojo/public/mojom/base/big_buffer.mojom";
++import "sandbox/policy/mojom/context.mojom";
++import "sandbox/policy/mojom/sandbox.mojom";
++
++enum SyncError {
++  kDamaged,
++  kTooLarge,
++  // From a newer version of Stainless.
++  kNewerVersion,
++  kOtherGroup,
++  kBadSignature,
++  // From, or as, a device that does not belong to the group.
++  kNotAMember,
++  // The list of members cannot change like this.
++  kNotAllowed,
++  // This entry is in the list already.
++  kNotNext,
++  // The server showed this device another list of members.
++  kForked,
++  kMissingEntries,
++  kMissingBatches,
++  // This device has no key for the data.
++  kNoKey,
++  // The Secure Enclave did not sign or agree, or with other keys.
++  kDeviceKeys,
++  // The calls came in the wrong order.
++  kNotReady,
++};
++
++// The numbers are part of the format.
++enum Kind {
++  // The names of the devices.
++  kDevices = 1,
++  kBookmarks = 2,
++  kSettings = 3,
++  kVault = 4,
++};
++
++// Of a group or a member.
++struct Id {
++  array<uint8, 16> bytes;
++};
++
++// An uncompressed P-256 point.
++struct Point {
++  array<uint8, 65> bytes;
++};
++
++// ECDSA with P-256 and SHA-256: r, then s.
++struct Signature {
++  array<uint8, 64> bytes;
++};
++
++struct AgreedSecret {
++  array<uint8, 32> bytes;
++};
++
++struct PublicKeys {
++  Point sign;
++  Point agree;
++};
++
++struct GroupMember {
++  Id id;
++  // Otherwise a device.
++  bool is_recovery_key;
++  uint64 added_unix_seconds;
++};
++
++struct GroupState {
++  Id id;
++  // The number of the last entry of the list.
++  uint64 last_entry;
++  // False once this device was removed.
++  bool is_member;
++  // Those who belong to the group now.
++  array<GroupMember> members;
++};
++
++struct NewGroup {
++  // The first entry of the list. It counts once the server took it.
++  array<uint8> entry;
++  // For the user to write down. Nothing keeps it.
++  string recovery_key;
++};
++
++struct NewEntries {
++  // To keep them.
++  array<array<uint8>> entries;
++  GroupState group;
++};
++
++struct CoveredBatch {
++  Id device;
++  uint64 number;
++};
++
++struct Position {
++  // Counts all batches of the author from 1. 0 for a snapshot.
++  uint64 number;
++  // The author's batch of the same kind before this one, or 0.
++  uint64 previous;
++  // For a snapshot, the last batch of each device that is in it.
++  array<CoveredBatch> covers;
++};
++
++struct OpenedData {
++  Id author;
++  Position position;
++  // Both are missing if only a newer version of Stainless knows the kind.
++  Kind? kind;
++  mojo_base.mojom.BigBuffer? content;
++  // The number that the server gave it.
++  uint64 server_position;
++};
++
++struct OpenedPage {
++  // The numbers of snapshots that replaced batches. They come first.
++  array<uint64> snapshots;
++  array<OpenedData> data;
++  // Why the one after `data` could not be opened. Nothing after it was tried.
++  SyncError? error;
++  // Only right without an error.
++  bool has_more;
++  // Where to go on, but only without an error.
++  uint64 server_position;
++};
++
++// The private keys of this device, which the worker never gets. The browser
++// process decides what it signs.
++interface DeviceSigner {
++  Sign(array<uint8> message) => (Signature? signature);
++  Agree(Point peer_key) => (AgreedSecret? agreed);
++};
++
++// The group and its keys: one per process, which ends when this connection is
++// closed. It has no access to files or the network. Everything from the server
++// is parsed here and nowhere else.
++[ServiceSandbox=sandbox.mojom.Sandbox.kService,
++ RequireContext=sandbox.mojom.Context.kBrowser]
++interface SyncWorker {
++  // Has to come first.
++  Start(PublicKeys device, pending_remote<DeviceSigner> signer);
++
++  // Makes a group with this device and a new recovery key. Once the server took
++  // the entry, LoadEntries() opens the group.
++  CreateGroup(uint64 unix_seconds) => result<NewGroup, SyncError>;
++
++  // Checks the whole list, which the browser kept, and opens the group.
++  LoadEntries(array<array<uint8>> entries) => result<GroupState, SyncError>;
++
++  // Adds the entries in an answer of the server, or none of them if one is not
++  // valid.
++  AddEntries(mojo_base.mojom.BigBuffer answer) => result<NewEntries, SyncError>;
++
++  // Encrypts and signs a batch or a snapshot for all members.
++  Seal(Kind kind, Position position, mojo_base.mojom.BigBuffer content)
++      => result<mojo_base.mojom.BigBuffer, SyncError>;
++
++  // Checks and decrypts the batches in an answer of the server.
++  Open(mojo_base.mojom.BigBuffer answer) => result<OpenedPage, SyncError>;
++};
+diff --git a/components/stainless_sync/worker/DEPS b/components/stainless_sync/worker/DEPS
+new file mode 100644
+index 0000000000000000000000000000000000000000..aaa94dce006db13358e10ee553c61e704c770a83
+--- /dev/null
++++ b/components/stainless_sync/worker/DEPS
+@@ -0,0 +1,4 @@
++include_rules = [
++  "+mojo/core/test",
++  "+mojo/public",
++]
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e93dcf72b7a6e181c2159250c0d6edd7706a4658
+--- /dev/null
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -0,0 +1,359 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/worker/sync_worker.h"
++
++#include <array>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "components/stainless_sync/requests.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
++
++namespace stainless_sync {
++
++namespace {
++
++using mojom::SyncError;
++
++static_assert(static_cast<int>(Kind::kDevices) ==
++              static_cast<int>(mojom::Kind::kDevices));
++static_assert(static_cast<int>(Kind::kBookmarks) ==
++              static_cast<int>(mojom::Kind::kBookmarks));
++static_assert(static_cast<int>(Kind::kSettings) ==
++              static_cast<int>(mojom::Kind::kSettings));
++static_assert(static_cast<int>(Kind::kVault) ==
++              static_cast<int>(mojom::Kind::kVault));
++
++SyncError ToMojom(Error error) {
++  switch (error) {
++    case Error::kDamaged:
++      return SyncError::kDamaged;
++    case Error::kTooLarge:
++      return SyncError::kTooLarge;
++    case Error::kNewerVersion:
++      return SyncError::kNewerVersion;
++    case Error::kOtherGroup:
++      return SyncError::kOtherGroup;
++    case Error::kBadSignature:
++      return SyncError::kBadSignature;
++    case Error::kNotAMember:
++      return SyncError::kNotAMember;
++    case Error::kNotAllowed:
++      return SyncError::kNotAllowed;
++    case Error::kNotNext:
++      return SyncError::kNotNext;
++    case Error::kForked:
++      return SyncError::kForked;
++    case Error::kMissingEntries:
++      return SyncError::kMissingEntries;
++    case Error::kMissingBatches:
++      return SyncError::kMissingBatches;
++    case Error::kNoKey:
++      return SyncError::kNoKey;
++  }
++}
++
++base::unexpected<SyncError> Failed(Error error) {
++  return base::unexpected(ToMojom(error));
++}
++
++mojom::PositionPtr ToMojom(const Position& position) {
++  auto result = mojom::Position::New();
++  result->number = position.number;
++  result->previous = position.previous;
++  for (const auto& [device, number] : position.covers) {
++    result->covers.push_back(mojom::CoveredBatch::New(device, number));
++  }
++  return result;
++}
++
++Position FromMojom(const mojom::Position& position) {
++  Position result;
++  result.number = position.number;
++  result.previous = position.previous;
++  for (const auto& covered : position.covers) {
++    result.covers[covered->device] = covered->number;
++  }
++  return result;
++}
++
++mojom::OpenedDataPtr ToMojom(OpenedData data, uint64_t server_position) {
++  auto result = mojom::OpenedData::New();
++  result->author = data.author;
++  result->position = ToMojom(data.position);
++  if (data.kind) {
++    result->kind = static_cast<mojom::Kind>(*data.kind);
++  }
++  if (data.content) {
++    result->content.emplace(base::span<const uint8_t>(*data.content));
++  }
++  result->server_position = server_position;
++  return result;
++}
++
++}  // namespace
++
++SyncWorker::SyncWorker(mojo::PendingReceiver<mojom::SyncWorker> receiver)
++    : receiver_(this, std::move(receiver)) {}
++SyncWorker::~SyncWorker() = default;
++
++void SyncWorker::Start(mojom::PublicKeysPtr device,
++                       mojo::PendingRemote<mojom::DeviceSigner> signer) {
++  const Member member = {
++      .role = Role::kDevice, .sign = device->sign, .agree = device->agree};
++  if (device_ || !member.IsValid()) {
++    receiver_.ReportBadMessage("Not the start of a sync worker");
++    return;
++  }
++  device_ = member;
++  signer_.Bind(std::move(signer));
++}
++
++void SyncWorker::CreateGroup(uint64_t unix_seconds,
++                             CreateGroupCallback callback) {
++  if (!device_ || group_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const SecretKey key = SecretKey::Random();
++  auto entry =
++      Group::Create(*device_, SecretKeys::FromRecoveryKey(key), unix_seconds);
++  if (!entry.has_value()) {
++    std::move(callback).Run(Failed(entry.error()));
++    return;
++  }
++  auto result = mojom::NewGroup::New();
++  result->recovery_key = std::string(SyncRecoveryKeyToText(key));
++  std::vector<uint8_t> message = entry->Message();
++  Sign(std::move(message),
++       base::BindOnce(
++           [](Entry entry, mojom::NewGroupPtr result,
++              CreateGroupCallback callback,
++              base::expected<Signature, SyncError> signature) {
++             if (!signature.has_value()) {
++               std::move(callback).Run(base::unexpected(signature.error()));
++               return;
++             }
++             entry.signature = *signature;
++             result->entry = entry.Serialize();
++             std::move(callback).Run(std::move(result));
++           },
++           *std::move(entry), std::move(result), std::move(callback)));
++}
++
++void SyncWorker::LoadEntries(const std::vector<std::vector<uint8_t>>& entries,
++                             LoadEntriesCallback callback) {
++  if (!device_ || group_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  std::vector<Entry> parsed;
++  for (const auto& bytes : entries) {
++    auto entry = Entry::Parse(bytes);
++    if (!entry.has_value()) {
++      std::move(callback).Run(Failed(entry.error()));
++      return;
++    }
++    parsed.push_back(*std::move(entry));
++  }
++  auto group = Group::Replay(parsed);
++  if (!group.has_value()) {
++    std::move(callback).Run(Failed(group.error()));
++    return;
++  }
++  if (!group->FindEver(device_->id())) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotAMember));
++    return;
++  }
++  SetGroup(*std::move(group),
++           base::BindOnce(
++               // `this` runs the callback.
++               [](SyncWorker* worker, LoadEntriesCallback callback,
++                  base::expected<void, SyncError> result) {
++                 if (!result.has_value()) {
++                   std::move(callback).Run(base::unexpected(result.error()));
++                   return;
++                 }
++                 std::move(callback).Run(worker->GetState());
++               },
++               base::Unretained(this), std::move(callback)));
++}
++
++void SyncWorker::AddEntries(mojo_base::BigBuffer answer,
++                            AddEntriesCallback callback) {
++  if (!group_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const auto entries = ParseEntries(answer);
++  if (!entries.has_value()) {
++    std::move(callback).Run(Failed(entries.error()));
++    return;
++  }
++  Group group = *group_;
++  auto added = mojom::NewEntries::New();
++  for (const Entry& entry : *entries) {
++    if (auto applied = group.Apply(entry); !applied.has_value()) {
++      std::move(callback).Run(Failed(applied.error()));
++      return;
++    }
++    added->entries.push_back(entry.Serialize());
++  }
++  SetGroup(std::move(group),
++           base::BindOnce(
++               // `this` runs the callback.
++               [](SyncWorker* worker, mojom::NewEntriesPtr added,
++                  AddEntriesCallback callback,
++                  base::expected<void, SyncError> result) {
++                 if (!result.has_value()) {
++                   std::move(callback).Run(base::unexpected(result.error()));
++                   return;
++                 }
++                 added->group = worker->GetState();
++                 std::move(callback).Run(std::move(added));
++               },
++               base::Unretained(this), std::move(added), std::move(callback)));
++}
++
++void SyncWorker::Seal(mojom::Kind kind,
++                      mojom::PositionPtr position,
++                      mojo_base::BigBuffer content,
++                      SealCallback callback) {
++  if (!group_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  if (!keys_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNoKey));
++    return;
++  }
++  auto data = SealData(*group_, *keys_, device_->id(), static_cast<Kind>(kind),
++                       FromMojom(*position), content);
++  if (!data.has_value()) {
++    std::move(callback).Run(Failed(data.error()));
++    return;
++  }
++  std::vector<uint8_t> message = data->Message();
++  Sign(std::move(message),
++       base::BindOnce(
++           [](UnsignedData data, SealCallback callback,
++              base::expected<Signature, SyncError> signature) {
++             if (!signature.has_value()) {
++               std::move(callback).Run(base::unexpected(signature.error()));
++               return;
++             }
++             std::move(callback).Run(
++                 mojo_base::BigBuffer(data.Finish(*signature)));
++           },
++           *std::move(data), std::move(callback)));
++}
++
++void SyncWorker::Open(mojo_base::BigBuffer answer, OpenCallback callback) {
++  if (!group_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  if (!keys_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNoKey));
++    return;
++  }
++  const auto page = Page::Parse(answer);
++  if (!page.has_value()) {
++    std::move(callback).Run(Failed(page.error()));
++    return;
++  }
++  auto result = mojom::OpenedPage::New();
++  result->snapshots = page->snapshots;
++  result->has_more = page->has_more;
++  result->server_position = page->position;
++  for (const Page::Batch& batch : page->batches) {
++    auto data = OpenData(*group_, *keys_, batch.sealed);
++    if (!data.has_value()) {
++      result->error = ToMojom(data.error());
++      break;
++    }
++    result->data.push_back(ToMojom(*std::move(data), batch.position));
++  }
++  std::move(callback).Run(std::move(result));
++}
++
++void SyncWorker::Sign(std::vector<uint8_t> message, SignCallback callback) {
++  receiver_.Pause();
++  auto on_signed = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++      base::BindOnce(&SyncWorker::OnSigned, weak_factory_.GetWeakPtr(), message,
++                     std::move(callback)),
++      std::nullopt);
++  signer_->Sign(std::move(message), std::move(on_signed));
++}
++
++void SyncWorker::OnSigned(const std::vector<uint8_t>& message,
++                          SignCallback callback,
++                          const std::optional<Signature>& signature) {
++  receiver_.Resume();
++  if (!signature || !device_->Verify(message, *signature)) {
++    std::move(callback).Run(base::unexpected(SyncError::kDeviceKeys));
++    return;
++  }
++  std::move(callback).Run(*signature);
++}
++
++void SyncWorker::SetGroup(Group group, GroupCallback callback) {
++  const Id id = device_->id();
++  const uint64_t epoch = group.LastEpochFor(id);
++  if (epoch == 0 || (keys_ && keys_->Get(epoch))) {
++    group_ = std::move(group);
++    std::move(callback).Run(base::ok());
++    return;
++  }
++  const auto peer_key = GroupKeys::PeerKey(group, id);
++  Point point;
++  if (!peer_key.has_value() || peer_key->size() != point.size()) {
++    std::move(callback).Run(base::unexpected(SyncError::kDamaged));
++    return;
++  }
++  base::span(point).copy_from(*peer_key);
++  receiver_.Pause();
++  signer_->Agree(
++      point,
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          base::BindOnce(&SyncWorker::OnAgreed, weak_factory_.GetWeakPtr(),
++                         std::move(group), std::move(callback)),
++          std::nullopt));
++}
++
++void SyncWorker::OnAgreed(
++    Group group,
++    GroupCallback callback,
++    const std::optional<std::array<uint8_t, 32>>& agreed) {
++  receiver_.Resume();
++  if (!agreed) {
++    std::move(callback).Run(base::unexpected(SyncError::kDeviceKeys));
++    return;
++  }
++  auto keys = GroupKeys::Unlock(group, device_->id(), SecretKey(*agreed));
++  if (!keys.has_value()) {
++    std::move(callback).Run(Failed(keys.error()));
++    return;
++  }
++  group_ = std::move(group);
++  keys_ = *std::move(keys);
++  std::move(callback).Run(base::ok());
++}
++
++mojom::GroupStatePtr SyncWorker::GetState() const {
++  auto state = mojom::GroupState::New();
++  state->id = group_->id();
++  state->last_entry = group_->last_entry();
++  state->is_member = group_->IsMember(device_->id());
++  for (const auto& [id, record] : group_->records()) {
++    if (!record.removed) {
++      state->members.push_back(
++          mojom::GroupMember::New(id, record.member.role == Role::kRecovery,
++                                  record.added_unix_seconds));
++    }
++  }
++  return state;
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..43fa94a264983236c9f6cd251734f05fc5d0c6a4
+--- /dev/null
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -0,0 +1,79 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_WORKER_SYNC_WORKER_H_
++#define COMPONENTS_STAINLESS_SYNC_WORKER_SYNC_WORKER_H_
++
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/types/expected.h"
++#include "components/stainless_sync/data.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++
++namespace stainless_sync {
++
++// Runs in its own sandboxed process.
++class SyncWorker : public mojom::SyncWorker {
++ public:
++  explicit SyncWorker(mojo::PendingReceiver<mojom::SyncWorker> receiver);
++  SyncWorker(const SyncWorker&) = delete;
++  SyncWorker& operator=(const SyncWorker&) = delete;
++  ~SyncWorker() override;
++
++  // mojom::SyncWorker:
++  void Start(mojom::PublicKeysPtr device,
++             mojo::PendingRemote<mojom::DeviceSigner> signer) override;
++  void CreateGroup(uint64_t unix_seconds,
++                   CreateGroupCallback callback) override;
++  void LoadEntries(const std::vector<std::vector<uint8_t>>& entries,
++                   LoadEntriesCallback callback) override;
++  void AddEntries(mojo_base::BigBuffer answer,
++                  AddEntriesCallback callback) override;
++  void Seal(mojom::Kind kind,
++            mojom::PositionPtr position,
++            mojo_base::BigBuffer content,
++            SealCallback callback) override;
++  void Open(mojo_base::BigBuffer answer, OpenCallback callback) override;
++
++ private:
++  using SignCallback =
++      base::OnceCallback<void(base::expected<Signature, mojom::SyncError>)>;
++  using GroupCallback =
++      base::OnceCallback<void(base::expected<void, mojom::SyncError>)>;
++
++  // No other call is handled until the device has signed or agreed. So the
++  // group stays the same meanwhile.
++  void Sign(std::vector<uint8_t> message, SignCallback callback);
++  void OnSigned(const std::vector<uint8_t>& message,
++                SignCallback callback,
++                const std::optional<Signature>& signature);
++
++  // Changes to this list once its last key for this device is open.
++  void SetGroup(Group group, GroupCallback callback);
++  void OnAgreed(Group group,
++                GroupCallback callback,
++                const std::optional<std::array<uint8_t, 32>>& agreed);
++
++  mojom::GroupStatePtr GetState() const;
++
++  std::optional<Member> device_;
++  std::optional<Group> group_;
++  // Nothing if the device never got a key.
++  std::optional<GroupKeys> keys_;
++
++  mojo::Remote<mojom::DeviceSigner> signer_;
++  mojo::Receiver<mojom::SyncWorker> receiver_;
++  base::WeakPtrFactory<SyncWorker> weak_factory_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_WORKER_SYNC_WORKER_H_
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..17679896dee45555751496bf304aafb6b9621fb3
+--- /dev/null
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -0,0 +1,282 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/worker/sync_worker.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/stainless_sync/cbor.h"
++#include "mojo/core/test/scoped_mojo_support.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using mojom::SyncError;
++
++constexpr uint64_t kNow = 1800000000;
++
++// Like the Secure Enclave, with keys of the test.
++class FakeSigner : public mojom::DeviceSigner {
++ public:
++  explicit FakeSigner(const SecretKeys& keys) : keys_(keys) {}
++
++  void Sign(const std::vector<uint8_t>& message,
++            SignCallback callback) override {
++    ++uses;
++    std::move(callback).Run(refuses ? std::nullopt
++                                    : std::optional(keys_->Sign(message)));
++  }
++  void Agree(const Point& peer_key, AgreeCallback callback) override {
++    ++uses;
++    std::optional<std::array<uint8_t, 32>> agreed;
++    if (const auto secret = keys_->Agree(peer_key);
++        !refuses && secret.has_value()) {
++      base::span(agreed.emplace()).copy_from(secret->bytes());
++    }
++    std::move(callback).Run(agreed);
++  }
++
++  bool refuses = false;
++  int uses = 0;
++  const raw_ref<const SecretKeys> keys_;
++  mojo::Receiver<mojom::DeviceSigner> receiver{this};
++};
++
++// A device with its worker, which runs in this process here.
++struct Device {
++  Device() {
++    auto public_keys =
++        mojom::PublicKeys::New(keys.member().sign, keys.member().agree);
++    remote->Start(std::move(public_keys),
++                  signer.receiver.BindNewPipeAndPassRemote());
++  }
++
++  base::expected<mojom::NewGroupPtr, SyncError> Create() {
++    base::test::TestFuture<base::expected<mojom::NewGroupPtr, SyncError>> f;
++    remote->CreateGroup(kNow, f.GetCallback());
++    return f.Take();
++  }
++  base::expected<mojom::GroupStatePtr, SyncError> Load(
++      const std::vector<std::vector<uint8_t>>& entries) {
++    base::test::TestFuture<base::expected<mojom::GroupStatePtr, SyncError>> f;
++    remote->LoadEntries(entries, f.GetCallback());
++    return f.Take();
++  }
++  base::expected<mojom::NewEntriesPtr, SyncError> Add(
++      base::span<const uint8_t> answer) {
++    base::test::TestFuture<base::expected<mojom::NewEntriesPtr, SyncError>> f;
++    remote->AddEntries(mojo_base::BigBuffer(answer), f.GetCallback());
++    return f.Take();
++  }
++  base::expected<mojo_base::BigBuffer, SyncError> Seal(
++      uint64_t number,
++      base::span<const uint8_t> content) {
++    base::test::TestFuture<base::expected<mojo_base::BigBuffer, SyncError>> f;
++    remote->Seal(mojom::Kind::kBookmarks,
++                 mojom::Position::New(number, number - 1,
++                                      std::vector<mojom::CoveredBatchPtr>()),
++                 mojo_base::BigBuffer(content), f.GetCallback());
++    return f.Take();
++  }
++  base::expected<mojom::OpenedPagePtr, SyncError> Open(
++      base::span<const uint8_t> answer) {
++    base::test::TestFuture<base::expected<mojom::OpenedPagePtr, SyncError>> f;
++    remote->Open(mojo_base::BigBuffer(answer), f.GetCallback());
++    return f.Take();
++  }
++
++  const SecretKeys keys = SecretKeys::Derive(Role::kDevice,
++                                             SecretKey::Random(),
++                                             SecretKey::Random());
++  FakeSigner signer{keys};
++  mojo::Remote<mojom::SyncWorker> remote;
++  SyncWorker worker{remote.BindNewPipeAndPassReceiver()};
++};
++
++std::vector<uint8_t> EntriesAnswer(
++    const std::vector<std::vector<uint8_t>>& entries) {
++  CborWriter writer;
++  writer.Array(entries.size());
++  for (const auto& entry : entries) {
++    writer.Bytes(entry);
++  }
++  return writer.Take();
++}
++
++std::vector<uint8_t> PageAnswer(
++    const std::vector<std::vector<uint8_t>>& batches) {
++  CborWriter writer;
++  writer.Array(4);
++  writer.Array(0);
++  writer.Array(batches.size());
++  for (size_t i = 0; i < batches.size(); ++i) {
++    writer.Array(2);
++    writer.Number(i + 1);
++    writer.Bytes(batches[i]);
++  }
++  writer.Number(0);
++  writer.Number(batches.size());
++  return writer.Take();
++}
++
++std::vector<uint8_t> ToVector(base::span<const uint8_t> bytes) {
++  return {bytes.begin(), bytes.end()};
++}
++
++class StainlessSyncWorkerTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    auto created = first_.Create();
++    ASSERT_TRUE(created.has_value());
++    EXPECT_TRUE(SyncRecoveryKeyFromText((*created)->recovery_key));
++    entries_ = {(*created)->entry};
++    const auto state = first_.Load(entries_);
++    ASSERT_TRUE(state.has_value());
++    EXPECT_TRUE((*state)->is_member);
++    EXPECT_EQ((*state)->members.size(), 2u);
++  }
++
++  // The next entry, as the first device would make it.
++  std::vector<uint8_t> NextEntry(const Change& change) {
++    std::vector<Entry> entries;
++    for (const auto& bytes : entries_) {
++      entries.push_back(*Entry::Parse(bytes));
++    }
++    const auto group = Group::Replay(entries);
++    const auto agreed =
++        first_.keys.Agree(*GroupKeys::PeerKey(*group, first_.keys.id()));
++    const auto keys = GroupKeys::Unlock(*group, first_.keys.id(), *agreed);
++    auto entry = group->NextEntry(first_.keys.id(), *keys, change, kNow);
++    EXPECT_TRUE(entry.has_value());
++    entry->signature = first_.keys.Sign(entry->Message());
++    return entry->Serialize();
++  }
++
++  // Adds the second device, and tells the first one.
++  void AddSecond() {
++    Change change;
++    change.add_devices = {second_.keys.member()};
++    const auto entry = NextEntry(change);
++    const auto added = first_.Add(EntriesAnswer({entry}));
++    ASSERT_TRUE(added.has_value());
++    EXPECT_EQ((*added)->entries, std::vector<std::vector<uint8_t>>({entry}));
++    EXPECT_EQ((*added)->group->members.size(), 3u);
++    entries_.push_back(entry);
++  }
++
++  base::test::TaskEnvironment environment_;
++  mojo::core::test::ScopedMojoSupport mojo_support_;
++  Device first_;
++  Device second_;
++  std::vector<std::vector<uint8_t>> entries_;
++};
++
++TEST_F(StainlessSyncWorkerTest, DevicesReadEachOther) {
++  // The second one does not belong to the group yet.
++  EXPECT_EQ(second_.Load(entries_).error(), SyncError::kNotAMember);
++  AddSecond();
++  ASSERT_TRUE(second_.Load(entries_).has_value());
++
++  const auto content = base::byte_span_from_cstring("synthetic bookmark");
++  const auto sealed = second_.Seal(1, content);
++  ASSERT_TRUE(sealed.has_value());
++  const auto page = first_.Open(PageAnswer({ToVector(*sealed)}));
++  ASSERT_TRUE(page.has_value());
++  EXPECT_FALSE((*page)->error);
++  ASSERT_EQ((*page)->data.size(), 1u);
++  const auto& data = (*page)->data[0];
++  EXPECT_EQ(data->author, second_.keys.id());
++  EXPECT_EQ(data->position->number, 1u);
++  EXPECT_EQ(data->kind, mojom::Kind::kBookmarks);
++  EXPECT_EQ(base::span(*data->content), content);
++}
++
++TEST_F(StainlessSyncWorkerTest, StopsAtTheFirstBadBatch) {
++  const auto content = base::byte_span_from_cstring("synthetic bookmark");
++  const auto good = ToVector(*first_.Seal(1, content));
++  auto bad = good;
++  bad.back() ^= 1;
++  const auto page = first_.Open(PageAnswer({good, bad, good}));
++  ASSERT_TRUE(page.has_value());
++  EXPECT_EQ((*page)->data.size(), 1u);
++  EXPECT_EQ((*page)->error, SyncError::kBadSignature);
++  EXPECT_EQ(first_.Open(content).error(), SyncError::kDamaged);
++}
++
++TEST_F(StainlessSyncWorkerTest, ARemovedDeviceReadsOnlyWhatCameBefore) {
++  AddSecond();
++  ASSERT_TRUE(second_.Load(entries_).has_value());
++  const auto content = base::byte_span_from_cstring("synthetic bookmark");
++  const auto before = ToVector(*first_.Seal(1, content));
++
++  Change change;
++  change.remove_devices = {{second_.keys.id(), 0}};
++  const auto answer = EntriesAnswer({NextEntry(change)});
++  ASSERT_TRUE(first_.Add(answer).has_value());
++  const auto removed = second_.Add(answer);
++  ASSERT_TRUE(removed.has_value());
++  EXPECT_FALSE((*removed)->group->is_member);
++  EXPECT_EQ((*removed)->group->members.size(), 2u);
++
++  const auto after = ToVector(*first_.Seal(2, content));
++  const auto page = second_.Open(PageAnswer({before, after}));
++  ASSERT_TRUE(page.has_value());
++  EXPECT_EQ((*page)->data.size(), 1u);
++  EXPECT_EQ((*page)->error, SyncError::kNoKey);
++  EXPECT_FALSE(second_.Seal(1, content).has_value());
++}
++
++TEST_F(StainlessSyncWorkerTest, ABadEntryChangesNothing) {
++  Change change;
++  change.add_devices = {second_.keys.member()};
++  const auto good = NextEntry(change);
++  EXPECT_EQ(first_.Add(EntriesAnswer({good, good})).error(),
++            SyncError::kNotNext);
++  const auto added = first_.Add(EntriesAnswer({good}));
++  ASSERT_TRUE(added.has_value());
++  EXPECT_EQ((*added)->group->last_entry, 1u);
++}
++
++TEST_F(StainlessSyncWorkerTest, FailsWithoutTheDeviceKeys) {
++  const auto content = base::byte_span_from_cstring("synthetic bookmark");
++  first_.signer.refuses = true;
++  EXPECT_EQ(first_.Seal(1, content).error(), SyncError::kDeviceKeys);
++  // It goes on once they work again.
++  first_.signer.refuses = false;
++  EXPECT_TRUE(first_.Seal(1, content).has_value());
++
++  AddSecond();
++  second_.signer.refuses = true;
++  EXPECT_EQ(second_.Load(entries_).error(), SyncError::kDeviceKeys);
++  second_.signer.receiver.reset();
++  EXPECT_EQ(second_.Load(entries_).error(), SyncError::kDeviceKeys);
++}
++
++TEST_F(StainlessSyncWorkerTest, HandlesOneCallAfterTheOther) {
++  AddSecond();
++  // Sent at once, while the keys are not open yet.
++  base::test::TestFuture<base::expected<mojom::GroupStatePtr, SyncError>> load;
++  base::test::TestFuture<base::expected<mojo_base::BigBuffer, SyncError>> seal;
++  second_.remote->LoadEntries(entries_, load.GetCallback());
++  second_.remote->Seal(
++      mojom::Kind::kBookmarks,
++      mojom::Position::New(1, 0, std::vector<mojom::CoveredBatchPtr>()),
++      mojo_base::BigBuffer(base::byte_span_from_cstring("synthetic")),
++      seal.GetCallback());
++  EXPECT_TRUE(load.Take().has_value());
++  EXPECT_TRUE(seal.Take().has_value());
++}
++
++TEST_F(StainlessSyncWorkerTest, RefusesCallsInTheWrongOrder) {
++  EXPECT_EQ(first_.Create().error(), SyncError::kNotReady);
++  EXPECT_EQ(first_.Load(entries_).error(), SyncError::kNotReady);
++  EXPECT_EQ(second_.Add(EntriesAnswer({})).error(), SyncError::kNotReady);
++  EXPECT_EQ(second_.Open(PageAnswer({})).error(), SyncError::kNotReady);
++  EXPECT_EQ(second_.Seal(1, {}).error(), SyncError::kNotReady);
++}
++
++}  // namespace
++}  // namespace stainless_sync
