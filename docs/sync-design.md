@@ -189,7 +189,8 @@ Sync should stay small, on the server and on each device. These are the defaults
 - The mark stays for 180 days. **Devices** shows which devices have applied it.
 - A device that was away for longer than 180 days does not bring deleted things back: it shows what only it has and
   asks.
-- If a change from another device would delete more than 50 records or a quarter of a kind, sync waits and asks first.
+- If a change from another device would delete more than 50 records or a quarter of a kind (from 10 records), sync waits and asks
+  first.
 - Deleting something does not remove it from [backup files](profile-isolation.md#encrypted-backup-files), update
   snapshots or copies of the server's disk. The dialog for deleting synced data says so.
 
@@ -293,8 +294,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
    syncs test data
 3. The same format in C++ for the sandboxed worker, checked against the vectors (*in the source*), the device keys
    and the worker itself (all *in the source*). The app starts it from step 5 on
-4. Merging, with random tests on many devices: records, conflicts and deletions (*in the source*), then the time limits, the
-   question before large deletions, and folders
+4. Merging, with random tests on many devices: records, conflicts, deletions, the time limits and when to
+   ask before large deletions (*in the source*), then folders
 5. Setup, pairing, **Devices** and bookmarks
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
