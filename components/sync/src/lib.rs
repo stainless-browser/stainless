@@ -7,12 +7,16 @@ mod crypto;
 mod data;
 mod group;
 mod keys;
+mod request;
 #[cfg(test)]
 mod tests;
 
-pub use data::{Checked, Kind, MAX_BATCH, MAX_SNAPSHOT, Opened, Position, Progress, Sealed};
+pub use data::{
+    Checked, Kind, KindName, MAX_BATCH, MAX_SNAPSHOT, Opened, Position, Progress, Sealed,
+};
 pub use group::{Change, Entry, Group, MAX_ENTRY, MAX_MEMBERS};
 pub use keys::{GroupKeys, Member, Role, SecretKeys};
+pub use request::{Authorization, Page, Request, StoredBatch, decode_list, encode_list};
 
 /// The only version of the format so far.
 pub const VERSION: u64 = 1;
@@ -47,6 +51,8 @@ pub enum Error {
     MissingBatches,
     #[error("This device has no key for the sync data")]
     NoKey,
+    #[error("The clock of this device and the server's differ by more than 5 minutes")]
+    WrongTime,
     #[error("The computer cannot do the encryption")]
     Crypto,
 }
