@@ -2,6 +2,7 @@ use crate::crypto::{self, hpke};
 use crate::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 const NOW: u64 = 1_800_000_000;
 
@@ -827,4 +828,16 @@ fn a_mistyped_recovery_key_is_noticed() {
         assert_eq!(error, Some(Error::Damaged));
     }
     assert!(RecoveryKey::from_text(&text[5..]).is_err());
+}
+
+/// The browser's C++ code is tested with a copy of them.
+#[test]
+fn the_browser_has_the_same_vectors() {
+    let patches = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../chromium/patches");
+    let patch = std::fs::read_to_string(patches.join("0104-sync-format.patch")).unwrap();
+    let added = include_str!("../tests/vectors.json")
+        .lines()
+        .map(|line| format!("+{line}\n"))
+        .collect::<String>();
+    assert!(patch.contains(&format!("@@\n{added}")));
 }

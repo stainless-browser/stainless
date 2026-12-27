@@ -1,0 +1,2731 @@
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index f49002a72a61483deda659bae7219bcd1084a1aa..c51242dbbdbf5840bcedcbf1c21dc22e81a889e2 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1461,6 +1461,9 @@ if (!is_android) {
+ 
+     test("stainless_privacy_unittests") {
+       fuzztests = [
++        "StainlessSyncFuzzTest.ReadsAnyContent",
++        "StainlessSyncFuzzTest.ReadsAnyData",
++        "StainlessSyncFuzzTest.ReadsAnyEntry",
+         "StainlessVaultFuzzTest.ReadsAnyHeader",
+         "StainlessVaultFuzzTest.ReadsAnyItem",
+         "StainlessVaultFuzzTest.ReadsAnyItemContent",
+@@ -1480,6 +1483,7 @@ if (!is_android) {
+         "//chrome/renderer/stainless_hiding:unit_tests",
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
++        "//components/stainless_sync:unit_tests",
+         "//components/stainless_vault:unit_tests",
+         "//components/stainless_vault/enclave:unit_tests",
+         "//chrome/browser/stainless_connection:unit_tests",
+diff --git a/components/stainless_sync/BUILD.gn b/components/stainless_sync/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..b47d9059c8de30634391c891708a465fe12632a7
+--- /dev/null
++++ b/components/stainless_sync/BUILD.gn
+@@ -0,0 +1,49 @@
++# Copyright 2026 Synctune Open
++
++assert(is_mac)
++
++# The format of Stainless sync: members, group keys, batches and snapshots.
++# docs/sync-protocol.md in the Stainless repository describes the bytes. It
++# reads data from other devices and servers, so in the browser it only runs in
++# a sandboxed process.
++source_set("stainless_sync") {
++  sources = [
++    "cbor.cc",
++    "cbor.h",
++    "data.cc",
++    "data.h",
++    "group.cc",
++    "group.h",
++    "keys.cc",
++    "keys.h",
++    "sync_crypto.cc",
++    "sync_crypto.h",
++    "types.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/stainless_vault",
++  ]
++  deps = [
++    "//crypto",
++    "//third_party/boringssl",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [
++    "stainless_sync_fuzz_unittest.cc",
++    "stainless_sync_unittest.cc",
++  ]
++  data = [ "test_vectors.json" ]
++  deps = [
++    ":stainless_sync",
++    "//base",
++    "//base/test:test_support",
++    "//components/stainless_vault",
++    "//crypto",
++    "//testing/gtest",
++    "//third_party/fuzztest",
++  ]
++}
+diff --git a/components/stainless_sync/DEPS b/components/stainless_sync/DEPS
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ce03fd07f15abc49ad37376376ff30d97e9de22
+--- /dev/null
++++ b/components/stainless_sync/DEPS
+@@ -0,0 +1,6 @@
++include_rules = [
++  "+components/stainless_vault/secret.h",
++  "+crypto",
++  "+third_party/boringssl/src/include",
++  "+third_party/fuzztest",
++]
+diff --git a/components/stainless_sync/cbor.cc b/components/stainless_sync/cbor.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..16499eff01345e09357580b691d1c04a06c50315
+--- /dev/null
++++ b/components/stainless_sync/cbor.cc
+@@ -0,0 +1,114 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/cbor.h"
++
++#include <utility>
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr uint8_t kNumber = 0;
++constexpr uint8_t kBytes = 2;
++constexpr uint8_t kArray = 4;
++
++// Up to this value it is part of the first byte.
++constexpr uint8_t kMaxInline = 23;
++
++}  // namespace
++
++CborWriter::CborWriter() = default;
++CborWriter::~CborWriter() = default;
++
++void CborWriter::Head(uint8_t type, uint64_t value) {
++  if (value <= kMaxInline) {
++    data_.push_back(static_cast<uint8_t>(type << 5 | value));
++    return;
++  }
++  // The smallest of 1, 2, 4 and 8 bytes.
++  uint8_t power = 0;
++  while (power < 3 && value >> (8 << power) != 0) {
++    ++power;
++  }
++  data_.push_back(static_cast<uint8_t>(type << 5 | (kMaxInline + 1 + power)));
++  for (int shift = (8 << power) - 8; shift >= 0; shift -= 8) {
++    data_.push_back(static_cast<uint8_t>(value >> shift));
++  }
++}
++
++void CborWriter::Array(uint64_t size) {
++  Head(kArray, size);
++}
++
++void CborWriter::Number(uint64_t number) {
++  Head(kNumber, number);
++}
++
++void CborWriter::Bytes(base::span<const uint8_t> bytes) {
++  Head(kBytes, bytes.size());
++  data_.insert(data_.end(), bytes.begin(), bytes.end());
++}
++
++std::vector<uint8_t> CborWriter::Take() {
++  return std::exchange(data_, {});
++}
++
++CborReader::CborReader(base::span<const uint8_t> data) : data_(data) {}
++CborReader::~CborReader() = default;
++
++uint64_t CborReader::Head(uint8_t type) {
++  if (!ok_ || data_.empty() || data_[0] >> 5 != type) {
++    ok_ = false;
++    return 0;
++  }
++  const uint8_t info = data_[0] & 31;
++  if (info <= kMaxInline) {
++    data_ = data_.subspan(1u);
++    return info;
++  }
++  const int power = info - kMaxInline - 1;
++  const size_t size = size_t{1} << power;
++  if (power > 3 || data_.size() <= size) {
++    ok_ = false;
++    return 0;
++  }
++  uint64_t value = 0;
++  for (uint8_t byte : data_.subspan(1u, size)) {
++    value = value << 8 | byte;
++  }
++  // It must not fit in fewer bytes.
++  if (value <= kMaxInline || (power > 0 && value >> (4 << power) == 0)) {
++    ok_ = false;
++    return 0;
++  }
++  data_ = data_.subspan(1 + size);
++  return value;
++}
++
++uint64_t CborReader::Array() {
++  return Head(kArray);
++}
++
++void CborReader::ArrayOf(uint64_t size) {
++  if (Array() != size) {
++    ok_ = false;
++  }
++}
++
++uint64_t CborReader::Number() {
++  return Head(kNumber);
++}
++
++base::span<const uint8_t> CborReader::Bytes() {
++  const uint64_t size = Head(kBytes);
++  if (!ok_ || size > data_.size()) {
++    ok_ = false;
++    return {};
++  }
++  const base::span<const uint8_t> data = data_;
++  const auto [bytes, rest] = data.split_at(static_cast<size_t>(size));
++  data_ = rest;
++  return bytes;
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/cbor.h b/components/stainless_sync/cbor.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a059d070b501898d13e303b2429e3c7abffb3559
+--- /dev/null
++++ b/components/stainless_sync/cbor.h
+@@ -0,0 +1,81 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_CBOR_H_
++#define COMPONENTS_STAINLESS_SYNC_CBOR_H_
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/memory/raw_span.h"
++
++namespace stainless_sync {
++
++// The part of CBOR that sync uses, where each value has exactly one form.
++// components/cbor cannot read numbers above 2^63 - 1, which other devices
++// accept, and copies all of the data.
++
++class CborWriter {
++ public:
++  CborWriter();
++  CborWriter(const CborWriter&) = delete;
++  CborWriter& operator=(const CborWriter&) = delete;
++  ~CborWriter();
++
++  // `size` values must follow.
++  void Array(uint64_t size);
++  void Number(uint64_t number);
++  void Bytes(base::span<const uint8_t> bytes);
++
++  std::vector<uint8_t> Take();
++
++ private:
++  void Head(uint8_t type, uint64_t value);
++
++  std::vector<uint8_t> data_;
++};
++
++// After the first mistake everything reads as empty or zero. So check
++// IsComplete() before using what was read, and ok() in loops.
++class CborReader {
++ public:
++  explicit CborReader(base::span<const uint8_t> data);
++  CborReader(const CborReader&) = delete;
++  CborReader& operator=(const CborReader&) = delete;
++  ~CborReader();
++
++  // The number of values that follow.
++  uint64_t Array();
++  void ArrayOf(uint64_t size);
++  uint64_t Number();
++  // Points into the data.
++  base::span<const uint8_t> Bytes();
++
++  template <size_t N>
++  std::array<uint8_t, N> Fixed() {
++    std::array<uint8_t, N> result = {};
++    const auto bytes = Bytes();
++    if (bytes.size() == N) {
++      std::ranges::copy(bytes, result.begin());
++    } else {
++      ok_ = false;
++    }
++    return result;
++  }
++
++  bool ok() const { return ok_; }
++  // Without a mistake, and with nothing left.
++  bool IsComplete() const { return ok_ && data_.empty(); }
++
++ private:
++  uint64_t Head(uint8_t type);
++
++  base::raw_span<const uint8_t> data_;
++  bool ok_ = true;
++};
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_CBOR_H_
+diff --git a/components/stainless_sync/data.cc b/components/stainless_sync/data.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c96bca3709498be2ec0ccfa63d8b6764cdce3e5c
+--- /dev/null
++++ b/components/stainless_sync/data.cc
+@@ -0,0 +1,393 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/data.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++
++#include "components/stainless_sync/cbor.h"
++#include "components/stainless_sync/sync_crypto.h"
++#include "crypto/random.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr std::string_view kDataLabel = "Stainless sync data 1";
++constexpr std::string_view kNameLabel = "Stainless sync name 1";
++constexpr std::string_view kKindLabel = "Stainless sync kind 1";
++constexpr std::string_view kBatchLabel = "Stainless sync batch key 1";
++
++constexpr std::array kKinds = {Kind::kDevices, Kind::kBookmarks,
++                               Kind::kSettings, Kind::kVault};
++// More than the header, signature and padding add.
++constexpr size_t kMaxExtraSize = 64 * 1024;
++constexpr size_t kMinPaddedSize = 512;
++constexpr uint8_t kPaddingMark = 0x80;
++
++using KindName = std::array<uint8_t, 8>;
++
++struct Header {
++  std::vector<uint8_t> Write() const {
++    CborWriter writer;
++    writer.Array(11);
++    writer.Number(kVersion);
++    writer.Bytes(group);
++    writer.Bytes(author);
++    writer.Number(entry);
++    writer.Bytes(entry_hash);
++    writer.Number(epoch);
++    writer.Bytes(kind);
++    writer.Number(position.number);
++    writer.Number(position.previous);
++    writer.Array(position.covers.size());
++    for (const auto& [device, number] : position.covers) {
++      writer.Array(2);
++      writer.Bytes(device);
++      writer.Number(number);
++    }
++    writer.Bytes(salt);
++    return writer.Take();
++  }
++
++  static Result<Header> Read(base::span<const uint8_t> bytes) {
++    CborReader reader(bytes);
++    const uint64_t fields = reader.Array();
++    if (reader.Number() > kVersion) {
++      return base::unexpected(Error::kNewerVersion);
++    }
++    Header header;
++    header.group = reader.Fixed<16>();
++    header.author = reader.Fixed<16>();
++    header.entry = reader.Number();
++    header.entry_hash = reader.Fixed<32>();
++    header.epoch = reader.Number();
++    header.kind = reader.Fixed<8>();
++    header.position.number = reader.Number();
++    header.position.previous = reader.Number();
++    bool is_sorted = true;
++    auto& covers = header.position.covers;
++    for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++      reader.ArrayOf(2);
++      const Id device = reader.Fixed<16>();
++      is_sorted &= covers.empty() || covers.rbegin()->first < device;
++      covers.emplace_hint(covers.end(), device, reader.Number());
++    }
++    header.salt = reader.Fixed<32>();
++    if (fields != 11 || !is_sorted || !reader.IsComplete()) {
++      return base::unexpected(Error::kDamaged);
++    }
++    return header;
++  }
++
++  Id group = {};
++  Id author = {};
++  // The last entry of the list of members that the author knows.
++  uint64_t entry = 0;
++  Hash entry_hash = {};
++  uint64_t epoch = 0;
++  KindName kind = {};
++  Position position;
++  std::array<uint8_t, 32> salt = {};
++};
++
++// What the server sees instead of the kind. It differs for each group, and
++// stays the same in new epochs, so that the server knows what a snapshot
++// replaces.
++KindName NameOf(Kind kind, const Id& group, const SecretKey& first_key) {
++  const SecretKey hash = Derive(first_key.bytes(), group, kNameLabel,
++                                base::span_from_ref(std::to_underlying(kind)));
++  KindName name;
++  base::span(name).copy_from(hash.bytes().first<8>());
++  return name;
++}
++
++SecretKey BatchKey(Kind kind, const Header& header, const SecretKey& epoch) {
++  const SecretKey kind_key =
++      Derive(epoch.bytes(), header.group, kKindLabel,
++             base::span_from_ref(std::to_underlying(kind)));
++  return Derive(kind_key.bytes(), header.salt, kBatchLabel);
++}
++
++// The size with padding: at least 512 bytes, then Padmé, which adds at most
++// 12%.
++constexpr size_t PaddedSize(size_t size) {
++  size = std::max(size + 1, kMinPaddedSize);
++  const int exponent = std::bit_width(size) - 1;
++  const size_t mask =
++      (size_t{1} << (exponent -
++                     std::bit_width(static_cast<unsigned>(exponent)))) -
++      1;
++  return (size + mask) & ~mask;
++}
++
++constexpr size_t MaxContentSize(const Position& position) {
++  return position.is_snapshot() ? kMaxSnapshotSize : kMaxBatchSize;
++}
++
++std::vector<uint8_t> MessageFor(base::span<const uint8_t> header,
++                                base::span<const uint8_t> ciphertext) {
++  return Join(
++      {base::as_byte_span(kDataLabel), Sha256({header}), Sha256({ciphertext})});
++}
++
++Result<void> CheckPosition(const Group& group,
++                           const Group::Record& author,
++                           const Position& position) {
++  if (!position.is_snapshot()) {
++    if (author.removed && position.number > author.last_batch) {
++      return base::unexpected(Error::kNotAMember);
++    }
++    if (position.previous >= position.number || !position.covers.empty()) {
++      return base::unexpected(Error::kDamaged);
++    }
++    return base::ok();
++  }
++  // A removed device could make up a snapshot, and nobody else would have
++  // confirmed it.
++  if (author.removed) {
++    return base::unexpected(Error::kNotAMember);
++  }
++  if (position.previous != 0 || position.covers.empty()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  for (const auto& [id, number] : position.covers) {
++    const auto device = group.records().find(id);
++    if (device == group.records().end() ||
++        device->second.member.role != Role::kDevice) {
++      return base::unexpected(Error::kNotAMember);
++    }
++    if (number == 0 ||
++        (device->second.removed && number > device->second.last_batch)) {
++      return base::unexpected(Error::kDamaged);
++    }
++  }
++  return base::ok();
++}
++
++}  // namespace
++
++Position::Position() = default;
++Position::Position(const Position&) = default;
++Position::Position(Position&&) = default;
++Position& Position::operator=(const Position&) = default;
++Position& Position::operator=(Position&&) = default;
++Position::~Position() = default;
++
++// static
++Position Position::Batch(uint64_t number, uint64_t previous) {
++  Position position;
++  position.number = number;
++  position.previous = previous;
++  return position;
++}
++
++// static
++Position Position::Snapshot(std::map<Id, uint64_t> covers) {
++  Position position;
++  position.covers = std::move(covers);
++  return position;
++}
++
++UnsignedData::UnsignedData() = default;
++UnsignedData::UnsignedData(UnsignedData&&) = default;
++UnsignedData& UnsignedData::operator=(UnsignedData&&) = default;
++UnsignedData::~UnsignedData() = default;
++
++std::vector<uint8_t> UnsignedData::Message() const {
++  return MessageFor(header, ciphertext);
++}
++
++std::vector<uint8_t> UnsignedData::Finish(const Signature& signature) const {
++  CborWriter writer;
++  writer.Array(3);
++  writer.Bytes(header);
++  writer.Bytes(ciphertext);
++  writer.Bytes(signature);
++  return writer.Take();
++}
++
++Result<UnsignedData> SealData(const Group& group,
++                              const GroupKeys& keys,
++                              const Id& author,
++                              Kind kind,
++                              const Position& position,
++                              base::span<const uint8_t> content) {
++  if (content.size() > MaxContentSize(position)) {
++    return base::unexpected(Error::kTooLarge);
++  }
++  const Group::Record* record = group.FindDeviceAt(author, group.last_entry());
++  if (!record) {
++    return base::unexpected(Error::kNotAMember);
++  }
++  if (auto checked = CheckPosition(group, *record, position);
++      !checked.has_value()) {
++    return base::unexpected(checked.error());
++  }
++  const SecretKey* first_key = keys.Get(1);
++  const SecretKey* epoch_key = keys.Get(group.epoch());
++  if (!first_key || !epoch_key) {
++    return base::unexpected(Error::kNoKey);
++  }
++
++  Header header;
++  header.group = group.id();
++  header.author = author;
++  header.entry = group.last_entry();
++  header.entry_hash = group.last_hash();
++  header.epoch = group.epoch();
++  header.kind = NameOf(kind, group.id(), *first_key);
++  header.position = position;
++  header.salt = crypto::RandBytesAsArray<32>();
++
++  SecretBytes padded;
++  padded.reserve(PaddedSize(content.size()));
++  padded.assign(content.begin(), content.end());
++  padded.push_back(kPaddingMark);
++  padded.resize(PaddedSize(content.size()));
++
++  UnsignedData data;
++  data.header = header.Write();
++  data.ciphertext =
++      Encrypt(BatchKey(kind, header, *epoch_key), data.header, padded);
++  return data;
++}
++
++OpenedData::OpenedData() = default;
++OpenedData::OpenedData(OpenedData&&) = default;
++OpenedData::~OpenedData() = default;
++
++Result<OpenedData> OpenData(const Group& group,
++                            const GroupKeys& keys,
++                            base::span<const uint8_t> sealed) {
++  if (sealed.size() > PaddedSize(kMaxSnapshotSize) + kMaxExtraSize) {
++    return base::unexpected(Error::kTooLarge);
++  }
++  CborReader reader(sealed);
++  reader.ArrayOf(3);
++  const auto header_bytes = reader.Bytes();
++  const auto ciphertext = reader.Bytes();
++  const auto signature = reader.Fixed<64>();
++  if (!reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  auto header = Header::Read(header_bytes);
++  if (!header.has_value()) {
++    return base::unexpected(header.error());
++  }
++
++  if (header->group != group.id()) {
++    return base::unexpected(Error::kOtherGroup);
++  }
++  if (header->entry > group.last_entry()) {
++    return base::unexpected(Error::kMissingEntries);
++  }
++  if (!group.Contains(header->entry, header->entry_hash)) {
++    return base::unexpected(Error::kForked);
++  }
++  const Group::Record* author =
++      group.FindDeviceAt(header->author, header->entry);
++  if (!author) {
++    return base::unexpected(Error::kNotAMember);
++  }
++  if (!author->member.Verify(MessageFor(header_bytes, ciphertext), signature)) {
++    return base::unexpected(Error::kBadSignature);
++  }
++  if (header->epoch != group.EpochAt(header->entry)) {
++    return base::unexpected(Error::kDamaged);
++  }
++  if (auto checked = CheckPosition(group, *author, header->position);
++      !checked.has_value()) {
++    return base::unexpected(checked.error());
++  }
++  if (ciphertext.size() >
++      PaddedSize(MaxContentSize(header->position)) + kTagSize) {
++    return base::unexpected(Error::kTooLarge);
++  }
++
++  const SecretKey* first_key = keys.Get(1);
++  const SecretKey* epoch_key = keys.Get(header->epoch);
++  if (!first_key || !epoch_key) {
++    return base::unexpected(Error::kNoKey);
++  }
++  OpenedData data;
++  data.author = header->author;
++  for (Kind kind : kKinds) {
++    if (NameOf(kind, group.id(), *first_key) == header->kind) {
++      data.kind = kind;
++    }
++  }
++  if (data.kind) {
++    auto content = Decrypt(BatchKey(*data.kind, *header, *epoch_key),
++                           header_bytes, ciphertext);
++    if (!content.has_value()) {
++      return base::unexpected(content.error());
++    }
++    while (!content->empty() && content->back() == 0) {
++      content->pop_back();
++    }
++    const size_t padded_size = ciphertext.size() - kTagSize;
++    if (content->empty() || content->back() != kPaddingMark ||
++        PaddedSize(content->size() - 1) != padded_size) {
++      return base::unexpected(Error::kDamaged);
++    }
++    content->pop_back();
++    data.content.emplace(*std::move(content));
++  }
++  data.position = std::move(header->position);
++  return data;
++}
++
++Progress::Progress() = default;
++Progress::Progress(const Progress&) = default;
++Progress::Progress(Progress&&) = default;
++Progress& Progress::operator=(const Progress&) = default;
++Progress& Progress::operator=(Progress&&) = default;
++Progress::~Progress() = default;
++
++Result<bool> Progress::IsNew(const OpenedData& data) const {
++  if (!data.kind) {
++    return false;
++  }
++  if (data.position.is_snapshot()) {
++    return std::ranges::any_of(data.position.covers, [&](const auto& cover) {
++      return cover.second > Applied(*data.kind, cover.first);
++    });
++  }
++  const uint64_t applied = Applied(*data.kind, data.author);
++  if (data.position.number <= applied) {
++    return false;
++  }
++  if (data.position.previous != applied) {
++    // If it is lower, the author denies a batch that this device has.
++    return base::unexpected(data.position.previous > applied
++                                ? Error::kMissingBatches
++                                : Error::kDamaged);
++  }
++  return true;
++}
++
++void Progress::Advance(const OpenedData& data) {
++  if (!data.kind) {
++    return;
++  }
++  const auto advance = [&](const Id& device, uint64_t number) {
++    uint64_t& applied = applied_[{*data.kind, device}];
++    applied = std::max(applied, number);
++  };
++  if (data.position.is_snapshot()) {
++    for (const auto& [device, number] : data.position.covers) {
++      advance(device, number);
++    }
++  } else {
++    advance(data.author, data.position.number);
++  }
++}
++
++uint64_t Progress::Applied(Kind kind, const Id& device) const {
++  const auto applied = applied_.find({kind, device});
++  return applied == applied_.end() ? 0 : applied->second;
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/data.h b/components/stainless_sync/data.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..99900685caf6e7abb1efd0148f282496e9e8ffb1
+--- /dev/null
++++ b/components/stainless_sync/data.h
+@@ -0,0 +1,118 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_DATA_H_
++#define COMPONENTS_STAINLESS_SYNC_DATA_H_
++
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/types.h"
++
++namespace stainless_sync {
++
++// The most bytes of a batch and of a snapshot, before encryption.
++inline constexpr size_t kMaxBatchSize = 1024 * 1024;
++inline constexpr size_t kMaxSnapshotSize = 32 * 1024 * 1024;
++
++enum class Kind : uint8_t {
++  // The names of the devices.
++  kDevices = 1,
++  kBookmarks = 2,
++  kSettings = 3,
++  kVault = 4,
++};
++
++// Where a batch of changes, or a snapshot that replaces batches, belongs.
++struct Position {
++  Position();
++  Position(const Position&);
++  Position(Position&&);
++  Position& operator=(const Position&);
++  Position& operator=(Position&&);
++  ~Position();
++
++  static Position Batch(uint64_t number, uint64_t previous);
++  static Position Snapshot(std::map<Id, uint64_t> covers);
++
++  bool is_snapshot() const { return number == 0; }
++  bool operator==(const Position&) const = default;
++
++  // Counts all batches of the author from 1.
++  uint64_t number = 0;
++  // The author's batch of the same kind before this one, or 0.
++  uint64_t previous = 0;
++  // For a snapshot, the last batch of each device that is in it.
++  std::map<Id, uint64_t> covers;
++};
++
++// An encrypted batch or snapshot, which its author still has to sign.
++struct UnsignedData {
++  UnsignedData();
++  UnsignedData(UnsignedData&&);
++  UnsignedData& operator=(UnsignedData&&);
++  ~UnsignedData();
++
++  // Short, because it has only hashes.
++  std::vector<uint8_t> Message() const;
++  // As it is stored and sent.
++  std::vector<uint8_t> Finish(const Signature& signature) const;
++
++  std::vector<uint8_t> header;
++  std::vector<uint8_t> ciphertext;
++};
++
++// Encrypts for the current epoch.
++Result<UnsignedData> SealData(const Group& group,
++                              const GroupKeys& keys,
++                              const Id& author,
++                              Kind kind,
++                              const Position& position,
++                              base::span<const uint8_t> content);
++
++struct OpenedData {
++  OpenedData();
++  OpenedData(OpenedData&&);
++  ~OpenedData();
++
++  Id author = {};
++  Position position;
++  // Both are nothing if a newer version of Stainless made it for a kind that
++  // this one does not know.
++  std::optional<Kind> kind;
++  std::optional<SecretBytes> content;
++};
++
++// Checks and decrypts a batch or snapshot from the server.
++Result<OpenedData> OpenData(const Group& group,
++                            const GroupKeys& keys,
++                            base::span<const uint8_t> sealed);
++
++// The last batch of each kind and device that this device applied.
++class Progress {
++ public:
++  Progress();
++  Progress(const Progress&);
++  Progress(Progress&&);
++  Progress& operator=(const Progress&);
++  Progress& operator=(Progress&&);
++  ~Progress();
++
++  // Whether to apply it. False if everything in it was applied before.
++  Result<bool> IsNew(const OpenedData& data) const;
++  // Call it once the changes are stored.
++  void Advance(const OpenedData& data);
++  uint64_t Applied(Kind kind, const Id& device) const;
++
++ private:
++  std::map<std::pair<Kind, Id>, uint64_t> applied_;
++};
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_DATA_H_
+diff --git a/components/stainless_sync/group.cc b/components/stainless_sync/group.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..59e4ed7d3ac79e5992e1a73404a679aae2c477d7
+--- /dev/null
++++ b/components/stainless_sync/group.cc
+@@ -0,0 +1,461 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/group.h"
++
++#include <algorithm>
++#include <set>
++
++#include "components/stainless_sync/cbor.h"
++#include "components/stainless_sync/sync_crypto.h"
++#include "crypto/random.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr std::string_view kEntryLabel = "Stainless sync entry 1";
++
++}  // namespace
++
++struct Group::Content {
++  struct Wrapped {
++    Id member;
++    std::vector<uint8_t> key;
++  };
++
++  std::vector<uint8_t> Write() const;
++  // Encrypts `key` for these members.
++  Result<void> WrapFor(base::span<const Member> members, const SecretKey& key);
++
++  Id group = {};
++  uint64_t number = 0;
++  Hash previous = {};
++  Id author = {};
++  uint64_t unix_seconds = 0;
++  std::vector<Member> added;
++  // Each with the number of its last batch that counts, or 0.
++  std::vector<std::pair<Id, uint64_t>> removed;
++  uint64_t epoch = 1;
++  // For the added members, or for all of them in a new epoch.
++  std::vector<Wrapped> keys;
++  // In a new epoch, the key of the one before. Otherwise empty.
++  std::vector<uint8_t> previous_key;
++};
++
++std::vector<uint8_t> Group::Content::Write() const {
++  CborWriter writer;
++  writer.Array(11);
++  writer.Number(kVersion);
++  writer.Bytes(group);
++  writer.Number(number);
++  writer.Bytes(previous);
++  writer.Bytes(author);
++  writer.Number(unix_seconds);
++  writer.Array(added.size());
++  for (const Member& member : added) {
++    member.Write(writer);
++  }
++  writer.Array(removed.size());
++  for (const auto& [member, last_batch] : removed) {
++    writer.Array(2);
++    writer.Bytes(member);
++    writer.Number(last_batch);
++  }
++  writer.Number(epoch);
++  writer.Array(keys.size());
++  for (const Wrapped& wrapped : keys) {
++    writer.Array(2);
++    writer.Bytes(wrapped.member);
++    writer.Bytes(wrapped.key);
++  }
++  writer.Bytes(previous_key);
++  return writer.Take();
++}
++
++Result<void> Group::Content::WrapFor(base::span<const Member> members,
++                                     const SecretKey& key) {
++  for (const Member& member : members) {
++    auto wrapped = member.Wrap(group, epoch, key);
++    if (!wrapped.has_value()) {
++      return base::unexpected(wrapped.error());
++    }
++    keys.push_back({member.id(), *std::move(wrapped)});
++  }
++  return base::ok();
++}
++
++Entry::Entry() = default;
++Entry::Entry(const Entry&) = default;
++Entry::Entry(Entry&&) = default;
++Entry& Entry::operator=(const Entry&) = default;
++Entry& Entry::operator=(Entry&&) = default;
++Entry::~Entry() = default;
++
++// static
++Result<Entry> Entry::Parse(base::span<const uint8_t> bytes) {
++  if (bytes.size() > kMaxEntrySize) {
++    return base::unexpected(Error::kTooLarge);
++  }
++  CborReader reader(bytes);
++  reader.ArrayOf(3);
++  Entry entry;
++  const auto content = reader.Bytes();
++  entry.content.assign(content.begin(), content.end());
++  entry.signature = reader.Fixed<64>();
++  const auto recovery = reader.Bytes();
++  entry.recovery_signature.assign(recovery.begin(), recovery.end());
++  if (!reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return entry;
++}
++
++std::vector<uint8_t> Entry::Serialize() const {
++  CborWriter writer;
++  writer.Array(3);
++  writer.Bytes(content);
++  writer.Bytes(signature);
++  writer.Bytes(recovery_signature);
++  return writer.Take();
++}
++
++std::vector<uint8_t> Entry::Message() const {
++  return Join({base::as_byte_span(kEntryLabel), content});
++}
++
++Hash Entry::hash() const {
++  return Sha256({base::as_byte_span(kEntryLabel), content});
++}
++
++Change::Change() = default;
++Change::~Change() = default;
++
++Group::Epoch::Epoch() = default;
++Group::Epoch::Epoch(const Epoch&) = default;
++Group::Epoch::Epoch(Epoch&&) = default;
++Group::Epoch& Group::Epoch::operator=(const Epoch&) = default;
++Group::Epoch& Group::Epoch::operator=(Epoch&&) = default;
++Group::Epoch::~Epoch() = default;
++
++Group::Group(const Id& id) : id_(id) {}
++Group::Group(const Group&) = default;
++Group::Group(Group&&) = default;
++Group& Group::operator=(const Group&) = default;
++Group& Group::operator=(Group&&) = default;
++Group::~Group() = default;
++
++// static
++Result<Group::Content> Group::ReadContent(const Entry& entry) {
++  CborReader reader(entry.content);
++  const uint64_t fields = reader.Array();
++  if (reader.Number() > kVersion) {
++    return base::unexpected(Error::kNewerVersion);
++  }
++  Content content;
++  content.group = reader.Fixed<16>();
++  content.number = reader.Number();
++  content.previous = reader.Fixed<32>();
++  content.author = reader.Fixed<16>();
++  content.unix_seconds = reader.Number();
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    content.added.push_back(Member::Read(reader));
++  }
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    reader.ArrayOf(2);
++    const Id member = reader.Fixed<16>();
++    content.removed.emplace_back(member, reader.Number());
++  }
++  content.epoch = reader.Number();
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    reader.ArrayOf(2);
++    Content::Wrapped wrapped;
++    wrapped.member = reader.Fixed<16>();
++    const auto key = reader.Bytes();
++    wrapped.key.assign(key.begin(), key.end());
++    content.keys.push_back(std::move(wrapped));
++  }
++  const auto previous_key = reader.Bytes();
++  content.previous_key.assign(previous_key.begin(), previous_key.end());
++  if (fields != 11 || !reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return content;
++}
++
++// static
++Result<Entry> Group::Create(const Member& device,
++                            const SecretKeys& recovery,
++                            uint64_t unix_seconds) {
++  Content content;
++  content.group = crypto::RandBytesAsArray<16>();
++  content.author = device.id();
++  content.unix_seconds = unix_seconds;
++  content.added = {device, recovery.member()};
++  if (auto wrapped = content.WrapFor(content.added, SecretKey::Random());
++      !wrapped.has_value()) {
++    return base::unexpected(wrapped.error());
++  }
++  Entry entry;
++  entry.content = content.Write();
++  const Signature signature = recovery.Sign(entry.Message());
++  entry.recovery_signature.assign(signature.begin(), signature.end());
++  return entry;
++}
++
++// static
++Result<Group> Group::Replay(base::span<const Entry> entries) {
++  if (entries.empty()) {
++    return base::unexpected(Error::kMissingEntries);
++  }
++  const auto first = ReadContent(entries.front());
++  if (!first.has_value()) {
++    return base::unexpected(first.error());
++  }
++  Group group(first->group);
++  for (const Entry& entry : entries) {
++    if (auto applied = group.Apply(entry); !applied.has_value()) {
++      return base::unexpected(applied.error());
++    }
++  }
++  return group;
++}
++
++Result<void> Group::Apply(const Entry& entry) {
++  const auto content = ReadContent(entry);
++  if (!content.has_value()) {
++    return base::unexpected(content.error());
++  }
++  if (content->group != id_) {
++    return base::unexpected(Error::kOtherGroup);
++  }
++  if (content->number < hashes_.size()) {
++    return base::unexpected(Contains(content->number, entry.hash())
++                                ? Error::kNotNext
++                                : Error::kForked);
++  }
++  if (content->number > hashes_.size()) {
++    return base::unexpected(Error::kMissingEntries);
++  }
++  if (content->previous != (hashes_.empty() ? Hash() : hashes_.back())) {
++    return base::unexpected(Error::kForked);
++  }
++  Group next = *this;
++  if (auto changed = next.ChangeMembers(*content, entry);
++      !changed.has_value()) {
++    return changed;
++  }
++  next.hashes_.push_back(entry.hash());
++  *this = std::move(next);
++  return base::ok();
++}
++
++Result<void> Group::ChangeMembers(const Content& content, const Entry& entry) {
++  // The author of the first entry is the device that it adds.
++  const Member* author = nullptr;
++  if (content.number == 0) {
++    const auto added =
++        std::ranges::find(content.added, content.author, &Member::id);
++    author = added == content.added.end() ? nullptr : &*added;
++  } else if (IsMember(content.author)) {
++    author = FindEver(content.author);
++  }
++  if (!author) {
++    return base::unexpected(Error::kNotAMember);
++  }
++  const std::vector<uint8_t> message = entry.Message();
++  if (!author->Verify(message, entry.signature)) {
++    return base::unexpected(Error::kBadSignature);
++  }
++  if ((author->role == Role::kRecovery &&
++       !std::ranges::contains(content.added, Role::kDevice, &Member::role)) ||
++      (content.added.empty() && content.removed.empty())) {
++    return base::unexpected(Error::kNotAllowed);
++  }
++
++  for (const auto& [id, last_batch] : content.removed) {
++    const auto record = records_.find(id);
++    if (record == records_.end() || record->second.removed ||
++        id == content.author ||
++        (record->second.member.role == Role::kRecovery && last_batch != 0)) {
++      return base::unexpected(Error::kNotAllowed);
++    }
++    record->second.removed = content.number;
++    record->second.last_batch = last_batch;
++  }
++
++  const Member* recovery = nullptr;
++  for (const Member& member : content.added) {
++    Record record;
++    record.member = member;
++    record.added = content.number;
++    record.added_unix_seconds = content.unix_seconds;
++    // A removed member cannot come back with the same keys.
++    if (!member.IsValid() || !records_.emplace(member.id(), record).second) {
++      return base::unexpected(Error::kNotAllowed);
++    }
++    if (member.role == Role::kRecovery) {
++      recovery = &member;
++    }
++  }
++  if (recovery) {
++    if (!recovery->Verify(message, entry.recovery_signature)) {
++      return base::unexpected(Error::kBadSignature);
++    }
++  } else if (!entry.recovery_signature.empty()) {
++    return base::unexpected(Error::kDamaged);
++  }
++
++  const size_t members = CountMembers(std::nullopt);
++  if (CountMembers(Role::kRecovery) != 1 || members < 2 ||
++      members > kMaxMembers) {
++    return base::unexpected(Error::kNotAllowed);
++  }
++  return ChangeEpoch(content);
++}
++
++Result<void> Group::ChangeEpoch(const Content& content) {
++  // A new epoch exactly when someone is removed.
++  const bool is_first = content.number == 0;
++  const bool is_new = is_first || !content.removed.empty();
++  const size_t previous_key_size =
++      is_new && !is_first ? SecretKey::kSize + kTagSize : 0;
++  if (content.epoch != epoch() + (is_new ? 1 : 0) ||
++      content.previous_key.size() != previous_key_size) {
++    return base::unexpected(Error::kNotAllowed);
++  }
++
++  std::set<Id> expected;
++  if (is_new) {
++    for (const auto& [id, record] : records_) {
++      if (!record.removed) {
++        expected.insert(id);
++      }
++    }
++    epochs_.emplace_back();
++    epochs_.back().first_entry = content.number;
++    epochs_.back().previous_key = content.previous_key;
++  } else {
++    for (const Member& member : content.added) {
++      expected.insert(member.id());
++    }
++  }
++  // A missing key would lock a member out without a word.
++  if (content.keys.size() != expected.size()) {
++    return base::unexpected(Error::kNotAllowed);
++  }
++  for (const Content::Wrapped& wrapped : content.keys) {
++    if (expected.erase(wrapped.member) != 1) {
++      return base::unexpected(Error::kNotAllowed);
++    }
++    epochs_.back().wrapped.emplace(wrapped.member, wrapped.key);
++  }
++  return base::ok();
++}
++
++Result<Entry> Group::NextEntry(const Id& author,
++                               const GroupKeys& keys,
++                               const Change& change,
++                               uint64_t unix_seconds) const {
++  Content content;
++  content.group = id_;
++  content.number = hashes_.size();
++  content.previous = hashes_.back();
++  content.author = author;
++  content.unix_seconds = unix_seconds;
++  content.added = change.add_devices;
++  content.removed = change.remove_devices;
++  if (change.new_recovery) {
++    content.added.push_back(change.new_recovery->member());
++    for (const auto& [id, record] : records_) {
++      if (!record.removed && record.member.role == Role::kRecovery) {
++        content.removed.emplace_back(id, 0);
++      }
++    }
++  }
++
++  const SecretKey* current = keys.Get(epoch());
++  if (!current) {
++    return base::unexpected(Error::kNoKey);
++  }
++  Result<void> wrapped;
++  if (content.removed.empty()) {
++    content.epoch = epoch();
++    wrapped = content.WrapFor(content.added, *current);
++  } else {
++    content.epoch = epoch() + 1;
++    std::vector<Member> members = content.added;
++    for (const auto& [id, record] : records_) {
++      if (!record.removed &&
++          !std::ranges::contains(content.removed, id,
++                                 &std::pair<Id, uint64_t>::first)) {
++        members.push_back(record.member);
++      }
++    }
++    const SecretKey key = SecretKey::Random();
++    content.previous_key = WrapPreviousKey(id_, content.epoch, key, *current);
++    wrapped = content.WrapFor(members, key);
++  }
++  if (!wrapped.has_value()) {
++    return base::unexpected(wrapped.error());
++  }
++
++  Entry entry;
++  entry.content = content.Write();
++  if (change.new_recovery) {
++    const Signature signature = change.new_recovery->Sign(entry.Message());
++    entry.recovery_signature.assign(signature.begin(), signature.end());
++  }
++  return entry;
++}
++
++bool Group::Contains(uint64_t number, const Hash& hash) const {
++  return number < hashes_.size() &&
++         hashes_[static_cast<size_t>(number)] == hash;
++}
++
++uint64_t Group::EpochAt(uint64_t entry) const {
++  return static_cast<uint64_t>(
++      std::ranges::upper_bound(epochs_, entry, {}, &Epoch::first_entry) -
++      epochs_.begin());
++}
++
++uint64_t Group::LastEpochFor(const Id& id) const {
++  for (size_t epoch = epochs_.size(); epoch > 0; --epoch) {
++    if (epochs_[epoch - 1].wrapped.contains(id)) {
++      return epoch;
++    }
++  }
++  return 0;
++}
++
++const Member* Group::FindEver(const Id& id) const {
++  const auto record = records_.find(id);
++  return record == records_.end() ? nullptr : &record->second.member;
++}
++
++bool Group::IsMember(const Id& id) const {
++  const auto record = records_.find(id);
++  return record != records_.end() && !record->second.removed;
++}
++
++const Group::Record* Group::FindDeviceAt(const Id& id, uint64_t entry) const {
++  const auto found = records_.find(id);
++  if (found == records_.end()) {
++    return nullptr;
++  }
++  const Record& record = found->second;
++  const bool belonged = record.member.role == Role::kDevice &&
++                        record.added <= entry &&
++                        (!record.removed || entry < *record.removed);
++  return belonged ? &record : nullptr;
++}
++
++size_t Group::CountMembers(std::optional<Role> role) const {
++  return static_cast<size_t>(
++      std::ranges::count_if(records_, [role](const auto& item) {
++        const Record& record = item.second;
++        return !record.removed && (!role || record.member.role == *role);
++      }));
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/group.h b/components/stainless_sync/group.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a043f27a7ff6c0cca30ff5198aa34e1d344bba22
+--- /dev/null
++++ b/components/stainless_sync/group.h
+@@ -0,0 +1,152 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_GROUP_H_
++#define COMPONENTS_STAINLESS_SYNC_GROUP_H_
++
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/memory/raw_ptr.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/types.h"
++
++namespace stainless_sync {
++
++// The most bytes of an entry.
++inline constexpr size_t kMaxEntrySize = 64 * 1024;
++// The most members at a time, with the recovery key.
++inline constexpr size_t kMaxMembers = 64;
++
++// One change to the list of members, as it is stored and sent.
++struct Entry {
++  Entry();
++  Entry(const Entry&);
++  Entry(Entry&&);
++  Entry& operator=(const Entry&);
++  Entry& operator=(Entry&&);
++  ~Entry();
++
++  static Result<Entry> Parse(base::span<const uint8_t> bytes);
++  std::vector<uint8_t> Serialize() const;
++
++  // What the author, and an added recovery key, sign.
++  std::vector<uint8_t> Message() const;
++  // Without the signatures, as several can be valid for the same content.
++  Hash hash() const;
++
++  std::vector<uint8_t> content;
++  Signature signature = {};
++  // Empty unless the entry adds a recovery key.
++  std::vector<uint8_t> recovery_signature;
++};
++
++// What an entry changes.
++struct Change {
++  Change();
++  ~Change();
++
++  std::vector<Member> add_devices;
++  // Each with the number of its last batch that counts.
++  std::vector<std::pair<Id, uint64_t>> remove_devices;
++  // Replaces the recovery key.
++  raw_ptr<const SecretKeys> new_recovery = nullptr;
++};
++
++// The checked list of members. The server cannot change it, because it cannot
++// sign an entry.
++class Group {
++ public:
++  struct Epoch {
++    Epoch();
++    Epoch(const Epoch&);
++    Epoch(Epoch&&);
++    Epoch& operator=(const Epoch&);
++    Epoch& operator=(Epoch&&);
++    ~Epoch();
++
++    uint64_t first_entry = 0;
++    std::map<Id, std::vector<uint8_t>> wrapped;
++    std::vector<uint8_t> previous_key;
++  };
++
++  struct Record {
++    Member member;
++    uint64_t added = 0;
++    uint64_t added_unix_seconds = 0;
++    // The entry that removed it.
++    std::optional<uint64_t> removed;
++    // Its last batch that counts, if it was removed.
++    uint64_t last_batch = 0;
++  };
++
++  // The first entry, which `device` has to sign, for a group with this device
++  // and the recovery key.
++  static Result<Entry> Create(const Member& device,
++                              const SecretKeys& recovery,
++                              uint64_t unix_seconds);
++
++  // Checks a whole list. Who joins must then check with Contains() that it has
++  // the entry they know from the paired device, or with IsMember() that their
++  // recovery key belongs to it.
++  static Result<Group> Replay(base::span<const Entry> entries);
++
++  Group(const Group&);
++  Group(Group&&);
++  Group& operator=(const Group&);
++  Group& operator=(Group&&);
++  ~Group();
++
++  // Adds the next entry, or changes nothing if it is not valid.
++  Result<void> Apply(const Entry& entry);
++
++  // Makes the next entry, which `author` has to sign. It counts once the server
++  // took it: then Apply() it.
++  Result<Entry> NextEntry(const Id& author,
++                          const GroupKeys& keys,
++                          const Change& change,
++                          uint64_t unix_seconds) const;
++
++  const Id& id() const { return id_; }
++  // The number and hash of the last entry.
++  uint64_t last_entry() const { return hashes_.size() - 1; }
++  const Hash& last_hash() const { return hashes_.back(); }
++  bool Contains(uint64_t number, const Hash& hash) const;
++
++  // The epoch of the last entry. The first one is 1.
++  uint64_t epoch() const { return epochs_.size(); }
++  uint64_t EpochAt(uint64_t entry) const;
++  const std::vector<Epoch>& epochs() const { return epochs_; }
++  // The last epoch with a key for this member, or 0.
++  uint64_t LastEpochFor(const Id& id) const;
++
++  // All that ever belonged to the group.
++  const std::map<Id, Record>& records() const { return records_; }
++  // Null if it never belonged to the group.
++  const Member* FindEver(const Id& id) const;
++  bool IsMember(const Id& id) const;
++  // Null unless it is a device that belonged to the group at that entry.
++  const Record* FindDeviceAt(const Id& id, uint64_t entry) const;
++
++ private:
++  struct Content;
++
++  explicit Group(const Id& id);
++
++  static Result<Content> ReadContent(const Entry& entry);
++  Result<void> ChangeMembers(const Content& content, const Entry& entry);
++  Result<void> ChangeEpoch(const Content& content);
++  size_t CountMembers(std::optional<Role> role) const;
++
++  Id id_;
++  std::vector<Hash> hashes_;
++  std::map<Id, Record> records_;
++  std::vector<Epoch> epochs_;
++};
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_GROUP_H_
+diff --git a/components/stainless_sync/keys.cc b/components/stainless_sync/keys.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..61650ed333ba94cf5f7f7f2581b29353205a1d54
+--- /dev/null
++++ b/components/stainless_sync/keys.cc
+@@ -0,0 +1,219 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/keys.h"
++
++#include <algorithm>
++#include <optional>
++#include <utility>
++
++#include "base/check.h"
++#include "components/stainless_sync/cbor.h"
++#include "components/stainless_sync/group.h"
++#include "crypto/ecdsa_utils.h"
++#include "crypto/kex.h"
++#include "crypto/keypair.h"
++#include "crypto/secure_util.h"
++#include "crypto/sign.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr std::string_view kMemberLabel = "Stainless sync member 1";
++constexpr std::string_view kRecoverySignLabel =
++    "Stainless sync recovery sign 1";
++constexpr std::string_view kRecoveryAgreeLabel =
++    "Stainless sync recovery agree 1";
++constexpr std::string_view kWrapLabel = "Stainless sync group key 1";
++constexpr std::string_view kPreviousLabel = "Stainless sync previous key 1";
++
++crypto::keypair::PrivateKey ToPrivateKey(const SecretKey& scalar) {
++  auto key =
++      crypto::keypair::PrivateKey::FromEcP256PrivateScalar(scalar.bytes());
++  // HpkeDerivePrivateKey() made sure of it.
++  CHECK(key);
++  return *std::move(key);
++}
++
++Point PublicPoint(const SecretKey& scalar) {
++  const std::vector<uint8_t> bytes =
++      ToPrivateKey(scalar).ToUncompressedX962Point();
++  Point point;
++  base::span(point).copy_from(bytes);
++  return point;
++}
++
++std::vector<uint8_t> WrapData(const Id& group,
++                              uint64_t epoch,
++                              const Id& member) {
++  return Join({group, BigEndian(epoch), member});
++}
++
++Result<SecretKey> ToKey(Result<SecretBytes> bytes) {
++  if (!bytes.has_value()) {
++    return base::unexpected(bytes.error());
++  }
++  const auto key = base::span(*bytes).to_fixed_extent<SecretKey::kSize>();
++  if (!key) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return SecretKey(*key);
++}
++
++}  // namespace
++
++// static
++Member Member::Read(CborReader& reader) {
++  reader.ArrayOf(3);
++  Member member;
++  // Group::Apply() refuses other roles.
++  member.role = static_cast<Role>(std::min<uint64_t>(reader.Number(), 255));
++  member.sign = reader.Fixed<65>();
++  member.agree = reader.Fixed<65>();
++  return member;
++}
++
++void Member::Write(CborWriter& writer) const {
++  writer.Array(3);
++  writer.Number(static_cast<uint8_t>(role));
++  writer.Bytes(sign);
++  writer.Bytes(agree);
++}
++
++Id Member::id() const {
++  const Hash hash = Sha256({base::as_byte_span(kMemberLabel), sign, agree});
++  Id id;
++  base::span(id).copy_from(base::span(hash).first<16>());
++  return id;
++}
++
++bool Member::IsValid() const {
++  return (role == Role::kDevice || role == Role::kRecovery) && sign != agree &&
++         crypto::keypair::PublicKey::FromEcP256Point(sign) &&
++         crypto::keypair::PublicKey::FromEcP256Point(agree);
++}
++
++bool Member::Verify(base::span<const uint8_t> message,
++                    base::span<const uint8_t> signature) const {
++  const auto key = crypto::keypair::PublicKey::FromEcP256Point(sign);
++  if (!key || signature.size() != std::tuple_size_v<Signature>) {
++    return false;
++  }
++  const auto der = crypto::ConvertEcdsaRawSignatureToDer(*key, signature);
++  return der &&
++         crypto::sign::Verify(crypto::sign::ECDSA_SHA256, *key, message, *der);
++}
++
++Result<std::vector<uint8_t>> Member::Wrap(const Id& group,
++                                          uint64_t epoch,
++                                          const SecretKey& key) const {
++  return HpkeSeal(agree, kWrapLabel, WrapData(group, epoch, id()), key.bytes());
++}
++
++// static
++SecretKeys SecretKeys::FromRecoveryKey(const SecretKey& key) {
++  return Derive(Role::kRecovery,
++                stainless_sync::Derive(key.bytes(), {}, kRecoverySignLabel),
++                stainless_sync::Derive(key.bytes(), {}, kRecoveryAgreeLabel));
++}
++
++// static
++SecretKeys SecretKeys::Derive(Role role,
++                              const SecretKey& sign_seed,
++                              const SecretKey& agree_seed) {
++  return SecretKeys(role, HpkeDerivePrivateKey(sign_seed),
++                    HpkeDerivePrivateKey(agree_seed));
++}
++
++SecretKeys::SecretKeys(Role role, SecretKey sign, SecretKey agree)
++    : member_{role, PublicPoint(sign), PublicPoint(agree)},
++      sign_(std::move(sign)),
++      agree_(std::move(agree)) {}
++SecretKeys::SecretKeys(SecretKeys&&) = default;
++SecretKeys& SecretKeys::operator=(SecretKeys&&) = default;
++SecretKeys::~SecretKeys() = default;
++
++Signature SecretKeys::Sign(base::span<const uint8_t> message) const {
++  const auto key = ToPrivateKey(sign_);
++  const auto raw = crypto::ConvertEcdsaDerSignatureToRaw(
++      crypto::keypair::PublicKey::FromPrivateKey(key),
++      crypto::sign::Sign(crypto::sign::ECDSA_SHA256, key, message));
++  CHECK(raw);
++  Signature signature;
++  base::span(signature).copy_from(*raw);
++  return signature;
++}
++
++Result<SecretKey> SecretKeys::Agree(base::span<const uint8_t> peer_key) const {
++  const auto peer = crypto::keypair::PublicKey::FromEcP256Point(peer_key);
++  if (!peer) {
++    return base::unexpected(Error::kDamaged);
++  }
++  std::array<uint8_t, SecretKey::kSize> bytes;
++  crypto::kex::EcdhP256(*peer, ToPrivateKey(agree_), bytes);
++  SecretKey agreed(bytes);
++  crypto::SecureZeroBuffer(bytes);
++  return agreed;
++}
++
++std::vector<uint8_t> WrapPreviousKey(const Id& group,
++                                     uint64_t epoch,
++                                     const SecretKey& key,
++                                     const SecretKey& previous) {
++  return Encrypt(Derive(key.bytes(), group, kPreviousLabel),
++                 Join({group, BigEndian(epoch)}), previous.bytes());
++}
++
++GroupKeys::GroupKeys() = default;
++GroupKeys::GroupKeys(GroupKeys&&) = default;
++GroupKeys& GroupKeys::operator=(GroupKeys&&) = default;
++GroupKeys::~GroupKeys() = default;
++
++// static
++Result<std::vector<uint8_t>> GroupKeys::PeerKey(const Group& group,
++                                                const Id& member) {
++  const uint64_t epoch = group.LastEpochFor(member);
++  if (epoch == 0) {
++    return base::unexpected(Error::kNoKey);
++  }
++  const auto& wrapped = group.epochs()[epoch - 1].wrapped.at(member);
++  if (wrapped.size() < std::tuple_size_v<Point>) {
++    return base::unexpected(Error::kDamaged);
++  }
++  const auto point = base::span(wrapped).first<std::tuple_size_v<Point>>();
++  return std::vector<uint8_t>(point.begin(), point.end());
++}
++
++// static
++Result<GroupKeys> GroupKeys::Unlock(const Group& group,
++                                    const Id& member,
++                                    const SecretKey& agreed) {
++  uint64_t epoch = group.LastEpochFor(member);
++  if (epoch == 0) {
++    return base::unexpected(Error::kNoKey);
++  }
++  Result<SecretKey> key =
++      ToKey(HpkeOpen(group.FindEver(member)->agree, agreed, kWrapLabel,
++                     WrapData(group.id(), epoch, member),
++                     group.epochs()[epoch - 1].wrapped.at(member)));
++  GroupKeys keys;
++  while (key.has_value()) {
++    const SecretKey& current =
++        keys.keys_.emplace(epoch, *std::move(key)).first->second;
++    if (epoch == 1) {
++      return keys;
++    }
++    key = ToKey(Decrypt(Derive(current.bytes(), group.id(), kPreviousLabel),
++                        Join({group.id(), BigEndian(epoch)}),
++                        group.epochs()[epoch - 1].previous_key));
++    --epoch;
++  }
++  return base::unexpected(key.error());
++}
++
++const SecretKey* GroupKeys::Get(uint64_t epoch) const {
++  const auto key = keys_.find(epoch);
++  return key == keys_.end() ? nullptr : &key->second;
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/keys.h b/components/stainless_sync/keys.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..262e9e77019dee76cebb5f98022f8d0d9a26e1b4
+--- /dev/null
++++ b/components/stainless_sync/keys.h
+@@ -0,0 +1,109 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_KEYS_H_
++#define COMPONENTS_STAINLESS_SYNC_KEYS_H_
++
++#include <cstdint>
++#include <map>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_sync/sync_crypto.h"
++#include "components/stainless_sync/types.h"
++
++namespace stainless_sync {
++
++class CborReader;
++class CborWriter;
++class Group;
++
++enum class Role : uint8_t {
++  kDevice = 1,
++  // The recovery key. It can only add a device.
++  kRecovery = 2,
++};
++
++// The public keys of a member.
++struct Member {
++  Role role = Role::kDevice;
++  Point sign = {};
++  Point agree = {};
++
++  static Member Read(CborReader& reader);
++  void Write(CborWriter& writer) const;
++
++  Id id() const;
++  // Both keys must be points, and not the same.
++  bool IsValid() const;
++  bool Verify(base::span<const uint8_t> message,
++              base::span<const uint8_t> signature) const;
++  // The group key for this member.
++  Result<std::vector<uint8_t>> Wrap(const Id& group,
++                                    uint64_t epoch,
++                                    const SecretKey& key) const;
++
++  bool operator==(const Member&) const = default;
++};
++
++// The private keys of a member that has no Secure Enclave: the recovery key,
++// and devices in tests.
++class SecretKeys {
++ public:
++  static SecretKeys FromRecoveryKey(const SecretKey& key);
++  static SecretKeys Derive(Role role,
++                           const SecretKey& sign_seed,
++                           const SecretKey& agree_seed);
++
++  SecretKeys(SecretKeys&&);
++  SecretKeys& operator=(SecretKeys&&);
++  ~SecretKeys();
++
++  const Member& member() const { return member_; }
++  Id id() const { return member_.id(); }
++
++  Signature Sign(base::span<const uint8_t> message) const;
++  // The same as the Secure Enclave does with a key of a device.
++  Result<SecretKey> Agree(base::span<const uint8_t> peer_key) const;
++
++ private:
++  SecretKeys(Role role, SecretKey sign, SecretKey agree);
++
++  Member member_;
++  SecretKey sign_;
++  SecretKey agree_;
++};
++
++// The key of the epoch before, for those who have the key of `epoch`.
++std::vector<uint8_t> WrapPreviousKey(const Id& group,
++                                     uint64_t epoch,
++                                     const SecretKey& key,
++                                     const SecretKey& previous);
++
++// The group keys that a member can read, by epoch.
++class GroupKeys {
++ public:
++  // The point that the member's private key has to agree with first.
++  static Result<std::vector<uint8_t>> PeerKey(const Group& group,
++                                              const Id& member);
++  // The last key that the member got and all before it. `agreed` comes from
++  // its private key and PeerKey().
++  static Result<GroupKeys> Unlock(const Group& group,
++                                  const Id& member,
++                                  const SecretKey& agreed);
++
++  GroupKeys(GroupKeys&&);
++  GroupKeys& operator=(GroupKeys&&);
++  ~GroupKeys();
++
++  // Null if this member has no key for the epoch.
++  const SecretKey* Get(uint64_t epoch) const;
++
++ private:
++  GroupKeys();
++
++  std::map<uint64_t, SecretKey> keys_;
++};
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_KEYS_H_
+diff --git a/components/stainless_sync/stainless_sync_fuzz_unittest.cc b/components/stainless_sync/stainless_sync_fuzz_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..28d20b1f0cc5a0dd46a47bb879c36715d5c32754
+--- /dev/null
++++ b/components/stainless_sync/stainless_sync_fuzz_unittest.cc
+@@ -0,0 +1,89 @@
++// Copyright 2026 Synctune Open
++
++#include <vector>
++
++#include "base/no_destructor.h"
++#include "components/stainless_sync/data.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/keys.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/fuzztest/src/fuzztest/fuzztest.h"
++
++// Everything here can come from a server, and must never crash.
++
++namespace stainless_sync {
++namespace {
++
++struct TestGroup {
++  static TestGroup& Get() {
++    static base::NoDestructor<TestGroup> group;
++    return *group;
++  }
++
++  static Entry FirstEntry(const SecretKeys& device) {
++    Entry entry = *Group::Create(
++        device.member(), SecretKeys::FromRecoveryKey(SecretKey::Random()), 0);
++    entry.signature = device.Sign(entry.Message());
++    return entry;
++  }
++
++  SecretKeys device = SecretKeys::Derive(Role::kDevice,
++                                         SecretKey::Random(),
++                                         SecretKey::Random());
++  Entry entry = FirstEntry(device);
++  Group group = *Group::Replay(base::span_from_ref(entry));
++  GroupKeys keys = *GroupKeys::Unlock(
++      group,
++      device.id(),
++      *device.Agree(*GroupKeys::PeerKey(group, device.id())));
++};
++
++void ReadsAnyEntry(const std::vector<uint8_t>& bytes) {
++  const auto entry = Entry::Parse(bytes);
++  if (entry.has_value()) {
++    EXPECT_EQ(entry->Serialize(), bytes);
++    (void)Group::Replay(base::span_from_ref(*entry));
++  }
++}
++FUZZ_TEST(StainlessSyncFuzzTest, ReadsAnyEntry)
++    .WithSeeds([]() -> std::vector<std::tuple<std::vector<uint8_t>>> {
++      return {{TestGroup::Get().entry.Serialize()}};
++    });
++
++// The signature is right here, so that all checks of the content run.
++void ReadsAnyContent(const std::vector<uint8_t>& content) {
++  TestGroup& test = TestGroup::Get();
++  Entry entry;
++  entry.content = content;
++  entry.signature = test.device.Sign(entry.Message());
++  Group group = test.group;
++  (void)group.Apply(entry);
++  (void)Group::Replay(base::span_from_ref(entry));
++}
++FUZZ_TEST(StainlessSyncFuzzTest, ReadsAnyContent)
++    .WithSeeds([]() -> std::vector<std::tuple<std::vector<uint8_t>>> {
++      return {{TestGroup::Get().entry.content}};
++    });
++
++void ReadsAnyData(const std::vector<uint8_t>& header,
++                  const std::vector<uint8_t>& ciphertext) {
++  TestGroup& test = TestGroup::Get();
++  UnsignedData data;
++  data.header = header;
++  data.ciphertext = ciphertext;
++  EXPECT_FALSE(OpenData(test.group, test.keys,
++                        data.Finish(test.device.Sign(data.Message())))
++                   .has_value());
++  (void)OpenData(test.group, test.keys, header);
++}
++FUZZ_TEST(StainlessSyncFuzzTest, ReadsAnyData)
++    .WithSeeds([]() -> std::vector<std::tuple<std::vector<uint8_t>,
++                                              std::vector<uint8_t>>> {
++      TestGroup& test = TestGroup::Get();
++      const auto data = SealData(test.group, test.keys, test.device.id(),
++                                 Kind::kBookmarks, Position::Batch(1, 0), {});
++      return {{data->header, std::vector<uint8_t>(16)}};
++    });
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/stainless_sync_unittest.cc b/components/stainless_sync/stainless_sync_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d72291ba108898089847fe646ca9e465cd481e5
+--- /dev/null
++++ b/components/stainless_sync/stainless_sync_unittest.cc
+@@ -0,0 +1,404 @@
++// Copyright 2026 Synctune Open
++
++#include <string>
++#include <vector>
++
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/path_service.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
++#include "components/stainless_sync/cbor.h"
++#include "components/stainless_sync/data.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/keys.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++constexpr uint64_t kNow = 1800000000;
++
++SecretKeys NewKeys(Role role) {
++  return SecretKeys::Derive(role, SecretKey::Random(), SecretKey::Random());
++}
++
++Result<GroupKeys> Unlock(const Group& group, const SecretKeys& member) {
++  const auto peer_key = GroupKeys::PeerKey(group, member.id());
++  if (!peer_key.has_value()) {
++    return base::unexpected(peer_key.error());
++  }
++  const auto agreed = member.Agree(*peer_key);
++  if (!agreed.has_value()) {
++    return base::unexpected(agreed.error());
++  }
++  return GroupKeys::Unlock(group, member.id(), *agreed);
++}
++
++std::vector<uint8_t> Hex(const std::string& text) {
++  std::vector<uint8_t> bytes;
++  EXPECT_TRUE(text.empty() || base::HexStringToBytes(text, &bytes));
++  return bytes;
++}
++
++template <size_t N>
++std::array<uint8_t, N> FixedHex(const std::string& text) {
++  std::array<uint8_t, N> bytes = {};
++  EXPECT_TRUE(base::HexStringToSpan(text, bytes));
++  return bytes;
++}
++
++SecretKey KeyFromHex(const std::string& text) {
++  return SecretKey(FixedHex<32>(text));
++}
++
++// A group with two devices and a recovery key.
++class StainlessSyncTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    auto entry = Group::Create(first_.member(), recovery_, kNow);
++    ASSERT_TRUE(entry.has_value());
++    entry->signature = first_.Sign(entry->Message());
++    entries_.push_back(*entry);
++    auto group = Group::Replay(entries_);
++    ASSERT_TRUE(group.has_value());
++    group_.emplace(*std::move(group));
++    Change change;
++    change.add_devices = {second_.member()};
++    ASSERT_TRUE(Add(first_, change));
++  }
++
++  Result<Entry> Next(const SecretKeys& author, const Change& change) {
++    const auto keys = Unlock(*group_, author);
++    if (!keys.has_value()) {
++      return base::unexpected(keys.error());
++    }
++    auto entry = group_->NextEntry(author.id(), *keys, change, kNow);
++    if (entry.has_value()) {
++      entry->signature = author.Sign(entry->Message());
++    }
++    return entry;
++  }
++
++  // Why the entry is refused, or nothing.
++  std::optional<Error> Refusal(const Entry& entry) {
++    Group copy = *group_;
++    const auto applied = copy.Apply(entry);
++    return applied.has_value() ? std::nullopt : std::optional(applied.error());
++  }
++
++  bool Add(const SecretKeys& author, const Change& change) {
++    const auto entry = Next(author, change);
++    if (!entry.has_value() || !group_->Apply(*entry).has_value()) {
++      return false;
++    }
++    entries_.push_back(*entry);
++    return true;
++  }
++
++  bool RemoveSecond(uint64_t last_batch) {
++    Change change;
++    change.remove_devices = {{second_.id(), last_batch}};
++    return Add(first_, change);
++  }
++
++  std::vector<uint8_t> Seal(const SecretKeys& author,
++                            Kind kind,
++                            const Position& position,
++                            std::string_view content) {
++    const auto keys = Unlock(*group_, author);
++    const auto data = SealData(*group_, *keys, author.id(), kind, position,
++                               base::as_byte_span(content));
++    EXPECT_TRUE(data.has_value());
++    return data->Finish(author.Sign(data->Message()));
++  }
++
++  Result<OpenedData> Open(const SecretKeys& reader,
++                          base::span<const uint8_t> sealed) {
++    const auto keys = Unlock(*group_, reader);
++    if (!keys.has_value()) {
++      return base::unexpected(keys.error());
++    }
++    return OpenData(*group_, *keys, sealed);
++  }
++
++  const SecretKeys first_ = NewKeys(Role::kDevice);
++  const SecretKeys second_ = NewKeys(Role::kDevice);
++  const SecretKeys recovery_ = SecretKeys::FromRecoveryKey(SecretKey::Random());
++  std::vector<Entry> entries_;
++  std::optional<Group> group_;
++};
++
++// vectors.py in the Stainless repository made these, without this code and
++// without the Rust library that the server uses.
++TEST(StainlessSyncVectorsTest, ReadsTheVectorsOfAnotherProgram) {
++  base::FilePath path;
++  ASSERT_TRUE(base::PathService::Get(base::DIR_SRC_TEST_DATA_ROOT, &path));
++  std::string json;
++  ASSERT_TRUE(base::ReadFileToString(
++      path.AppendASCII("components/stainless_sync/test_vectors.json"), &json));
++  const auto vectors =
++      base::JSONReader::ReadDict(json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
++  ASSERT_TRUE(vectors);
++
++  std::vector<SecretKeys> members;
++  for (const auto& vector : *vectors->FindList("devices")) {
++    const auto& seeds = *vector.GetDict().FindList("seeds");
++    members.push_back(SecretKeys::Derive(Role::kDevice,
++                                         KeyFromHex(seeds[0].GetString()),
++                                         KeyFromHex(seeds[1].GetString())));
++    EXPECT_EQ(members.back().id(),
++              FixedHex<16>(*vector.GetDict().FindString("id")));
++  }
++  for (const auto& vector : *vectors->FindList("recovery_keys")) {
++    members.push_back(SecretKeys::FromRecoveryKey(
++        KeyFromHex(*vector.GetDict().FindString("key"))));
++    EXPECT_EQ(members.back().id(),
++              FixedHex<16>(*vector.GetDict().FindString("id")));
++  }
++  ASSERT_EQ(members.size(), 5u);
++  const SecretKeys& third = members[2];
++
++  std::vector<Entry> entries;
++  for (const auto& vector : *vectors->FindList("entries")) {
++    const std::vector<uint8_t> bytes = Hex(vector.GetString());
++    const auto entry = Entry::Parse(bytes);
++    ASSERT_TRUE(entry.has_value());
++    EXPECT_EQ(entry->Serialize(), bytes);
++    entries.push_back(*entry);
++  }
++  const auto group = Group::Replay(entries);
++  ASSERT_TRUE(group.has_value());
++  EXPECT_EQ(group->id(), FixedHex<16>(*vectors->FindString("group")));
++  EXPECT_EQ(group->last_entry(), 3u);
++  EXPECT_EQ(group->last_hash(), FixedHex<32>(*vectors->FindString("head")));
++
++  // The last epoch that each member can read, and who is still one.
++  const auto& group_keys = *vectors->FindList("group_keys");
++  constexpr std::array<uint64_t, 5> kLastEpochs = {1, 2, 3, 1, 3};
++  for (size_t i = 0; i < members.size(); ++i) {
++    EXPECT_EQ(group->IsMember(members[i].id()), kLastEpochs[i] == 3);
++    const auto keys = Unlock(*group, members[i]);
++    ASSERT_TRUE(keys.has_value());
++    for (uint64_t epoch = 1; epoch <= group_keys.size(); ++epoch) {
++      const SecretKey* key = keys->Get(epoch);
++      ASSERT_EQ(key != nullptr, epoch <= kLastEpochs[i]);
++      if (key) {
++        EXPECT_EQ(key->bytes(),
++                  FixedHex<32>(group_keys[epoch - 1].GetString()));
++      }
++    }
++  }
++
++  const auto keys = Unlock(*group, third);
++  std::vector<size_t> refused;
++  const auto& data = *vectors->FindList("data");
++  for (size_t i = 0; i < data.size(); ++i) {
++    const auto& vector = data[i].GetDict();
++    const std::vector<uint8_t> sealed = Hex(*vector.FindString("sealed"));
++    const auto then = Group::Replay(base::span(entries).first(
++        static_cast<size_t>(*vector.FindInt("after_entries"))));
++    ASSERT_TRUE(then.has_value());
++    const auto opened = OpenData(*then, *keys, sealed);
++    ASSERT_TRUE(opened.has_value());
++    EXPECT_EQ(opened->author, FixedHex<16>(*vector.FindString("author")));
++    EXPECT_EQ(static_cast<int>(*opened->kind), *vector.FindInt("kind"));
++    EXPECT_EQ(base::span(*opened->content),
++              base::span(Hex(*vector.FindString("content"))));
++    const auto now = OpenData(*group, *keys, sealed);
++    if (!now.has_value()) {
++      EXPECT_EQ(now.error(), Error::kNotAMember);
++      refused.push_back(i);
++    }
++  }
++  // The batch after the last one that counts, and the snapshot of a removed
++  // device.
++  EXPECT_EQ(refused, (std::vector<size_t>{2, 4}));
++}
++
++TEST(StainlessSyncCborTest, HasOneFormOnly) {
++  for (uint64_t number :
++       {uint64_t{0}, uint64_t{23}, uint64_t{24}, uint64_t{255}, uint64_t{256},
++        uint64_t{65535}, uint64_t{65536}, uint64_t{0xffffffff},
++        uint64_t{0x100000000}, ~uint64_t{0}}) {
++    CborWriter writer;
++    writer.Number(number);
++    const std::vector<uint8_t> bytes = writer.Take();
++    CborReader reader(bytes);
++    EXPECT_EQ(reader.Number(), number);
++    EXPECT_TRUE(reader.IsComplete());
++    CborReader cut(base::span(bytes).first(bytes.size() - 1));
++    cut.Number();
++    EXPECT_FALSE(cut.ok());
++  }
++  for (const char* wrong :
++       {"1817", "190018", "1900ff", "1a0000ffff", "1b00000000ffffffff", "1c",
++        "1f", "20", "40", "f6", "0000"}) {
++    const std::vector<uint8_t> bytes = Hex(wrong);
++    CborReader reader(bytes);
++    reader.Number();
++    EXPECT_FALSE(reader.IsComplete()) << wrong;
++  }
++  // Longer than the data.
++  const std::vector<uint8_t> bytes = Hex("5bffffffffffffffff00");
++  CborReader reader(bytes);
++  EXPECT_TRUE(reader.Bytes().empty());
++  EXPECT_FALSE(reader.ok());
++}
++
++TEST_F(StainlessSyncTest, DevicesReadEachOther) {
++  for (size_t size : {0u, 1u, 511u, 512u, 5000u, 1024u * 1024u}) {
++    const std::string content(size, '\x80');
++    const auto sealed =
++        Seal(first_, Kind::kBookmarks, Position::Batch(1, 0), content);
++    const auto opened = Open(second_, sealed);
++    ASSERT_TRUE(opened.has_value());
++    EXPECT_EQ(opened->author, first_.id());
++    EXPECT_EQ(opened->kind, Kind::kBookmarks);
++    EXPECT_EQ(opened->position, Position::Batch(1, 0));
++    EXPECT_EQ(base::as_string_view(*opened->content), content);
++  }
++  // The recovery key reads too, but never writes.
++  const auto position = Position::Snapshot({{first_.id(), 1}});
++  EXPECT_TRUE(Open(recovery_, Seal(first_, Kind::kVault, position, "synthetic"))
++                  .has_value());
++  const auto keys = Unlock(*group_, recovery_);
++  EXPECT_EQ(SealData(*group_, *keys, recovery_.id(), Kind::kVault, position, {})
++                .error(),
++            Error::kNotAMember);
++  const std::string large(kMaxBatchSize + 1, 'x');
++  EXPECT_EQ(SealData(*group_, *keys, first_.id(), Kind::kVault,
++                     Position::Batch(1, 0), base::as_byte_span(large))
++                .error(),
++            Error::kTooLarge);
++}
++
++TEST_F(StainlessSyncTest, RefusesAnyChangedByte) {
++  const auto sealed =
++      Seal(first_, Kind::kSettings, Position::Batch(1, 0), "synthetic");
++  for (size_t i = 0; i < sealed.size(); ++i) {
++    std::vector<uint8_t> changed = sealed;
++    changed[i] ^= 1;
++    EXPECT_FALSE(Open(second_, changed).has_value()) << i;
++  }
++  Change change;
++  change.add_devices = {NewKeys(Role::kDevice).member()};
++  const auto entry = Next(second_, change);
++  ASSERT_TRUE(entry.has_value());
++  EXPECT_FALSE(Refusal(*entry));
++  const std::vector<uint8_t> bytes = entry->Serialize();
++  for (size_t i = 0; i < bytes.size(); ++i) {
++    std::vector<uint8_t> changed = bytes;
++    changed[i] ^= 1;
++    const auto parsed = Entry::Parse(changed);
++    EXPECT_TRUE(!parsed.has_value() || Refusal(*parsed)) << i;
++  }
++}
++
++TEST_F(StainlessSyncTest, ARemovedDeviceGetsNothingNew) {
++  const auto kept =
++      Seal(second_, Kind::kBookmarks, Position::Batch(1, 0), "kept");
++  const auto late =
++      Seal(second_, Kind::kBookmarks, Position::Batch(2, 1), "late");
++  const auto snapshot =
++      Seal(second_, Kind::kBookmarks, Position::Snapshot({{second_.id(), 1}}),
++           "snapshot");
++  ASSERT_TRUE(RemoveSecond(1));
++  EXPECT_EQ(group_->epoch(), 2u);
++
++  EXPECT_TRUE(Open(first_, kept).has_value());
++  EXPECT_EQ(Open(first_, late).error(), Error::kNotAMember);
++  EXPECT_EQ(Open(first_, snapshot).error(), Error::kNotAMember);
++  const auto sealed =
++      Seal(first_, Kind::kBookmarks, Position::Batch(1, 0), "new");
++  EXPECT_EQ(Open(second_, sealed).error(), Error::kNoKey);
++  EXPECT_TRUE(Open(recovery_, sealed).has_value());
++
++  // It cannot come back, or change anything.
++  Change change;
++  change.add_devices = {second_.member()};
++  const auto entry = Next(first_, change);
++  ASSERT_TRUE(entry.has_value());
++  EXPECT_EQ(Refusal(*entry), Error::kNotAllowed);
++  EXPECT_EQ(Next(second_, change).error(), Error::kNoKey);
++}
++
++TEST_F(StainlessSyncTest, TheRecoveryKeyBringsBackAGroup) {
++  const auto sealed =
++      Seal(first_, Kind::kVault, Position::Batch(1, 0), "synthetic");
++  const SecretKeys device = NewKeys(Role::kDevice);
++  const SecretKeys new_recovery = NewKeys(Role::kRecovery);
++  Change change;
++  change.remove_devices = {{first_.id(), 1}, {second_.id(), 0}};
++  // It has to add a device.
++  auto entry = Next(recovery_, change);
++  ASSERT_TRUE(entry.has_value());
++  EXPECT_EQ(Refusal(*entry), Error::kNotAllowed);
++  change.add_devices = {device.member()};
++  ASSERT_TRUE(Add(recovery_, change));
++  EXPECT_TRUE(Open(device, sealed).has_value());
++
++  Change replace;
++  replace.new_recovery = &new_recovery;
++  // The new recovery key has to sign.
++  entry = Next(device, replace);
++  ASSERT_TRUE(entry.has_value());
++  entry->recovery_signature.clear();
++  EXPECT_EQ(Refusal(*entry), Error::kBadSignature);
++  ASSERT_TRUE(Add(device, replace));
++  EXPECT_FALSE(group_->IsMember(recovery_.id()));
++  EXPECT_TRUE(Open(new_recovery, sealed).has_value());
++  EXPECT_TRUE(Group::Replay(entries_).has_value());
++}
++
++TEST_F(StainlessSyncTest, TheServerCannotChangeTheList) {
++  EXPECT_EQ(Group::Replay({}).error(), Error::kMissingEntries);
++  EXPECT_EQ(Group::Replay(base::span(entries_).last(1u)).error(),
++            Error::kMissingEntries);
++  EXPECT_EQ(Refusal(entries_[1]), Error::kNotNext);
++
++  // Two lists from the same start.
++  Change change;
++  change.add_devices = {NewKeys(Role::kDevice).member()};
++  const auto one = Next(first_, change);
++  const auto other = Next(second_, change);
++  ASSERT_TRUE(one.has_value() && other.has_value());
++  const auto before =
++      Seal(second_, Kind::kSettings, Position::Batch(1, 0), "synthetic");
++  Group old_group = *group_;
++  ASSERT_TRUE(group_->Apply(*one).has_value());
++  EXPECT_EQ(Refusal(*other), Error::kForked);
++  EXPECT_TRUE(Open(second_, before).has_value());
++  const auto after =
++      Seal(first_, Kind::kSettings, Position::Batch(1, 0), "synthetic");
++  const auto keys = Unlock(old_group, second_);
++  EXPECT_EQ(OpenData(old_group, *keys, after).error(), Error::kMissingEntries);
++  ASSERT_TRUE(old_group.Apply(*other).has_value());
++  EXPECT_EQ(OpenData(old_group, *keys, after).error(), Error::kForked);
++}
++
++TEST_F(StainlessSyncTest, ProgressNoticesMissingAndRepeatedBatches) {
++  const auto open = [&](const Position& position) {
++    return *Open(second_, Seal(first_, Kind::kBookmarks, position, ""));
++  };
++  Progress progress;
++  EXPECT_EQ(progress.IsNew(open(Position::Batch(3, 1))).error(),
++            Error::kMissingBatches);
++  const OpenedData first = open(Position::Batch(1, 0));
++  EXPECT_EQ(progress.IsNew(first), true);
++  progress.Advance(first);
++  EXPECT_EQ(progress.IsNew(first), false);
++  EXPECT_EQ(progress.IsNew(open(Position::Batch(3, 1))), true);
++  EXPECT_EQ(progress.IsNew(open(Position::Batch(3, 0))).error(),
++            Error::kDamaged);
++
++  const OpenedData snapshot = open(Position::Snapshot({{first_.id(), 4}}));
++  EXPECT_EQ(progress.IsNew(snapshot), true);
++  progress.Advance(snapshot);
++  EXPECT_EQ(progress.IsNew(snapshot), false);
++  EXPECT_EQ(progress.Applied(Kind::kBookmarks, first_.id()), 4u);
++  EXPECT_EQ(progress.Applied(Kind::kSettings, first_.id()), 0u);
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/sync_crypto.cc b/components/stainless_sync/sync_crypto.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1bf7ba42b63b3b934684dff1b9f9cb7af648d4c
+--- /dev/null
++++ b/components/stainless_sync/sync_crypto.cc
+@@ -0,0 +1,211 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/sync_crypto.h"
++
++#include <algorithm>
++#include <optional>
++#include <utility>
++
++#include "base/containers/span_writer.h"
++#include "base/notreached.h"
++#include "base/numerics/byte_conversions.h"
++#include "crypto/aead.h"
++#include "crypto/hash.h"
++#include "crypto/hmac.h"
++#include "crypto/kdf.h"
++#include "crypto/keypair.h"
++#include "crypto/openssl_util.h"
++#include "crypto/secure_util.h"
++#include "third_party/boringssl/src/include/openssl/hpke.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr std::array<uint8_t, 12> kZeroNonce = {};
++
++constexpr std::string_view kHpkeVersion = "HPKE-v1";
++// The numbers of the algorithms in RFC 9180.
++constexpr std::string_view kKemSuite("KEM\x00\x10", 5);
++constexpr std::string_view kHpkeSuite("HPKE\x00\x10\x00\x01\x00\x02", 10);
++
++template <size_t N>
++std::array<uint8_t, N> Hkdf(base::span<const uint8_t> secret,
++                            base::span<const uint8_t> salt,
++                            base::span<const uint8_t> info) {
++  return crypto::kdf::Hkdf<N>(crypto::hash::kSha256, secret, salt, info);
++}
++
++SecretKey TakeKey(std::array<uint8_t, SecretKey::kSize> bytes) {
++  SecretKey key(bytes);
++  crypto::SecureZeroBuffer(bytes);
++  return key;
++}
++
++// The input of LabeledExtract.
++SecretBytes LabeledSecret(std::string_view suite,
++                          std::string_view label,
++                          base::span<const uint8_t> secret) {
++  SecretBytes result;
++  for (auto part : {base::as_byte_span(kHpkeVersion), base::as_byte_span(suite),
++                    base::as_byte_span(label), secret}) {
++    result.insert(result.end(), part.begin(), part.end());
++  }
++  return result;
++}
++
++// The info of LabeledExpand.
++std::vector<uint8_t> LabeledInfo(uint8_t size,
++                                 std::string_view suite,
++                                 std::string_view label,
++                                 base::span<const uint8_t> info) {
++  const std::array<uint8_t, 2> size_bytes = {0, size};
++  return Join({size_bytes, base::as_byte_span(kHpkeVersion),
++               base::as_byte_span(suite), base::as_byte_span(label), info});
++}
++
++// LabeledExtract alone, for what is not secret.
++Hash LabeledHash(std::string_view label, base::span<const uint8_t> content) {
++  return crypto::hmac::SignSha256(base::span<const uint8_t>(),
++                                  LabeledSecret(kHpkeSuite, label, content));
++}
++
++}  // namespace
++
++std::vector<uint8_t> Join(
++    std::initializer_list<base::span<const uint8_t>> parts) {
++  size_t size = 0;
++  for (auto part : parts) {
++    size += part.size();
++  }
++  std::vector<uint8_t> result;
++  result.reserve(size);
++  for (auto part : parts) {
++    result.insert(result.end(), part.begin(), part.end());
++  }
++  return result;
++}
++
++std::array<uint8_t, 8> BigEndian(uint64_t number) {
++  return base::U64ToBigEndian(number);
++}
++
++Hash Sha256(std::initializer_list<base::span<const uint8_t>> parts) {
++  crypto::hash::Hasher hasher(crypto::hash::kSha256);
++  for (auto part : parts) {
++    hasher.Update(part);
++  }
++  Hash hash;
++  hasher.Finish(hash);
++  return hash;
++}
++
++SecretKey Derive(base::span<const uint8_t> secret,
++                 base::span<const uint8_t> salt,
++                 std::string_view label,
++                 base::span<const uint8_t> suffix) {
++  return TakeKey(Hkdf<SecretKey::kSize>(
++      secret, salt, Join({base::as_byte_span(label), suffix})));
++}
++
++std::vector<uint8_t> Encrypt(const SecretKey& key,
++                             base::span<const uint8_t> additional_data,
++                             base::span<const uint8_t> data) {
++  return crypto::aead::Seal(crypto::aead::AES_256_GCM, key.bytes(), data,
++                            kZeroNonce, additional_data);
++}
++
++Result<SecretBytes> Decrypt(const SecretKey& key,
++                            base::span<const uint8_t> additional_data,
++                            base::span<const uint8_t> data) {
++  auto opened = crypto::aead::Open(crypto::aead::AES_256_GCM, key.bytes(), data,
++                                   kZeroNonce, additional_data);
++  if (!opened) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return stainless_vault::TakeSecret(*opened);
++}
++
++SecretKey HpkeDerivePrivateKey(const SecretKey& secret) {
++  const SecretBytes labeled =
++      LabeledSecret(kKemSuite, "dkp_prk", secret.bytes());
++  for (int counter = 0; counter < 256; ++counter) {
++    const std::array<uint8_t, 1> counter_byte = {static_cast<uint8_t>(counter)};
++    SecretKey key = TakeKey(Hkdf<SecretKey::kSize>(
++        labeled, {},
++        LabeledInfo(SecretKey::kSize, kKemSuite, "candidate", counter_byte)));
++    // Refuses zero and what is not below the order of the curve.
++    if (crypto::keypair::PrivateKey::FromEcP256PrivateScalar(key.bytes())) {
++      return key;
++    }
++  }
++  // Each candidate works with a probability of more than 1 - 2^-32.
++  NOTREACHED();
++}
++
++Result<std::vector<uint8_t>> HpkeSeal(const Point& to,
++                                      std::string_view info,
++                                      base::span<const uint8_t> additional_data,
++                                      base::span<const uint8_t> data) {
++  crypto::OpenSSLErrStackTracer tracer(FROM_HERE);
++  bssl::ScopedEVP_HPKE_CTX context;
++  Point one_time_key;
++  size_t key_size = 0;
++  if (!EVP_HPKE_CTX_setup_sender(
++          context.get(), one_time_key.data(), &key_size, one_time_key.size(),
++          EVP_hpke_p256_hkdf_sha256(), EVP_hpke_hkdf_sha256(),
++          EVP_hpke_aes_256_gcm(), to.data(), to.size(),
++          base::as_byte_span(info).data(), info.size()) ||
++      key_size != one_time_key.size()) {
++    return base::unexpected(Error::kNotAllowed);
++  }
++  std::vector<uint8_t> ciphertext(data.size() +
++                                  EVP_HPKE_CTX_max_overhead(context.get()));
++  size_t size = 0;
++  if (!EVP_HPKE_CTX_seal(context.get(), ciphertext.data(), &size,
++                         ciphertext.size(), data.data(), data.size(),
++                         additional_data.data(), additional_data.size())) {
++    return base::unexpected(Error::kNotAllowed);
++  }
++  return Join({one_time_key, base::span(ciphertext).first(size)});
++}
++
++Result<SecretBytes> HpkeOpen(const Point& own_public_key,
++                             const SecretKey& agreed,
++                             std::string_view info,
++                             base::span<const uint8_t> additional_data,
++                             base::span<const uint8_t> sealed) {
++  if (sealed.size() < own_public_key.size()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  const auto [one_time_key, ciphertext] =
++      sealed.split_at(own_public_key.size());
++
++  // Decap in section 4.1.
++  const SecretKey shared = TakeKey(Hkdf<SecretKey::kSize>(
++      LabeledSecret(kKemSuite, "eae_prk", agreed.bytes()), {},
++      LabeledInfo(SecretKey::kSize, kKemSuite, "shared_secret",
++                  Join({one_time_key, own_public_key}))));
++
++  // KeySchedule in section 5.1, in base mode and without a PSK.
++  constexpr std::array<uint8_t, 1> kBaseMode = {0};
++  const std::vector<uint8_t> context =
++      Join({kBaseMode, LabeledHash("psk_id_hash", {}),
++            LabeledHash("info_hash", base::as_byte_span(info))});
++  const SecretBytes secret = LabeledSecret(kHpkeSuite, "secret", {});
++  const SecretKey key = TakeKey(Hkdf<SecretKey::kSize>(
++      secret, shared.bytes(),
++      LabeledInfo(SecretKey::kSize, kHpkeSuite, "key", context)));
++  const auto nonce = Hkdf<kZeroNonce.size()>(
++      secret, shared.bytes(),
++      LabeledInfo(kZeroNonce.size(), kHpkeSuite, "base_nonce", context));
++
++  auto opened = crypto::aead::Open(crypto::aead::AES_256_GCM, key.bytes(),
++                                   ciphertext, nonce, additional_data);
++  if (!opened) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return stainless_vault::TakeSecret(*opened);
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/sync_crypto.h b/components/stainless_sync/sync_crypto.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..814e9505c795f30d222c9779f52eb88b1c2a8b2c
+--- /dev/null
++++ b/components/stainless_sync/sync_crypto.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_SYNC_CRYPTO_H_
++#define COMPONENTS_STAINLESS_SYNC_SYNC_CRYPTO_H_
++
++#include <cstdint>
++#include <initializer_list>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_sync/types.h"
++#include "components/stainless_vault/secret.h"
++
++namespace stainless_sync {
++
++using stainless_vault::SecretBytes;
++using stainless_vault::SecretKey;
++
++inline constexpr size_t kTagSize = 16;
++
++std::vector<uint8_t> Join(
++    std::initializer_list<base::span<const uint8_t>> parts);
++std::array<uint8_t, 8> BigEndian(uint64_t number);
++Hash Sha256(std::initializer_list<base::span<const uint8_t>> parts);
++
++// HKDF-SHA-256 with `label` and `suffix` as the info.
++SecretKey Derive(base::span<const uint8_t> secret,
++                 base::span<const uint8_t> salt,
++                 std::string_view label,
++                 base::span<const uint8_t> suffix = {});
++
++// AES-256-GCM. Every key here encrypts one message, so the nonce can stay zero.
++std::vector<uint8_t> Encrypt(const SecretKey& key,
++                             base::span<const uint8_t> additional_data,
++                             base::span<const uint8_t> data);
++Result<SecretBytes> Decrypt(const SecretKey& key,
++                            base::span<const uint8_t> additional_data,
++                            base::span<const uint8_t> data);
++
++// HPKE of RFC 9180 in base mode with DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and
++// AES-256-GCM, for one message. The one-time public key comes first.
++
++// DeriveKeyPair, for a private key that comes from a secret.
++SecretKey HpkeDerivePrivateKey(const SecretKey& secret);
++
++// Nothing if `to` is not a point.
++Result<std::vector<uint8_t>> HpkeSeal(const Point& to,
++                                      std::string_view info,
++                                      base::span<const uint8_t> additional_data,
++                                      base::span<const uint8_t> data);
++
++// `agreed` comes from the private key and the one-time public key. So the
++// private key can be in the Secure Enclave.
++Result<SecretBytes> HpkeOpen(const Point& own_public_key,
++                             const SecretKey& agreed,
++                             std::string_view info,
++                             base::span<const uint8_t> additional_data,
++                             base::span<const uint8_t> sealed);
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_SYNC_CRYPTO_H_
+diff --git a/components/stainless_sync/test_vectors.json b/components/stainless_sync/test_vectors.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..91d0a95a40bf0ef4afdf8b3383afc19f55d0e193
+--- /dev/null
++++ b/components/stainless_sync/test_vectors.json
+@@ -0,0 +1,94 @@
++{
++ "devices": [
++  {
++   "id": "57cf7cb8cc38a3325df4215252234604",
++   "seeds": [
++    "c0b6747c6aa982a9111ef98dc5232ff9b5ec2594e23e108a5ded4942fecb0062",
++    "ba91a689b8ec11ecc8935f86941672b43a77d159be738887f5906bea8c1dc125"
++   ]
++  },
++  {
++   "id": "4d68c4198a95da3f0bff958da7c6cb64",
++   "seeds": [
++    "5badfe7b1c085195eb93a3052e04bef27e07bf729a68aa88128723a3ec287907",
++    "6d31031ec8feb86686edbae1d85426badd3abb792c70c97971de13b7fccf1231"
++   ]
++  },
++  {
++   "id": "92b5156790e16c9c7f4f6dcbc4d779d2",
++   "seeds": [
++    "73a36977bbe8ecc4281de6fc3d2bf41d087a218c3c48694680ae4efc6fd50078",
++    "9f01715c06146289fb9a798746104175b1adb4a25a18c2e3d842a6d53ba1d4d9"
++   ]
++  }
++ ],
++ "recovery_keys": [
++  {
++   "id": "67f615b714a4b10a25e2eb3b8227c14f",
++   "key": "8c5503a52f4d70820dff8cf33aac5fbda7d4b05d70478e022d562bae39086cb4",
++   "text": "HHAG-799F-9NR8-43FZ-HKSK-NB2Z-QPKX-9C2X-E13R-W0HD-ARNT-WE88-DJT1-6ASC"
++  },
++  {
++   "id": "864b678b78b65b5f6a2724c3a13dcc60",
++   "key": "e7c37c1a615b7618148423f5b7ff8242cc05a53bdca78b8e6329d32dece7c39f",
++   "text": "WZ1Q-R6K1-BDV1-G544-4FTV-FZW2-8B60-B99V-VJKR-Q3K3-579J-VV77-REFR-49PX"
++  }
++ ],
++ "group": "128c5be65cf3e0002a7158df1b9f2656",
++ "entries": [
++  "8359026b8b0150128c5be65cf3e0002a7158df1b9f265600582000000000000000000000000000000000000000000000000000000000000000005057cf7cb8cc38a3325df42152522346041a6b49d2008283015841046638cb36324d3cc8a06599d13e7d475cf15babb5a77f6703dedccee612272ca6f3f4ddf7d57382cbadef0f6c9bc49f657ff3b65f1fe0bb2ded54c45f5b3b61ad5841048435194a2a0901063ed6c1cd8b003fe81da755fe5448dfbc09e96e436c9a3aa57e717fb55d2b7db72c4eb8b75c35b51e643f5d86fbb7a220fb2e07db964d3b118302584104951792aaaa89d3c793a594e66cd6ebe8b2e0530f3949aa145490f8c4164a2e593f43181432ef81abfb5b50654d574902ffda10027360d992daa655f60a7e5e22584104a81e32d669b82e3d2b40e012f99dafead73996708d0344605f2d11f2b5856003545cae9d20e3c18b8b73789990147e5befee8f0bef205317984fec6b48da268e800182825057cf7cb8cc38a3325df421525223460458710400fd71625c2b665a80dd0d76fe8a42793cc92682c4ad8716e76aabcc0513f99511c91da712ce3de01768b834067203dd2f167fec4f8e0541b89b1d61f13fe4243a43d32c0f4377352b0b9bbbefb6e3c72e4e3c90138faf1f4c81520eb23d7ce6c20df78b9a764495e1e9d774480b4185825067f615b714a4b10a25e2eb3b8227c14f58710406851a42cc3aa5525bf275f5dfd1b094b627ef2fadf40435808d7900945a31925debfbfebff64bfa02c146df8fc8020f8adfce388636e98e3dfb252c1e033217251aca5e0e57796268f110b08e631fa01ac413e4bafa861de155274d9de7fef8c654af64f2b5dcd1d339d21330d2d1ed405840dc10f8c8f19c088d7f5eee7a4e318c182ce276699eefab2d82cf489bd0a6eb2c3517cb45c2a77506d1cc0d474108415bab148423bd1c039886247a5462a02ae458406d4dfd05916e6e77f691dffc78d281e7b360e9d580fc1a15acc1eb73f097f223332656bb88d10a53e6966ff5157522cddb29a7618867c381d129455786227139",
++  "8359015e8b0150128c5be65cf3e0002a7158df1b9f2656015820a25a9d9d4f87ee9d7ae76dc614308519739876abd5f7c874c3ab6644d4b7d6545057cf7cb8cc38a3325df42152522346041a6b49d201818301584104573996d15fc0dc375a6baa84d05308b2eef3e92b66fc5d78ec406592e88faa74bde22176aeefa4b0bfccb28575772fff9cbf1cec818e61941f9e93354fc6fe3d5841042ca075c2fa66fc517434d0ddc8784fba8509bdbcc96eba9f85ed36cd222b3e51828ce2650ce9d0ffeda0c90f10db1dea8751846062ed1f63b44fea1005dfcbb780018182504d68c4198a95da3f0bff958da7c6cb645871046fede7447bd22343510ea224ff23450865ee9606f50d6b7334bf51f33bff2884975bb01cb5d724e99f01b3b179f0c1cb9abc6d4cc95e1d663ea2700530063892af7109a3b9a3b941c251012d89dea9123e9b3680a02511cce179823805130cf95b7a678b3567d31ed668521a2f9ee174405840ae73000cd1f9794d9570d6f536eb28fb784bb48387c9b3fa5339b59bd294682f841020efb67873ba8cfb8bf90bf79fc21913fa805f226971551eb8e87d2a4e3d40",
++  "8359023a8b0150128c5be65cf3e0002a7158df1b9f2656025820a23acc1a4d9b72347796185947fb0292ff27dd6aea8885df3b49c1c7605e4945504d68c4198a95da3f0bff958da7c6cb641a6b49d202818302584104419a6d747aa7d03a497e9d777a49101248dba37184e0dbfeed729c17975f1841b734d981a957432921e0232c8364ecd27ea3d4a3fa6d17dd77581bee1929aceb584104ac053f02f2537a90e21c22b840b00c47f38c623bc3967db1fb843ee58ad6c8f3c9ab6d15645b9397b2482f9e6186b769c860b380f3019722f5be6b764295e12082825057cf7cb8cc38a3325df421525223460402825067f615b714a4b10a25e2eb3b8227c14f00028282504d68c4198a95da3f0bff958da7c6cb6458710473b562de71741282d7060b108a42a76fe57c3f48b2830cbe749204a12e46ccdb9a2ffffe9fb23539a3c9337ee981452c0d24a873bdfda77907c2c478d87e17c2ba6e699e438c83f43e6df1dbf0d22ada0473e099416e489e01b5cacb920e57cda01cd58b722ac9006a8135590ae880e78250864b678b78b65b5f6a2724c3a13dcc60587104332c3339cc545472ca53b85f29a77c6aa6b35164113fa80a07d0512f1ff55dfd6d297905dd7262278a35ac5177442b80f3b12712ad389303601622f25712f633a89a7cc34fc3937946b1cafb1e53e1304029bf6399c806fa4a0f54eb9d7b1617c78aaf076f108d88128eb349af61e7595830f3c9b90fa45ac744bc32627123d0d7a1543bd35a35089a83671e95a123d74664052bf17a4dcc3d5e889643a96d2d4e5a58406e52e262ddc88bd61b4dc77248aec134f829d0dbc03ee42e092e49214725d78476be5f4d225f3282eecc404ff366237943053ab1af853b472cf9ae20894861b25840172d4751e1c2e2788f675844dbeb7b9d8ac3ab855a661e4914d4b128ca0d494bbc6cd69682de54e33c1e7ecea0e9a4446d718c0a0243a2a3d4ecddd155cff57b",
++  "835902278b0150128c5be65cf3e0002a7158df1b9f2656035820badfc8530dceb500566a2ac6cc31450fb53c7a1443bb9eb72e16bcb248fc8dc950864b678b78b65b5f6a2724c3a13dcc601a6b49d203818301584104754d168286ea1fa65cad1f8f5160d74f505a2cbc61deac01d3f4c4b024c7c1a9387261cdf45d54d5210026ff4fa6e57c17f870456220d5f76c3eb4dc5650c9665841046ca95f3b6e5af2358e5c526f595b521b0a2df4f8abd8d40fabe062db4719a9d7047db90c34e4be28de76d62f629110c87ea0016f3f6e6e23754a46e7569ace2e8182504d68c4198a95da3f0bff958da7c6cb64010382825092b5156790e16c9c7f4f6dcbc4d779d25871046733f7544498646545a35d7594246096b11ee4daa3ca3083943cc4dee52c0248925812d914a8065fc7208168ef1ee9487c1a3946ad24d5731696cccd50571ad7ed549b45ef76d21598a18c0ca19ebdc5d9f93e0dca380e1c2a7817e4b5665c1a3105178c1ac59ca88bd08e7778bf33868250864b678b78b65b5f6a2724c3a13dcc60587104c4a773a8f0cbf78b5ba70702775d4a90966a689186316914c346dbe8d2098e066402d981a40038bef16cdd90468f48d8d2a18d38c6fb40d317c4079cf9c9707d8215178b82cbbd1c47ae1bc0eae61281f25871ed553a76d69638d3fe4fb6baaad83a8f49d8ee888cf5d2b9a3a21723fd5830c48048e1d92ba3d0dc7ec9ffdf3d5b950c34475e1310dbd1793fb46cb7a42cd9d8b13ad8e92ffaeb5fdd13512ad7d9065840c2c20889469a60bf54a38bd068e3bad6a56b92887ba6f9a2b56f6e70679af996842cd01f37f1059e6f0936cf1831f1fde82c4ff95f72c7c658d98aa11020980940"
++ ],
++ "head": "49d40e69e0195b69aadb5e02dd419f62b0f2d07ea32b4c723bcb5e57561713c0",
++ "group_keys": [
++  "58790211f13add79097d06259267554352c79447efb64d8f67a6573d52576241",
++  "cf437f2aa4783babd00df44d64b4be2d9f5bbd02e2715de38af0dc8f02f8591a",
++  "13610ac2c798300db4c1f4ccdd6ff8a91cc456a534d82a0237fdf0db96d9f493"
++ ],
++ "data": [
++  {
++   "sealed": "8358768b0150128c5be65cf3e0002a7158df1b9f26565057cf7cb8cc38a3325df4215252234604005820a25a9d9d4f87ee9d7ae76dc614308519739876abd5f7c874c3ab6644d4b7d6540148ab4c78ce17b47fa6010080582014cf2fd82c8d187cbdc9e7044336b29d42ef12b1d796b502842419192e7e1d76590210426db9df90b18fff8da4514ac1f327b8ce968d8b3a1a9c38c0f118f8eb825108f9a82858200665eecf7b9aeddf989d5ac7a4eb186e0133688823d0389c3ee22bf1adaa8fca655f1eeff7964b177588bbc7d324273a1a29aa07c898d17c156a4f7c8ed80348973e44c42862e147d5309aef9d2eece5cb2416728fccbd5d5455b9e76573dc25409269c37ed0f96b717e31c40a26a8278182f33296425daee73a034a8f08fa3df1eccc57811269afdfaf9f7ef4ab4d7a02a6eb72f0f07ec8d5f4abe7ba0229c957b9004402027e0dd63818fc6a3e1d3bb1974654cd7efee08e58146c6b3dc9d00efd1cf9243d164702183d2f65faa6d82fc67036055f973f58ea21b5cb61833dd9d0f775be9d299bccd2526b3202c16920ec0a37337b4a012b0e2f33f05864ae79a058bcb8e1993f9aa1ef39a60c8fe1eafa025d0e84efc29c0465f53c62192214d23fea953e39f4dd95f8b1015a3ec77f105c75efe81883c1d7cdf6b7c29180a835a92ef3bbf2948593bd8e25b86582ce33599da9d236ad40d8a8c41dbe8c2b689c932e3c4669425f9ae8d0d1525b34de7f0c8afe218c3c56dac5201b0296a506fe9b65f486b73c2dab9168ebe8e60d85e51566cb683660e91f5a28ae9f664df2ce235b1984ad6cc3f63397ffbce82d6ace5d3a735611ba74a9dbca96764126390d4af88224c7c63c77824cbd02a461d3f266618e1628c8e8571ccbf787717824897f5d63684330f3800e5840314610fe35a3cecdcb24a81b4cd78b789a25eed6f70030f257cb0607c2e9d1d81d66f33e5b5a243dce46108e2a3874af84050b596513eae90c3dd77febe9e53b",
++   "kind": 2,
++   "content": "73796e74686574696320626f6f6b6d61726b",
++   "author": "57cf7cb8cc38a3325df4215252234604",
++   "after_entries": 1
++  },
++  {
++   "sealed": "8358768b0150128c5be65cf3e0002a7158df1b9f26565057cf7cb8cc38a3325df4215252234604015820a23acc1a4d9b72347796185947fb0292ff27dd6aea8885df3b49c1c7605e49450148cd5303e2854a6f580200805820c576c5b698a883c7528d06d8e4c9a4da9e24043045608c53f0a46cc0aec9c422590210de86c01453d97cb1e46a58ea6957147ac48d8d22430c3b2fb4d042b1b6f87282283f824878e89646a6856402ee1aad9021fd397b3647c9f6d5c1615ae22438659a2c555cefe445ead222e9dd5bf8356bc13a23ee8ebd5111ff0025c5daab13be1f1dbdd8bbfd7cbf439cfef9b0b5380597490f04321a3fd967ccf3b9f2b78d7d216870054f261f09392d14c96506c62e413a10d01c8f3841f8760a22062e2da6bf9ad865c21e9e1ff68ab4f578ee0f97d13e095691db526dfda67f798bd2a65eacc274c5630d86f73abd79e49bf9ff1c19f5ecd3c5025e0a912ce19dddad8730c8fea5f4b091a2e261374a1a0cdd96a66703278b809443315dbedc312b14f0a1db28d24e05fde38d3edf4f3b33c723526de9af11422cfd3d624676b6b3c8217a8ff4842883120d1a82490606904f78321adf3b32a01e15427e973467290ddae7034fddfea7addab20d51e76999e31f2b7914318e916087baa056d3a3b9614fb95f0c1341b4cd91caa26d7132dab2d0c07479f38495159bcde76805a43d6292847e385d5cb14db8c25461eaeae9ed4d2f3d0c656ebade2ca33d4241f1d59cb5fc5b3e767782541a4826785e943fd3a72c7fb22752f703e2fa561bb5fd0d079c5e476bf292e97e151abd4e9bc0a21a4ce2a6d487739401deb79f1d81e0482c2fdac6ba5d598a7f4a527de479732a43728ced09db0698ebabca69c4ff769dc9d89c51e28e2cf384f4934b8eaddfe44afe4b5840a5a63a90d48972508fc72ee963ef00c235b64a5cf1e90c85da4e53569f147f755a38af404909acb487f44c59cdf14cae602f613f969f0206dd794bbfd03e156b",
++   "kind": 3,
++   "content": "",
++   "author": "57cf7cb8cc38a3325df4215252234604",
++   "after_entries": 2
++  },
++  {
++   "sealed": "8358768b0150128c5be65cf3e0002a7158df1b9f26565057cf7cb8cc38a3325df4215252234604015820a23acc1a4d9b72347796185947fb0292ff27dd6aea8885df3b49c1c7605e49450148ab4c78ce17b47fa603018058202eb7edefe0149473b84ee3307dfa3031a6a0266f38cb04dbf67e004bc1daf721592810f7ba554ceaab361f2432ee35e6a592182722fd438116bb3f50dc720a73063df065eecaeaf138d28fe0d09b223d3e9526b3c6ea4b68588e457316a7c39533ecceb900eb1db5283cba95dc5b0389d3fc9b70a240aad5fc706b9384b892b5ddd41ba0cbd26c0e944d17bf80a7139668bf9d9476bf58e0b4d3391ba3a112bca39f58ff0866a3049b270a8e22e2e5f605d539ac5cca24ff7d8a7f6c416fd6b9b5571d5c8e8844b3d502ec7170ffe60d74105bc7282546f531a5387446508d67fb698cfbf815e68dd189bb98eb641d2911398710e9d6f43b54f399a331394f7a2a7945c823c78f0c3411e94865e7b677511aad56ed964195478b31cc45adb2119dd9eb36efd11dabaf80ad04bfcc8d52867808112a405c4df2cf5b8ebe5c6b1e871aa1af17829c1ace8b218e15a8888d4efd8e1cb226c16f351bd9368ab11308c4fd51526e1e771f5f3751c6fcd891a06cf575b8a47e25216a70432dc2a4b613394f0d95c1d823308c2c3e835837f769875fc82a935b75874ae915259e46fb62be61bb3ef4b03c5f2b28c73a5276e458ba270737aed8cda5e2115fbc0c3226336fc2d534835709ee2c9f03efc8e7fe0edf5fb141d0ebe4a6089a7d98980d1e3bfe52d1d044045c09146553c20aa457a91c80fa14c4590c916ed035a667dcd57df980a4ad8488920a9a846f343c89d3ed2b7cdd5d8f98e91b7e7f8e2e88af23e1003c0ae0967f9dfeb5e7b15dc5b7caa967f95f14204deadfdf99a728b22d0c92106eedbe5ad868de46565576d50241aae24f787d5f277a4140530b539c662ee9ff2e018e00a78b98d66e4a0cf1bf24075030bc7118c9a8c2da89021336b940b7d2902517b1c96179f44c5c6ff027d7a98c3511722a22d4ea6dbc565db97fb05699a8a45a3e55ffaf8a93b94be79b26a68fdb527de004fc716abb1578e3b4323b216c5bd7f48c5fc959340917d1bea6dfb4ea3e11bbb81933c347f8dcbe282636fa7d5257a5fa4c427fbb054117e9a641fd6b073839d8d960b349aeaf9d90feaebaaaadd602828790133487716580387c74398441bd9c5667531558f914b8f4ad7e69e9503d135f701ce004f8451e5b3b520744c27b3c76cff0923f5046af68a7d6e8a1a1b42e9d77e01f1c6c9e1d40830048cd4d3e4e6a87241c6fa9bf9debf338665ca4d12fe01f6fe71a9cecfc9f78c5c4beec99119fcc0354c731cf22f90b0a2ca14ab2852634d81304e3cd0eaaf1eb59bb072d6ff7dcf7d13e5ac18bb6417a095632422e91e8cd801b1c57bf8ed7d9b2a19074a1c15a31651ea10bc9c1b18d828496861fccdd8fd7f70aba94af9fef7b8de96baf4b77626b2b0894ae65adefffcd254d1378c9bc72cbe22e7656d1e09c213cd2b4e0d2130002a7d93de6ec334ca47fd90a8da0d74b52d55b3f5b6899982fab0439c50e88430b84a74b44fd0950779b14986955cacf4d5059b7d087395bd04da0072ddfe9cfec0a5783e54e75bea48b9a752803bd4bc16228a9d60254e915e03fa216ee73e1751e76644282016691add1164810e5d4a0b6234f221f1f5b80f51daf54e1132a3a42959615093e17741b6bf8b3660dbf148ecb4b4d32c65e2d75facbd2e1ab01b82c08b410c3156b237c25929877f09e36264c7bd254af068c16d5f6c4a0d39a32e51a0ef4a45b66528f2536ac1be7ce1d8195a5f5e71c80bba94eec63b828f43120702ffe5c9361e90466ef088fc9e27b31ef8523f7f235550df74f729369a048c57db9b37585db8fbeb04adb7508345ff4b56cec4038fd0ae53f9b1348ef87596a2422a678f2f9411a4c4658eec6e6589226580dde1f7f47c181e7d4a3e3fb75c502c2b140893f65bb2de02db7a794fb14360fbde584873cd469ce357cd56e7dd941327f36e5d8aad35e63e7bf74e615dcd9ae6af64c71f142d3f0211b943e0102eac459b1b32ae4e29578e79126ff53ea3d511cdad53ed861f82629ad4d1e2c287b2978a8acf1add5cfdff423fa64aec7f658bef6d044feeaad6f71f3c3c0393c77dee6d0eb7385dc68d28fc9635348099fe791c0c96cf07cf0638b97b8d5b89f7148cffb06618fda99ca8007c5e81560271a828dbc7360b0be994abe7d5c0c4c010df7e47b9141f2d567773c9be3d427171e9e35ca02a9b89131eb6a07472687898ce8f9084aa931fe72abbd785b31e79d8a56f9fcbc49db854b1657c46b8d7e5b43afb91f72f5a650e163cb99dc6e2dccf7b113661e925c27b6ff6b8eddfb6c97d56cb5c98e0816157a1980b1be0572aea7dddedfb56b31e2c95a4188844319fff3b3b0876d3fcc9577f92829f5a07ca18186d43e2024e450d5c7f800829c73d4eeb259b7291df15d690e459f23545e7b665bfa44f692b5ab60fee6502093d593d55865f64e8b576fd86cbabc33657cc2f414ac639f5c7f2ea654d9c8c1a6b91c999280d9ef4eac12aa8cb9a7ab1ca4bf1e34e0f25140bbb3b128ef261c1276dc9d4f4e9e16405d46956705bfea4e77c5973d2d38d385d4ec2d860079ebbb332f69b5dedc1fee0c235daba259b26e02540e9b9d17a78b0e9a1ed2e41e0ae94c743e3d8f210c0b06acd77fce64076654ad5c746bac3befcf6f9cfbf9d3fc482a3eaa362655ed33df5b885cbcdb97cb0362c0cf97c333915ee3dfe9056ec88f495d41112e2952e365bf2e1c119ef71c611033f35151d451b370bc7f4c97f9c72dee779ea76778b3cd95fd81c54ee56b5ee4874423cecf30693f212269eb178e4beedb946d5b66c1c4ec9469ea10ff7ae03543342181d4ead3b387ee1f3f6ed5f3c60642f99f0a933404ebf92211a939ba8bcfec3b4ea9c062491669a1ad06ce7644e13734d538c2d67903ab7f533d3c6887b85f059539d3dbaafcb0a2b1476bde8babaece890de98fbce27ef4fa16b36bbb44916044cc59953201823782084fbf2a4d7ac5fff6afcf8baa4209f180989d7ecb6653903130c4b1bb9c1ecc24d32523a0a08148e34b5962e22e7504319c454e8f43a0e57c053798db0616afeac35ef9ea39ddd09123e1bb9b150914816b89af64fe3b88692e3de74d7d846b464960fe05012de52877f5581b852868cc37cf9f0c266605858c5969821411fd55c85c55a1bcfc840a7702a78c3c5b17c49660f8094931db946121cd4536471e8d8a71686c40daec64b14d2665897a72c40d5b9b510cd9e606ae28dae0e6a02e32c69a049b9961119d9836e7522b062444bf51af4995a4e832fde0105a9632ed6282c4403eca82f0d43158ea02dc619136776321b7639a8ce6373fcc0fde25517108040cc4bd8bbc2a5810f3a980a8c85def53214c91b9b1ba0a562633c43c2637d30d166c9bba2ab22875dfc18b67188a0512668f7705d492e76b4b82787c63c8f7422aa0920b29dbde1266c2be339364f1446a0dfa7f675d79001b289d0e1b3586645fb4ff036bda6e93f2945e5e711a8b4dd58090f4beafc292dc8855055a51dbb58114437099597d137e62dce2e27d6f8e0ba4c7861666eaf20b6fd852775297a629dd6f3ecea1a78f22b160c7a0622cad5c174768724457322ce73b5525553f16dd4e9eb4d3be6355de3e868a435637144baea19033fb9f74765d75c92917533d4fe5b21f71643ef443d853c62590e23de60c8970a999a97f9c5499871ea6a2d763af96fc42bdf8c42a672a2931941f5fb23370bb8874b5b7bee89274837f322afbc9899abeb808ec4cb5ae44f0b4c0d39f29a57ddab6d62abe39da29c4d697a22cf05a3cb583d46201530615acc44ebbc1d0766e0efe7733330fd4811136e985f7e9032de543eeb418f104d0c240fb785247e3ea5ea1f336c72307b945f2634bf174c926f3cd9a7343088dc4b8bd5715efa25177ce1dc844a7be2f5090d2e3b1bc41216750d4a0b0492f277a683ed5c73c26981d2af0a87faf992408dcc252953980287c3d36053aa88223b65e50a6529c843fc86c992a0e6534f62a29572a4145d916bab12337d476909a368e342ec3ecd95a2c12c7430c95883c392ca3261f77f682cc823095fb89d831a1d143062dd7b16308571bbce90063ef21c0985a7772c643228f5b3e2c85a813cba34b48ce87ee75c8cf3eaaf1a3165ecc3c79590ba9650015f18a691892a446ec0d8a25428aad512eb3c5bdfbe8fb12c56789044658b3e0d1a0ee311e539c6c7c7588cfde5589e2f743aa71e632c043b534a22c171ecf6e2d5b2a29ed87f661a70c6ddd3d66a57d826c4886cbea8bee564156729ce1bba2d4c5c9b214b2dd04675a8502f87005fc0d46f942688ea6abc2a91615a3d8bd7469320aa3dfe79b8bdec33eff9317b7c7c6502e328f38d8d7ec86d078df6aa01c9132b4163f87c3cdda8a8b62f3d8787073fe179845c717529e06ca29a21422316aae8b7a52a3059b3f6064bf87cd5fd498301c8b30930522c6e2f4a1949665483b9037b1c4c620675ae87e9c2e16e64892c56d1e344bd7041e1ec4a45568804678597bdd31cc806b992e64a868950c1a1718cc24828292e009c17582eb550fb4d6352f475ab81a92d4fe411b4dbcb530607880c92d01813201c8a1cdbebc4a1e86e3249b1a1061a1a0e807b1012d3b4568789c56317ce276b4781d3079d4e592f07552d1a1a96631a7e202a9833d6f36ca847e212bff2ae478cf8f8f7a65ecec4e6f2c3638227791e8aa1aeee7cda237a66a01731d8dce79d25a1cfe455422a22f03ff1a1dbd5903fb59f68f7374ce73e63e664992b07e7c28d8498737a35405bc70496d49ba1a93f19710ccba92f9347cd23557d18439d10898a361eded0622740c71c30689f12c5dd1dd4060b31e532a780a32efb6030e9b4872e71706ec67020d0e41a01621c9ba7c738cca48fde58158d18e07cfa2bec0920a9b974d1e123b5a9fd95792c0e9cc71a81dd3f5eaae78b0b8e3330fcfebc1cc9e564ea2ed6ee040176208eb5875f07c5caf28b3fe83a4b5da2a30a3644c21071f06ef7f24c047f90e815f7842001bcfc1a0a87491cb272916c06e699a7194bedaa6640e4db2975ecf59cac802faab12212f96778baecb23ae897c0ec8b84352f01e3d41fdbb2075a7fed807edf88529267cc7a1dba46d47c0088437f11eb087601afd1d0b99e15de3578cb664fa869445595eb62033ec8d7c842acca974b553eda5a9d3cc85afea605a972c5c8de58d1289f6e03018d105dbc7020f3b5adc8226bf9b2686a8da8fb15d1011ddfd1c4afee3f3efe06cad826b73326e7367ff643aa16e17ef063b9144b0a6931d1255c4113ac028c783e92cafecb31d99f8034f185d64fccdf3470939756ab8d68da33c59bf72b86bfe3d1aa337f4cd5e1a919cf7d7953efe9c4e6c006944c23decbb81e126fd3e24fe5afadde284b6d2d0a5f18d23b0383e7afe30c28f828ba4a12c4a6a68078f5a976727a78df5d4ae778d5673b1f054df8b553c15914cfdf19760539d8101f5bd33097de0d7de69beff6e8cbc24114afbe58878eee8948ebf79280d651e466f150bdda0d934f116be9f0086097b74dfaf9e18fb0b1df6fb3e7e1bf0b55484bf97046a5855fe8a2687091dff1ba22e2b2c12b8462fc8060a666c83e8a1a384fc2a9f303133f25f1bdb43274fe9af6b8f739c633cb86aac4b2cdf60b937d020f2304a9b163862f0c86e89cda14c062afba20629ea777ba40587e18f28f5c9a936a7d65ed865cb1987f49e8c048b22df8eb9db1c7af114c92360c1765801724910de7c1d2d83c7339b6bf91fc635d48cf6fe49448f79083a3686bbb89d44422664660d9027375af3848136b47157745c96e6737788b66020de017c778a95583afa967360baca9c98c09e751f28c51e12bbbb5d6f33fea76fd1df80fb4a41ffa8247828471b905c11b158312034826de159d05129a28d65ce2aa4fa1c3edad6a77b12bf5469a7b2833853fa711b15fe23605b3cbb6412ff6a60d55a66a49f7558e27f6bed2be8b894d48cc415143a5f6f6a3db79c25be37f5a03722d15dcea4645b2f0bd57d04ac690584a0634efcab629205eae99417b312e434426434adf3fbc1f4b6b2e74920a2a7603416811c228bba629d8ca19cd86d00be7fb222da8c2c5ee32f30593f87eecfee1cec66ea6275e1f32f9f4ee994d8e00a3da1193f1340bd54ded88e2d67753c717c626f596102008492842f11d2c6762194c1406d5119e40003051db56c585bc4db48f3939236bf758270b5eda88207f786240f34d3d79174e29de503ec4d651df3f507e6d0469e7b8847d0340bfc7990968b5d51d98e2331147c2e70b44d97e310543e9577eece20c44ab0d703699ae13bd430adbc84d6f55811b9f8df3b74c43868f490dad5d55672d3498460fd51cd5388cdad2b92c22542083564a27d2176379c1d1da2a4b1e57f475d20f421f5ee98b6fb38d79d226cd12dd8f0c026a13c69d59e3d2ff3d260bf013af19f98d8b36ecfc277155cb91e595dd072944ad47118e88ddae982e5c0abff127ad46e5542015f7173ffa4ed6c173ce055563f12161b92189987f8995b4e053938d96b8327902894150919f13aefcd5532a47f9a110a5f7c507dcab9867384d0b8b8fb5219286de3b7326adf6d406ff44721bdbf5023e30c5ed2c753fe88117be4a25fcf1e993fa2e03817f415fbc2fe0d3c4b2b2463b5c2fec5650f910411443d316ab3b63f5c6283d751cf07e9f536ba0607bd7341da8c3820ba8f55ab889366e9f43a02d8a2b6b405265a52cbee4113ece4011d11560a43f76251b9c2886b3a87fa8af5131966099bb47e1d1b37d3e7d4b1b9c247bdedaf7c06610bf805818b100e066ce8e1dd074f176239299f6a9b62ae697bc658407d8c5936da23c6453a139e66124a42bb2e8d61669e593912b3083f7cbd79d240596ef42f3c42c6e8843d5a56f28da64a5d372fa2fb84c8d0dd3a262d31e15798dacc26b151c9175d614a8231990478aaca5afb691adb6cd18c6680e1f1895d81ad3fdc414c428d1b1e2caddc0470731c928af7976e0937a0814dcf89436da788b88403f560164e42506a7f837cbee3c25171fbdccbeeea004637cdecc995406e5797eb4f3aa228ae61e511918f1ad109fa279dea0f474c2da538fdf50823e1542df0afb61c95b4fbf45233a59ed2a0fcfa84d91c74f61cf33f95d8dc9a59d3af87a1e3cfbd9e47ec00ad08a5e15566a5b3392ce46e45e4d1d9387eda058fc8ca6b39d65db9e477ceab1dcc40229fbc32b1846cd40438e03725c00b4bf63af5d1b0b497182b9eefa1dac7256e88a85b0e3f68f8617f785fe66b527c3b41aea17dab99253bf6bef426f4f13b9b02be5ca568a9974b92a586aab97ef18df393702f619a03df41b029b04ce8537508dd3fcaa8b693a833bcafdb9bbfbe9f4de9ebf74c4e92f4ab102f0fd9603f1df8c20731923977dc60645ed1c1bf1b371747eff5e0ca87fadd35b757480747753fd03096c853d39827042ff3034cc6e6c14a0b26cef83a13f9d58b23e0ac4f3a9c3e5041bfd63aaa6ac709e689d6cbfc0a61b44d124fe7f7cf2fe1e67fee86fc801efeef2d84f1f2d685dd422fef0acc6f5f2b1cf3b263fd5521c67d835d5dc89aaef369c5197003f2e452697e3f51c02b10559f09d3aaeece102b87407dabe2af0d6f5e353e73a16ae8dfc7e2a8c6b31d7276860df9a985324c33ea2dc131c008df888930b73fbd5e2c1c6b72b8c58165938f213b5e4734890b6d52dc185008f368926da45c79e81846a528bfed6a45f41b6de3defc613771be35851a2f0d22cdbc3f47b0c451d8e2cea3535fbf77a10392158e3028afeed6130a5e765e4745784897b7f66461c6e2c49cf6fd295a8e17902163c6f5c1f0068a133780a47da167293b819b41115d0aaa6775d1bbf4ff893f806aab6039edded91af7a2a1c55a16886394980b7a101a02fa770b6b21ab7ce3e8577ced8965de36e12f12e3595b36d39051035ef7086841e48e4f098d05ebbefe9feff09216152f3f4500b0cfc4ef5ee430c30b968a38791b502b8ef82744f76d8aee985490c2db004d120dd2ceffb0734a52dae904899eba08889b85904d63a59dd0fee2f94c96a025d4847857a4939c47e70758ebf4f094ed979b891fdc46315acad43972282c5626bd950a7e7f586ce0bc54534648a3d8d8b8b07b930bfafd4b34b01e6d239187b84e65e1a20b62384d3aa878c72b6935c5bbf39d81d9e55853e6236c0649ad75a4036c8e4f0782596ebc9d17a93302174bbcf082c73e7b868ac042151ef7d9e418f8b20c8e5c641b37c674cf2b89c6bdd82da4a7ab49527189d03a2d08b85fad3ae80c5af3bbd00dcaf97d3df4609da0f301724cce84eaf27c2d332f4e612f15c0dabb62bbf50c4f7ee259ac9ca78a3c80c89f9c19f245e64f44c45f199ccde10fb85930d6397d370a1fb674ff89b5bb0cf37eda35f0f2396556013dc818fcee9cde19d4331de96b5771c23df43b6c512fe4f3a16e959db34b1fe46b01d1565e112c0d31f5bfb0d471bbd8226d7ab26e71197b2320eecd58298e1cf194ee3b636887e3532a69870271527608018e790d063316f3ea37d6e332b93c2e5ba3943a95c9fd80a9e4ea4901bec0ea97df679ebed0688654755d0cdc2d10b2f76ae0cd1ff846373f06f1ca8935a6257bf929254c8f83969583a65945278f997b56c026904d0c7403a7557b958239d43003ec4ddb674d25ee6379b489b7f4593e53e4a7892bbf90404ac4acb58a2d445101497c0f293ac0ac0db08b03c924c0a07fadc12df432dc772c8acbde8853cc478c4ef46da7cd9fbc7a0759b061be11418370a08c562211143c21778e25b77a018df9c53d72bf1742203bb1e3c4aebbf97c883f8121e71dab34cc9066a7fb9254fa0052b316b003bbb4bd793388c6c20848dcc6a52a35920c07f2ece7046f09f493fd6e5ff9e123f62679180bce2fb87fdcd25bb1aa32b8c6c73efd7f8c667f836c5efc9989d925884c4510ebaddc55845b29be38a26fe3d24d03aa233890bfd8a3fcffe84f15aff64a703edc82c8883dd81dcf69be7db063382d5de95c4b01bb0645a80ab96deabaa0fe5f0e66e44532efcec4e935f334856f7dec1313e668b00482aff2ad518380974ddcc3d61ac3d63a072f0b7027d19f52ddd78f257323cd8a8cc84af95b00dc7ed4548c989c6a693e68396f39e97988dd33e5fb8ad02f613e169effc24c216df58497fdeb160d8cc050b3c1d3d42a55de29738be2db3cfa3b46de94582d613a8d2a454b23f424d4778bb817290c82a62b1b80aa413926ca735425d10978908231205edc0948ef663a6631149bec189a484c105fb58ac768d33c18b99ac3771afc88fb085d729c9b5879f4f7f8813727ebdfda3123eab91a0d26899cadfa807d52ace5c73883e5fc7a41148f3f5a0dbc1316313791ebf78cdb594bb2a3d8b34f8b1f458a5a535799f25b6ba9d81ea570cf8d1aefda588db173a257fadd0943e8d58c61028857d62818db0056816f1de729dc4b19271d710662c8757ef5b072fb229c864652adf2dab147fc093dc07eb959b63d4fb89395adf8c38430b7a6d18d9710390b53a365cea7dd98dd2758764c225d9c39562b73c4c37cb8f8c7afcc499ad414ada498069b9ca9e9db2872823e6868b0339a07e23bf7d5e6d321249dc89f273d066ee3d641405efffb3d5074959829975bbb03601d3eab32c1ca40b478887097aed52ddcb6cd8fca5fddff809129496429685961785c3d35713d9086a02363051b2e7a8bcd34dba0e1541b5e68c7d8d0d71d78764631a65657764fd21b2a7719c9670068e81ccea51f1d9d7c584cba524e0b30ae38bfd73ab46d50b08856e2983d1823ca33b9eda2cacf1229f0bef7e9d88df4f90b2979bd0f141cd039275c9194e9aee55c02d83f65cfe7019a24db67a7a37379ac2998db8670c331f3f563f3fdad80bfa1d98a8eafad2880768ce4b5baa70861445784d12d397d667354696100bac92273bdf89e2deb3280ec89888b4fc4824b729fb428289e2be45401e485094e30285dc4a80086baa0da39685e7851de7217b8d783590f45017ad7a9b8196827565c91637ca39f45f4bc0d8ddef9c54905e9cdb793bfef8c9558c0b74ec3ad3d14bf231c2fe6d791eb541a0474df68db4e8c8ca1660696b19b004befa1c17d523ef87de0fd1032118d06e521c8cc289008de03d0204d2d3f6e9a90a5e5ca18bce5ccb2ca45848f9aef24828d5e4117e059ac5f3fd569a72f55394d43d297d1c539d21ae13e223ae56e9dd84176bdeb2ebf1f4d1cb531f1deb9bd3471f49831e68e883758ce9f34284a581eb893f62ebaea473506697601f1ed85905854072d536828fe8f2818b254d91aa7e123352b423b05ddb473c47698a01697e5417c688e1199931d638a8318dad521f54ed71e2bd086007c09a869105072145e2a949674d179a5fce76d28793699b75e95f308c99816dd23be9ad43ad05468692d4d29409926f6ce479368781921ee9fdde4fd63c8cdd0a42a30d9a8702340ae992eb9a6dee11ba0eb0a011a3998361a79310d15df8c7ac81c50118a43c661a3807db2952fa85c2a938ec4c937a1d897fe98115d66cd8c444481c22ee73c000e026a772fe97c64619951efd54870a04ab00291c5e28dae97713b07dcbed0581cabdcb60c2d814dc3a85be4b3320196df497e5d6e16f2873873f299bf1fb9a9c913a9c1ce6c95f9e41a068d313c4f4fa16cdf85669088b30d8fb3ba66f19a7d0c3ce387a64bfd31ee38c4cd347ab2373dbca17e60647cb55597ee812ffc94eaa2b37cae1d21301522339f3a377bb1e3c6bd65285fb59fbd033ef13596e93b09a51897c9caece536d9f92fcdabdcd67087da384fb53d74db343646fd9e3dcf86fda54fe430f3a122d1c46128b8ac64c5b4b318e6b4efbf13ce1c03840de5463ea13cb126e17d8c89ca213bddd8b37c1e1fee8fb0b3e6c4132ccb1c3782ce07fda5bb3a161149ade5534745e8422e6c711d0667c52a20da0742f02acfc44337facd412c1f0e1c192874df422b3630e4939d6eac28c8c86da53eb50d2142477d1ed7bfe7b30bacdcd48033567b416d3b3d68b6702ea03793168412ec9358d858f39ccccfebd924f1c3443387cdc793ff0a2dfa184aef1fe12c964ea487dbdb1feb340ffbd4ff825b5ac33c91cd72d095a804f2b6dbb4fc852a3baf51548ba50c8b182d2cc7b1e1aefc7d9baff96a2530fb6da2920385f053f3449bc9b25a7e7c1e705c599709200ce6aa04571e599f2e74955c8cd2a79fa564ad93850b68505a3f17e0d7365d7bcb1eb06b8d96436c653f9904c4fd3515b7c1a9c26cef72a211b710d32b9d611d1d5e8b152501430e26d21aa2257ab2b9847f8ca055b9eebe06c9867af80f78ef3e473904490b2aaba493f4bac49b4c14838c2df8f69f4c788b272d42e8dd1bd05e09c573cd4bedfd01a01ed1f6f0db73092251fd7b881ae944a92610e1f44fcc309eb5fc99e467ce2e3a66af089a720c45cce7004f3f477356089e34c0670366997c62eaf893d49602350aeeebf53dd96d6ef7c866862a9f7a3911a10289a8919ab3217343d684efe78182b4e47c6a196e6525d376d7e574c548b0e0d9d3c264b2fd781b0131d8d4a8c9823c5823ff30b575dec564e66f099bb732f066f1c214fde65c9240313a999b37c38390740efc37135a64764c5567cb94cf02d449ca84e8cf9fc788058e46c47259a32c80b9b60bac87ab17d0119df3004c35d000553a840caa4157fdc934d4f43b19773f9cc62b23c290be9da959decb7eeddf0d1b907c8f9a497b05670024583f750bf327b637831b5514978e77ac81f41b5925a74eebe546cef2b5dac8624c519ce9ea8c344bbb51d3784a8cac8f250baf7cb94573deee326092f4f545449d112ee3994b932b7b48d6a23f413adfef977ef05de9f043a3cd0f717059b08685e5b27a0e32f1e0d8c56d8a81190f5305ec50378a8557011bcd917e6263b42ce45f8f677482b2ecf676757980783ffb722feb85bb293b187632f9a9eca2c5bf4d4952bd7bd80c4b079cf5d011e26e586f68faf50624ffb2f629f634e91705108d2f915b57c4d63e04c118923b732e1fbdb3be49c949a544b3c9e6ed855f6fdb918e71ec3fa60bc1254f9c123771f75f8935d4ff09928a1cb3f420a59577683eeba180453b0d2b86fc918443ab0d73f2bebb2e3d446f415b644c2d1ee7730aa523e6bbf48baf941c0ac424f24858d893b00eed5aa5f4bab24d0f866952f0d548f9ec7d50fc276636eacba79c3f8f5dfbf00b9cce42fb3d563b65239e3bf91be35df3bb61fc968511a53056c2c29a46ff5623cde8fb676651d947b8195fa38e6b3fc4f8bfca77cad2d713e913c993226b4294d40e0af211b91a807e276c9c70dd90976079c37ba7ce7bab3373151e5954072142d597dfbb3e1c3c18aae3b549511b8eadee01f6f519c05b5d618ef1eea96661c420f8098df22250976272c357a54b0599ea37497b6d91af59c7b38efb57fc92c245d8eb98ff821bcd41213d11733d1a02596eb402b2a5597e690560f10b1351e14a9d48881d2923e42ec6a24386fa000eaacbd14ca54c4cc897d13647a8979b94097f0eaa08f4b38775fd92112c24da145394daa20b148c09f4797b81fcc780639772142674d9e1f01ba531ad782a8af7c43a0f8c3f187551ded45c884a4e9bd3041fed047afb7bef68a913607df07ecff55d798ba4535506449b3ac48718ea0dfcd3de2c2d79bea64bab6fd9db62472081a21516cd740a0d7853d5109eac205e4456d9d0ca86dbc2899cd084cc4da830131932cd27ffeee3b660cacb5f968049ddb374c2d3eb29d3a1dcaa46d88d57dfe5e7a00a674bb6530494d9b0810414e6b0035f2ea9a32d7061cc73f091ce9ea51eb85eb34867cc47ffc98b7342e1ed7c17afbcccd7d70d3bd69b306c86a33cd17ace993c3282189ef7afcf6af990314ee1982b35cd30098000f593d7e891955676e06b4e92e64c1de738df4f5e3634df18f20cbc4f45db5c8afae50adea7a63f1a86cc3cc7079bff1352087660defadb0dfe370a6f4f711772e2ad551970a52fea280969f292f2c7b6717961d09e2f3586863114250f269b6b735303ce801ae68f1425f129d81f4d8a847905093947e39019e65a059cfdb2eab5f710dfda25405dab4696b41053bba792bb15de2b3a21edc35b6ea2b834a9aa215f5c6585dec3d86a2679b1aa32608a8d295f820e1dc7765a1e54d88f4d93f795e4591a73f7e2a9b7c3ca8d4b6ad20c9ed4a6a2463cba109291d7cd76e3d3e82cdb49f0c1e7a31b3127c710fe145e5088f5f9c1de968a2b8f0f47a39d3f53a11bf7a8a7dde4b8a7b768717508393ae9741883a56ab548ac656b204c6eaf32e085fde9ba02b6236e19ca237173df890314ae69ad0811ec46b5c018e740c18e47e74a863df59cd3c6ccca84286adb8c7e2db25044f488787b477c984c0368f34402649fbbdc04b86d8de5ce63f2518086e347c4e9166ac9940bfd6190bc6caec8443e7877d13c0c0124deb4df9ae9557e2fd65e6ed3d18a8dc38a5068284f9ed4d6376e5874197aa173f14e0f70005f7f3495e37d2fe5b8b067e49fba959f5ff86bbbc4de85c51d1ebfc7a71ded489e9ca1a53c0efd9f0b2d1a6cb464586c5f2558b53beb25e4e2b4705dc7ee46c32eac96036f7e1d0a8c3ed8f7b90cd20d35e551c0f0f086d9d96e71821e56257be69b27851e137c1949074f3125c30804bc2517fe4dc2940aaffc6b6df04044a7f44e1c261d7fdb6496fa82b8343888d3198518a602b194a80d0abb8012c3bf2866eea2ffaab3057768c448170a9c35597b83a902b79a6948ea08abf5c8ce07bffdb0fa954e1eb48722ad188d0820799ee627fa7bebb027cf24233f2742347e816bbf3934e42762202ad0caecfb116747b02ad68a5a0e9cc3c4b179cdbb658d35ba1fc08942485a83daf7fde926011f82877b0d2461f0a0d357547e62f7fde09e2283cbed5a1050c620b1472f6530f7f08090c7658ab843f7faa9d4ca79d475996cb85276eb4e6d22bb60d572aa68b5c09332bb0ba484a14174272ece091e1647dad43e7c7d810f9c051193fab6cc39d4a50b8f5d074ebddb8d8e098cd75b54ace581d1ad42fe81511bdb72cd2a42dc3a6edbcb255edccc12adb66ac22f3cd113e5ae3ba7e146a55aa414e7a6c831e3a1942e2ac847e2d38ef0481c588876e6404bf7a01af9796468b4422464858b15c2876b0065b332dd0366c9706179b5a1e8deef0d154026421153a127cfc71cea65f1d0a10ac35be5176ab36a515eb90acce86ca383993026c2331df6c53e8c6e30059adb50a48531bb278d131e49b25eade29a186c7664e89d57a7f4ba5d5e2ac1ada08d3fc4a8d4ed18fc8660f0a4eb8fa46acdcc92a969a19175d7758659988da3d947664fdb4922dd2ffa2478a0fa639a21fae373a90190c08af6c29f78840621e0c9ffa015aa430a7cfe15b261966f7ed4259982dc59a480dac9b9b14c0b3cb8cf108040f1a54140135869e95c3ca2cd88623c0a5840223b36701b953017ea474d9b4b651a3a448b52ef9a2798fe5f9c6b32365010420db53145ee17ea549e0031ec1953f0fda1bc24cabc2c4ccd115400dcefcd90bb",
++   "kind": 2,
++   "content": "73796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e7468657469632073796e74686574696320",
++   "author": "57cf7cb8cc38a3325df4215252234604",
++   "after_entries": 2
++  },
++  {
++   "sealed": "8358768b0150128c5be65cf3e0002a7158df1b9f2656504d68c4198a95da3f0bff958da7c6cb64025820badfc8530dceb500566a2ac6cc31450fb53c7a1443bb9eb72e16bcb248fc8dc90248ab4c78ce17b47fa601008058208e6f788fa3a8601ca68e22700d8ac071ba49e67c335a5cfb6ec4821ffd681eca59021048d0285c27879ed406afc415bd315293eb1fb00acb75d414526da83156d98d07ced06406a47558935bb7702ab2ed4645cdf21dfa6e2d91761fca47a9cb40d1bb7a59f4a5c6d5d8045f13b4fa3a61410761d54afdddc1be42aa5dc53e993ada9220944eb4bffe0f422ea0f540713029d976cd09bc65a8f0e7f23f44f749d10334f1cbe808ca2c0a51f25b8cc575a2d262ec8ca915d19d35e2040ccca7673b8a6b2c202053fb3061ac778c60d0af0f8e9eed56fb7a7379edbe48c6173ac645e8f375087e675cecb0fa48075aa88203c95fa962dd1d60b6cb1d977a5a373ef14b4e1fe3248b81230854c3769518257bbb59c025a489189566a82cfbc7684f38a0601455556c0f23649989a2c2740b98919724512a49b4f809667392dcf21b0f1fc159f96beddb58b0da419603b2aaa199cd3cb4b2449195f459f3c7e34034656e8f96785fb67fa4cdfbdbec3b5184d55cce3ecfcb9175e83c46a3f4f795c5aee03f285bf19bae5214c5388079970d01fcc0de61e5c54578b2d3dcb4c88175b9b7b8437d24b4674789b7607fd423ac97ac993615775e833f4ebbcd80c788d45bbeb01c8d17c28c9285ba4e0a08826be48c55178b6d4c7ffef58d4cf872bc3f39b4c1a16cf15d37f15b68223dbd2599c70a32447a4a0cba1a079d31782761bc71e3094f4eabe22791d4032235d483457cb428b55f6458b6ebc2f9fa91bc2734916feeaed3d5b69a526fe6a4f12588d7547d31584084e7050d2acb180ba1b2f8a9e8d9b0f5f05ba249d04963ead310fc82bbae35fbf956d6c94aaeb1dabdd5dcc13621f661640815b90bd6e427785a497959286f29",
++   "kind": 2,
++   "content": "616e6f746865722073796e74686574696320626f6f6b6d61726b",
++   "author": "4d68c4198a95da3f0bff958da7c6cb64",
++   "after_entries": 3
++  },
++  {
++   "sealed": "83589c8b0150128c5be65cf3e0002a7158df1b9f2656504d68c4198a95da3f0bff958da7c6cb64025820badfc8530dceb500566a2ac6cc31450fb53c7a1443bb9eb72e16bcb248fc8dc90248ab4c78ce17b47fa600008282504d68c4198a95da3f0bff958da7c6cb6401825057cf7cb8cc38a3325df4215252234604015820b46dff131cb61d0f997add09e112c27c9e1921aabba328b3040429a489b361375902109efc6b9f36008289096dc1ea938c8d367dfe7409b0d177efaaf2660419f17923846483cf2ba486adf92097eb5aa995b87502f647a3f301fb119d699b3037afba6565793a29799368075741d059790eb3c4ca218eec655e6519626f695c8f9f680de72f1dcd6b7269e746521c4fb72fd0303b929350f1c2c590000727a808be7745f90d42e622ab2ed624aff7673bb480dda3807a24a95cf3d0f1cf37a55a7a3feec9a90cde4536048f7f3cdde5fe0b07287245d4b0ea5c34f049613ab5dbb91d8d174d3c007429327922b7850d49712174c51648bbe7d950690e42b7b00800b01bf0dde1ab95527b7e0ff8f22a082c23c84b61ea3a82104ac7f58f5b9040e4b5d6eed59809203b521683733c02d783e5571f0fd202d9e92ee564a0deff1aa9eed259e549f388e9d5e6d82d49026ef454e09dcf089750337a3f59ca086c9dc85c5d3563fe5dc2872dd0b5951888751bed65c35ef65b419ae1af034698de1b7b82f274b26dee70240f1c1576302618aee37ec4d52a75c2475c1a8205713baa72570ce3cd17e99cd762336e1ee92269bc5653551f7be0c403676857acabf33882597388428ec4b32c04348eea4bc44fb80a03f68ea98d518765ae959c3b251a58654ce73ce617199381e84ac7041b2c6f5264939908d2b363609ef39c8535f1d2b997f112431e71853b8ad31241386d2c23ac4c36a31438e447a97f5183097d1cb9cd52882e8df04e6ec7479ffc0f1d9ed15840b41ba644ec5ab07da49013ceb5b4d2509b4dcf8375e43d96a36d898488480472bbe7cb66f9e2ea3c02775178132bad0ce7cd2d9fc9607d8ef22387205c79dc6b",
++   "kind": 2,
++   "content": "73796e74686574696320736e617073686f74",
++   "author": "4d68c4198a95da3f0bff958da7c6cb64",
++   "after_entries": 3
++  }
++ ],
++ "pairing": {
++  "code": "8342-0JQD-DNTX-Z9J5-HJC9-PKF8-F0",
++  "mailbox": "2d93e0b004dbcd3e377260791817252c",
++  "name": "Synthetic Mac \u00e9",
++  "request": "825820758d47a7ba28bdcee601528e868e3603d85fca92fd6edfe6350286ab0ed3525b58abf23a4e7cc42d837b54cc8a1b309632595da60a19c2e582f3df6ba32f8d2003d526070b6ed9274a4ba0e6344b034fe835c05fd301634d2b1247f0f5c89aced8dc21bdac1fcf159d0377e7670d24afaf3479186e8dc15deb21352a69c83d2393392af2c2af240ea82cced54ee0727dd6c10e939822b57e0af7e250c9b58d30ed5f545c7a35b1fb02079789fafa6b85850bc3370a4fac8d0fb192cb09c8b873c161d4a490192a6799ef829fad",
++  "answer": "825820e421c83d0a23476ba4384a488a699cc68e86d0e31c3b5120f40af3d97f3374725846adba491d77729a3484dbb24a58c06250bc4df62da83e0ccc24436611894c0986987b49aaf0e181009ad904ab1bf9e86e14aa95abc2a502380ebb9709f024383fe1d37fc147eb"
++ }
++}
+diff --git a/components/stainless_sync/types.h b/components/stainless_sync/types.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ddbf55344b500e33eba22e2e8b2f4b8792e63696
+--- /dev/null
++++ b/components/stainless_sync/types.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_TYPES_H_
++#define COMPONENTS_STAINLESS_SYNC_TYPES_H_
++
++#include <array>
++#include <cstdint>
++
++#include "base/types/expected.h"
++
++namespace stainless_sync {
++
++// The only version of the format so far.
++inline constexpr uint64_t kVersion = 1;
++
++// Random for a group, and the start of the hash of its keys for a member.
++using Id = std::array<uint8_t, 16>;
++using Hash = std::array<uint8_t, 32>;
++// An uncompressed P-256 point.
++using Point = std::array<uint8_t, 65>;
++// ECDSA with P-256 and SHA-256: r, then s.
++using Signature = std::array<uint8_t, 64>;
++
++enum class Error {
++  kDamaged,
++  kTooLarge,
++  // From a newer version of Stainless.
++  kNewerVersion,
++  kOtherGroup,
++  kBadSignature,
++  // From a device that does not belong to the group.
++  kNotAMember,
++  // The list of members cannot change like this.
++  kNotAllowed,
++  // This entry is in the list already.
++  kNotNext,
++  // The server showed this device another list of members.
++  kForked,
++  kMissingEntries,
++  kMissingBatches,
++  // This member has no key for the data.
++  kNoKey,
++};
++
++template <typename T>
++using Result = base::expected<T, Error>;
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_TYPES_H_
