@@ -4,8 +4,8 @@ use reqwest::blocking::{Client, Response};
 use reqwest::{Method, StatusCode};
 use stainless_sync::{
     Authorization, Change, Entry, Group, GroupKeys, JoinAnswer, JoinRequest, Kind, MAX_PAIRING,
-    Opened, Page, PairingCode, Position, Progress, Request, Sealed, SecretKeys, decode_list,
-    to_hex,
+    Opened, Page, PairingCode, Position, Progress, RecoveryKey, Request, Sealed, SecretKeys,
+    decode_list, to_hex,
 };
 use stainless_sync_server::{Limits, Settings, Store, serve, unix_seconds};
 use std::collections::BTreeMap;
@@ -14,6 +14,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MARKER: &[u8] = b"https://synthetic.example/marker";
+
+fn new_keys() -> SecretKeys {
+    let mut secret = [0; 32];
+    aws_lc_rs::rand::fill(&mut secret).unwrap();
+    SecretKeys::from_device_secret(&secret).unwrap()
+}
 
 struct Server {
     url: String,
@@ -58,10 +64,8 @@ impl Server {
 
     /// A group with one device.
     fn device(&self) -> Device {
-        let keys = SecretKeys::generate_device().unwrap();
-        let mut secret = [0; 32];
-        secret[..16].copy_from_slice(&keys.id());
-        let recovery = SecretKeys::from_recovery_key(&secret).unwrap();
+        let keys = new_keys();
+        let recovery = RecoveryKey::generate().unwrap().keys().unwrap();
         let (group, entry) = Group::create(&keys, &recovery, unix_seconds()).unwrap();
         let invitation = self.invite(unix_seconds());
         assert_eq!(self.create(&invitation, &entry), StatusCode::CREATED);
@@ -120,7 +124,7 @@ impl Device {
 
     /// Adds another device to the group, which reads the list from the server.
     fn add(&mut self) -> Device {
-        let keys = SecretKeys::generate_device().unwrap();
+        let keys = new_keys();
         let added = [keys.member().clone()];
         self.change(&Change {
             add_devices: &added,
@@ -212,8 +216,8 @@ impl Device {
             }
             for batch in page.batches {
                 contents.extend(self.apply(&batch.sealed));
-                self.position = batch.position;
             }
+            self.position = page.position;
             if page.more == 0 {
                 return contents;
             }
@@ -361,7 +365,7 @@ fn a_lost_answer_does_no_harm() {
     assert_eq!(second.post("/v1/batches", batch), StatusCode::UNAUTHORIZED);
 
     // Two devices change the list at the same time.
-    let added = [SecretKeys::generate_device().unwrap().member().clone()];
+    let added = [new_keys().member().clone()];
     let change = Change {
         add_devices: &added,
         ..Change::default()
@@ -414,8 +418,8 @@ fn waiting_ends_with_news() {
 fn only_invited_groups_and_members_get_in() {
     let server = Server::start(Limits::default());
     let device = server.device();
-    let keys = SecretKeys::generate_device().unwrap();
-    let recovery = SecretKeys::from_recovery_key(&[7; 32]).unwrap();
+    let keys = new_keys();
+    let recovery = RecoveryKey::generate().unwrap().keys().unwrap();
     let (_, entry) = Group::create(&keys, &recovery, unix_seconds()).unwrap();
     assert_eq!(server.create("0000", &entry), StatusCode::FORBIDDEN);
     let old = server.invite(unix_seconds() - 8 * 24 * 60 * 60);
@@ -428,7 +432,7 @@ fn only_invited_groups_and_members_get_in() {
     let invitation = server.invite(unix_seconds());
     assert_eq!(server.create(&invitation, &entry), StatusCode::CONFLICT);
 
-    let stranger = SecretKeys::generate_device().unwrap();
+    let stranger = new_keys();
     let stranger = Device::new(&server.url, stranger, device.group.clone());
     assert_eq!(
         stranger.get("/v1/entries").status(),
@@ -457,7 +461,7 @@ fn limits_hold() {
     });
     let mut first = server.device();
     let second = first.add();
-    let added = [SecretKeys::generate_device().unwrap().member().clone()];
+    let added = [new_keys().member().clone()];
     let third = first.entry(&Change {
         add_devices: &added,
         ..Change::default()
@@ -572,7 +576,7 @@ fn a_new_device_joins_with_a_code() {
         let joined = scope.spawn(|| {
             // As the user types it on the new device.
             let code = PairingCode::from_text(&code.to_text()).unwrap();
-            let keys = SecretKeys::generate_device().unwrap();
+            let keys = new_keys();
             let request = JoinRequest::new(&keys, "Synthetic Mac").unwrap();
             std::thread::sleep(Duration::from_millis(300));
             let request = code.seal_request(&request).unwrap();

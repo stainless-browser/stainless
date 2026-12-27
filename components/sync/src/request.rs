@@ -104,6 +104,10 @@ pub struct Page {
     /// 1 if there are more batches, otherwise 0.
     #[n(2)]
     pub more: u64,
+    /// Where to go on after applying all of this. It can be higher than that of the last batch,
+    /// because snapshots replace batches.
+    #[n(3)]
+    pub position: u64,
 }
 
 impl Page {

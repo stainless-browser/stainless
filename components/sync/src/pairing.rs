@@ -1,6 +1,7 @@
 //! How a new device and one of the group find and trust each other with a one-time code. The server
 //! passes on two messages that it can neither read nor change.
 
+use crate::base32;
 use crate::crypto::{self, Key, TAG_LEN};
 use crate::{Error, Group, Hash, Id, Member, Result, Role, SecretKeys, VERSION};
 use minicbor::{Decode, Encode};
@@ -14,8 +15,6 @@ pub const MAX_DEVICE_NAME: usize = 100;
 const MAILBOX_LABEL: &[u8] = b"Stainless sync mailbox 1";
 const REQUEST_LABEL: &[u8] = b"Stainless sync join request 1";
 const ANSWER_LABEL: &[u8] = b"Stainless sync join answer 1";
-/// Crockford's Base32, as for recovery keys.
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 16;
 
 /// 128 random bits, which a paired device shows and the new one gets from the user.
@@ -117,52 +116,13 @@ impl PairingCode {
         Ok(Self(Zeroizing::new(crypto::random()?)))
     }
 
-    /// 26 letters and digits in groups of 4, without I, L, O and U.
+    /// 26 letters and digits in groups of 4.
     pub fn to_text(&self) -> Zeroizing<String> {
-        // Two more zero bits fill the last character.
-        let bits = u128::from_be_bytes(*self.0);
-        let mut text = Zeroizing::new(String::with_capacity(32));
-        for index in 0..26 {
-            if index > 0 && index % 4 == 0 {
-                text.push('-');
-            }
-            let value = match index {
-                25 => bits << 2,
-                _ => bits >> (123 - 5 * index),
-            };
-            text.push(char::from(ALPHABET[(value & 31) as usize]));
-        }
-        text
+        base32::encode(self.0.as_slice())
     }
 
-    /// Accepts lower case, spaces, dashes, and letters that look like digits.
     pub fn from_text(text: &str) -> Result<Self> {
-        let mut bits = 0_u128;
-        let mut count = 0;
-        for character in text.chars() {
-            if character == '-' || character.is_ascii_whitespace() {
-                continue;
-            }
-            let character = match character.to_ascii_uppercase() {
-                'O' => '0',
-                'I' | 'L' => '1',
-                other => other,
-            };
-            let value = ALPHABET
-                .iter()
-                .position(|&known| char::from(known) == character)
-                .ok_or(Error::Damaged)? as u128;
-            count += 1;
-            bits = match count {
-                ..=25 => bits << 5 | value,
-                26 if value & 3 == 0 => bits << 3 | value >> 2,
-                _ => return Err(Error::Damaged),
-            };
-        }
-        if count != 26 {
-            return Err(Error::Damaged);
-        }
-        Ok(Self(Zeroizing::new(bits.to_be_bytes())))
+        base32::decode(text).map(Self).ok_or(Error::Damaged)
     }
 
     /// Where the server keeps the messages. It says nothing about the code.

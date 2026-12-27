@@ -169,12 +169,22 @@ class Group:
         return cbor([header, ciphertext, author.sign(message)])
 
 
+def base32(data):
+    """Crockford's, in groups of 4."""
+    count = -(-len(data) * 8 // 5)
+    bits = int.from_bytes(data, "big") << count * 5 - len(data) * 8
+    text = "".join("0123456789ABCDEFGHJKMNPQRSTVWXYZ"[bits >> 5 * index & 31]
+                   for index in reversed(range(count)))
+    return "-".join(text[start:start + 4] for start in range(0, count, 4))
+
+
+def recovery_text(key):
+    return base32(key + sha256(b"Stainless sync recovery key 1", key)[:3])
+
+
 def pairing(group, member):
     """The code that a device shows, and the two messages."""
     code = fixed("pairing code", 16)
-    bits = int.from_bytes(code, "big") << 2
-    text = "".join("0123456789ABCDEFGHJKMNPQRSTVWXYZ"[bits >> shift & 31]
-                   for shift in range(125, -1, -5))
 
     def seal(name, content):
         salt = fixed("pairing " + name)
@@ -183,7 +193,7 @@ def pairing(group, member):
 
     head = len(group.entries) - 1
     return {
-        "code": "-".join(text[start:start + 4] for start in range(0, 26, 4)),
+        "code": base32(code),
         "mailbox": hkdf(code, b"", b"Stainless sync mailbox 1")[:16].hex(),
         "name": "Synthetic Mac \u00e9",
         "request": seal("request", [1, member.public, "Synthetic Mac \u00e9"]),
@@ -224,7 +234,8 @@ def main():
 
     vectors = {
         "devices": [describe(member) for member in (first, second, third)],
-        "recovery_keys": [{"id": member.id.hex(), "key": member.secret.hex()}
+        "recovery_keys": [{"id": member.id.hex(), "key": member.secret.hex(),
+                           "text": recovery_text(member.secret)}
                           for member in (recovery, new_recovery)],
         "group": group.id.hex(),
         "entries": [entry.hex() for entry in group.entries],

@@ -332,10 +332,17 @@ impl Store {
                 page.more = 1;
                 break;
             }
-            page.batches.push(StoredBatch {
-                position: unsigned(row.get(0)?)?,
-                sealed,
-            });
+            let position = unsigned(row.get(0)?)?;
+            page.batches.push(StoredBatch { position, sealed });
+            page.position = position;
+        }
+        if page.more == 0 {
+            let last = self.database.query_row(
+                "SELECT last_position FROM groups WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            page.position = unsigned(last)?;
         }
         Ok(page)
     }

@@ -1,3 +1,4 @@
+use crate::base32;
 use crate::crypto::{self, Key, Point, TAG_LEN, hpke, random};
 use crate::{Error, Group, Id, Result};
 use aws_lc_rs::agreement::{self, ECDH_P256, ParsedPublicKey};
@@ -12,6 +13,8 @@ use zeroize::Zeroizing;
 pub(crate) const SIGNATURE_LEN: usize = 64;
 
 const MEMBER_LABEL: &[u8] = b"Stainless sync member 1";
+const DEVICE_SIGN_LABEL: &[u8] = b"Stainless sync device sign 1";
+const DEVICE_AGREE_LABEL: &[u8] = b"Stainless sync device agree 1";
 const RECOVERY_SIGN_LABEL: &[u8] = b"Stainless sync recovery sign 1";
 const RECOVERY_AGREE_LABEL: &[u8] = b"Stainless sync recovery agree 1";
 const WRAP_LABEL: &[u8] = b"Stainless sync group key 1";
@@ -75,6 +78,47 @@ fn wrap_aad(group: &Id, epoch: u64, member: &Id) -> Vec<u8> {
     [group.as_slice(), &epoch.to_be_bytes(), member].concat()
 }
 
+/// 256 random bits that the user writes down. They bring back the group without any device.
+pub struct RecoveryKey(Zeroizing<[u8; 32]>);
+
+const RECOVERY_TEXT_LABEL: &[u8] = b"Stainless sync recovery key 1";
+const RECOVERY_CHECKSUM_LEN: usize = 3;
+
+impl RecoveryKey {
+    pub fn generate() -> Result<Self> {
+        Ok(Self(Zeroizing::new(random()?)))
+    }
+
+    fn with_checksum(&self) -> Zeroizing<[u8; 32 + RECOVERY_CHECKSUM_LEN]> {
+        let mut data = Zeroizing::new([0; 32 + RECOVERY_CHECKSUM_LEN]);
+        let checksum = crypto::sha256(&[RECOVERY_TEXT_LABEL, self.0.as_slice()]);
+        data[..32].copy_from_slice(self.0.as_slice());
+        data[32..].copy_from_slice(&checksum[..RECOVERY_CHECKSUM_LEN]);
+        data
+    }
+
+    /// 14 groups of 4 letters and digits. The last 24 bits are a checksum.
+    pub fn to_text(&self) -> Zeroizing<String> {
+        base32::encode(self.with_checksum().as_slice())
+    }
+
+    pub fn from_text(text: &str) -> Result<Self> {
+        let data: Zeroizing<[u8; 32 + RECOVERY_CHECKSUM_LEN]> =
+            base32::decode(text).ok_or(Error::Damaged)?;
+        let mut key = Zeroizing::new([0; 32]);
+        key.copy_from_slice(&data[..32]);
+        let key = Self(key);
+        if *key.with_checksum() != *data {
+            return Err(Error::Damaged);
+        }
+        Ok(key)
+    }
+
+    pub fn keys(&self) -> Result<SecretKeys> {
+        SecretKeys::from_recovery_key(&self.0)
+    }
+}
+
 /// The private keys of a member. In the browser those of a device stay in the Secure Enclave
 /// instead.
 pub struct SecretKeys {
@@ -84,16 +128,16 @@ pub struct SecretKeys {
 }
 
 impl SecretKeys {
-    pub fn generate_device() -> Result<Self> {
+    /// The keys of a device that keeps 32 random bytes, because it has no Secure Enclave.
+    pub fn from_device_secret(secret: &[u8; 32]) -> Result<Self> {
         Self::derive(
             Role::Device,
-            &Zeroizing::new(random()?),
-            &Zeroizing::new(random()?),
+            &crypto::hkdf(secret, b"", &[DEVICE_SIGN_LABEL]),
+            &crypto::hkdf(secret, b"", &[DEVICE_AGREE_LABEL]),
         )
     }
 
-    /// The keys that belong to the 32 bytes of a recovery key.
-    pub fn from_recovery_key(key: &[u8; 32]) -> Result<Self> {
+    pub(crate) fn from_recovery_key(key: &[u8; 32]) -> Result<Self> {
         Self::derive(
             Role::Recovery,
             &crypto::hkdf(key, b"", &[RECOVERY_SIGN_LABEL]),

@@ -23,6 +23,30 @@ person, not for each device.
 [Caddy](https://caddyserver.com) gets the certificate and renews it. To check that it works, open
 `https://sync.example.com/v1/health`: the page is empty and there is no error.
 
+## Try it
+
+`stainless-sync` is a device without a browser. It syncs short texts, and two folders are two devices. Use it only for test
+data: the folder has the keys and texts unencrypted.
+
+```sh
+cargo install --locked --path components/sync-client
+stainless-sync --device ~/sync-a create --server https://sync.example.com --invitation INVITATION
+stainless-sync --device ~/sync-a add
+```
+
+The first command prints the recovery key, the last one a code. In another terminal, enter that code, and then agree in the
+first one:
+
+```sh
+stainless-sync --device ~/sync-b join --server https://sync.example.com --name "Second device"
+stainless-sync --device ~/sync-a send bookmarks "Hello"
+stainless-sync --device ~/sync-b receive bookmarks
+```
+
+`devices`, `remove`, `recover` and `snapshot` try the rest, and `stainless-sync --help` lists everything. For a server whose certificate
+this computer does not know, add `--certificate FILE.pem`. When you are done, delete the two folders and
+run `cargo uninstall stainless-sync-client`.
+
 ## Settings
 
 Put them in `.env` and run `docker compose up -d` again.
