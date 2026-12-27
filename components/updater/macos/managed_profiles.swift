@@ -114,6 +114,47 @@ struct ManagedBackupCatalog: Decodable, Sendable {
     }
 }
 
+/// What an encrypted backup file says about itself.
+struct EncryptedBackupSummary: Decodable, Equatable, Sendable {
+    let createdUnixSeconds: UInt64
+    let label: String
+    let browser: ManagedProfileBrowser
+    let files: UInt64
+    let bytes: UInt64
+    let hasVault: Bool
+    let keychainKeys: UInt64
+    let missingKeychainKeys: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case label, browser, files, bytes
+        case createdUnixSeconds = "created_unix_seconds"
+        case hasVault = "has_vault"
+        case keychainKeys = "keychain_keys"
+        case missingKeychainKeys = "missing_keychain_keys"
+    }
+
+    var details: String {
+        let date = Date(timeIntervalSince1970: TimeInterval(createdUnixSeconds)).formatted()
+        let size = Int64(clamping: bytes).formatted(.byteCount(style: .file))
+        return [
+            "Profile: \(label), saved \(date)",
+            "\(files) files, \(size)\(hasVault ? ", with a vault" : "")",
+            "Browser: \(browser.summary)",
+            missingKeychainKeys == 0
+                ? "Cookies and saved passwords work on another Mac too."
+                : "Without \(missingKeychainKeys) of its Keychain keys. Some cookies and saved passwords work only on the Mac and account that saved them.",
+        ].joined(separator: "\n")
+    }
+}
+
+struct EncryptedBackupExport: Sendable {
+    /// None is the profile that Stainless uses without the chooser.
+    let profile: ManagedProfile?
+    let file: URL
+    let passphrase: String
+    let includesKeychainKeys: Bool
+}
+
 enum ManagedProfileMode: String, Encodable, Sendable {
     case standard, incognito, guest
 }
@@ -130,10 +171,11 @@ private struct ProfileReply: Decodable {
     let metadata: ManagedProfileMetadata?
     let catalog: ManagedBackupCatalog?
     let backupID: String?
+    let archive: EncryptedBackupSummary?
     let safeMode: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case state, message, metadata, catalog
+        case state, message, metadata, catalog, archive
         case protocolVersion = "protocol_version"
         case backupID = "backup_id"
         case safeMode = "safe_mode"
@@ -370,10 +412,65 @@ struct ManagedProfilesRuntime: Sendable {
             let label: String
             let confirmed: Bool
         }
-        let reply = try exchange("profile-recovery",
+        return try restored(exchange("profile-recovery",
             input: JSONEncoder().encode(ProfileRecoveryRequest(
                 request: Payload(backup_id: backup, label: label, confirmed: confirmed))),
-            terminalState: "restored")
+            terminalState: "restored"), label: label)
+    }
+
+    func export(_ export: EncryptedBackupExport) throws -> EncryptedBackupSummary {
+        try requireRecovery()
+        struct Payload: Encodable {
+            let operation = "export"
+            let profile_id: String?
+            let file: String
+            let passphrase: String
+            let keychain_keys: Bool
+            let confirmed = true
+        }
+        return try summary(exchange("profile-recovery",
+            input: JSONEncoder().encode(ProfileRecoveryRequest(request: Payload(
+                profile_id: export.profile?.id, file: export.file.path, passphrase: export.passphrase,
+                keychain_keys: export.includesKeychainKeys))),
+            terminalState: "exported"))
+    }
+
+    func inspect(file: URL, passphrase: String) throws -> EncryptedBackupSummary {
+        try requireRecovery()
+        struct Payload: Encodable {
+            let operation = "inspect"
+            let file: String
+            let passphrase: String
+        }
+        return try summary(exchange("profile-recovery",
+            input: JSONEncoder().encode(ProfileRecoveryRequest(
+                request: Payload(file: file.path, passphrase: passphrase))),
+            terminalState: "inspected"))
+    }
+
+    func restore(file: URL, passphrase: String, label: String) throws -> ManagedProfile {
+        try requireRecovery()
+        struct Payload: Encodable {
+            let operation = "import"
+            let file: String
+            let passphrase: String
+            let label: String
+            let confirmed = true
+        }
+        return try restored(exchange("profile-recovery",
+            input: JSONEncoder().encode(ProfileRecoveryRequest(
+                request: Payload(file: file.path, passphrase: passphrase, label: label))),
+            terminalState: "imported"), label: label)
+    }
+
+    private func summary(_ reply: ProfileReply) throws -> EncryptedBackupSummary {
+        guard let archive = reply.archive else {
+            throw profileError("The helper did not describe the encrypted file.")
+        }
+        return archive
+    }
+
+    private func restored(_ reply: ProfileReply, label: String) throws -> ManagedProfile {
         guard let metadata = try reply.metadata?.validated(), metadata.profiles.count == 1,
               let profile = metadata.profiles.first, profile.label == label else {
             throw profileError("The helper returned an invalid restore result. A new identity may already be registered; refresh profiles before retrying.")
@@ -857,6 +954,9 @@ final class ManagedProfileRecoveryWindow: NSWindowController, NSWindowDelegate, 
     let refreshButton = NSButton(title: "Refresh Profiles / Backups", target: nil, action: nil)
     let moreButton = NSButton(title: "More Backups", target: nil, action: nil)
     let finishButton = NSButton(title: "Finish Recovery", target: nil, action: nil)
+    let exportButton = NSButton(title: "Save Encrypted File...", target: nil, action: nil)
+    let importButton = NSButton(title: "Restore Encrypted File...", target: nil, action: nil)
+    var prompts = EncryptedBackupPrompts()
     let boundaryLabel = NSTextField(wrappingLabelWithString: "")
     let detailsLabel = NSTextField(wrappingLabelWithString: "Select a backup to review its metadata.")
     let statusLabel = NSTextView()
@@ -895,7 +995,7 @@ final class ManagedProfileRecoveryWindow: NSWindowController, NSWindowDelegate, 
         )
         let limits = NSTextField(
             wrappingLabelWithString:
-                "Backups are sensitive plaintext, not encrypted or authenticated. Restore copies a verified backup into a NEW managed identity/root; it never overwrites your current or failed profiles. It does not restore an app bundle or move Keychain credentials. Keep your original roots, snapshots and matching app."
+                "Backups in this list are sensitive plaintext, not encrypted or authenticated. For a copy that leaves this Mac, save an encrypted file: it holds a whole profile and opens only with your passphrase. Restore copies a verified backup into a NEW managed identity/root; it never overwrites your current or failed profiles. It does not restore an app bundle or move Keychain credentials. Keep your original roots, snapshots and matching app."
         )
         limits.font = .systemFont(ofSize: 12)
         limits.textColor = .secondaryLabelColor
@@ -918,6 +1018,8 @@ final class ManagedProfileRecoveryWindow: NSWindowController, NSWindowDelegate, 
             (refreshButton, #selector(refreshRecovery)),
             (moreButton, #selector(loadMore)),
             (finishButton, #selector(finishRecovery)),
+            (exportButton, #selector(saveEncryptedFile)),
+            (importButton, #selector(restoreEncryptedFile)),
         ] {
             button.target = self
             button.action = action
@@ -931,13 +1033,14 @@ final class ManagedProfileRecoveryWindow: NSWindowController, NSWindowDelegate, 
         let source = NSStackView(views: [profilePicker, backupButton])
         let snapshots = NSStackView(views: [backupPicker, moreButton])
         let destination = NSStackView(views: [restoreNameField, restoreButton])
+        let encrypted = NSStackView(views: [exportButton, importButton])
         let navigation = NSStackView(views: [refreshButton, finishButton])
-        for row in [source, snapshots, destination, navigation] { row.spacing = 8 }
+        for row in [source, snapshots, destination, encrypted, navigation] { row.spacing = 8 }
         let status = profileStatusScroll(statusLabel, height: 80)
         statusLabel.setAccessibilityLabel("Recovery status")
         for view in [
             introduction, boundaryLabel, quitBrowsersButton, source, snapshots,
-            detailsLabel, destination, limits, consentButton, navigation, status,
+            detailsLabel, destination, limits, consentButton, encrypted, navigation, status,
         ] {
             stack.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -956,8 +1059,8 @@ final class ManagedProfileRecoveryWindow: NSWindowController, NSWindowDelegate, 
         ])
         let order: [NSView] = [
             quitBrowsersButton, profilePicker, backupButton, backupPicker,
-            moreButton, restoreNameField, restoreButton, consentButton, refreshButton,
-            statusLabel, finishButton,
+            moreButton, restoreNameField, restoreButton, consentButton, exportButton, importButton,
+            refreshButton, statusLabel, finishButton,
         ]
         for (index, view) in order.enumerated() {
             view.nextKeyView = order[(index + 1) % order.count]
@@ -1060,6 +1163,9 @@ final class ManagedProfileRecoveryWindow: NSWindowController, NSWindowDelegate, 
             approved && selectedBackup?.compatible == true
             && profileNameIsValid(restoreNameField.stringValue)
         consentButton.isEnabled = idle && reviewReady && blockReason == nil
+        // These two ask in dialogs of their own.
+        exportButton.isEnabled = idle && quiet && reviewReady && blockReason == nil
+        importButton.isEnabled = exportButton.isEnabled
         refreshButton.isEnabled = idle
         moreButton.isEnabled = idle && nextAfter != nil
         finishButton.isEnabled = !hasWork
@@ -1221,10 +1327,155 @@ final class ManagedProfileRecoveryWindow: NSWindowController, NSWindowDelegate, 
         }
     }
 
+    @objc private func saveEncryptedFile() {
+        guard exportButton.isEnabled, let export = prompts.export(profiles, selectedProfile) else { return }
+        let app = app
+        work("Saving and checking the encrypted file. If macOS asks for \"Stainless Safe Storage\", choose Allow.") {
+            let summary = try await Task.detached(priority: .userInitiated) {
+                try ManagedProfilesRuntime.installed(in: app).export(export)
+            }.value
+            self.report("Saved \(export.file.lastPathComponent). Without its passphrase nobody can open it.\n\(summary.details)")
+        }
+    }
+
+    @objc private func restoreEncryptedFile() {
+        guard importButton.isEnabled, let (file, passphrase) = prompts.open() else { return }
+        let app = app
+        work("Reading \(file.lastPathComponent).") {
+            let summary = try await Task.detached(priority: .userInitiated) {
+                try ManagedProfilesRuntime.installed(in: app).inspect(file: file, passphrase: passphrase)
+            }.value
+            guard let label = self.prompts.confirm(summary) else {
+                self.report("Nothing was restored.")
+                return
+            }
+            self.report("Restoring and checking every file.")
+            let profile = try await Task.detached(priority: .userInitiated) {
+                try ManagedProfilesRuntime.installed(in: app)
+                    .restore(file: file, passphrase: passphrase, label: label)
+            }.value
+            self.applyProfiles(self.profiles + [profile], selecting: profile.id)
+            self.restored?(profile)
+            self.report(
+                "Restored a new profile: \(profile.label) (\(profile.id)). Other profiles are unchanged. Finish Recovery before opening it. macOS then asks once for each of its keys.")
+        }
+    }
+
+    private func work(_ message: String, _ operation: @escaping @MainActor () async throws -> Void) {
+        hasWork = true
+        failureMessage = nil
+        consentButton.state = .off
+        report(message)
+        updateControls()
+        Task {
+            do {
+                try await operation()
+            } catch {
+                report("\(error.localizedDescription)\n\nExisting profiles are unchanged.", error: true)
+            }
+            hasWork = false
+            updateControls()
+        }
+    }
+
     private func reportRecoveryFailure(_ error: Error) {
         reviewReady = false
         report(
             "\(error.localizedDescription)\n\nOriginal roots and backups are retained. If completion was interrupted or unconfirmed, a new commit may already exist. Refresh profiles/backups before retrying; do not delete locks or retained copies.",
             error: true)
+    }
+}
+
+/// The questions for encrypted backup files. Tests replace them, because they open dialogs.
+@MainActor
+struct EncryptedBackupPrompts {
+    static let minimumPassphrase = 12
+
+    var export: @MainActor ([ManagedProfile], ManagedProfile?) -> EncryptedBackupExport? = askForExport
+    var open: @MainActor () -> (URL, String)? = askForFile
+    /// Returns the name of the new profile.
+    var confirm: @MainActor (EncryptedBackupSummary) -> String? = askForName
+
+    /// Why these passphrases cannot be used, if they cannot.
+    static func problem(_ passphrase: String, _ repeated: String) -> String? {
+        if passphrase.unicodeScalars.count < minimumPassphrase {
+            return "Use at least \(minimumPassphrase) characters."
+        }
+        return passphrase == repeated ? nil : "The two passphrases are not the same."
+    }
+
+    private static func field(_ field: NSTextField, _ label: String) -> NSTextField {
+        field.placeholderString = label
+        field.setAccessibilityLabel(label)
+        field.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        return field
+    }
+
+    private static func ask(_ title: String, _ text: String, button: String, _ views: [NSView]) -> Bool {
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.frame.size = stack.fittingSize
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.accessoryView = stack
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = views.first
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private static func askForExport(
+        _ profiles: [ManagedProfile], selected: ManagedProfile?
+    ) -> EncryptedBackupExport? {
+        let picker = NSPopUpButton(frame: .zero, pullsDown: false)
+        picker.setAccessibilityLabel("Profile to save")
+        picker.addItem(withTitle: "Stainless (used without the chooser)")
+        for profile in profiles { picker.menu?.addItem(withTitle: profile.label, action: nil, keyEquivalent: "") }
+        if let index = profiles.firstIndex(where: { $0.id == selected?.id }) { picker.selectItem(at: index + 1) }
+        let passphrase = field(NSSecureTextField(), "Passphrase, at least \(minimumPassphrase) characters")
+        let repeated = field(NSSecureTextField(), "The same passphrase again")
+        let keys = NSButton(
+            checkboxWithTitle: "Include the keys of cookies and saved passwords", target: nil, action: nil)
+        keys.state = .on
+        var text = "One file with the whole profile. Keep the passphrase safe: without it nobody can open the file. With the keys everything works on another Mac too, and macOS asks before each one is read."
+        while true {
+            guard ask("Save an encrypted file", text, button: "Continue", [picker, passphrase, repeated, keys])
+            else { return nil }
+            guard let problem = problem(passphrase.stringValue, repeated.stringValue) else { break }
+            text = problem
+        }
+        let index = picker.indexOfSelectedItem - 1
+        let profile = profiles.indices.contains(index) ? profiles[index] : nil
+        let panel = NSSavePanel()
+        let name = (profile?.label ?? "Stainless").replacingOccurrences(of: "/", with: "-")
+        panel.nameFieldStringValue = "\(name).age"
+        panel.message = "Choose a new file. An existing one is not replaced."
+        guard panel.runModal() == .OK, let file = panel.url else { return nil }
+        return EncryptedBackupExport(
+            profile: profile, file: file, passphrase: passphrase.stringValue,
+            includesKeychainKeys: keys.state == .on)
+    }
+
+    private static func askForFile() -> (URL, String)? {
+        let panel = NSOpenPanel()
+        panel.message = "Choose an encrypted file that Stainless saved."
+        guard panel.runModal() == .OK, let file = panel.url else { return nil }
+        let passphrase = field(NSSecureTextField(), "Passphrase")
+        guard ask("Open \(file.lastPathComponent)", "Enter the passphrase of this file.",
+            button: "Open", [passphrase]) else { return nil }
+        return (file, passphrase.stringValue)
+    }
+
+    private static func askForName(_ summary: EncryptedBackupSummary) -> String? {
+        let name = field(NSTextField(string: summary.label), "Name of the new profile")
+        var text = "\(summary.details)\n\nThis makes a new profile. Existing ones are not changed."
+        while true {
+            guard ask("Restore this profile?", text, button: "Restore", [name]) else { return nil }
+            if profileNameIsValid(name.stringValue) { return name.stringValue }
+            text = "Enter a name of 1 to 128 bytes."
+        }
     }
 }

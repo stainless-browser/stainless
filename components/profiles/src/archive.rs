@@ -3,7 +3,7 @@
 
 use crate::backups::{Entry, MAX_BACKUP_METADATA_BYTES, inventory};
 use crate::{BrowserIdentity, ProfileId, ProfileMetadata, Store, age, app, files, safe_storage};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use aws_lc_rs::digest;
 use serde::{Deserialize, Serialize};
 use stainless_audit::Keychain;
@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 const ARCHIVE_VERSION: u32 = 1;
 const MANIFEST: &str = "stainless-backup.json";
 const DATA: &str = "data";
+/// Trusts no program, so macOS asks when the browser reads a restored key for the first time.
+pub(crate) const ASK_FIRST: &str = "";
 /// As for the vault's passphrase and its exports.
 pub const MIN_PASSPHRASE: usize = 12;
 
@@ -209,7 +211,7 @@ fn open(file: &Path, passphrase: &str) -> Result<tar::Archive<Decrypted>> {
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(file)
-        .with_context(|| format!("Cannot open {}", file.display()))?;
+        .context("Cannot open the backup")?;
     ensure!(input.metadata()?.is_file(), "The backup is not a file");
     Ok(tar::Archive::new(age::Reader::new(
         BufReader::new(input),
@@ -343,10 +345,11 @@ impl Store {
         passphrase: &str,
         keychain: Option<&Keychain>,
     ) -> Result<ArchivePreview> {
-        self.export_with(source, file, passphrase, keychain, age::WORK_FACTOR)
+        let _installation = self.installation_lock(true)?;
+        self.export_locked(source, file, passphrase, keychain, age::WORK_FACTOR)
     }
 
-    fn export_with(
+    pub(crate) fn export_locked(
         &self,
         source: &ArchiveSource,
         file: &Path,
@@ -361,12 +364,10 @@ impl Store {
         let file = std::path::absolute(file)?;
         ensure!(
             fs::symlink_metadata(&file).is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
-            "Choose a new file; {} cannot be used",
-            file.display()
+            "Choose a new file. There is already one with this name"
         );
         let folder = file.parent().context("Choose a file in a folder")?;
 
-        let _installation = self.installation_lock(true)?;
         self.check_update_transaction()?;
         let _registry = self.registry_lock(false)?;
         let (_owner, label, browser, data) = match source {
@@ -396,7 +397,7 @@ impl Store {
         };
         ensure!(
             !fs::canonicalize(folder)
-                .with_context(|| format!("Cannot use the folder {}", folder.display()))?
+                .context("Cannot use the folder of the backup")?
                 .starts_with(fs::canonicalize(&data)?),
             "Save the backup outside the profile"
         );
@@ -423,7 +424,9 @@ impl Store {
         let mut temporary = tempfile::Builder::new()
             .prefix(".stainless-backup-")
             .tempfile_in(folder)
-            .context("Cannot write to the folder of the backup")?;
+            .map_err(|error| {
+                anyhow!("Cannot write to the folder of the backup: {}", error.kind())
+            })?;
         let mut output = age::Writer::new(
             BufWriter::new(temporary.as_file_mut()),
             passphrase,
@@ -443,7 +446,7 @@ impl Store {
         temporary
             .persist_noclobber(&file)
             .map_err(|error| error.error)
-            .with_context(|| format!("Cannot save {}", file.display()))?;
+            .context("Cannot save the backup")?;
         File::open(folder)?.sync_all()?;
         Ok(manifest.preview())
     }
@@ -458,11 +461,11 @@ impl Store {
         browser: Option<&BrowserIdentity>,
         keychain: &Keychain,
     ) -> Result<ProfileMetadata> {
-        // macOS asks when the browser reads a key for the first time.
-        self.import_with(file, passphrase, label, browser, keychain, "")
+        let _installation = self.installation_lock(true)?;
+        self.import_locked(file, passphrase, label, browser, keychain, ASK_FIRST)
     }
 
-    fn import_with(
+    pub(crate) fn import_locked(
         &self,
         file: &Path,
         passphrase: &str,
@@ -472,7 +475,6 @@ impl Store {
         trusted: &str,
     ) -> Result<ProfileMetadata> {
         crate::validate_label(label)?;
-        let _installation = self.installation_lock(true)?;
         self.check_update_transaction()?;
         let _registry = self.registry_lock(true)?;
         let registry = self.registry_for_creation()?;

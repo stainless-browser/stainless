@@ -62,6 +62,10 @@ private struct Fixture {
             elif [ "$1" = profile-recovery ]; then
               case "$request" in
                 *'"operation":"backup"'*) printf '%s\\n' '{"protocol_version":1,"state":"backed_up","message":"Committed","backup_id":"b-aaaaaaaaaaaaaaaa"}' ;;
+                *'"passphrase":"wrong passphrase"'*) printf '%s\\n' '{"protocol_version":1,"state":"error","message":"Wrong passphrase, or the file is damaged"}' ;;
+                *'"operation":"export"'*) printf '%s\\n' '{"protocol_version":1,"state":"exported","message":"Saved","archive":{"created_unix_seconds":1760000000,"label":"Synthetic work","browser":{"product":{"version":"0.1.0-preview.2","build":2,"channel":"preview","profile_schema":1},"chromium_version":"157.0.8103.2"},"files":3,"bytes":2048,"chromium_profiles":["Default"],"has_vault":true,"keychain_keys":1,"missing_keychain_keys":0}}' ;;
+                *'"operation":"inspect"'*) printf '%s\\n' '{"protocol_version":1,"state":"inspected","message":"Read","archive":{"created_unix_seconds":1760000000,"label":"Synthetic work","browser":{"product":{"version":"0.1.0-preview.2","build":2,"channel":"preview","profile_schema":1},"chromium_version":"157.0.8103.2"},"files":3,"bytes":2048,"chromium_profiles":["Default"],"has_vault":true,"keychain_keys":1,"missing_keychain_keys":0}}' ;;
+                *'"operation":"import"'*) printf '%s\\n' '{"protocol_version":1,"state":"imported","message":"New identity","metadata":{"protocol_version":1,"registry_version":1,"profiles":[{"id":"p-dddddddddddddddd","label":"Synthetic imported","profile_schema":1}]}}' ;;
                 *'"operation":"restore"'*) printf '%s\\n' '{"protocol_version":1,"state":"restored","message":"New identity","metadata":{"protocol_version":1,"registry_version":1,"profiles":[{"id":"p-cccccccccccccccc","label":"Synthetic recovered","profile_schema":1}]}}' ;;
                 *) printf '%s\\n' '{"protocol_version":1,"state":"backups","message":"Metadata only","catalog":{"backups":[{"id":"b-aaaaaaaaaaaaaaaa","profile":{"id":"p-aaaaaaaaaaaaaaaa","label":"Synthetic work","profile_schema":1},"modified_unix_seconds":1760000000,"compatible":true,"message":"Metadata compatible; restore verifies file integrity."},{"id":"b-bbbbbbbbbbbbbbbb","profile":{"id":"p-aaaaaaaaaaaaaaaa","label":"Synthetic newer","profile_schema":1},"modified_unix_seconds":1760000001,"compatible":false,"message":"Requires a newer browser."},{"id":"b-cccccccccccccccc","profile":null,"modified_unix_seconds":null,"compatible":false,"message":"Incomplete backup retained."}],"next_after":null}}' ;;
               esac
@@ -140,6 +144,7 @@ struct ManagedProfilesTests {
         try guest(fixture)
         try recoveryTransport(fixture)
         try await recoveryControls(fixture)
+        try await encryptedFiles(fixture)
         try await nativeControls(fixture)
         try failures(fixture)
         print("Native managed-profile selection, protocol, lifecycle and keyboard controls passed (offscreen synthetic surface).")
@@ -433,6 +438,7 @@ struct ManagedProfilesTests {
         let order: [NSView] = [recovery.quitBrowsersButton, recovery.profilePicker,
             recovery.backupButton, recovery.backupPicker, recovery.moreButton,
             recovery.restoreNameField, recovery.restoreButton, recovery.consentButton,
+            recovery.exportButton, recovery.importButton,
             recovery.refreshButton, recovery.statusLabel, recovery.finishButton]
         for (index, view) in order.enumerated() {
             try expect(view.nextKeyView === order[(index + 1) % order.count],
@@ -443,6 +449,64 @@ struct ManagedProfilesTests {
         recovery.finishButton.performClick(nil)
         try expect(!recovery.holdsRecoveryBoundary && !recovery.hasWork,
             "Finishing idle recovery must release only the updater deferral")
+    }
+
+    /// The dialogs are replaced: tests must not open windows.
+    private static func encryptedFiles(_ fixture: Fixture) async throws {
+        try expect(EncryptedBackupPrompts.problem("too short", "too short") != nil
+            && EncryptedBackupPrompts.problem("synthetic passphrase", "another passphrase") != nil
+            && EncryptedBackupPrompts.problem("synthetic passphrase", "synthetic passphrase") == nil,
+            "A passphrase must be long enough and typed twice")
+        let recovery = ManagedProfileRecoveryWindow(app: fixture.app)
+        recovery.runningBrowserCount = 1
+        recovery.refreshRecovery()
+        try await waitForRecovery(recovery)
+        try expect(!recovery.exportButton.isEnabled && !recovery.importButton.isEnabled,
+            "A running browser must block encrypted files too")
+        recovery.runningBrowserCount = 0
+        let file = fixture.root.appendingPathComponent("work.age")
+        var passphrase = "synthetic passphrase"
+        var asked: EncryptedBackupSummary?
+        var name: String?
+        recovery.prompts = EncryptedBackupPrompts(
+            export: { profiles, selected in
+                EncryptedBackupExport(profile: selected ?? profiles.first, file: file,
+                    passphrase: passphrase, includesKeychainKeys: false)
+            },
+            open: { (file, passphrase) },
+            confirm: { asked = $0; return name })
+        recovery.exportButton.performClick(nil)
+        try expect(recovery.hasWork && !recovery.finishButton.isEnabled,
+            "Saving must keep the window open until it is done")
+        try await waitForRecovery(recovery)
+        var action = try fixture.request()["request"] as! [String: Any]
+        try expect(Set(action.keys) == ["operation", "profile_id", "file", "passphrase", "keychain_keys", "confirmed"]
+            && action["profile_id"] as? String == "p-aaaaaaaaaaaaaaaa"
+            && action["file"] as? String == file.path && action["keychain_keys"] as? Bool == false
+            && recovery.statusLabel.string.contains("Saved work.age")
+            && !recovery.statusLabel.string.contains(passphrase),
+            "Saving must send exactly what was chosen and never show the passphrase")
+
+        var restored: ManagedProfile?
+        recovery.restored = { restored = $0 }
+        recovery.importButton.performClick(nil)
+        try await waitForRecovery(recovery)
+        try expect(asked?.label == "Synthetic work" && asked?.details.contains("with a vault") == true
+            && restored == nil && recovery.statusLabel.string.contains("Nothing was restored"),
+            "The content must be shown first, and declining must restore nothing")
+        name = "Synthetic imported"
+        recovery.importButton.performClick(nil)
+        try await waitForRecovery(recovery)
+        action = try fixture.request()["request"] as! [String: Any]
+        try expect(action["operation"] as? String == "import" && action["label"] as? String == name
+            && restored?.id == "p-dddddddddddddddd" && recovery.failureMessage == nil,
+            "An approved file must become a new profile")
+        passphrase = "wrong passphrase"
+        recovery.importButton.performClick(nil)
+        try await waitForRecovery(recovery)
+        try expect(recovery.failureMessage?.contains("Wrong passphrase") == true && recovery.importButton.isEnabled,
+            "A wrong passphrase must say so and allow another try")
+        recovery.finishButton.performClick(nil)
     }
 
     private static func productionRecovery(_ fixture: Fixture, helper: URL) async throws {

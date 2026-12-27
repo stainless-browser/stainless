@@ -207,7 +207,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
   [keyboard shortcut editor](docs/build-macos.md#profile-keyboard-shortcuts) and
   [portable keymaps](docs/keymaps.md).
 - [Managed Standard and Incognito profiles](docs/profile-isolation.md) and a memory-only
-  Guest, with a native chooser, cold backup and restore, and Safe Mode (also automatic after
+  Guest, with a native chooser, cold backup and restore, encrypted backup files, and Safe Mode (also automatic after
   failed startups) that can [review the previous session](docs/session-restore.md).
 - Optional [first-run setup](docs/first-run-setup.md), [settings transfer](docs/settings-transfer.md)
   and per-site [compatibility overrides](docs/site-compatibility.md).
