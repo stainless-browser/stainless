@@ -1,0 +1,121 @@
+# Sync protocol
+
+The bytes behind the [sync design](sync-design.md), for anyone who writes a client or a server. Nothing in the app syncs
+yet. The code is the Rust library [`components/sync`](../components/sync/), and
+[`tests/vectors.py`](../components/sync/tests/vectors.py) is a second implementation that makes the test vectors.
+
+Ready: members, group keys, batches and snapshots. Not decided yet: the content of a batch, pairing and the requests to
+the server. Until a release syncs, all of this can change without a new version number.
+
+## Building blocks
+
+| What | Which |
+| --- | --- |
+| Encoding | CBOR in the deterministic form of RFC 8949. Only arrays, byte strings and unsigned numbers. Readers refuse any other form of the same value |
+| Signatures | ECDSA with P-256 and SHA-256, as 64 bytes: r, then s |
+| Public keys | P-256 points, 65 bytes, uncompressed |
+| Key for one member | HPKE (RFC 9180) in base mode: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM. The one-time public key comes first, then the ciphertext |
+| Data | AES-256-GCM with a zero nonce, because each key encrypts one message |
+| Derived keys | `hkdf(secret, salt, info)` is HKDF-SHA-256 with 32 bytes of output |
+
+`+` joins bytes, numbers in joined bytes are 8 bytes and big-endian, and text in quotes is ASCII without an end mark.
+The version is 1.
+
+## Members
+
+A member is `[role, signing key, agreement key]`. Role 1 is a device and role 2 the recovery key. Its ID is the first 16
+bytes of `SHA-256("Stainless sync member 1" + signing key + agreement key)`.
+
+The two private keys of the recovery key come from its 32 bytes, each with `DeriveKeyPair` of RFC 9180:
+
+- Signing: from `hkdf(recovery key, "", "Stainless sync recovery sign 1")`
+- Agreement: from `hkdf(recovery key, "", "Stainless sync recovery agree 1")`
+
+## List of members
+
+An entry is `[content, signature of the author, signature of an added recovery key or empty]`, at most 64 KiB. The content
+is itself encoded:
+
+| Field | Meaning |
+| --- | --- |
+| Version | 1 |
+| Group | 16 random bytes |
+| Number | From 0 |
+| Previous | Hash of the entry before. Zeros in the first one |
+| Author | ID of the member that signs |
+| Time | Unix seconds. Only for display |
+| Added | List of members |
+| Removed | List of `[member ID, number of its last batch that counts]` |
+| Epoch | From 1 |
+| Keys | List of `[member ID, encrypted group key]` |
+| Previous key | In a new epoch the encrypted group key of the one before. Otherwise empty |
+
+Signatures cover `"Stainless sync entry 1" + content`. The SHA-256 of the same bytes is the hash of the entry.
+
+An entry is valid if all of this is true:
+
+- It follows the last known entry. Another entry with a known number means that the server showed two lists.
+- Its author is a member. The author of the first entry is the device that it adds.
+- It adds or removes someone. The author does not remove itself, and nobody comes back with the same keys.
+- Afterwards there is exactly one recovery key, at least one device and at most 64 members.
+- If the author is the recovery key, it adds a device.
+- An added recovery key signs too. Otherwise the server could make up a group around a public key it knows, and lure
+  someone into it who has only the recovery key.
+- The epoch goes up by one when someone is removed, and stays otherwise. A new epoch has keys for all members, and others
+  have them for the added members only.
+
+**Who joins checks one thing more:** a paired device has sent the hash of an entry, which must be in the list. With the
+recovery key, that key must be a current member.
+
+### Group keys
+
+A group key is 32 random bytes. For a member it is encrypted with HPKE, with the info `"Stainless sync group key 1"` and
+the additional data `group + epoch + member ID`.
+
+The key of the epoch before is encrypted with `hkdf(new group key, group, "Stainless sync previous key 1")` and the
+additional data `group + new epoch`. So a new device can read older data that is still on the server.
+
+## Batches and snapshots
+
+Both are `[header, ciphertext, signature]`. The header is itself encoded:
+
+| Field | Meaning |
+| --- | --- |
+| Version | 1 |
+| Group | Its ID |
+| Author | ID of the device |
+| Entry | Number of the last entry of the list that the author knows |
+| Entry hash | Its hash |
+| Epoch | The epoch at that entry |
+| Kind | 8 bytes, see below |
+| Number | Counts all batches of the device from 1. For a snapshot 0 |
+| Previous | The device's batch of the same kind before this one, or 0 |
+| Covers | For a snapshot, a list of `[device ID, number of its last batch in it]`, sorted by ID. Otherwise empty |
+| Salt | 32 random bytes |
+
+The number of a kind is 1 for the names of devices, 2 for bookmarks, 3 for settings and 4 for the vault, in one byte.
+
+- **Kind in the header:** the first 8 bytes of `hkdf(group key, group, "Stainless sync name 1" + kind)`
+- **Key of the kind:** `hkdf(group key, group, "Stainless sync kind 1" + kind)`
+- **Key of the batch:** `hkdf(key of the kind, salt, "Stainless sync batch key 1")`
+- **Plaintext:** the content, the byte `80`, and zeros up to a size of at least 512 bytes that
+  [Padmé](https://petsymposium.org/popets/2019/popets-2019-0056.php) allows. At most 1 MiB of content in a batch and
+  32 MiB in a snapshot
+- **Additional data:** the header
+- **Signature:** over `"Stainless sync data 1" + SHA-256(header) + SHA-256(ciphertext)`
+
+A batch or snapshot is valid if its author was a member at the entry it names and that entry is in the list. From a
+device that was removed since, only batches up to the last one that counts are valid, and no snapshots. A server can check
+all of this without a key.
+
+A device remembers for each kind and device the number of the last batch it applied. The next one must name it as the
+previous one. If it names a later one, something is missing. A snapshot moves these numbers forward, never back.
+
+## Test vectors
+
+[`vectors.json`](../components/sync/tests/vectors.json) has a group with three devices, two recovery keys and three epochs,
+with all secrets. All of them are made up. To make it again (it needs the Python package `cryptography`):
+
+```sh
+python3 components/sync/tests/vectors.py
+```

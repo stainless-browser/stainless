@@ -55,6 +55,7 @@ from which preview a newer feature is available.
 | [Architecture and threat model](architecture-threat-model.md) | Versioned map of processes, IPC, keys and data stores; threats with mitigations, tests and residual risks |
 | [Vault checklist](vault-checklist.md) | What a person checks in real windows, about 20 minutes |
 | [Sync design](sync-design.md) | Reviewed design of encrypted sync between your own devices through a server you run. Not in the app yet |
+| [Sync protocol](sync-protocol.md) | The bytes of members, keys, batches and snapshots, for other clients and servers |
 | [Vault design](vault-design.md) | Reviewed design, threat model and order of work of the [vault](vault.md) |
 | [Update verification](update-verification.md) | Clean-user procedure for installed automatic updates |
 | [Local services](local-services.md) | Local runtime integration, including page and search-result summaries, model status and build-only probes (*experimental*) |
