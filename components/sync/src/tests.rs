@@ -101,6 +101,18 @@ struct Vectors {
     group_keys: Vec<String>,
     data: Vec<DataVector>,
     pairing: PairingVector,
+    request: RequestVector,
+}
+
+#[derive(Deserialize)]
+struct RequestVector {
+    server: String,
+    method: String,
+    path: String,
+    body: String,
+    unix_seconds: u64,
+    authorization: String,
+    page: String,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +232,30 @@ fn reads_the_vectors_of_another_program() {
     let answer = code.open_answer(&hex(&vector.answer)).unwrap();
     assert_eq!(answer, JoinAnswer::new(&group));
     assert_eq!(answer.check(&group, &third.id()), Ok(()));
+
+    let vector = &vectors.request;
+    let authorization = Authorization::from_header(&vector.authorization).unwrap();
+    assert_eq!(authorization.member(), &third.id());
+    let request = Request {
+        server: &vector.server,
+        method: &vector.method,
+        path: &vector.path,
+        body: &hex(&vector.body),
+    };
+    assert_eq!(
+        authorization.check(&group, &request, vector.unix_seconds),
+        Ok(())
+    );
+    let page = Page {
+        snapshots: vec![7],
+        batches: vec![StoredBatch {
+            position: 12,
+            sealed: b"synthetic batch".to_vec(),
+        }],
+        more: 1,
+        position: 12,
+    };
+    assert_eq!(page.to_bytes(), hex(&vector.page));
 }
 
 /// From the test vectors of RFC 9180, for the suite in use.

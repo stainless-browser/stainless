@@ -1,0 +1,1163 @@
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index c51242dbbdbf5840bcedcbf1c21dc22e81a889e2..6df3d2b46e26182909db1f201d5b490b472a1e05 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1461,6 +1461,7 @@ if (!is_android) {
+ 
+     test("stainless_privacy_unittests") {
+       fuzztests = [
++        "StainlessSyncFuzzTest.ReadsAnyAnswer",
+         "StainlessSyncFuzzTest.ReadsAnyContent",
+         "StainlessSyncFuzzTest.ReadsAnyData",
+         "StainlessSyncFuzzTest.ReadsAnyEntry",
+diff --git a/components/stainless_sync/BUILD.gn b/components/stainless_sync/BUILD.gn
+index b47d9059c8de30634391c891708a465fe12632a7..cfdf6c120f1597b63e9680b1742890d0d88e2766 100644
+--- a/components/stainless_sync/BUILD.gn
++++ b/components/stainless_sync/BUILD.gn
+@@ -16,6 +16,10 @@ source_set("stainless_sync") {
+     "group.h",
+     "keys.cc",
+     "keys.h",
++    "pairing.cc",
++    "pairing.h",
++    "requests.cc",
++    "requests.h",
+     "sync_crypto.cc",
+     "sync_crypto.h",
+     "types.h",
+diff --git a/components/stainless_sync/DEPS b/components/stainless_sync/DEPS
+index 1ce03fd07f15abc49ad37376376ff30d97e9de22..b0a508dfe969742af20fca037fa6363905b070a8 100644
+--- a/components/stainless_sync/DEPS
++++ b/components/stainless_sync/DEPS
+@@ -1,6 +1,13 @@
+ include_rules = [
++  "+components/stainless_vault/key_text.h",
+   "+components/stainless_vault/secret.h",
+   "+crypto",
+   "+third_party/boringssl/src/include",
+   "+third_party/fuzztest",
+ ]
++
++specific_include_rules = {
++  ".*_unittest\\.cc": [
++    "+components/stainless_vault/recovery_key.h",
++  ],
++}
+diff --git a/components/stainless_sync/cbor.cc b/components/stainless_sync/cbor.cc
+index 16499eff01345e09357580b691d1c04a06c50315..7501f7c3472019a17c734e92fbbe77daf7f0f193 100644
+--- a/components/stainless_sync/cbor.cc
++++ b/components/stainless_sync/cbor.cc
+@@ -4,12 +4,16 @@
+ 
+ #include <utility>
+ 
++#include "base/strings/string_util.h"
++#include "base/strings/string_view_util.h"
++
+ namespace stainless_sync {
+ 
+ namespace {
+ 
+ constexpr uint8_t kNumber = 0;
+ constexpr uint8_t kBytes = 2;
++constexpr uint8_t kText = 3;
+ constexpr uint8_t kArray = 4;
+ 
+ // Up to this value it is part of the first byte.
+@@ -45,7 +49,15 @@ void CborWriter::Number(uint64_t number) {
+ }
+ 
+ void CborWriter::Bytes(base::span<const uint8_t> bytes) {
+-  Head(kBytes, bytes.size());
++  String(kBytes, bytes);
++}
++
++void CborWriter::Text(std::string_view text) {
++  String(kText, base::as_byte_span(text));
++}
++
++void CborWriter::String(uint8_t type, base::span<const uint8_t> bytes) {
++  Head(type, bytes.size());
+   data_.insert(data_.end(), bytes.begin(), bytes.end());
+ }
+ 
+@@ -100,7 +112,20 @@ uint64_t CborReader::Number() {
+ }
+ 
+ base::span<const uint8_t> CborReader::Bytes() {
+-  const uint64_t size = Head(kBytes);
++  return String(kBytes);
++}
++
++std::string_view CborReader::Text() {
++  const std::string_view text = base::as_string_view(String(kText));
++  if (!base::IsStringUTF8AllowingNoncharacters(text)) {
++    ok_ = false;
++    return {};
++  }
++  return text;
++}
++
++base::span<const uint8_t> CborReader::String(uint8_t type) {
++  const uint64_t size = Head(type);
+   if (!ok_ || size > data_.size()) {
+     ok_ = false;
+     return {};
+diff --git a/components/stainless_sync/cbor.h b/components/stainless_sync/cbor.h
+index a059d070b501898d13e303b2429e3c7abffb3559..a050d45b62d6436ce3fd9b3f1ccdd6c3e52de4a5 100644
+--- a/components/stainless_sync/cbor.h
++++ b/components/stainless_sync/cbor.h
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstdint>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/containers/span.h"
+@@ -28,11 +29,14 @@ class CborWriter {
+   void Array(uint64_t size);
+   void Number(uint64_t number);
+   void Bytes(base::span<const uint8_t> bytes);
++  // In UTF-8.
++  void Text(std::string_view text);
+ 
+   std::vector<uint8_t> Take();
+ 
+  private:
+   void Head(uint8_t type, uint64_t value);
++  void String(uint8_t type, base::span<const uint8_t> bytes);
+ 
+   std::vector<uint8_t> data_;
+ };
+@@ -52,6 +56,7 @@ class CborReader {
+   uint64_t Number();
+   // Points into the data.
+   base::span<const uint8_t> Bytes();
++  std::string_view Text();
+ 
+   template <size_t N>
+   std::array<uint8_t, N> Fixed() {
+@@ -71,6 +76,7 @@ class CborReader {
+ 
+  private:
+   uint64_t Head(uint8_t type);
++  base::span<const uint8_t> String(uint8_t type);
+ 
+   base::raw_span<const uint8_t> data_;
+   bool ok_ = true;
+diff --git a/components/stainless_sync/keys.cc b/components/stainless_sync/keys.cc
+index 61650ed333ba94cf5f7f7f2581b29353205a1d54..7d85503fad0555a06bc982b654bd5dfd6fd6ba3a 100644
+--- a/components/stainless_sync/keys.cc
++++ b/components/stainless_sync/keys.cc
+@@ -24,6 +24,8 @@ constexpr std::string_view kRecoverySignLabel =
+     "Stainless sync recovery sign 1";
+ constexpr std::string_view kRecoveryAgreeLabel =
+     "Stainless sync recovery agree 1";
++constexpr std::string_view kRecoveryTextLabel = "Stainless sync recovery key 1";
++constexpr size_t kRecoveryChecksumSize = 3;
+ constexpr std::string_view kWrapLabel = "Stainless sync group key 1";
+ constexpr std::string_view kPreviousLabel = "Stainless sync previous key 1";
+ 
+@@ -110,6 +112,26 @@ Result<std::vector<uint8_t>> Member::Wrap(const Id& group,
+   return HpkeSeal(agree, kWrapLabel, WrapData(group, epoch, id()), key.bytes());
+ }
+ 
++stainless_vault::SecretText SyncRecoveryKeyToText(const SecretKey& key) {
++  SecretBytes data(key.bytes().begin(), key.bytes().end());
++  stainless_vault::AppendChecksum(kRecoveryTextLabel, kRecoveryChecksumSize,
++                                  data);
++  stainless_vault::SecretText text;
++  stainless_vault::AppendKeyText(data, text);
++  return text;
++}
++
++std::optional<SecretKey> SyncRecoveryKeyFromText(std::string_view text) {
++  constexpr size_t kSize = SecretKey::kSize + kRecoveryChecksumSize;
++  const SecretBytes data = stainless_vault::ReadKeyText(text, kSize);
++  if (data.size() != kSize ||
++      !stainless_vault::HasChecksum(kRecoveryTextLabel, kRecoveryChecksumSize,
++                                    data)) {
++    return std::nullopt;
++  }
++  return SecretKey(base::span(data).first<SecretKey::kSize>());
++}
++
+ // static
+ SecretKeys SecretKeys::FromRecoveryKey(const SecretKey& key) {
+   return Derive(Role::kRecovery,
+diff --git a/components/stainless_sync/keys.h b/components/stainless_sync/keys.h
+index 262e9e77019dee76cebb5f98022f8d0d9a26e1b4..3dce9159d951863339eff69dcbf86fad193677c8 100644
+--- a/components/stainless_sync/keys.h
++++ b/components/stainless_sync/keys.h
+@@ -5,11 +5,14 @@
+ 
+ #include <cstdint>
+ #include <map>
++#include <optional>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/containers/span.h"
+ #include "components/stainless_sync/sync_crypto.h"
+ #include "components/stainless_sync/types.h"
++#include "components/stainless_vault/key_text.h"
+ 
+ namespace stainless_sync {
+ 
+@@ -45,6 +48,12 @@ struct Member {
+   bool operator==(const Member&) const = default;
+ };
+ 
++// The recovery key as text to write down: 14 groups of 4 letters and digits.
++// The last 24 bits are a checksum.
++stainless_vault::SecretText SyncRecoveryKeyToText(const SecretKey& key);
++// Nothing if it is mistyped, or the recovery key of a vault.
++std::optional<SecretKey> SyncRecoveryKeyFromText(std::string_view text);
++
+ // The private keys of a member that has no Secure Enclave: the recovery key,
+ // and devices in tests.
+ class SecretKeys {
+diff --git a/components/stainless_sync/pairing.cc b/components/stainless_sync/pairing.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4b4e335cc2d8f18d70cf92bd5692683d705366a
+--- /dev/null
++++ b/components/stainless_sync/pairing.cc
+@@ -0,0 +1,191 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/pairing.h"
++
++#include <utility>
++
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversion_utils.h"
++#include "components/stainless_sync/cbor.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/sync_crypto.h"
++#include "crypto/random.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr std::string_view kMailboxLabel = "Stainless sync mailbox 1";
++constexpr std::string_view kRequestLabel = "Stainless sync join request 1";
++constexpr std::string_view kAnswerLabel = "Stainless sync join answer 1";
++constexpr size_t kCodeSize = 16;
++
++bool HasControlCharacter(std::string_view text) {
++  for (size_t i = 0; i < text.size(); ++i) {
++    base_icu::UChar32 character = 0;
++    // Afterwards `i` is at the last byte of the character.
++    if (!base::ReadUnicodeCharacter(text, &i, &character) || character < 0x20 ||
++        (character >= 0x7f && character < 0xa0)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++bool JoinRequest::IsValid() const {
++  return member.role == Role::kDevice && member.IsValid() && !name.empty() &&
++         name.size() <= kMaxDeviceNameSize &&
++         base::IsStringUTF8AllowingNoncharacters(name) &&
++         !HasControlCharacter(name);
++}
++
++// static
++JoinAnswer JoinAnswer::For(const Group& group) {
++  return {group.id(), group.last_entry(), group.last_hash()};
++}
++
++Result<void> JoinAnswer::Check(const Group& other, const Id& member) const {
++  if (group != other.id()) {
++    return base::unexpected(Error::kOtherGroup);
++  }
++  if (other.last_entry() < entry) {
++    return base::unexpected(Error::kMissingEntries);
++  }
++  if (!other.Contains(entry, entry_hash)) {
++    return base::unexpected(Error::kForked);
++  }
++  if (!other.IsMember(member)) {
++    return base::unexpected(Error::kNotAMember);
++  }
++  return base::ok();
++}
++
++// static
++PairingCode PairingCode::Random() {
++  SecretBytes code(kCodeSize);
++  crypto::RandBytes(code);
++  return PairingCode(std::move(code));
++}
++
++// static
++std::optional<PairingCode> PairingCode::FromText(std::string_view text) {
++  SecretBytes code = stainless_vault::ReadKeyText(text, kCodeSize);
++  if (code.size() != kCodeSize) {
++    return std::nullopt;
++  }
++  return PairingCode(std::move(code));
++}
++
++PairingCode::PairingCode(SecretBytes code) : code_(std::move(code)) {}
++PairingCode::PairingCode(PairingCode&&) = default;
++PairingCode::~PairingCode() = default;
++
++stainless_vault::SecretText PairingCode::ToText() const {
++  stainless_vault::SecretText text;
++  stainless_vault::AppendKeyText(code_, text);
++  return text;
++}
++
++Id PairingCode::mailbox() const {
++  const SecretKey hash = Derive(code_, {}, kMailboxLabel);
++  Id id;
++  base::span(id).copy_from(hash.bytes().first<16>());
++  return id;
++}
++
++std::vector<uint8_t> PairingCode::Seal(
++    std::string_view label,
++    base::span<const uint8_t> content) const {
++  const auto salt = crypto::RandBytesAsArray<32>();
++  CborWriter writer;
++  writer.Array(2);
++  writer.Bytes(salt);
++  writer.Bytes(Encrypt(Derive(code_, salt, label), {}, content));
++  return writer.Take();
++}
++
++Result<SecretBytes> PairingCode::Open(std::string_view label,
++                                      base::span<const uint8_t> message) const {
++  if (message.size() > kMaxPairingSize) {
++    return base::unexpected(Error::kTooLarge);
++  }
++  CborReader reader(message);
++  reader.ArrayOf(2);
++  const auto salt = reader.Fixed<32>();
++  const auto ciphertext = reader.Bytes();
++  if (!reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return Decrypt(Derive(code_, salt, label), {}, ciphertext);
++}
++
++Result<std::vector<uint8_t>> PairingCode::SealRequest(
++    const JoinRequest& request) const {
++  if (!request.IsValid()) {
++    return base::unexpected(Error::kNotAllowed);
++  }
++  CborWriter writer;
++  writer.Array(3);
++  writer.Number(kVersion);
++  request.member.Write(writer);
++  writer.Text(request.name);
++  return Seal(kRequestLabel, writer.Take());
++}
++
++Result<JoinRequest> PairingCode::OpenRequest(
++    base::span<const uint8_t> message) const {
++  const auto content = Open(kRequestLabel, message);
++  if (!content.has_value()) {
++    return base::unexpected(content.error());
++  }
++  CborReader reader(*content);
++  const uint64_t fields = reader.Array();
++  if (reader.Number() > kVersion) {
++    return base::unexpected(Error::kNewerVersion);
++  }
++  JoinRequest request;
++  request.member = Member::Read(reader);
++  request.name = std::string(reader.Text());
++  if (fields != 3 || !reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  if (!request.IsValid()) {
++    return base::unexpected(Error::kNotAllowed);
++  }
++  return request;
++}
++
++std::vector<uint8_t> PairingCode::SealAnswer(const JoinAnswer& answer) const {
++  CborWriter writer;
++  writer.Array(4);
++  writer.Number(kVersion);
++  writer.Bytes(answer.group);
++  writer.Number(answer.entry);
++  writer.Bytes(answer.entry_hash);
++  return Seal(kAnswerLabel, writer.Take());
++}
++
++Result<JoinAnswer> PairingCode::OpenAnswer(
++    base::span<const uint8_t> message) const {
++  const auto content = Open(kAnswerLabel, message);
++  if (!content.has_value()) {
++    return base::unexpected(content.error());
++  }
++  CborReader reader(*content);
++  const uint64_t fields = reader.Array();
++  if (reader.Number() > kVersion) {
++    return base::unexpected(Error::kNewerVersion);
++  }
++  JoinAnswer answer;
++  answer.group = reader.Fixed<16>();
++  answer.entry = reader.Number();
++  answer.entry_hash = reader.Fixed<32>();
++  if (fields != 4 || !reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return answer;
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/pairing.h b/components/stainless_sync/pairing.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8287df7517c0e012863201d25c5da620a68c88e2
+--- /dev/null
++++ b/components/stainless_sync/pairing.h
+@@ -0,0 +1,86 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_PAIRING_H_
++#define COMPONENTS_STAINLESS_SYNC_PAIRING_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/types.h"
++#include "components/stainless_vault/key_text.h"
++
++namespace stainless_sync {
++
++class Group;
++
++// The most bytes of a message, and of the name of a device.
++inline constexpr size_t kMaxPairingSize = 1024;
++inline constexpr size_t kMaxDeviceNameSize = 100;
++
++// What a new device sends to a paired one.
++struct JoinRequest {
++  // A device with a name of 1 to 100 bytes without control characters.
++  bool IsValid() const;
++
++  Member member;
++  // To show it to the user, who decides.
++  std::string name;
++};
++
++// What it gets back: which list of members is the right one.
++struct JoinAnswer {
++  // For a list that has the new device already.
++  static JoinAnswer For(const Group& group);
++
++  // Whether the list from the server is the one of the paired device, with
++  // `member` in it.
++  Result<void> Check(const Group& group, const Id& member) const;
++
++  bool operator==(const JoinAnswer&) const = default;
++
++  Id group = {};
++  uint64_t entry = 0;
++  Hash entry_hash = {};
++};
++
++// 128 random bits, which a paired device shows and the new one gets from the
++// user. The server passes on two messages that it can neither read nor change.
++class PairingCode {
++ public:
++  static PairingCode Random();
++  // Nothing if it is mistyped.
++  static std::optional<PairingCode> FromText(std::string_view text);
++
++  PairingCode(PairingCode&&);
++  PairingCode& operator=(PairingCode&&) = delete;
++  ~PairingCode();
++
++  // 26 letters and digits in groups of 4.
++  stainless_vault::SecretText ToText() const;
++  // Where the server keeps the messages. It says nothing about the code.
++  Id mailbox() const;
++
++  Result<std::vector<uint8_t>> SealRequest(const JoinRequest& request) const;
++  Result<JoinRequest> OpenRequest(base::span<const uint8_t> message) const;
++  std::vector<uint8_t> SealAnswer(const JoinAnswer& answer) const;
++  Result<JoinAnswer> OpenAnswer(base::span<const uint8_t> message) const;
++
++ private:
++  explicit PairingCode(SecretBytes code);
++
++  std::vector<uint8_t> Seal(std::string_view label,
++                            base::span<const uint8_t> content) const;
++  Result<SecretBytes> Open(std::string_view label,
++                           base::span<const uint8_t> message) const;
++
++  SecretBytes code_;
++};
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_PAIRING_H_
+diff --git a/components/stainless_sync/requests.cc b/components/stainless_sync/requests.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5964786b36ee13e575f408c59237ba7ef383c657
+--- /dev/null
++++ b/components/stainless_sync/requests.cc
+@@ -0,0 +1,91 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/requests.h"
++
++#include <utility>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "components/stainless_sync/cbor.h"
++#include "components/stainless_sync/sync_crypto.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr std::string_view kRequestLabel = "Stainless sync request 1";
++
++}  // namespace
++
++std::vector<uint8_t> RequestMessage(std::string_view server,
++                                    std::string_view method,
++                                    std::string_view path,
++                                    uint64_t unix_seconds,
++                                    base::span<const uint8_t> body) {
++  CborWriter writer;
++  writer.Array(5);
++  writer.Bytes(base::as_byte_span(server));
++  writer.Bytes(base::as_byte_span(method));
++  writer.Bytes(base::as_byte_span(path));
++  writer.Number(unix_seconds);
++  writer.Bytes(Sha256({body}));
++  return Join({base::as_byte_span(kRequestLabel), writer.Take()});
++}
++
++std::string AuthorizationHeader(const Id& member,
++                                uint64_t unix_seconds,
++                                const Signature& signature) {
++  CborWriter writer;
++  writer.Array(3);
++  writer.Bytes(member);
++  writer.Number(unix_seconds);
++  writer.Bytes(signature);
++  return base::StrCat({"Stainless-Sync ", base::HexEncodeLower(writer.Take())});
++}
++
++Result<std::vector<Entry>> ParseEntries(base::span<const uint8_t> bytes) {
++  CborReader reader(bytes);
++  std::vector<Entry> entries;
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    auto entry = Entry::Parse(reader.Bytes());
++    if (!entry.has_value()) {
++      return base::unexpected(entry.error());
++    }
++    entries.push_back(*std::move(entry));
++  }
++  if (!reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return entries;
++}
++
++Page::Page() = default;
++Page::Page(Page&&) = default;
++Page& Page::operator=(Page&&) = default;
++Page::~Page() = default;
++
++// static
++Result<Page> Page::Parse(base::span<const uint8_t> bytes) {
++  CborReader reader(bytes);
++  reader.ArrayOf(4);
++  Page page;
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    page.snapshots.push_back(reader.Number());
++  }
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    reader.ArrayOf(2);
++    Batch batch;
++    batch.position = reader.Number();
++    const auto sealed = reader.Bytes();
++    batch.sealed.assign(sealed.begin(), sealed.end());
++    page.batches.push_back(std::move(batch));
++  }
++  page.has_more = reader.Number() != 0;
++  page.position = reader.Number();
++  if (!reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return page;
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/requests.h b/components/stainless_sync/requests.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a356fcbe230631468c40bb15236cddc7ee29dcac
+--- /dev/null
++++ b/components/stainless_sync/requests.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_REQUESTS_H_
++#define COMPONENTS_STAINLESS_SYNC_REQUESTS_H_
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/types.h"
++
++namespace stainless_sync {
++
++// What a member signs for a request, so that it works only here and now.
++// `server` is the address with scheme, host and port, without a slash at the
++// end. `path` has the query.
++std::vector<uint8_t> RequestMessage(std::string_view server,
++                                    std::string_view method,
++                                    std::string_view path,
++                                    uint64_t unix_seconds,
++                                    base::span<const uint8_t> body);
++
++// The value of the Authorization header.
++std::string AuthorizationHeader(const Id& member,
++                                uint64_t unix_seconds,
++                                const Signature& signature);
++
++// The answer to a request for entries.
++Result<std::vector<Entry>> ParseEntries(base::span<const uint8_t> bytes);
++
++// The answer to a request for batches.
++struct Page {
++  struct Batch {
++    uint64_t position = 0;
++    std::vector<uint8_t> sealed;
++  };
++
++  Page();
++  Page(Page&&);
++  Page& operator=(Page&&);
++  ~Page();
++
++  static Result<Page> Parse(base::span<const uint8_t> bytes);
++
++  // The IDs of snapshots that replaced batches. They come first.
++  std::vector<uint64_t> snapshots;
++  std::vector<Batch> batches;
++  bool has_more = false;
++  // Where to go on after applying all of this.
++  uint64_t position = 0;
++};
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_REQUESTS_H_
+diff --git a/components/stainless_sync/stainless_sync_fuzz_unittest.cc b/components/stainless_sync/stainless_sync_fuzz_unittest.cc
+index 28d20b1f0cc5a0dd46a47bb879c36715d5c32754..f336e69882adc97e00a2019d188dc2b1ccb485a2 100644
+--- a/components/stainless_sync/stainless_sync_fuzz_unittest.cc
++++ b/components/stainless_sync/stainless_sync_fuzz_unittest.cc
+@@ -6,6 +6,8 @@
+ #include "components/stainless_sync/data.h"
+ #include "components/stainless_sync/group.h"
+ #include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/pairing.h"
++#include "components/stainless_sync/requests.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "third_party/fuzztest/src/fuzztest/fuzztest.h"
+ 
+@@ -65,6 +67,15 @@ FUZZ_TEST(StainlessSyncFuzzTest, ReadsAnyContent)
+       return {{TestGroup::Get().entry.content}};
+     });
+ 
++void ReadsAnyAnswer(const std::vector<uint8_t>& bytes) {
++  (void)ParseEntries(bytes);
++  (void)Page::Parse(bytes);
++  static const base::NoDestructor<PairingCode> code(PairingCode::Random());
++  EXPECT_FALSE(code->OpenRequest(bytes).has_value());
++  EXPECT_FALSE(code->OpenAnswer(bytes).has_value());
++}
++FUZZ_TEST(StainlessSyncFuzzTest, ReadsAnyAnswer);
++
+ void ReadsAnyData(const std::vector<uint8_t>& header,
+                   const std::vector<uint8_t>& ciphertext) {
+   TestGroup& test = TestGroup::Get();
+diff --git a/components/stainless_sync/stainless_sync_unittest.cc b/components/stainless_sync/stainless_sync_unittest.cc
+index 5d72291ba108898089847fe646ca9e465cd481e5..3ddbc5f1b93f6dae72e0028c26c01f0fce9a1c61 100644
+--- a/components/stainless_sync/stainless_sync_unittest.cc
++++ b/components/stainless_sync/stainless_sync_unittest.cc
+@@ -7,11 +7,15 @@
+ #include "base/json/json_reader.h"
+ #include "base/path_service.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "components/stainless_sync/cbor.h"
+ #include "components/stainless_sync/data.h"
+ #include "components/stainless_sync/group.h"
+ #include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/pairing.h"
++#include "components/stainless_sync/requests.h"
++#include "components/stainless_vault/recovery_key.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+ namespace stainless_sync {
+@@ -151,8 +155,13 @@ TEST(StainlessSyncVectorsTest, ReadsTheVectorsOfAnotherProgram) {
+               FixedHex<16>(*vector.GetDict().FindString("id")));
+   }
+   for (const auto& vector : *vectors->FindList("recovery_keys")) {
+-    members.push_back(SecretKeys::FromRecoveryKey(
+-        KeyFromHex(*vector.GetDict().FindString("key"))));
++    const SecretKey key = KeyFromHex(*vector.GetDict().FindString("key"));
++    const std::string& text = *vector.GetDict().FindString("text");
++    EXPECT_EQ(std::string_view(SyncRecoveryKeyToText(key)), text);
++    const auto read = SyncRecoveryKeyFromText(text);
++    ASSERT_TRUE(read);
++    EXPECT_EQ(read->bytes(), key.bytes());
++    members.push_back(SecretKeys::FromRecoveryKey(key));
+     EXPECT_EQ(members.back().id(),
+               FixedHex<16>(*vector.GetDict().FindString("id")));
+   }
+@@ -214,6 +223,43 @@ TEST(StainlessSyncVectorsTest, ReadsTheVectorsOfAnotherProgram) {
+   // The batch after the last one that counts, and the snapshot of a removed
+   // device.
+   EXPECT_EQ(refused, (std::vector<size_t>{2, 4}));
++
++  const auto& pairing = *vectors->FindDict("pairing");
++  const auto code = PairingCode::FromText(*pairing.FindString("code"));
++  ASSERT_TRUE(code);
++  EXPECT_EQ(std::string_view(code->ToText()), *pairing.FindString("code"));
++  EXPECT_EQ(code->mailbox(), FixedHex<16>(*pairing.FindString("mailbox")));
++  const auto join = code->OpenRequest(Hex(*pairing.FindString("request")));
++  ASSERT_TRUE(join.has_value());
++  EXPECT_EQ(join->member, third.member());
++  EXPECT_EQ(join->name, *pairing.FindString("name"));
++  const auto answer = code->OpenAnswer(Hex(*pairing.FindString("answer")));
++  ASSERT_TRUE(answer.has_value());
++  EXPECT_EQ(*answer, JoinAnswer::For(*group));
++  EXPECT_TRUE(answer->Check(*group, third.id()).has_value());
++
++  const auto& request = *vectors->FindDict("request");
++  const uint64_t unix_seconds =
++      static_cast<uint64_t>(*request.FindInt("unix_seconds"));
++  const std::string& authorization = *request.FindString("authorization");
++  // The signature is at the end.
++  const auto signature =
++      FixedHex<64>(authorization.substr(authorization.size() - 2 * 64));
++  EXPECT_TRUE(third.member().Verify(
++      RequestMessage(*request.FindString("server"),
++                     *request.FindString("method"), *request.FindString("path"),
++                     unix_seconds, Hex(*request.FindString("body"))),
++      signature));
++  EXPECT_EQ(AuthorizationHeader(third.id(), unix_seconds, signature),
++            authorization);
++  const auto page = Page::Parse(Hex(*request.FindString("page")));
++  ASSERT_TRUE(page.has_value());
++  EXPECT_EQ(page->snapshots, std::vector<uint64_t>{7});
++  ASSERT_EQ(page->batches.size(), 1u);
++  EXPECT_EQ(page->batches[0].position, 12u);
++  EXPECT_EQ(base::as_string_view(page->batches[0].sealed), "synthetic batch");
++  EXPECT_TRUE(page->has_more);
++  EXPECT_EQ(page->position, 12u);
+ }
+ 
+ TEST(StainlessSyncCborTest, HasOneFormOnly) {
+@@ -377,6 +423,82 @@ TEST_F(StainlessSyncTest, TheServerCannotChangeTheList) {
+   EXPECT_EQ(OpenData(old_group, *keys, after).error(), Error::kForked);
+ }
+ 
++TEST_F(StainlessSyncTest, TheServerCannotJoinOrSendSomeoneElsewhere) {
++  const PairingCode code = PairingCode::Random();
++  const SecretKeys device = NewKeys(Role::kDevice);
++  JoinRequest request;
++  request.member = device.member();
++  request.name = "Synthetic Mac";
++  const auto sealed = code.SealRequest(request);
++  ASSERT_TRUE(sealed.has_value());
++  EXPECT_EQ(code.OpenRequest(*sealed)->name, request.name);
++  EXPECT_FALSE(PairingCode::Random().OpenRequest(*sealed).has_value());
++  // A message cannot be sent back as the other one.
++  EXPECT_EQ(code.OpenAnswer(*sealed).error(), Error::kDamaged);
++  for (size_t i = 0; i < sealed->size(); ++i) {
++    std::vector<uint8_t> changed = *sealed;
++    changed[i] ^= 1;
++    EXPECT_FALSE(code.OpenRequest(changed).has_value()) << i;
++  }
++  for (const std::string& name :
++       {std::string(), std::string("two\nlines"), std::string("\xc2\x85"),
++        std::string("\xff"), std::string(kMaxDeviceNameSize + 1, 'x')}) {
++    request.name = name;
++    EXPECT_EQ(code.SealRequest(request).error(), Error::kNotAllowed);
++  }
++  request.name = std::string(kMaxDeviceNameSize, 'x');
++  EXPECT_LE(code.SealRequest(request)->size(), kMaxPairingSize);
++  request.member = recovery_.member();
++  EXPECT_EQ(code.SealRequest(request).error(), Error::kNotAllowed);
++
++  const Group before = *group_;
++  Change change;
++  change.add_devices = {device.member()};
++  const auto other_entry = Next(second_, change);
++  ASSERT_TRUE(Add(first_, change));
++  const auto answer =
++      code.OpenAnswer(code.SealAnswer(JoinAnswer::For(*group_)));
++  ASSERT_TRUE(answer.has_value());
++  EXPECT_TRUE(answer->Check(*group_, device.id()).has_value());
++  EXPECT_EQ(answer->Check(*group_, NewKeys(Role::kDevice).id()).error(),
++            Error::kNotAMember);
++  EXPECT_EQ(answer->Check(before, device.id()).error(), Error::kMissingEntries);
++  Group forked = before;
++  ASSERT_TRUE(forked.Apply(*other_entry).has_value());
++  EXPECT_EQ(answer->Check(forked, device.id()).error(), Error::kForked);
++  JoinAnswer elsewhere = *answer;
++  elsewhere.group[0] ^= 1;
++  EXPECT_EQ(elsewhere.Check(*group_, device.id()).error(), Error::kOtherGroup);
++}
++
++TEST(StainlessSyncTextTest, NoticesMistypedKeysAndCodes) {
++  const SecretKey key = SecretKey::Random();
++  const std::string text(SyncRecoveryKeyToText(key));
++  EXPECT_EQ(text.size(), 14u * 5 - 1);
++  EXPECT_TRUE(SyncRecoveryKeyFromText(base::ToLowerASCII(text)));
++  // The recovery key of a vault has another checksum.
++  EXPECT_FALSE(
++      SyncRecoveryKeyFromText(stainless_vault::RecoveryKeyToText(key)));
++  std::string changed = text;
++  changed[0] = changed[0] == '7' ? '8' : '7';
++  EXPECT_FALSE(SyncRecoveryKeyFromText(changed));
++
++  const std::string code(PairingCode::Random().ToText());
++  EXPECT_EQ(code.size(), 32u);
++  std::string typed;
++  base::ReplaceChars(base::ToLowerASCII(code), "-", " ", &typed);
++  base::ReplaceChars(typed, "0", "o", &typed);
++  base::ReplaceChars(typed, "1", "l", &typed);
++  const auto read = PairingCode::FromText(typed);
++  ASSERT_TRUE(read);
++  EXPECT_EQ(std::string_view(read->ToText()), code);
++  EXPECT_FALSE(PairingCode::FromText(""));
++  EXPECT_FALSE(PairingCode::FromText(code + "0"));
++  EXPECT_FALSE(PairingCode::FromText(std::string_view(code).substr(1)));
++  // The last two bits must be zero.
++  EXPECT_FALSE(PairingCode::FromText(code.substr(0, 31) + "Z"));
++}
++
+ TEST_F(StainlessSyncTest, ProgressNoticesMissingAndRepeatedBatches) {
+   const auto open = [&](const Position& position) {
+     return *Open(second_, Seal(first_, Kind::kBookmarks, position, ""));
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 2964a68961ba230faa553d2b7a9f836aa6f5906d..b1efe60f42bf34397831f20867b8aab4a9c761cc 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -5,6 +5,8 @@ assert(is_mac)
+ # Keys, slots and sealed items.
+ source_set("stainless_vault") {
+   sources = [
++    "key_text.cc",
++    "key_text.h",
+     "recovery_key.cc",
+     "recovery_key.h",
+     "secret.cc",
+diff --git a/components/stainless_vault/key_text.cc b/components/stainless_vault/key_text.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..591c3dba69b456473f42f6582fa4444351b2c596
+--- /dev/null
++++ b/components/stainless_vault/key_text.cc
+@@ -0,0 +1,97 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/key_text.h"
++
++#include <array>
++#include <utility>
++
++#include "base/strings/string_util.h"
++#include "crypto/hash.h"
++#include "crypto/secure_util.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr std::string_view kAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
++
++}  // namespace
++
++void AppendChecksum(std::string_view label, size_t size, SecretBytes& data) {
++  crypto::hash::Hasher hasher(crypto::hash::kSha256);
++  hasher.Update(base::as_byte_span(label));
++  hasher.Update(data);
++  std::array<uint8_t, crypto::hash::kSha256Size> digest;
++  hasher.Finish(digest);
++  const auto checksum = base::span(digest).first(size);
++  data.insert(data.end(), checksum.begin(), checksum.end());
++}
++
++bool HasChecksum(std::string_view label,
++                 size_t size,
++                 base::span<const uint8_t> data) {
++  const auto content = data.first(data.size() - size);
++  SecretBytes expected(content.begin(), content.end());
++  AppendChecksum(label, size, expected);
++  return crypto::SecureMemEqual(data, expected);
++}
++
++void AppendKeyText(base::span<const uint8_t> data, SecretText& text) {
++  uint32_t buffer = 0;
++  int bits = 0;
++  size_t written = 0;
++  const auto append = [&](uint32_t value) {
++    if (written != 0 && written % 4 == 0) {
++      text.push_back('-');
++    }
++    text.push_back(kAlphabet[value & 31]);
++    ++written;
++  };
++  for (uint8_t byte : data) {
++    buffer = (buffer << 8) | byte;
++    bits += 8;
++    while (bits >= 5) {
++      bits -= 5;
++      append(buffer >> bits);
++    }
++  }
++  if (bits > 0) {
++    append(buffer << (5 - bits));
++  }
++}
++
++SecretBytes ReadKeyText(std::string_view text, size_t max_size) {
++  SecretBytes data;
++  data.reserve(max_size);
++  uint32_t buffer = 0;
++  int bits = 0;
++  for (char c : text) {
++    if (c == '-' || base::IsAsciiWhitespace(c)) {
++      continue;
++    }
++    c = base::ToUpperASCII(c);
++    if (c == 'O') {
++      c = '0';
++    } else if (c == 'I' || c == 'L') {
++      c = '1';
++    }
++    const size_t value = kAlphabet.find(c);
++    if (value == std::string_view::npos) {
++      return {};
++    }
++    buffer = (buffer << 5) | static_cast<uint32_t>(value);
++    bits += 5;
++    if (bits >= 8) {
++      if (data.size() == max_size) {
++        return {};
++      }
++      bits -= 8;
++      data.push_back(static_cast<uint8_t>(buffer >> bits));
++    }
++  }
++  // What is left only fills the last character.
++  const bool is_complete = bits < 5 && (buffer & ((1u << bits) - 1)) == 0;
++  return is_complete ? std::move(data) : SecretBytes();
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/key_text.h b/components/stainless_vault/key_text.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..85b0cc4fa9065f1b7f5ea250762b2b784b763d5e
+--- /dev/null
++++ b/components/stainless_vault/key_text.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_KEY_TEXT_H_
++#define COMPONENTS_STAINLESS_VAULT_KEY_TEXT_H_
++
++#include <string>
++#include <string_view>
++
++#include "base/containers/span.h"
++#include "components/stainless_vault/secret.h"
++#include "crypto/process_bound_string.h"
++
++namespace stainless_vault {
++
++using SecretText = std::
++    basic_string<char, std::char_traits<char>, crypto::SecureAllocator<char>>;
++
++// Keys as people write them down: groups of 4 letters and digits, without I, L,
++// O and U. This is Crockford's Base32.
++void AppendKeyText(base::span<const uint8_t> data, SecretText& text);
++
++// Accepts lower case, any spaces, lines or dashes, and the letters people
++// confuse with digits. Empty if a character is wrong or the end is missing, or
++// for more than `max_size` bytes.
++SecretBytes ReadKeyText(std::string_view text, size_t max_size);
++
++// The start of a hash of `label` and the data, which notices mistakes.
++void AppendChecksum(std::string_view label, size_t size, SecretBytes& data);
++bool HasChecksum(std::string_view label,
++                 size_t size,
++                 base::span<const uint8_t> data);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_KEY_TEXT_H_
+diff --git a/components/stainless_vault/recovery_key.cc b/components/stainless_vault/recovery_key.cc
+index ce67671249c61477cdfc6af663e0f8d09407fb9e..75642d9f0363883f723faab42cdf0f9a39c65acf 100644
+--- a/components/stainless_vault/recovery_key.cc
++++ b/components/stainless_vault/recovery_key.cc
+@@ -8,18 +8,12 @@
+ 
+ #include "base/check_op.h"
+ #include "base/containers/span.h"
+-#include "base/strings/string_util.h"
+-#include "crypto/hash.h"
+ #include "crypto/random.h"
+-#include "crypto/secure_util.h"
+ 
+ namespace stainless_vault {
+ 
+ namespace {
+ 
+-// Crockford's Base32.
+-constexpr std::string_view kAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+-
+ constexpr std::string_view kKeyLabel = "Stainless Vault recovery key 1";
+ constexpr size_t kKeyChecksumSize = 3;
+ constexpr size_t kKeyDataSize = SecretKey::kSize + kKeyChecksumSize;
+@@ -37,74 +31,6 @@ constexpr uint8_t kMaxParts = 15;
+ // Both fill whole characters.
+ static_assert(kKeyDataSize % 5 == 0 && kPartDataSize % 5 == 0);
+ 
+-void AppendChecksum(std::string_view label, size_t size, SecretBytes& data) {
+-  crypto::hash::Hasher hasher(crypto::hash::kSha256);
+-  hasher.Update(base::as_byte_span(label));
+-  hasher.Update(data);
+-  std::array<uint8_t, crypto::hash::kSha256Size> digest;
+-  hasher.Finish(digest);
+-  const auto checksum = base::span(digest).first(size);
+-  data.insert(data.end(), checksum.begin(), checksum.end());
+-}
+-
+-bool HasChecksum(std::string_view label,
+-                 size_t size,
+-                 base::span<const uint8_t> data) {
+-  const auto content = data.first(data.size() - size);
+-  SecretBytes expected(content.begin(), content.end());
+-  AppendChecksum(label, size, expected);
+-  return crypto::SecureMemEqual(data, expected);
+-}
+-
+-void AppendText(base::span<const uint8_t> data, SecretText& text) {
+-  uint32_t buffer = 0;
+-  int bits = 0;
+-  size_t written = 0;
+-  for (uint8_t byte : data) {
+-    buffer = (buffer << 8) | byte;
+-    bits += 8;
+-    while (bits >= 5) {
+-      bits -= 5;
+-      if (written != 0 && written % 4 == 0) {
+-        text.push_back('-');
+-      }
+-      text.push_back(kAlphabet[(buffer >> bits) & 31]);
+-      ++written;
+-    }
+-  }
+-}
+-
+-// Empty if a character is wrong or the end is missing.
+-SecretBytes ReadText(std::string_view text) {
+-  SecretBytes data;
+-  data.reserve(kMaxParts * kPartDataSize);
+-  uint32_t buffer = 0;
+-  int bits = 0;
+-  for (char c : text) {
+-    if (c == '-' || base::IsAsciiWhitespace(c)) {
+-      continue;
+-    }
+-    c = base::ToUpperASCII(c);
+-    if (c == 'O') {
+-      c = '0';
+-    } else if (c == 'I' || c == 'L') {
+-      c = '1';
+-    }
+-    const size_t value = kAlphabet.find(c);
+-    if (value == std::string_view::npos ||
+-        data.size() == kMaxParts * kPartDataSize) {
+-      return {};
+-    }
+-    buffer = (buffer << 5) | static_cast<uint32_t>(value);
+-    bits += 5;
+-    if (bits >= 8) {
+-      bits -= 8;
+-      data.push_back(static_cast<uint8_t>(buffer >> bits));
+-    }
+-  }
+-  return bits == 0 ? std::move(data) : SecretBytes();
+-}
+-
+ // In GF(2^8) with the polynomial of AES. Takes the same time for all values.
+ uint8_t Multiply(uint8_t a, uint8_t b) {
+   uint8_t product = 0;
+@@ -180,7 +106,7 @@ SecretText RecoveryKeyToText(const SecretKey& key) {
+   SecretBytes data(key.bytes().begin(), key.bytes().end());
+   AppendChecksum(kKeyLabel, kKeyChecksumSize, data);
+   SecretText text;
+-  AppendText(data, text);
++  AppendKeyText(data, text);
+   return text;
+ }
+ 
+@@ -215,14 +141,14 @@ SecretText RecoveryKeyToParts(const SecretKey& key,
+     if (!text.empty()) {
+       text.push_back('\n');
+     }
+-    AppendText(data, text);
++    AppendKeyText(data, text);
+   }
+   return text;
+ }
+ 
+ base::expected<SecretKey, RecoveryKeyError> RecoveryKeyFromText(
+     std::string_view text) {
+-  const SecretBytes data = ReadText(text);
++  const SecretBytes data = ReadKeyText(text, kMaxParts * kPartDataSize);
+   if (data.size() == kKeyDataSize &&
+       HasChecksum(kKeyLabel, kKeyChecksumSize, data)) {
+     return SecretKey(base::span(data).first<SecretKey::kSize>());
+diff --git a/components/stainless_vault/recovery_key.h b/components/stainless_vault/recovery_key.h
+index 4cfb191f2d35a4e0f4350f743c1054291eae39db..2ff8584cc90d114c0891264ae010b952cc6b6e8a 100644
+--- a/components/stainless_vault/recovery_key.h
++++ b/components/stainless_vault/recovery_key.h
+@@ -7,14 +7,11 @@
+ #include <string_view>
+ 
+ #include "base/types/expected.h"
++#include "components/stainless_vault/key_text.h"
+ #include "components/stainless_vault/secret.h"
+-#include "crypto/process_bound_string.h"
+ 
+ namespace stainless_vault {
+ 
+-using SecretText = std::
+-    basic_string<char, std::char_traits<char>, crypto::SecureAllocator<char>>;
+-
+ // The recovery key as text to write down: 14 groups of 4 letters and digits,
+ // without I, L, O and U. The last 24 bits are a checksum.
+ SecretText RecoveryKeyToText(const SecretKey& key);

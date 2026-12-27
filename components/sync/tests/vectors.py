@@ -201,6 +201,20 @@ def pairing(group, member):
     }
 
 
+def request(member):
+    """A signed request, and what the server can answer."""
+    server, method, path = "https://sync.example.com", "GET", "/v1/batches?after=3"
+    body, unix_seconds = b"synthetic body", 1800000100
+    signature = member.sign(b"Stainless sync request 1" + cbor([
+        server.encode(), method.encode(), path.encode(), unix_seconds, sha256(body)]))
+    return {
+        "server": server, "method": method, "path": path, "body": body.hex(),
+        "unix_seconds": unix_seconds,
+        "authorization": "Stainless-Sync " + cbor([member.id, unix_seconds, signature]).hex(),
+        "page": cbor([[7], [[12, b"synthetic batch"]], 1, 12]).hex(),
+    }
+
+
 def main():
     check_hpke()
     first, second, third = Member("first"), Member("second"), Member("third")
@@ -244,6 +258,7 @@ def main():
         "data": data,
         # The last device joins.
         "pairing": pairing(group, third),
+        "request": request(third),
     }
     path = pathlib.Path(__file__).with_name("vectors.json")
     path.write_text(json.dumps(vectors, indent=1) + "\n")
