@@ -4,7 +4,7 @@ The bytes behind the [sync design](sync-design.md), for anyone who writes a clie
 yet. The code is the Rust library [`components/sync`](../components/sync/) with the server
 [`components/sync-server`](../components/sync-server/), and
 [`tests/vectors.py`](../components/sync/tests/vectors.py) is a second implementation that makes the test vectors. The
-browser has a third one in C++, `components/stainless_sync` in the Chromium patches, without requests and pairing so far.
+browser has a third one in C++, `components/stainless_sync` in the Chromium patches.
 
 Ready: members, group keys, batches, snapshots, the requests to the server and pairing. Not decided yet: the content of
 a batch. Until a release syncs, all of this can change without a new version number.
@@ -195,7 +195,7 @@ read nor change a message, nor send one back as the other.
 ## Test vectors
 
 [`vectors.json`](../components/sync/tests/vectors.json) has a group with three devices, two recovery keys and three epochs,
-and a pairing, with all secrets. All of them are made up. To make it again (it needs the Python package `cryptography`):
+a pairing, a signed request and an answer to it, with all secrets. All of them are made up. To make it again (it needs the Python package `cryptography`):
 
 ```sh
 python3 components/sync/tests/vectors.py
