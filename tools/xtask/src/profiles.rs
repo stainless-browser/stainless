@@ -1,5 +1,7 @@
-use anyhow::{Context, Result, bail};
+use crate::update_keys::ask;
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
+use stainless_profiles::archive::{self, ArchiveSource, MIN_PASSPHRASE};
 use stainless_profiles::modes::{LaunchRequest, Mode};
 use stainless_profiles::protocol::{MAX_REQUEST_BYTES, MetadataRequest};
 use stainless_profiles::{BackupId, ProfileId, Store};
@@ -20,9 +22,14 @@ Usage: ./tools/stainless profiles COMMAND
   import-preview APP LABEL      Back up/copy the default preview; leave it untouched
   backup PROFILE_ID             Snapshot a closed managed profile
   restore BACKUP_ID LABEL       Verify/copy a backup into a NEW profile
+  export PROFILE_ID FILE        Save a closed managed profile to one ENCRYPTED file
+  export-main APP FILE          The same for the profile used without the chooser
+  inspect FILE                  Show what an encrypted file contains
+  import FILE LABEL             Verify/copy an encrypted file into a NEW profile
 
+Encrypted files ask for a passphrase in the terminal. Nobody can open one without it.
 APP is an explicit Stainless.app path. Close every Stainless browser and finish
-pending updates before import, backup or restore. This developer tool is not
+pending updates before import, export, backup or restore. This developer tool is not
 installed-profile onboarding, a sandboxed IPC service, or whole-profile encryption.
 Managed Incognito uses a fresh temporary root, not the profile's cookies/passwords.
 Safe Mode keeps the Standard identity. Quit it, then explicitly run normally to return.
@@ -41,6 +48,9 @@ enum Operation {
     Import(PathBuf, String),
     Backup(ProfileId),
     Restore(BackupId, String),
+    Export(ArchiveSource, PathBuf),
+    Inspect(PathBuf),
+    ImportFile(PathBuf, String),
 }
 
 impl Operation {
@@ -104,6 +114,18 @@ impl Operation {
                     BackupId::try_from(text(1)?.to_owned())?,
                     text(2)?.to_owned(),
                 ),
+                (Some("export"), 3) => Self::Export(
+                    ArchiveSource::Managed(ProfileId::try_from(text(1)?.to_owned())?),
+                    PathBuf::from(&args[2]),
+                ),
+                (Some("export-main"), 3) => Self::Export(
+                    ArchiveSource::Main(PathBuf::from(&args[1])),
+                    PathBuf::from(&args[2]),
+                ),
+                (Some("inspect"), 2) => Self::Inspect(PathBuf::from(&args[1])),
+                (Some("import"), 3) => {
+                    Self::ImportFile(PathBuf::from(&args[1]), text(2)?.to_owned())
+                }
                 _ => bail!("Unknown profile command or unexpected arguments.\n{HELP}"),
             },
         )
@@ -128,10 +150,18 @@ pub(super) fn execute(args: &[OsString]) -> Result<()> {
     } else {
         None
     };
+    if let Operation::Inspect(file) = &operation {
+        return report(&archive::preview(
+            file,
+            &ask("Passphrase of the backup: ")?,
+        )?);
+    }
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
     let store = Store::for_home(&home)?;
     match operation {
-        Operation::Modes => unreachable!("Mode policies do not access profile storage"),
+        Operation::Modes | Operation::Inspect(_) => {
+            unreachable!("This command does not access profile storage")
+        }
         Operation::List => report(&store.list()?),
         Operation::Create(label) => report(&store.create(&label)?),
         Operation::Metadata => {
@@ -142,6 +172,19 @@ pub(super) fn execute(args: &[OsString]) -> Result<()> {
         Operation::Import(app, label) => report(&store.import_preview(&label, &app)?),
         Operation::Backup(id) => report(&store.backup(&id)?),
         Operation::Restore(id, label) => report(&store.restore(&id, &label)?),
+        Operation::Export(source, file) => {
+            let passphrase = ask(&format!(
+                "New passphrase, at least {MIN_PASSPHRASE} characters: "
+            ))?;
+            ensure!(
+                *passphrase == *ask("The same passphrase again: ")?,
+                "The two passphrases are not the same"
+            );
+            report(&store.export(&source, &file, &passphrase)?)
+        }
+        Operation::ImportFile(file, label) => {
+            report(&store.import(&file, &ask("Passphrase of the backup: ")?, &label, None)?)
+        }
     }
 }
 
@@ -167,6 +210,9 @@ mod tests {
             ],
             vec!["run", "/Applications/Stainless.app", "../another-profile"],
             vec!["restore", "/tmp/backup", "Synthetic"],
+            vec!["export", "../another-profile", "/tmp/backup.age"],
+            // The passphrase is only asked for.
+            vec!["import", "/tmp/backup.age", "Synthetic", "passphrase"],
             vec![
                 "import-preview",
                 "/Applications/Stainless.app",

@@ -279,7 +279,7 @@ manager. The vault reads them only when you open the import.
 
 ## Backups and other Macs
 
-A profile backup contains the vault as it is, encrypted. On another Mac, Touch ID does not open it, because its key
+A profile backup, also an [encrypted one](profile-isolation.md#encrypted-backup-files), contains the vault as it is, encrypted. On another Mac, Touch ID does not open it, because its key
 stays in the Secure Enclave of the Mac that made it. Use the passphrase or the recovery key there.
 
 ## One-time codes on websites

@@ -1,4 +1,6 @@
+mod age;
 pub mod app;
+pub mod archive;
 mod backups;
 pub mod files;
 pub mod guest;

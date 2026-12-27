@@ -17,7 +17,8 @@ read those files. A metadata-only registry is not a sandboxed metadata-only coor
 
 ## Versioned ownership
 
-Registry format 1, metadata protocol 1 and manual backup format 1 are independent versions.
+Registry format 1, metadata protocol 1, manual backup format 1 and
+[encrypted backup](#encrypted-backup-files) format 1 are independent versions.
 New native updater transactions use journal format 2, profile-snapshot format 1 and recovery-plan
 format 1. Older installed helpers do not gain that coverage until replaced.
 The product's existing `profile_schema` stays **1**. No encrypted-store migration, profile-data
@@ -544,8 +545,8 @@ is still outstanding. This explicit Chromium 158 experiment does not resolve the
 | Vault worker | Exists for the [vault](vault.md), one process per open vault. It must own per-profile key generation/unlock/rotation, minimize/zeroize key bytes and exclude them from dumps. Only session-bound, profile-scoped, purpose-limited, revocable handles may cross its authenticated IPC boundary; never raw keys. |
 | Future shell/coordinator | Must run with metadata-only authority and no decrypted-store/vault API or shared extension/storage process state. Separate sandboxed workers and versioned Mojo are required before claiming that enforcement. The local tool is not that service. |
 
-No whole-profile-encryption algorithm, encrypted database format or recoverable key-export
-scheme is selected here. The future migration must explicitly identify plaintext legacy data,
+No encryption for a profile in use, encrypted database format or export of Keychain keys
+is selected here. [Encrypted backup files](#encrypted-backup-files) protect only the copy. The future migration must explicitly identify plaintext legacy data,
 create/verify encrypted stores and backups, define key-loss/rotation behavior, and test that
 the coordinator and other profiles cannot read plaintext. Existing OS administrators/kernel
 compromise are out of scope; malicious sites/extensions/tools/models and compromised same-user
@@ -614,7 +615,45 @@ Keep the matching prior app and its release/build manifests yourself; profile ba
 contain an application bundle or export Keychain items. Restore is same-account data recovery,
 not a promise that cookies/passwords can be decrypted on another account/Mac. External
 extension/download resources referenced by Chromium preferences are not copied from arbitrary
-host paths. These backups contain sensitive plaintext, not an encrypted vault.
+host paths. These backups contain sensitive plaintext. For a copy that leaves this Mac, use an
+[encrypted backup file](#encrypted-backup-files).
+
+## Encrypted backup files
+
+*Current source*, developer tool only. One file holds a whole profile, encrypted with a passphrase
+you choose. Quit every Stainless browser first.
+
+```sh
+./tools/stainless profiles export p-IDENTIFIER ~/Desktop/work.age
+./tools/stainless profiles export-main /Applications/Stainless.app ~/Desktop/stainless.age
+./tools/stainless profiles inspect ~/Desktop/work.age
+./tools/stainless profiles import ~/Desktop/work.age "Restored"
+```
+
+`export-main` saves the profile that Stainless uses without the chooser. `inspect` shows the name,
+date, browser version, size and Chromium profiles in the file, and whether there is a vault. It does not
+check the files; `import` does. `import` always makes a new profile and never changes an existing one.
+
+- **The passphrase** needs at least 12 characters and is only asked for in the terminal, never taken
+  from arguments or the environment. Nobody can open the file without it, and there is no reset.
+- **What does not move to another Mac or macOS user:** cookies, passwords and cards saved in Chromium's own
+  manager, and Web Push state. Their key stays in the
+  [login Keychain](#per-root-safe-storage-keys) and is not in the file. On the same Mac and user they
+  keep working. History, bookmarks, settings and sessions are readable everywhere.
+- **The vault** moves with the profile. On another Mac it opens with its recovery key or passphrase, not with
+  Touch ID.
+- **Format:** an [age](https://age-encryption.org/v1) file with a passphrase (scrypt, N = 2^18), so
+  `age --decrypt` opens it too. Inside is a tar file: `stainless-backup.json`, format 1, lists every
+  file with its SHA-256, and the files follow under `data/`.
+- **Checks:** changed, cut or extended files are refused, and so are links, paths outside the profile, files
+  that are not in the list and backups of a newer format. The file shows only its size and that it opens
+  with a passphrase.
+- After writing, the tool decrypts the whole file again and compares it with the profile. It never
+  replaces an existing file, and removes an unfinished one if something fails. A restore that fails
+  removes its unfinished copy, because that is decrypted.
+- A profile that was restored needs a Stainless at least as new as the one that made the backup.
+
+There is no choice of parts yet, such as only bookmarks, and no button in the app.
 
 ## Native multi-root update recovery
 
@@ -677,6 +716,8 @@ not authenticated against same-user tampering.
 ./tools/stainless profiles open /Applications/Stainless.app p-IDENTIFIER incognito https://example.com/
 ./tools/stainless profiles backup p-IDENTIFIER
 ./tools/stainless profiles restore b-IDENTIFIER "Recovered copy"
+./tools/stainless profiles export p-IDENTIFIER ~/Desktop/work.age
+./tools/stainless profiles import ~/Desktop/work.age "Restored"
 printf '%s\n' '{"protocol_version":1,"request":{"operation":"list"}}' |
   ./tools/stainless profiles metadata
 ```
@@ -691,6 +732,7 @@ repository's pinned Rust toolchain; installed browsers do not gain a compiler de
 | Live/inconsistent migration | Shared updater/browser lock, singleton refusal, pending-transaction checks, verified cold copies. | Unknown/manual browser builds must not bypass the inherited installation lock. |
 | Data loss or incompatible restore | Original and failed roots retained; clone restore, hashes, commit markers, schema/version floors, interrupted-copy/future-format rejection. | Real bookmark/session/native restart and clean-host recovery need candidate-specific evidence. |
 | Partial automatic rollback | Multi-root snapshot rejection, per-root/app exchange interruption, durable registry/floor restoration, permission-repair retry and legacy-coverage refusal. | A previously published helper cannot snapshot managed roots retroactively; real installed multi-root recovery remains an open release gate. |
+| Lost, stolen or changed backup file | [Encrypted backup files](#encrypted-backup-files): authenticated encryption, full read-back, and tests with changed, cut and forged files. | A weak passphrase can be guessed offline. The restored profile is plaintext again. |
 | Filesystem/metadata substitution | Strict IDs/fields, duplicate/path rejection, no-follow regular-file checks, directory/link checks. | Same-user attackers can tamper with files and hashes together; inventories are corruption checks, not authenticated backups. |
 | Confused-deputy/key leakage | Metadata-only request/response shapes reject paths, launch arguments, browsing/key operations and oversized/unknown requests. | No running Mojo service, per-profile key context, encrypted store or sandboxed coordinator yet. |
 
