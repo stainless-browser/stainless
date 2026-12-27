@@ -290,8 +290,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
    snapshots
 2. *In the source:* the [server](sync-server.md) with SQLite, limits and Docker Compose, and a command-line client that
    syncs test data
-3. The same format in C++ for the sandboxed worker, checked against the vectors (*in the source*), then the device
-   keys and the worker itself for groups and batches (*in the source*), then pairing, removing and recovery in the worker
+3. The same format in C++ for the sandboxed worker, checked against the vectors (*in the source*), the device keys
+   and the worker itself (all *in the source*). The app starts it from step 5 on
 4. Merging: records, conflicts and deletions, with random tests on many devices
 5. Setup, pairing, **Devices** and bookmarks
 6. Settings, **Conflicts** and **Recently deleted**
