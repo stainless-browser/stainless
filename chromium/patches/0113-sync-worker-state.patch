@@ -1,0 +1,1276 @@
+diff --git a/components/stainless_sync/bookmarks.cc b/components/stainless_sync/bookmarks.cc
+index 560550d88f059115a29c750114fcf80262163aa7..abbdabca45fdb13b4a990498dcfeadbd0213ac2d 100644
+--- a/components/stainless_sync/bookmarks.cc
++++ b/components/stainless_sync/bookmarks.cc
+@@ -4,12 +4,15 @@
+ 
+ #include <algorithm>
+ #include <set>
++#include <string_view>
+ #include <tuple>
+ #include <utility>
+ 
+ #include "base/containers/extend.h"
+ #include "base/containers/to_vector.h"
+ #include "base/rand_util.h"
++#include "base/strings/string_util.h"
++#include "base/strings/string_view_util.h"
+ 
+ namespace stainless_sync {
+ 
+@@ -38,6 +41,15 @@ std::optional<BookmarkPlace> GetPlace(const Records& records, const Id& id) {
+   return place ? ReadPlace(*place) : std::nullopt;
+ }
+ 
++std::string GetText(const Records& records, const Id& id, BookmarkField field) {
++  const auto* value = GetField(records, id, field);
++  if (!value) {
++    return std::string();
++  }
++  const std::string_view text = base::as_string_view(*value);
++  return base::IsStringUTF8(text) ? std::string(text) : std::string();
++}
++
+ struct Item {
+   Id folder;
+   Id previous;
+@@ -184,20 +196,152 @@ BookmarkTree ReadBookmarks(const Records& records) {
+   return tree;
+ }
+ 
+-void DeleteBookmark(Records& records,
+-                    const Id& id,
+-                    uint64_t unix_milliseconds) {
++std::vector<Bookmark> ListBookmarks(const Records& records) {
+   const BookmarkTree tree = ReadBookmarks(records);
++  std::vector<Bookmark> bookmarks;
++  std::vector<Id> left = {kMobileBookmarks, kOtherBookmarks, kBookmarkBar};
++  while (!left.empty()) {
++    const Id folder = left.back();
++    left.pop_back();
++    const auto found = tree.folders.find(folder);
++    if (found == tree.folders.end()) {
++      continue;
++    }
++    for (const Id& id : found->second) {
++      Bookmark bookmark;
++      bookmark.id = id;
++      bookmark.folder = folder;
++      bookmark.is_folder = IsFolder(records, id);
++      bookmark.title = GetText(records, id, BookmarkField::kTitle);
++      if (bookmark.is_folder) {
++        left.push_back(id);
++      } else {
++        bookmark.address = GetText(records, id, BookmarkField::kAddress);
++        if (bookmark.address.empty()) {
++          continue;
++        }
++      }
++      bookmarks.push_back(std::move(bookmark));
++    }
++  }
++  return bookmarks;
++}
++
++BookmarkEditor::BookmarkEditor(Records& records)
++    : records_(records), tree_(ReadBookmarks(records)) {
++  for (const auto& [folder, ids] : tree_.folders) {
++    for (const Id& id : ids) {
++      folder_of_[id] = folder;
++    }
++  }
++}
++
++BookmarkEditor::~BookmarkEditor() = default;
++
++bool BookmarkEditor::Put(const Bookmark& bookmark, uint64_t unix_milliseconds) {
++  const Id& id = bookmark.id;
++  if (IsPermanent(id)) {
++    return false;
++  }
++  for (Id folder = bookmark.folder; !IsPermanent(folder);
++       folder = folder_of_.at(folder)) {
++    if (folder == id || !folder_of_.contains(folder) ||
++        !IsFolder(*records_, folder)) {
++      return false;
++    }
++  }
++  const auto set = [&](BookmarkField field, base::span<const uint8_t> value) {
++    records_->Set(id, std::to_underlying(field), base::ToVector(value),
++                  unix_milliseconds);
++  };
++  const auto kind =
++      bookmark.is_folder ? BookmarkKind::kFolder : BookmarkKind::kBookmark;
++  set(BookmarkField::kKind, base::span_from_ref(std::to_underlying(kind)));
++  set(BookmarkField::kTitle, base::as_byte_span(bookmark.title));
++  if (!bookmark.is_folder) {
++    set(BookmarkField::kAddress, base::as_byte_span(bookmark.address));
++  }
++  const auto current = folder_of_.find(id);
++  if (current == folder_of_.end() || current->second != bookmark.folder) {
++    Place(id, bookmark.folder, tree_.folders[bookmark.folder].size(),
++          unix_milliseconds);
++  }
++  return true;
++}
++
++bool BookmarkEditor::MoveAfter(const Id& id,
++                               const std::optional<Id>& after,
++                               uint64_t unix_milliseconds) {
++  const auto folder = folder_of_.find(id);
++  if (folder == folder_of_.end() || after == id) {
++    return false;
++  }
++  const auto& ids = tree_.folders[folder->second];
++  size_t index = 0;
++  if (after) {
++    const auto found = std::ranges::find(ids, *after);
++    if (found == ids.end()) {
++      return false;
++    }
++    index = static_cast<size_t>(found - ids.begin()) + 1;
++  }
++  if (index == ids.size() || ids[index] != id) {
++    Place(id, folder->second, index, unix_milliseconds);
++  }
++  return true;
++}
++
++void BookmarkEditor::Delete(const Id& id, uint64_t unix_milliseconds) {
+   std::vector<Id> left = {id};
+   while (!left.empty()) {
+     const Id next = left.back();
+     left.pop_back();
+-    if (const auto found = tree.folders.find(next);
+-        found != tree.folders.end()) {
++    if (const auto found = tree_.folders.find(next);
++        found != tree_.folders.end()) {
+       base::Extend(left, found->second);
++      tree_.folders.erase(found);
++    }
++    if (const auto folder = folder_of_.find(next); folder != folder_of_.end()) {
++      if (const auto found = tree_.folders.find(folder->second);
++          found != tree_.folders.end()) {
++        std::erase(found->second, next);
++      }
++      folder_of_.erase(folder);
++    }
++    records_->Delete(next, unix_milliseconds);
++  }
++}
++
++void BookmarkEditor::Place(const Id& id,
++                           const Id& folder,
++                           size_t index,
++                           uint64_t unix_milliseconds) {
++  std::vector<Id>& ids = tree_.folders[folder];
++  BookmarkPlace place;
++  place.folder = folder;
++  place.previous = folder;
++  place.position = PositionBetween(
++      index > 0 ? PositionOf(ids[index - 1]) : std::vector<uint8_t>(),
++      index < ids.size() ? PositionOf(ids[index]) : std::vector<uint8_t>());
++  ids.insert(ids.begin() + static_cast<ptrdiff_t>(index), id);
++  if (const auto current = folder_of_.find(id); current != folder_of_.end()) {
++    place.previous = current->second;
++    std::vector<Id>& old_ids = tree_.folders[current->second];
++    for (size_t i = 0; i < old_ids.size(); ++i) {
++      if (old_ids[i] == id && (current->second != folder || i != index)) {
++        old_ids.erase(old_ids.begin() + static_cast<ptrdiff_t>(i));
++        break;
++      }
+     }
+-    records.Delete(next, unix_milliseconds);
+   }
++  folder_of_[id] = folder;
++  records_->Set(id, std::to_underlying(BookmarkField::kPlace),
++                WritePlace(place), unix_milliseconds);
++}
++
++std::vector<uint8_t> BookmarkEditor::PositionOf(const Id& id) const {
++  const auto place = GetPlace(*records_, id);
++  return place ? place->position : std::vector<uint8_t>();
+ }
+ 
+ void KeepUsedFolders(Records& records, uint64_t unix_milliseconds) {
+diff --git a/components/stainless_sync/bookmarks.h b/components/stainless_sync/bookmarks.h
+index bddcb3d3b4c831c5988070646df6a4dd88e8afe6..2eb62aa7b1c07a0773c5eea30b30ce9866114efe 100644
+--- a/components/stainless_sync/bookmarks.h
++++ b/components/stainless_sync/bookmarks.h
+@@ -6,9 +6,11 @@
+ #include <cstdint>
+ #include <map>
+ #include <optional>
++#include <string>
+ #include <vector>
+ 
+ #include "base/containers/span.h"
++#include "base/memory/raw_ref.h"
+ #include "components/stainless_sync/records.h"
+ #include "components/stainless_sync/types.h"
+ 
+@@ -82,8 +84,55 @@ struct BookmarkTree {
+ // Items whose folder is gone are in the other bookmarks.
+ BookmarkTree ReadBookmarks(const Records& records);
+ 
+-// Deletes an item, and for a folder all that is in it on this device.
+-void DeleteBookmark(Records& records, const Id& id, uint64_t unix_milliseconds);
++struct Bookmark {
++  bool operator==(const Bookmark&) const = default;
++
++  Id id = {};
++  Id folder = {};
++  bool is_folder = false;
++  // In UTF-8.
++  std::string title;
++  // Nothing proves that it is a valid address. Empty for a folder.
++  std::string address;
++};
++
++// Folders come before what is in them, and items in their order. Without those
++// that lost a part because several devices changed and deleted them.
++std::vector<Bookmark> ListBookmarks(const Records& records);
++
++// For changes on this device. It reads the tree only once.
++class BookmarkEditor {
++ public:
++  explicit BookmarkEditor(Records& records);
++  BookmarkEditor(const BookmarkEditor&) = delete;
++  BookmarkEditor& operator=(const BookmarkEditor&) = delete;
++  ~BookmarkEditor();
++
++  // Adds an item or changes what is different, and moves it to `folder` only if
++  // it is new or in another one. False without a change if there is no such
++  // folder, or if it is in this item.
++  bool Put(const Bookmark& bookmark, uint64_t unix_milliseconds);
++  // Moves an item behind another one in the same folder, or to its start.
++  // False if one of them is not there.
++  bool MoveAfter(const Id& id,
++                 const std::optional<Id>& after,
++                 uint64_t unix_milliseconds);
++  // Also deletes all that is in a folder on this device.
++  void Delete(const Id& id, uint64_t unix_milliseconds);
++
++ private:
++  // Before the item at `index`.
++  void Place(const Id& id,
++             const Id& folder,
++             size_t index,
++             uint64_t unix_milliseconds);
++  std::vector<uint8_t> PositionOf(const Id& id) const;
++
++  const raw_ref<Records> records_;
++  BookmarkTree tree_;
++  // The folder of each item.
++  std::map<Id, Id> folder_of_;
++};
+ 
+ // Brings back deleted folders in which there is something that the device that
+ // deleted them did not know. To be called after changes of others.
+diff --git a/components/stainless_sync/bookmarks_unittest.cc b/components/stainless_sync/bookmarks_unittest.cc
+index a0e070372eacc1139292c9ba606b271084f95254..85ac7301b758e83bda0e60fca76172bff99955dd 100644
+--- a/components/stainless_sync/bookmarks_unittest.cc
++++ b/components/stainless_sync/bookmarks_unittest.cc
+@@ -154,7 +154,7 @@ TEST_F(StainlessSyncBookmarksTest, ADeletedFolderComesBackWithWhatIsNew) {
+   Add(a_, kY, kX, BookmarkKind::kFolder);
+   Add(a_, kItem, kY, BookmarkKind::kBookmark);
+   Exchange();
+-  DeleteBookmark(a_, kX, kNow);
++  BookmarkEditor(a_).Delete(kX, kNow);
+   EXPECT_TRUE(a_.List().empty());
+   Add(b_, kNew, kY, BookmarkKind::kBookmark);
+   Exchange();
+@@ -167,7 +167,7 @@ TEST_F(StainlessSyncBookmarksTest, BringsBackFoldersInFoldersAtOnce) {
+   Add(a_, kX, kBookmarkBar, BookmarkKind::kFolder);
+   Add(a_, kY, kX, BookmarkKind::kFolder);
+   Exchange();
+-  DeleteBookmark(a_, kX, kNow);
++  BookmarkEditor(a_).Delete(kX, kNow);
+   Add(b_, kNew, kY, BookmarkKind::kBookmark);
+   for (const auto& content : Take(a_)) {
+     ASSERT_TRUE(b_.ApplyBatch(kA, content).has_value());
+@@ -197,6 +197,96 @@ TEST_F(StainlessSyncBookmarksTest, NothingIsLostWithoutItsFolder) {
+   EXPECT_EQ(In(a_, kOtherBookmarks).size(), 3u);
+ }
+ 
++TEST_F(StainlessSyncBookmarksTest, EditsAndLists) {
++  const Bookmark folder = {kX, kBookmarkBar, true, "Folder", ""};
++  const Bookmark item = {kItem, kX, false, "Item", "https://example.com/"};
++  const Bookmark other = {kNew, kX, false, "Other", "https://example.org/"};
++  BookmarkEditor editor(a_);
++  // The folder is not there yet.
++  EXPECT_FALSE(editor.Put(item, kNow));
++  EXPECT_TRUE(editor.Put(folder, kNow));
++  EXPECT_TRUE(editor.Put(item, kNow));
++  EXPECT_TRUE(editor.Put(other, kNow));
++  EXPECT_FALSE(editor.Put({kY, kItem, false, "", "https://a.test/"}, kNow));
++  EXPECT_FALSE(editor.Put({kX, kX, true, "Folder", ""}, kNow));
++  EXPECT_FALSE(editor.Put({kBookmarkBar, kX, true, "", ""}, kNow));
++  EXPECT_EQ(ListBookmarks(a_), std::vector<Bookmark>({folder, item, other}));
++
++  EXPECT_TRUE(editor.MoveAfter(kItem, kNew, kNow));
++  EXPECT_EQ(ListBookmarks(a_), std::vector<Bookmark>({folder, other, item}));
++  EXPECT_TRUE(editor.MoveAfter(kItem, std::nullopt, kNow));
++  EXPECT_EQ(ListBookmarks(a_), std::vector<Bookmark>({folder, item, other}));
++  EXPECT_FALSE(editor.MoveAfter(kItem, kX, kNow));
++  EXPECT_FALSE(editor.MoveAfter(kItem, kItem, kNow));
++
++  // The same again changes nothing.
++  a_.MarkSent(*a_.NextBatch());
++  EXPECT_TRUE(editor.Put(other, kNow));
++  EXPECT_TRUE(editor.MoveAfter(kNew, kItem, kNow));
++  EXPECT_FALSE(a_.NextBatch());
++
++  // A bookmark without its address is not shown.
++  a_.Set(kZ, std::to_underlying(BookmarkField::kTitle), {'a'}, kNow);
++  EXPECT_EQ(ListBookmarks(a_).size(), 3u);
++  editor.Delete(kX, kNow);
++  EXPECT_TRUE(ListBookmarks(a_).empty());
++  EXPECT_FALSE(editor.Put(item, kNow));
++}
++
++TEST_F(StainlessSyncBookmarksTest, DeletingAFolderKeepsWhatWasMovedOut) {
++  BookmarkEditor editor(a_);
++  EXPECT_TRUE(editor.Put({kX, kBookmarkBar, true, "Old", ""}, kNow));
++  EXPECT_TRUE(editor.Put({kY, kBookmarkBar, true, "New", ""}, kNow));
++  Bookmark item = {kItem, kX, false, "Item", "https://example.com/"};
++  EXPECT_TRUE(editor.Put(item, kNow));
++  item.folder = kY;
++  EXPECT_TRUE(editor.Put(item, kNow));
++  editor.Delete(kX, kNow);
++  EXPECT_TRUE(a_.Has(kItem));
++  EXPECT_EQ(In(a_, kY), Ids({kItem}));
++}
++
++// An editor that made many changes has the same order as the records.
++TEST_F(StainlessSyncBookmarksTest, TheEditorKeepsUp) {
++  std::mt19937 random(1);
++  const auto id = [&] { return Id{static_cast<uint8_t>(random() % 12), 9}; };
++  BookmarkEditor editor(a_);
++  for (int i = 0; i < 3000; ++i) {
++    const Id one = id();
++    const Id folder = random() % 3 ? id() : kBookmarkBar;
++    switch (random() % 6) {
++      case 0:
++        editor.Delete(one, kNow);
++        break;
++      case 1:
++      case 2:
++        editor.MoveAfter(one, random() % 4 ? std::optional(id()) : std::nullopt,
++                         kNow);
++        break;
++      default:
++        editor.Put({one, folder, true, "Folder", ""}, kNow);
++    }
++    // A new editor reads everything. It must find nothing to do.
++    const auto before = ListBookmarks(a_);
++    Records copy = a_;
++    copy.MarkSent({{}, UINT64_MAX, {}});
++    BookmarkEditor fresh(copy);
++    std::map<Id, Id> last;
++    for (const Bookmark& bookmark : before) {
++      ASSERT_TRUE(fresh.Put(bookmark, kNow));
++      ASSERT_TRUE(editor.Put(bookmark, kNow));
++      const auto previous = last.find(bookmark.folder);
++      const std::optional<Id> after = previous == last.end()
++                                          ? std::nullopt
++                                          : std::optional(previous->second);
++      ASSERT_TRUE(editor.MoveAfter(bookmark.id, after, kNow));
++      last[bookmark.folder] = bookmark.id;
++    }
++    ASSERT_EQ(ListBookmarks(a_), before);
++    ASSERT_TRUE(ReadBookmarks(a_).undone_moves.empty());
++  }
++}
++
+ TEST(StainlessSyncPositionTest, FitsBetweenAnyTwo) {
+   std::mt19937 random(1);
+   std::vector<std::vector<uint8_t>> positions;
+@@ -282,7 +372,7 @@ void TreesWithSeed(uint32_t seed) {
+         pick(4) ? Id{static_cast<uint8_t>(pick(6)), 9} : kBookmarkBar;
+     switch (pick(6)) {
+       case 0:
+-        DeleteBookmark(device.records, id, now);
++        BookmarkEditor(device.records).Delete(id, now);
+         break;
+       case 1:
+         exchange(device);
+diff --git a/components/stainless_sync/enclave/device_signer_unittest.cc b/components/stainless_sync/enclave/device_signer_unittest.cc
+index c25fe700c1b1cbe2f2ba442c04a1430ef3b5c3da..1b56686475c45a7cd85de587dfa08870553c3649 100644
+--- a/components/stainless_sync/enclave/device_signer_unittest.cc
++++ b/components/stainless_sync/enclave/device_signer_unittest.cc
+@@ -81,7 +81,7 @@ TEST_F(StainlessSyncDeviceSignerTest, WorksWithTheWorker) {
+   base::test::TestFuture<base::expected<mojo_base::BigBuffer, SyncError>>
+       sealed;
+   remote->Seal(
+-      mojom::Kind::kSettings,
++      mojom::Kind::kVault,
+       mojom::Position::New(1, 0, std::vector<mojom::CoveredBatchPtr>()),
+       mojo_base::BigBuffer(base::byte_span_from_cstring("synthetic")),
+       sealed.GetCallback());
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index 4b80455def1c9489e0c10ed772a7e8f492a59d99..f2d5c0da10a5091766a2e074183d855535b83af9 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -153,6 +153,63 @@ struct OpenedPage {
+   uint64 server_position;
+ };
+ 
++// A bookmark or a folder. The bookmark bar, the other bookmarks and the mobile
++// bookmarks have the IDs 1, 2 and 3, and are never in a list.
++struct Bookmark {
++  Id id;
++  Id folder;
++  bool is_folder;
++  string title;
++  // From another device, so it has to be checked. Empty for a folder.
++  string address;
++};
++
++struct BookmarkMove {
++  Id id;
++  // In the same folder. Nothing for the start.
++  Id? after;
++};
++
++union BookmarkChange {
++  // Adds one at the end of its folder, changes one, or moves it there.
++  Bookmark put;
++  BookmarkMove move;
++  // With all that is in a folder.
++  Id deleted;
++};
++
++// What this device knows, encrypted. The browser stores it before it does
++// anything else.
++struct SyncState {
++  mojo_base.mojom.BigBuffer sealed;
++  // Where to go on reading.
++  uint64 server_position;
++};
++
++struct SealedBatch {
++  // For MarkSent().
++  uint64 number;
++  mojo_base.mojom.BigBuffer sealed;
++};
++
++struct NextBatch {
++  // Nothing if all was sent.
++  SealedBatch? batch;
++  SyncState state;
++};
++
++struct ReadResult {
++  // If this is not 0, the user has to agree first that so many bookmarks are
++  // deleted. Until AnswerDeletions(), no other call for data works.
++  uint32 deleted_bookmarks;
++  // Nothing before that answer.
++  SyncState? state;
++  // Why the rest could not be read.
++  SyncError? error;
++  // Only right without an error.
++  bool has_more;
++};
++
+ // The private keys of this device, which the worker never gets. The browser
+ // process decides what it signs.
+ interface DeviceSigner {
+@@ -219,10 +276,45 @@ interface SyncWorker {
+   FinishRecovery(array<CoveredBatch> last_batches, uint64 unix_seconds)
+       => result<array<uint8>, SyncError>;
+ 
+-  // Encrypts and signs a batch or a snapshot for all members.
++  // Opens what the browser stored, or starts with nothing. Has to come before
++  // the calls below, and returns where to go on reading.
++  LoadState(mojo_base.mojom.BigBuffer? sealed) => result<uint64, SyncError>;
++
++  // Reads an answer of the server: first the snapshots that it names, each with
++  // ReadSnapshot(), then the batches.
++  ListSnapshots(mojo_base.mojom.BigBuffer answer)
++      => result<array<uint64>, SyncError>;
++  ReadSnapshot(mojo_base.mojom.BigBuffer sealed, uint64 unix_milliseconds)
++      => result<ReadResult, SyncError>;
++  ReadBatches(mojo_base.mojom.BigBuffer answer, uint64 unix_milliseconds)
++      => result<ReadResult, SyncError>;
++  // Without the user's yes the bookmarks come back, on all devices.
++  AnswerDeletions(bool accept, uint64 unix_milliseconds)
++      => result<SyncState, SyncError>;
++
++  // Folders come before what is in them, and items in their order.
++  GetBookmarks() => result<array<Bookmark>, SyncError>;
++  // Does all of them, or none if one is not possible.
++  ChangeBookmarks(array<BookmarkChange> changes, uint64 unix_milliseconds)
++      => result<SyncState, SyncError>;
++
++  // The same batch until the server took it. If it refuses the batch, read what
++  // is new and ask again.
++  GetNextBatch() => result<NextBatch, SyncError>;
++  MarkSent(uint64 number) => result<SyncState, SyncError>;
++  // Everything of a kind. Only once all was sent.
++  MakeSnapshot(Kind kind) => result<mojo_base.mojom.BigBuffer, SyncError>;
++
++  // Drops what is too old to keep. Only call it if the clock agrees with the
++  // server's.
++  DropOld(uint64 unix_milliseconds) => result<SyncState, SyncError>;
++
++  // The vault, whose items another process reads. Encrypts and signs a batch or
++  // a snapshot for all members.
+   Seal(Kind kind, Position position, mojo_base.mojom.BigBuffer content)
+       => result<mojo_base.mojom.BigBuffer, SyncError>;
+ 
+-  // Checks and decrypts the batches in an answer of the server.
++  // Checks and decrypts the batches in an answer of the server. Those of other
++  // kinds have no content here.
+   Open(mojo_base.mojom.BigBuffer answer) => result<OpenedPage, SyncError>;
+ };
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index 0045682ebac7819c2a178605c1f60c0b28463256..558db509cec24b60d45e72f5be0ae56b5e53307b 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -321,10 +321,13 @@ void Records::Expire(uint64_t now) {
+ }
+ 
+ bool Records::DeletesMuch(const Records& before) const {
+-  const std::vector<Id> ids = before.List();
+-  const auto deleted = static_cast<size_t>(
+-      std::ranges::count_if(ids, [&](const Id& id) { return !Has(id); }));
+-  return deleted > 50 || (deleted >= 10 && deleted * 4 > ids.size());
++  const size_t deleted = CountDeleted(before);
++  return deleted > 50 || (deleted >= 10 && deleted * 4 > before.List().size());
++}
++
++size_t Records::CountDeleted(const Records& before) const {
++  return static_cast<size_t>(std::ranges::count_if(
++      before.List(), [&](const Id& id) { return !Has(id); }));
+ }
+ 
+ void Records::BringBack(const Records& before, uint64_t unix_milliseconds) {
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index 3ba0fda531e9d09680f75e2f16129d5b36fcf312..b20f96b03cee356b6f32b8ab60a5296fc528cffd 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -114,6 +114,7 @@ class Records {
+   // Whether so many records of `before` are deleted here that the user should
+   // be asked first: more than 50, or more than a quarter and at least 10.
+   bool DeletesMuch(const Records& before) const;
++  size_t CountDeleted(const Records& before) const;
+   // For a no: brings back all that `before` had, also if the content is gone.
+   void BringBack(const Records& before, uint64_t unix_milliseconds);
+ 
+diff --git a/components/stainless_sync/store.cc b/components/stainless_sync/store.cc
+index 075492983776a4ee98c0be5d2bc2fa674923aa5a..a3b7d4b9a552e0feef6634a10b8efd6a7d915c6d 100644
+--- a/components/stainless_sync/store.cc
++++ b/components/stainless_sync/store.cc
+@@ -137,6 +137,12 @@ std::optional<Store::Outgoing> Store::Snapshot(Kind kind) const {
+                   *std::move(content)};
+ }
+ 
++void Store::Expire(uint64_t unix_milliseconds) {
++  for (auto& [kind, records] : records_) {
++    records.Expire(unix_milliseconds);
++  }
++}
++
+ bool Store::HasChanges() const {
+   return pending_ || std::ranges::any_of(records_, [](const auto& records) {
+            return records.second.HasChanges();
+diff --git a/components/stainless_sync/store.h b/components/stainless_sync/store.h
+index 2f912c4266aaad82e9d9c609ee52fe4606fe84ec..84a474cd8e938e8ea136ef170e4f726cb18db2aa 100644
+--- a/components/stainless_sync/store.h
++++ b/components/stainless_sync/store.h
+@@ -62,6 +62,9 @@ class Store {
+   // are changes to send, or if nobody sent anything.
+   std::optional<Outgoing> Snapshot(Kind kind) const;
+ 
++  // See Records::Expire().
++  void Expire(uint64_t unix_milliseconds);
++
+   std::vector<uint8_t> Save() const;
+   static Result<Store> Load(const Id& device, base::span<const uint8_t> bytes);
+ 
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index b6f3f324c6c1145e9313d31cd597185a59aadd67..0c3347b9fc08b5a2bee13f27a5069121bd5b101f 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -8,6 +8,8 @@
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/numerics/safe_conversions.h"
++#include "components/stainless_sync/bookmarks.h"
+ #include "components/stainless_sync/requests.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ 
+@@ -88,7 +90,7 @@ mojom::OpenedDataPtr ToMojom(OpenedData data, uint64_t server_position) {
+   if (data.kind) {
+     result->kind = static_cast<mojom::Kind>(*data.kind);
+   }
+-  if (data.content) {
++  if (data.content && !Store::HasRecords(*data.kind)) {
+     result->content.emplace(base::span<const uint8_t>(*data.content));
+   }
+   result->server_position = server_position;
+@@ -414,6 +416,18 @@ void SyncWorker::Seal(mojom::Kind kind,
+                       mojom::PositionPtr position,
+                       mojo_base::BigBuffer content,
+                       SealCallback callback) {
++  if (Store::HasRecords(static_cast<Kind>(kind))) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotAllowed));
++    return;
++  }
++  SealAndSign(static_cast<Kind>(kind), FromMojom(*position), content,
++              std::move(callback));
++}
++
++void SyncWorker::SealAndSign(Kind kind,
++                             const Position& position,
++                             base::span<const uint8_t> content,
++                             SealCallbackOnce callback) {
+   if (!group_) {
+     std::move(callback).Run(base::unexpected(SyncError::kNotReady));
+     return;
+@@ -422,8 +436,7 @@ void SyncWorker::Seal(mojom::Kind kind,
+     std::move(callback).Run(base::unexpected(SyncError::kNoKey));
+     return;
+   }
+-  auto data = SealData(*group_, *keys_, device_->id(), static_cast<Kind>(kind),
+-                       FromMojom(*position), content);
++  auto data = SealData(*group_, *keys_, device_->id(), kind, position, content);
+   if (!data.has_value()) {
+     std::move(callback).Run(Failed(data.error()));
+     return;
+@@ -431,7 +444,7 @@ void SyncWorker::Seal(mojom::Kind kind,
+   std::vector<uint8_t> message = data->Message();
+   Sign(std::move(message),
+        base::BindOnce(
+-           [](UnsignedData data, SealCallback callback,
++           [](UnsignedData data, SealCallbackOnce callback,
+               base::expected<Signature, SyncError> signature) {
+              if (!signature.has_value()) {
+                std::move(callback).Run(base::unexpected(signature.error()));
+@@ -472,6 +485,274 @@ void SyncWorker::Open(mojo_base::BigBuffer answer, OpenCallback callback) {
+   std::move(callback).Run(std::move(result));
+ }
+ 
++void SyncWorker::LoadState(std::optional<mojo_base::BigBuffer> sealed,
++                           LoadStateCallback callback) {
++  if (!group_ || !keys_ || store_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  if (!sealed) {
++    store_.emplace(device_->id());
++    std::move(callback).Run(uint64_t{0});
++    return;
++  }
++  const auto state = OpenState(*group_, *keys_, device_->id(), *sealed);
++  if (!state.has_value()) {
++    std::move(callback).Run(Failed(state.error()));
++    return;
++  }
++  auto store = Store::Load(device_->id(), *state);
++  if (!store.has_value()) {
++    std::move(callback).Run(Failed(store.error()));
++    return;
++  }
++  store_ = *std::move(store);
++  std::move(callback).Run(store_->server_position());
++}
++
++void SyncWorker::ListSnapshots(mojo_base::BigBuffer answer,
++                               ListSnapshotsCallback callback) {
++  const auto page = Page::Parse(answer);
++  if (!page.has_value()) {
++    std::move(callback).Run(Failed(page.error()));
++    return;
++  }
++  std::move(callback).Run(page->snapshots);
++}
++
++void SyncWorker::ReadSnapshot(mojo_base::BigBuffer sealed,
++                              uint64_t unix_milliseconds,
++                              ReadSnapshotCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  Records before = store_->records(Kind::kBookmarks);
++  const auto data = OpenData(*group_, *keys_, sealed);
++  if (!data.has_value()) {
++    std::move(callback).Run(Failed(data.error()));
++    return;
++  }
++  if (!data->position.is_snapshot()) {
++    std::move(callback).Run(base::unexpected(SyncError::kDamaged));
++    return;
++  }
++  if (const auto applied = store_->Apply(*data); !applied.has_value()) {
++    std::move(callback).Run(Failed(applied.error()));
++    return;
++  }
++  std::move(callback).Run(FinishReading(std::move(before), unix_milliseconds,
++                                        std::nullopt, /*has_more=*/false));
++}
++
++void SyncWorker::ReadBatches(mojo_base::BigBuffer answer,
++                             uint64_t unix_milliseconds,
++                             ReadBatchesCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const auto page = Page::Parse(answer);
++  if (!page.has_value()) {
++    std::move(callback).Run(Failed(page.error()));
++    return;
++  }
++  Records before = store_->records(Kind::kBookmarks);
++  std::optional<SyncError> error;
++  for (const Page::Batch& batch : page->batches) {
++    const auto data = OpenData(*group_, *keys_, batch.sealed);
++    if (!data.has_value()) {
++      error = ToMojom(data.error());
++      break;
++    }
++    const auto applied = data->position.is_snapshot()
++                             ? base::unexpected(Error::kDamaged)
++                             : store_->Apply(*data);
++    if (!applied.has_value()) {
++      error = ToMojom(applied.error());
++      break;
++    }
++  }
++  if (!error) {
++    store_->set_server_position(page->position);
++  }
++  std::move(callback).Run(FinishReading(std::move(before), unix_milliseconds,
++                                        error, page->has_more));
++}
++
++base::expected<mojom::ReadResultPtr, SyncError> SyncWorker::FinishReading(
++    Records before,
++    uint64_t unix_milliseconds,
++    std::optional<SyncError> error,
++    bool has_more) {
++  Records& bookmarks = store_->records(Kind::kBookmarks);
++  KeepUsedFolders(bookmarks, unix_milliseconds);
++  auto result = mojom::ReadResult::New();
++  result->error = error;
++  result->has_more = has_more;
++  if (bookmarks.DeletesMuch(before)) {
++    result->deleted_bookmarks =
++        base::checked_cast<uint32_t>(bookmarks.CountDeleted(before));
++    before_deletions_ = std::move(before);
++    return result;
++  }
++  auto state = SaveState();
++  if (!state.has_value()) {
++    return base::unexpected(state.error());
++  }
++  result->state = *std::move(state);
++  return result;
++}
++
++void SyncWorker::AnswerDeletions(bool accept,
++                                 uint64_t unix_milliseconds,
++                                 AnswerDeletionsCallback callback) {
++  if (!before_deletions_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  if (!accept) {
++    Records& bookmarks = store_->records(Kind::kBookmarks);
++    bookmarks.BringBack(*before_deletions_, unix_milliseconds);
++    KeepUsedFolders(bookmarks, unix_milliseconds);
++  }
++  before_deletions_.reset();
++  std::move(callback).Run(SaveState());
++}
++
++void SyncWorker::GetBookmarks(GetBookmarksCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  std::vector<mojom::BookmarkPtr> result;
++  for (Bookmark& item : ListBookmarks(store_->records(Kind::kBookmarks))) {
++    result.push_back(mojom::Bookmark::New(item.id, item.folder, item.is_folder,
++                                          std::move(item.title),
++                                          std::move(item.address)));
++  }
++  std::move(callback).Run(std::move(result));
++}
++
++void SyncWorker::ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes,
++                                 uint64_t unix_milliseconds,
++                                 ChangeBookmarksCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  Records changed = store_->records(Kind::kBookmarks);
++  {
++    BookmarkEditor editor(changed);
++    for (const auto& change : changes) {
++      bool ok = true;
++      switch (change->which()) {
++        case mojom::BookmarkChange::Tag::kPut: {
++          const auto& put = change->get_put();
++          ok = put->title.size() <= kMaxValueSize &&
++               put->address.size() <= kMaxValueSize &&
++               editor.Put({put->id, put->folder, put->is_folder, put->title,
++                           put->address},
++                          unix_milliseconds);
++          break;
++        }
++        case mojom::BookmarkChange::Tag::kMove:
++          ok = editor.MoveAfter(change->get_move()->id,
++                                change->get_move()->after, unix_milliseconds);
++          break;
++        case mojom::BookmarkChange::Tag::kDeleted:
++          editor.Delete(change->get_deleted(), unix_milliseconds);
++          break;
++      }
++      if (!ok) {
++        std::move(callback).Run(base::unexpected(SyncError::kNotAllowed));
++        return;
++      }
++    }
++  }
++  store_->records(Kind::kBookmarks) = std::move(changed);
++  std::move(callback).Run(SaveState());
++}
++
++void SyncWorker::GetNextBatch(GetNextBatchCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const auto batch = store_->NextBatch();
++  auto state = SaveState();
++  if (!state.has_value()) {
++    std::move(callback).Run(base::unexpected(state.error()));
++    return;
++  }
++  auto result = mojom::NextBatch::New();
++  result->state = *std::move(state);
++  if (!batch) {
++    std::move(callback).Run(std::move(result));
++    return;
++  }
++  SealAndSign(
++      batch->kind, batch->position, batch->content,
++      base::BindOnce(
++          [](mojom::NextBatchPtr result, uint64_t number,
++             GetNextBatchCallback callback,
++             base::expected<mojo_base::BigBuffer, SyncError> sealed) {
++            if (!sealed.has_value()) {
++              std::move(callback).Run(base::unexpected(sealed.error()));
++              return;
++            }
++            result->batch = mojom::SealedBatch::New(number, *std::move(sealed));
++            std::move(callback).Run(std::move(result));
++          },
++          std::move(result), batch->position.number, std::move(callback)));
++}
++
++void SyncWorker::MarkSent(uint64_t number, MarkSentCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  store_->MarkSent(number);
++  std::move(callback).Run(SaveState());
++}
++
++void SyncWorker::MakeSnapshot(mojom::Kind kind, MakeSnapshotCallback callback) {
++  const Kind wanted = static_cast<Kind>(kind);
++  if (!IsReady() || !Store::HasRecords(wanted)) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const auto snapshot = store_->Snapshot(wanted);
++  if (!snapshot) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  SealAndSign(snapshot->kind, snapshot->position, snapshot->content,
++              std::move(callback));
++}
++
++void SyncWorker::DropOld(uint64_t unix_milliseconds, DropOldCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  store_->Expire(unix_milliseconds);
++  std::move(callback).Run(SaveState());
++}
++
++bool SyncWorker::IsReady() const {
++  return store_ && !before_deletions_;
++}
++
++base::expected<mojom::SyncStatePtr, SyncError> SyncWorker::SaveState() const {
++  const auto sealed = SealState(*group_, *keys_, device_->id(), store_->Save());
++  if (!sealed.has_value()) {
++    return Failed(sealed.error());
++  }
++  return mojom::SyncState::New(mojo_base::BigBuffer(*sealed),
++                               store_->server_position());
++}
++
+ void SyncWorker::Sign(std::vector<uint8_t> message, SignCallback callback) {
+   receiver_.Pause();
+   auto on_signed = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index 7d45ede6d0580ccda4f5ef208feed4b0b9927d4e..b089fe5bb1bbc4913b43187dc39cf5ae2ac3d8e3 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -16,6 +16,8 @@
+ #include "components/stainless_sync/keys.h"
+ #include "components/stainless_sync/pairing.h"
+ #include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++#include "components/stainless_sync/records.h"
++#include "components/stainless_sync/store.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+@@ -74,6 +76,27 @@ class SyncWorker : public mojom::SyncWorker {
+             mojo_base::BigBuffer content,
+             SealCallback callback) override;
+   void Open(mojo_base::BigBuffer answer, OpenCallback callback) override;
++  void LoadState(std::optional<mojo_base::BigBuffer> sealed,
++                 LoadStateCallback callback) override;
++  void ListSnapshots(mojo_base::BigBuffer answer,
++                     ListSnapshotsCallback callback) override;
++  void ReadSnapshot(mojo_base::BigBuffer sealed,
++                    uint64_t unix_milliseconds,
++                    ReadSnapshotCallback callback) override;
++  void ReadBatches(mojo_base::BigBuffer answer,
++                   uint64_t unix_milliseconds,
++                   ReadBatchesCallback callback) override;
++  void AnswerDeletions(bool accept,
++                       uint64_t unix_milliseconds,
++                       AnswerDeletionsCallback callback) override;
++  void GetBookmarks(GetBookmarksCallback callback) override;
++  void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes,
++                       uint64_t unix_milliseconds,
++                       ChangeBookmarksCallback callback) override;
++  void GetNextBatch(GetNextBatchCallback callback) override;
++  void MarkSent(uint64_t number, MarkSentCallback callback) override;
++  void MakeSnapshot(mojom::Kind kind, MakeSnapshotCallback callback) override;
++  void DropOld(uint64_t unix_milliseconds, DropOldCallback callback) override;
+ 
+  private:
+   using SignCallback =
+@@ -113,6 +136,23 @@ class SyncWorker : public mojom::SyncWorker {
+ 
+   mojom::GroupStatePtr GetState() const;
+ 
++  using SealCallbackOnce = base::OnceCallback<void(
++      base::expected<mojo_base::BigBuffer, mojom::SyncError>)>;
++  void SealAndSign(Kind kind,
++                   const Position& position,
++                   base::span<const uint8_t> content,
++                   SealCallbackOnce callback);
++
++  // Whether calls for data work.
++  bool IsReady() const;
++  base::expected<mojom::SyncStatePtr, mojom::SyncError> SaveState() const;
++  // Ends reading. `before` is what the bookmarks were.
++  base::expected<mojom::ReadResultPtr, mojom::SyncError> FinishReading(
++      Records before,
++      uint64_t unix_milliseconds,
++      std::optional<mojom::SyncError> error,
++      bool has_more);
++
+   std::optional<Member> device_;
+   std::optional<Group> group_;
+   // Nothing if the device never got a key.
+@@ -124,6 +164,11 @@ class SyncWorker : public mojom::SyncWorker {
+   // Until this device belongs to the group.
+   std::optional<SecretKeys> recovery_;
+ 
++  std::optional<Store> store_;
++  // The bookmarks as they were, until the user answers whether so many may be
++  // deleted.
++  std::optional<Records> before_deletions_;
++
+   mojo::Remote<mojom::DeviceSigner> signer_;
+   mojo::Receiver<mojom::SyncWorker> receiver_;
+   base::WeakPtrFactory<SyncWorker> weak_factory_{this};
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index e85a78516774f9ffa08b2d06a6e154b8dedddb87..dc2a5e0905c9b21a12f187b6659d118dc6f08ede 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -79,7 +79,7 @@ struct Device {
+       uint64_t number,
+       base::span<const uint8_t> content) {
+     base::test::TestFuture<base::expected<mojo_base::BigBuffer, SyncError>> f;
+-    remote->Seal(mojom::Kind::kBookmarks,
++    remote->Seal(mojom::Kind::kVault,
+                  mojom::Position::New(number, number - 1,
+                                       std::vector<mojom::CoveredBatchPtr>()),
+                  mojo_base::BigBuffer(content), f.GetCallback());
+@@ -205,7 +205,7 @@ TEST_F(StainlessSyncWorkerTest, DevicesReadEachOther) {
+   const auto& data = (*page)->data[0];
+   EXPECT_EQ(data->author, second_.keys.id());
+   EXPECT_EQ(data->position->number, 1u);
+-  EXPECT_EQ(data->kind, mojom::Kind::kBookmarks);
++  EXPECT_EQ(data->kind, mojom::Kind::kVault);
+   EXPECT_EQ(base::span(*data->content), content);
+ }
+ 
+@@ -277,7 +277,7 @@ TEST_F(StainlessSyncWorkerTest, HandlesOneCallAfterTheOther) {
+   base::test::TestFuture<base::expected<mojo_base::BigBuffer, SyncError>> seal;
+   second_.remote->LoadEntries(entries_, load.GetCallback());
+   second_.remote->Seal(
+-      mojom::Kind::kBookmarks,
++      mojom::Kind::kVault,
+       mojom::Position::New(1, 0, std::vector<mojom::CoveredBatchPtr>()),
+       mojo_base::BigBuffer(base::byte_span_from_cstring("synthetic")),
+       seal.GetCallback());
+@@ -443,6 +443,241 @@ TEST_F(StainlessSyncWorkerTest, RecoversWithoutAnyDevice) {
+   EXPECT_EQ((*first_.Open(PageAnswer({after})))->error, SyncError::kNoKey);
+ }
+ 
++// Like the browser, which only has what the worker returns.
++struct BookmarkDevice {
++  explicit BookmarkDevice(Device& device) : device(device) {}
++
++  mojom::SyncWorker& worker() { return *device->remote; }
++
++  void Load() {
++    const auto position = Get<uint64_t>([&](auto callback) {
++      worker().LoadState(
++          state ? std::optional(mojo_base::BigBuffer(*state)) : std::nullopt,
++          std::move(callback));
++    });
++    ASSERT_TRUE(position.has_value());
++    server_position = *position;
++  }
++  void Keep(const mojom::SyncStatePtr& new_state) {
++    ASSERT_TRUE(new_state);
++    state = ToVector(new_state->sealed);
++    server_position = new_state->server_position;
++  }
++  std::optional<SyncError> Change(
++      std::vector<mojom::BookmarkChangePtr> changes) {
++    const auto result = Get<mojom::SyncStatePtr>([&](auto callback) {
++      worker().ChangeBookmarks(std::move(changes), kNow * 1000,
++                               std::move(callback));
++    });
++    if (!result.has_value()) {
++      return result.error();
++    }
++    Keep(*result);
++    return std::nullopt;
++  }
++  std::optional<SyncError> Put(const Id& id, const std::string& title) {
++    std::vector<mojom::BookmarkChangePtr> changes;
++    changes.push_back(mojom::BookmarkChange::NewPut(
++        mojom::Bookmark::New(id, Id{1}, false, title, "https://example.com/")));
++    return Change(std::move(changes));
++  }
++  // Sends everything, and returns the batches.
++  std::vector<Bytes> Send() {
++    std::vector<Bytes> sent;
++    while (true) {
++      const auto next = Get<mojom::NextBatchPtr>(
++          [&](auto callback) { worker().GetNextBatch(std::move(callback)); });
++      EXPECT_TRUE(next.has_value());
++      Keep((*next)->state);
++      if (!(*next)->batch) {
++        return sent;
++      }
++      sent.push_back(ToVector((*next)->batch->sealed));
++      const auto marked = Get<mojom::SyncStatePtr>([&](auto callback) {
++        worker().MarkSent((*next)->batch->number, std::move(callback));
++      });
++      EXPECT_TRUE(marked.has_value());
++      Keep(*marked);
++    }
++  }
++  base::expected<mojom::ReadResultPtr, SyncError> Read(
++      const std::vector<Bytes>& batches) {
++    auto result = Get<mojom::ReadResultPtr>([&](auto callback) {
++      worker().ReadBatches(mojo_base::BigBuffer(PageAnswer(batches)),
++                           kNow * 1000, std::move(callback));
++    });
++    if (result.has_value() && (*result)->state) {
++      Keep((*result)->state);
++    }
++    return result;
++  }
++  std::vector<std::string> Titles() {
++    const auto list = Get<std::vector<mojom::BookmarkPtr>>(
++        [&](auto callback) { worker().GetBookmarks(std::move(callback)); });
++    EXPECT_TRUE(list.has_value());
++    std::vector<std::string> titles;
++    for (const auto& bookmark : *list) {
++      titles.push_back(bookmark->title);
++    }
++    return titles;
++  }
++
++  const raw_ref<Device> device;
++  std::optional<Bytes> state;
++  uint64_t server_position = 0;
++};
++
++class StainlessSyncWorkerBookmarksTest : public StainlessSyncWorkerTest {
++ protected:
++  using Titles = std::vector<std::string>;
++
++  void SetUp() override {
++    StainlessSyncWorkerTest::SetUp();
++    AddSecond();
++    ASSERT_TRUE(second_.Load(entries_).has_value());
++    a_.Load();
++    b_.Load();
++  }
++
++  BookmarkDevice a_{first_};
++  BookmarkDevice b_{second_};
++};
++
++TEST_F(StainlessSyncWorkerBookmarksTest, SyncsBookmarks) {
++  ASSERT_FALSE(a_.Put({7}, "One"));
++  ASSERT_FALSE(a_.Put({8}, "Two"));
++  const auto batches = a_.Send();
++  ASSERT_EQ(batches.size(), 1u);
++  const auto read = b_.Read(batches);
++  ASSERT_TRUE(read.has_value());
++  EXPECT_FALSE((*read)->error);
++  EXPECT_EQ(b_.server_position, 1u);
++  EXPECT_EQ(b_.Titles(), Titles({"One", "Two"}));
++
++  // One that is not possible stops all of them.
++  std::vector<mojom::BookmarkChangePtr> changes;
++  changes.push_back(mojom::BookmarkChange::NewDeleted(Id{7}));
++  changes.push_back(
++      mojom::BookmarkChange::NewMove(mojom::BookmarkMove::New(Id{8}, Id{99})));
++  EXPECT_EQ(b_.Change(std::move(changes)), SyncError::kNotAllowed);
++  EXPECT_EQ(b_.Titles(), Titles({"One", "Two"}));
++  changes.clear();
++  changes.push_back(mojom::BookmarkChange::NewMove(
++      mojom::BookmarkMove::New(Id{8}, std::nullopt)));
++  EXPECT_FALSE(b_.Change(std::move(changes)));
++  ASSERT_TRUE(a_.Read(b_.Send()).has_value());
++  EXPECT_EQ(a_.Titles(), Titles({"Two", "One"}));
++
++  // The raw content of bookmarks never leaves the worker.
++  EXPECT_FALSE((*first_.Open(PageAnswer(batches)))->data[0]->content);
++}
++
++TEST_F(StainlessSyncWorkerBookmarksTest, GoesOnAfterARestart) {
++  ASSERT_FALSE(a_.Put({7}, "One"));
++  const auto next = Get<mojom::NextBatchPtr>(
++      [&](auto callback) { a_.worker().GetNextBatch(std::move(callback)); });
++  a_.Keep((*next)->state);
++
++  // The same keys in a new process.
++  Device restarted;
++  FakeSigner signer(first_.keys);
++  mojo::Remote<mojom::SyncWorker> remote;
++  SyncWorker worker(remote.BindNewPipeAndPassReceiver());
++  remote->Start(mojom::PublicKeys::New(first_.keys.member().sign,
++                                       first_.keys.member().agree),
++                signer.receiver.BindNewPipeAndPassRemote());
++  first_.remote = std::move(remote);
++  ASSERT_TRUE(first_.Load(entries_).has_value());
++  EXPECT_EQ(Get<mojom::NextBatchPtr>([&](auto callback) {
++              a_.worker().GetNextBatch(std::move(callback));
++            }).error(),
++            SyncError::kNotReady);
++  a_.Load();
++  EXPECT_EQ(a_.Titles(), Titles({"One"}));
++  const auto again = a_.Send();
++  ASSERT_EQ(again.size(), 1u);
++  ASSERT_TRUE(b_.Read(again).has_value());
++  EXPECT_EQ(b_.Titles(), Titles({"One"}));
++
++  // The state of another device.
++  BookmarkDevice other(second_);
++  EXPECT_FALSE(Get<uint64_t>([&](auto callback) {
++                 restarted.remote->LoadState(mojo_base::BigBuffer(*a_.state),
++                                             std::move(callback));
++               }).has_value());
++  first_.remote.reset();
++}
++
++TEST_F(StainlessSyncWorkerBookmarksTest, ReadsSnapshots) {
++  const auto snapshot = [&] {
++    return Get<mojo_base::BigBuffer>([&](auto callback) {
++      a_.worker().MakeSnapshot(mojom::Kind::kBookmarks, std::move(callback));
++    });
++  };
++  ASSERT_FALSE(a_.Put({7}, "One"));
++  EXPECT_EQ(snapshot().error(), SyncError::kNotReady);
++  const auto batches = a_.Send();
++  auto sealed = snapshot();
++  ASSERT_TRUE(sealed.has_value());
++  const auto read = [&](base::span<const uint8_t> bytes) {
++    return Get<mojom::ReadResultPtr>([&](auto callback) {
++      b_.worker().ReadSnapshot(mojo_base::BigBuffer(bytes), kNow * 1000,
++                               std::move(callback));
++    });
++  };
++  // Neither can be passed off as the other.
++  EXPECT_EQ(read(batches[0]).error(), SyncError::kDamaged);
++  EXPECT_EQ((*b_.Read({ToVector(*sealed)}))->error, SyncError::kDamaged);
++  EXPECT_TRUE(b_.Titles().empty());
++  ASSERT_TRUE(read(*sealed).has_value());
++  EXPECT_EQ(b_.Titles(), Titles({"One"}));
++}
++
++TEST_F(StainlessSyncWorkerBookmarksTest, AsksBeforeManyAreDeleted) {
++  for (const bool accept : {false, true}) {
++    std::vector<mojom::BookmarkChangePtr> add;
++    std::vector<mojom::BookmarkChangePtr> remove;
++    for (uint8_t i = 0; i < 20; ++i) {
++      const Id id = {i, 5};
++      add.push_back(mojom::BookmarkChange::NewPut(mojom::Bookmark::New(
++          id, Id{1}, false, "Item", "https://example.com/")));
++      remove.push_back(mojom::BookmarkChange::NewDeleted(id));
++    }
++    ASSERT_FALSE(a_.Change(std::move(add)));
++    ASSERT_TRUE(b_.Read(a_.Send()).has_value());
++    ASSERT_EQ(b_.Titles().size(), 20u);
++    ASSERT_FALSE(a_.Change(std::move(remove)));
++    const auto read = b_.Read(a_.Send());
++    ASSERT_TRUE(read.has_value());
++    EXPECT_EQ((*read)->deleted_bookmarks, 20u);
++    EXPECT_FALSE((*read)->state);
++    EXPECT_EQ(b_.Put({7}, "One"), SyncError::kNotReady);
++    const auto answered = Get<mojom::SyncStatePtr>([&](auto callback) {
++      b_.worker().AnswerDeletions(accept, kNow * 1000, std::move(callback));
++    });
++    ASSERT_TRUE(answered.has_value());
++    ASSERT_TRUE(a_.Read(b_.Send()).has_value());
++    EXPECT_EQ(b_.Titles().size(), accept ? 0u : 20u);
++    EXPECT_EQ(a_.Titles().size(), accept ? 0u : 20u);
++  }
++}
++
++TEST_F(StainlessSyncWorkerBookmarksTest, StopsAtADamagedBatch) {
++  ASSERT_FALSE(a_.Put({7}, "One"));
++  const auto one = a_.Send()[0];
++  ASSERT_FALSE(a_.Put({8}, "Two"));
++  const auto two = a_.Send()[0];
++  EXPECT_EQ((*b_.Read({two}))->error, SyncError::kMissingBatches);
++  auto bad = two;
++  bad.back() ^= 1;
++  EXPECT_EQ((*b_.Read({one, bad}))->error, SyncError::kBadSignature);
++  // What came before counts, but it has to read the page again.
++  EXPECT_EQ(b_.server_position, 0u);
++  EXPECT_EQ(b_.Titles(), Titles({"One"}));
++  EXPECT_FALSE((*b_.Read({one, two}))->error);
++  EXPECT_EQ(b_.Titles(), Titles({"One", "Two"}));
++}
++
+ TEST_F(StainlessSyncWorkerTest, RefusesCallsInTheWrongOrder) {
+   EXPECT_EQ(first_.Create().error(), SyncError::kNotReady);
+   EXPECT_EQ(first_.Load(entries_).error(), SyncError::kNotReady);
