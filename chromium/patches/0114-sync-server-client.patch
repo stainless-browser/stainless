@@ -1,0 +1,826 @@
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0641c8a2c93cbb93f0d03438256858e900abcc9
+--- /dev/null
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -0,0 +1,38 @@
++# Copyright 2026 Synctune Open
++
++assert(is_mac)
++
++source_set("server") {
++  sources = [
++    "sync_server.cc",
++    "sync_server.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/stainless_sync",
++    "//url",
++  ]
++  deps = [
++    "//net",
++    "//net/traffic_annotation",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "sync_server_unittest.cc" ]
++  deps = [
++    ":server",
++    "//base/test:test_support",
++    "//components/stainless_sync",
++    "//mojo/core/test:test_support",
++    "//mojo/public/cpp/system",
++    "//net",
++    "//services/network:test_support",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/stainless_sync/DEPS b/chrome/browser/stainless_sync/DEPS
+new file mode 100644
+index 0000000000000000000000000000000000000000..89a82b78fdbec73ec5cd0820c619358438d19a97
+--- /dev/null
++++ b/chrome/browser/stainless_sync/DEPS
+@@ -0,0 +1,4 @@
++include_rules = [
++  "+components/stainless_sync",
++  "+mojo/core/test",
++]
+diff --git a/chrome/browser/stainless_sync/sync_server.cc b/chrome/browser/stainless_sync/sync_server.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7727cd78710a4a8b0269b69fe6b280fb7d71d7cb
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_server.cc
+@@ -0,0 +1,294 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_server.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/notreached.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/string_view_util.h"
++#include "components/stainless_sync/requests.h"
++#include "net/base/load_flags.h"
++#include "net/base/url_util.h"
++#include "net/http/http_request_headers.h"
++#include "net/http/http_response_headers.h"
++#include "net/http/http_status_code.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "net/url_request/referrer_policy.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/cpp/simple_url_loader_stream_consumer.h"
++#include "services/network/public/mojom/fetch_api.mojom.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "url/origin.h"
++
++namespace stainless_sync {
++namespace {
++
++// The server never waits longer for news.
++constexpr base::TimeDelta kMaxWait = base::Seconds(50);
++constexpr base::TimeDelta kTimeout = base::Seconds(90);
++// More than any answer: a snapshot of 32 MiB with its padding.
++constexpr size_t kMaxAnswer = 40 * 1024 * 1024;
++
++constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
++    net::DefineNetworkTrafficAnnotation("stainless_sync", R"(
++      semantics {
++        sender: "Stainless Sync"
++        description:
++          "Sends changes to the user's other devices through a server that the "
++          "user runs or chose, and reads theirs."
++        trigger:
++          "The user set up sync with the address of a server, and something "
++          "changed here or on another device."
++        data:
++          "End-to-end encrypted data, the public keys of the user's devices "
++          "and a signature. No cookies, credentials or referrer."
++        destination: OTHER
++        destination_other: "The server that the user entered."
++        internal { contacts { email: "security@stainless.invalid" } }
++        user_data { type: USER_CONTENT }
++        last_reviewed: "2026-12-28"
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Sync is off until the user sets it up."
++        policy_exception_justification: "Not implemented."
++      })");
++
++ServerError ErrorForStatus(int status) {
++  switch (status) {
++    case net::HTTP_UNAUTHORIZED:
++      return ServerError::kNotAMember;
++    case net::HTTP_FORBIDDEN:
++      return ServerError::kNotAllowed;
++    case net::HTTP_NOT_FOUND:
++      return ServerError::kNotFound;
++    case net::HTTP_CONFLICT:
++      return ServerError::kOutdated;
++    case net::HTTP_REQUEST_ENTITY_TOO_LARGE:
++      return ServerError::kTooLarge;
++    case net::HTTP_TOO_MANY_REQUESTS:
++      return ServerError::kTooManyRequests;
++    case net::HTTP_INSUFFICIENT_STORAGE:
++      return ServerError::kFull;
++    default:
++      return ServerError::kFailed;
++  }
++}
++
++}  // namespace
++
++ServerReply::ServerReply() = default;
++ServerReply::ServerReply(ServerReply&&) = default;
++ServerReply& ServerReply::operator=(ServerReply&&) = default;
++ServerReply::~ServerReply() = default;
++
++class SyncServer::Request : public network::SimpleURLLoaderStreamConsumer {
++ public:
++  using Done =
++      base::OnceCallback<void(Request*,
++                              base::expected<ServerReply, ServerError>)>;
++
++  Request(std::string_view method,
++          std::string path,
++          std::vector<uint8_t> body,
++          Callback callback)
++      : method_(method),
++        path_(std::move(path)),
++        body_(std::move(body)),
++        unix_seconds_(static_cast<uint64_t>(
++            std::max<int64_t>(0,
++                              base::Time::Now().InSecondsFSinceUnixEpoch()))),
++        callback_(std::move(callback)) {}
++
++  std::vector<uint8_t> Message(std::string_view server) const {
++    return RequestMessage(server, method_, path_, unix_seconds_, body_);
++  }
++
++  // `done` may destroy this.
++  void Start(const GURL& address,
++             network::SharedURLLoaderFactory& factory,
++             const Id& device,
++             const Signature& signature,
++             Done done) {
++    done_ = std::move(done);
++    auto request = std::make_unique<network::ResourceRequest>();
++    request->url = address.Resolve(path_);
++    request->method = method_;
++    request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++    request->load_flags = net::LOAD_DISABLE_CACHE;
++    request->referrer_policy = net::ReferrerPolicy::NO_REFERRER;
++    request->headers.SetHeader(
++        net::HttpRequestHeaders::kAuthorization,
++        AuthorizationHeader(device, unix_seconds_, signature));
++    loader_ = network::SimpleURLLoader::Create(std::move(request),
++                                               kTrafficAnnotation);
++    loader_->SetTimeoutDuration(kTimeout);
++    // Another address could be one that the user did not choose.
++    loader_->SetOnRedirectCallback(base::BindRepeating(
++        [](Request* request, const GURL&, const net::RedirectInfo&,
++           const network::mojom::URLResponseHead&, std::vector<std::string>*) {
++          request->Finish(base::unexpected(ServerError::kBadAnswer));
++        },
++        base::Unretained(this)));
++    if (method_ == net::HttpRequestHeaders::kPostMethod) {
++      loader_->AttachStringForUpload(base::as_string_view(body_),
++                                     "application/cbor");
++    }
++    loader_->DownloadAsStream(&factory, this);
++  }
++
++  Callback TakeCallback() { return std::move(callback_); }
++
++ private:
++  // network::SimpleURLLoaderStreamConsumer:
++  void OnDataReceived(std::string_view data,
++                      base::OnceClosure resume) override {
++    if (data.size() > kMaxAnswer - reply_.body.size()) {
++      Finish(base::unexpected(ServerError::kBadAnswer));
++      return;
++    }
++    const auto bytes = base::as_byte_span(data);
++    reply_.body.insert(reply_.body.end(), bytes.begin(), bytes.end());
++    std::move(resume).Run();
++  }
++
++  void OnComplete(bool success) override {
++    const auto* head = loader_->ResponseInfo();
++    const auto* headers = head ? head->headers.get() : nullptr;
++    const int status = headers ? headers->response_code() : 0;
++    if (success) {
++      reply_.time = headers ? headers->GetDateValue() : std::nullopt;
++      Finish(std::move(reply_));
++    } else if (status == 0 || (status >= 200 && status < 300)) {
++      // Nothing, or not all of it.
++      Finish(base::unexpected(ServerError::kUnreachable));
++    } else {
++      Finish(base::unexpected(ErrorForStatus(status)));
++    }
++  }
++
++  void OnRetry(base::OnceClosure start_retry) override {
++    // Only happens with retry options.
++    NOTREACHED();
++  }
++
++  void Finish(base::expected<ServerReply, ServerError> reply) {
++    std::move(done_).Run(this, std::move(reply));
++  }
++
++  const std::string method_;
++  const std::string path_;
++  const std::vector<uint8_t> body_;
++  const uint64_t unix_seconds_;
++  Callback callback_;
++  Done done_;
++  ServerReply reply_;
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++};
++
++// static
++std::optional<GURL> SyncServer::ParseAddress(std::string_view text) {
++  const GURL url(base::TrimWhitespaceASCII(text, base::TRIM_ALL));
++  if (!url.is_valid() || !url.has_host() || url.has_username() ||
++      url.has_password() || url != url.GetWithEmptyPath()) {
++    return std::nullopt;
++  }
++  if (!url.SchemeIs(url::kHttpsScheme) &&
++      !(url.SchemeIs(url::kHttpScheme) && net::IsLocalhost(url))) {
++    return std::nullopt;
++  }
++  return url;
++}
++
++SyncServer::SyncServer(const GURL& address,
++                       scoped_refptr<network::SharedURLLoaderFactory> factory,
++                       const Id& device,
++                       Signer signer)
++    : address_(address),
++      origin_(url::Origin::Create(address).Serialize()),
++      factory_(std::move(factory)),
++      device_(device),
++      signer_(std::move(signer)) {}
++
++SyncServer::~SyncServer() = default;
++
++void SyncServer::GetEntries(uint64_t from, Callback callback) {
++  Send(net::HttpRequestHeaders::kGetMethod,
++       base::StrCat({"/v1/entries?from=", base::NumberToString(from)}), {},
++       std::move(callback));
++}
++
++void SyncServer::SendEntry(std::vector<uint8_t> entry, Callback callback) {
++  Send(net::HttpRequestHeaders::kPostMethod, "/v1/entries", std::move(entry),
++       std::move(callback));
++}
++
++void SyncServer::GetBatches(uint64_t position,
++                            uint64_t entries,
++                            base::TimeDelta wait,
++                            Callback callback) {
++  const int64_t seconds =
++      std::clamp(wait, base::TimeDelta(), kMaxWait).InSeconds();
++  Send(net::HttpRequestHeaders::kGetMethod,
++       base::StrCat({"/v1/batches?after=", base::NumberToString(position),
++                     "&entries=", base::NumberToString(entries),
++                     "&wait=", base::NumberToString(seconds)}),
++       {}, std::move(callback));
++}
++
++void SyncServer::SendBatch(std::vector<uint8_t> batch, Callback callback) {
++  Send(net::HttpRequestHeaders::kPostMethod, "/v1/batches", std::move(batch),
++       std::move(callback));
++}
++
++void SyncServer::GetSnapshot(uint64_t id, Callback callback) {
++  Send(net::HttpRequestHeaders::kGetMethod,
++       base::StrCat({"/v1/snapshots/", base::NumberToString(id)}), {},
++       std::move(callback));
++}
++
++void SyncServer::SendSnapshot(std::vector<uint8_t> snapshot,
++                              Callback callback) {
++  Send(net::HttpRequestHeaders::kPostMethod, "/v1/snapshots",
++       std::move(snapshot), std::move(callback));
++}
++
++void SyncServer::Send(std::string_view method,
++                      std::string path,
++                      std::vector<uint8_t> body,
++                      Callback callback) {
++  auto request = std::make_unique<Request>(
++      method, std::move(path), std::move(body), std::move(callback));
++  std::vector<uint8_t> message = request->Message(origin_);
++  signer_.Run(std::move(message),
++              base::BindOnce(&SyncServer::OnSigned, weak_factory_.GetWeakPtr(),
++                             std::move(request)));
++}
++
++void SyncServer::OnSigned(std::unique_ptr<Request> request,
++                          std::optional<Signature> signature) {
++  if (!signature) {
++    request->TakeCallback().Run(base::unexpected(ServerError::kNoSignature));
++    return;
++  }
++  Request& started = **requests_.insert(std::move(request)).first;
++  started.Start(address_, *factory_, device_, *signature,
++                base::BindOnce(&SyncServer::OnDone, base::Unretained(this)));
++}
++
++void SyncServer::OnDone(Request* request,
++                        base::expected<ServerReply, ServerError> reply) {
++  Callback callback = request->TakeCallback();
++  requests_.erase(requests_.find(request));
++  // It may destroy this.
++  std::move(callback).Run(std::move(reply));
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_server.h b/chrome/browser/stainless_sync/sync_server.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f226c986a1790f505fcaa04deffc1c9e435a76e4
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_server.h
+@@ -0,0 +1,126 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVER_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVER_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/unique_ptr_adapters.h"
++#include "base/functional/callback.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "base/types/expected.h"
++#include "components/stainless_sync/types.h"
++#include "url/gurl.h"
++
++namespace network {
++class SharedURLLoaderFactory;
++}
++
++namespace stainless_sync {
++
++enum class ServerError {
++  // No connection, a wrong certificate, a rule of the firewall, or no answer in
++  // time.
++  kUnreachable,
++  // It sent the request to another address, or too much.
++  kBadAnswer,
++  // The Secure Enclave did not sign the request.
++  kNoSignature,
++  // This device does not belong to the group, or its clock is wrong.
++  kNotAMember,
++  kNotAllowed,
++  // Another snapshot replaced it.
++  kNotFound,
++  // This device has to read what is new first.
++  kOutdated,
++  kTooLarge,
++  kTooManyRequests,
++  // Its storage is full. A snapshot can make room.
++  kFull,
++  kFailed,
++};
++
++struct ServerReply {
++  ServerReply();
++  ServerReply(ServerReply&&);
++  ServerReply& operator=(ServerReply&&);
++  ~ServerReply();
++
++  // Not checked at all. Only for the sandboxed worker.
++  std::vector<uint8_t> body;
++  // By the server's clock.
++  std::optional<base::Time> time;
++};
++
++// Requests to the server that the user chose. It never follows a redirect and
++// sends no cookies. Destroying it ends all requests without a callback.
++class SyncServer {
++ public:
++  using Callback =
++      base::OnceCallback<void(base::expected<ServerReply, ServerError>)>;
++  // Signs with the key of this device. Nothing if that does not work.
++  using Signer = base::RepeatingCallback<void(
++      std::vector<uint8_t> message,
++      base::OnceCallback<void(std::optional<Signature>)>)>;
++
++  // The address of a server as the user wrote it. It has only a scheme, a host
++  // and a port, and needs https unless the server is on this Mac.
++  static std::optional<GURL> ParseAddress(std::string_view text);
++
++  // `address` comes from ParseAddress(). `factory` is the one of the profile,
++  // so that its proxy and firewall count.
++  SyncServer(const GURL& address,
++             scoped_refptr<network::SharedURLLoaderFactory> factory,
++             const Id& device,
++             Signer signer);
++  SyncServer(const SyncServer&) = delete;
++  SyncServer& operator=(const SyncServer&) = delete;
++  ~SyncServer();
++
++  // The list of members from this number on.
++  void GetEntries(uint64_t from, Callback callback);
++  void SendEntry(std::vector<uint8_t> entry, Callback callback);
++
++  // What came after `position`. If there is nothing, the server waits up to
++  // `wait` for that or for more than `entries` entries.
++  void GetBatches(uint64_t position,
++                  uint64_t entries,
++                  base::TimeDelta wait,
++                  Callback callback);
++  void SendBatch(std::vector<uint8_t> batch, Callback callback);
++
++  void GetSnapshot(uint64_t id, Callback callback);
++  void SendSnapshot(std::vector<uint8_t> snapshot, Callback callback);
++
++ private:
++  class Request;
++
++  void Send(std::string_view method,
++            std::string path,
++            std::vector<uint8_t> body,
++            Callback callback);
++  void OnSigned(std::unique_ptr<Request> request,
++                std::optional<Signature> signature);
++  void OnDone(Request* request, base::expected<ServerReply, ServerError> reply);
++
++  const GURL address_;
++  // As it is in signatures.
++  const std::string origin_;
++  const scoped_refptr<network::SharedURLLoaderFactory> factory_;
++  const Id device_;
++  const Signer signer_;
++  std::set<std::unique_ptr<Request>, base::UniquePtrComparator> requests_;
++  base::WeakPtrFactory<SyncServer> weak_factory_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVER_H_
+diff --git a/chrome/browser/stainless_sync/sync_server_unittest.cc b/chrome/browser/stainless_sync/sync_server_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5878dfa38b712d9f32e943c536b8e508ac935a83
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_server_unittest.cc
+@@ -0,0 +1,322 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_server.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/containers/to_vector.h"
++#include "base/functional/bind.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/requests.h"
++#include "mojo/core/test/scoped_mojo_support.h"
++#include "mojo/public/cpp/system/data_pipe.h"
++#include "net/base/net_errors.h"
++#include "net/http/http_request_headers.h"
++#include "net/http/http_status_code.h"
++#include "net/url_request/redirect_info.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
++#include "services/network/public/mojom/fetch_api.mojom.h"
++#include "services/network/test/test_url_loader_factory.h"
++#include "services/network/test/test_utils.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using Reply = base::expected<ServerReply, ServerError>;
++using Future = base::test::TestFuture<Reply>;
++
++constexpr char kAddress[] = "https://sync.example:8443";
++
++class StainlessSyncServerTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    environment_.AdvanceClock(
++        base::Time::FromSecondsSinceUnixEpoch(1800000000) - base::Time::Now());
++    server_ = std::make_unique<SyncServer>(
++        *SyncServer::ParseAddress(kAddress),
++        base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
++            &factory_),
++        keys_.id(),
++        base::BindRepeating(
++            [](StainlessSyncServerTest* test, std::vector<uint8_t> message,
++               base::OnceCallback<void(std::optional<Signature>)> callback) {
++              if (test->holds_signature_) {
++                test->held_ = std::move(callback);
++                return;
++              }
++              if (!test->signs_) {
++                std::move(callback).Run(std::nullopt);
++                return;
++              }
++              test->signature_ = test->keys_.Sign(message);
++              test->message_ = std::move(message);
++              std::move(callback).Run(test->signature_);
++            },
++            base::Unretained(this)));
++  }
++
++  void Answer(net::HttpStatusCode status, const std::string& body = "") {
++    ASSERT_EQ(factory_.NumPending(), 1);
++    factory_.SimulateResponseForPendingRequest(
++        factory_.GetPendingRequest(0)->request.url.spec(), body, status);
++  }
++
++  // Sends these parts one after the other, then ends with `error`.
++  void AnswerInParts(const std::vector<std::string>& parts, net::Error error) {
++    ASSERT_EQ(factory_.NumPending(), 1);
++    auto& client = factory_.GetPendingRequest(0)->client;
++    mojo::ScopedDataPipeProducerHandle producer;
++    mojo::ScopedDataPipeConsumerHandle consumer;
++    ASSERT_EQ(mojo::CreateDataPipe(30 * 1024 * 1024, producer, consumer),
++              MOJO_RESULT_OK);
++    client->OnReceiveResponse(network::CreateURLResponseHead(net::HTTP_OK),
++                              std::move(consumer), std::nullopt);
++    for (const std::string& part : parts) {
++      ASSERT_EQ(producer->WriteAllData(base::as_byte_span(part)),
++                MOJO_RESULT_OK);
++      environment_.RunUntilIdle();
++    }
++    client->OnComplete(network::URLLoaderCompletionStatus(error));
++  }
++
++  // The path of the only request, after checking all else about it.
++  std::string Sent(std::string_view method, const std::string& body) {
++    EXPECT_EQ(factory_.NumPending(), 1);
++    const network::ResourceRequest& request =
++        factory_.GetPendingRequest(0)->request;
++    EXPECT_EQ(request.method, method);
++    EXPECT_EQ(network::GetUploadData(request), body);
++    EXPECT_EQ(request.credentials_mode, network::mojom::CredentialsMode::kOmit);
++    EXPECT_TRUE(request.referrer.is_empty());
++    EXPECT_EQ(request.url.GetWithEmptyPath().spec(),
++              std::string(kAddress) + "/");
++    const std::string path = request.url.PathForRequest();
++    const uint64_t now = 1800000000;
++    EXPECT_EQ(message_, RequestMessage(kAddress, method, path, now,
++                                       base::as_byte_span(body)));
++    EXPECT_EQ(
++        request.headers.GetHeader(net::HttpRequestHeaders::kAuthorization),
++        AuthorizationHeader(keys_.id(), now, signature_));
++    return path;
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  mojo::core::test::ScopedMojoSupport mojo_support_;
++  const SecretKeys keys_ = SecretKeys::Derive(Role::kDevice,
++                                              SecretKey::Random(),
++                                              SecretKey::Random());
++  bool signs_ = true;
++  std::vector<uint8_t> message_;
++  Signature signature_ = {};
++  bool holds_signature_ = false;
++  base::OnceCallback<void(std::optional<Signature>)> held_;
++  network::TestURLLoaderFactory factory_;
++  std::unique_ptr<SyncServer> server_;
++};
++
++TEST(StainlessSyncServerAddressTest, HasOnlyAnOrigin) {
++  const auto parse = [](std::string_view text) -> std::string {
++    const auto url = SyncServer::ParseAddress(text);
++    return url ? url->spec() : "";
++  };
++  EXPECT_EQ(parse(" https://Sync.Example "), "https://sync.example/");
++  EXPECT_EQ(parse("https://sync.example:443/"), "https://sync.example/");
++  EXPECT_EQ(parse("https://sync.example:8443"), "https://sync.example:8443/");
++  EXPECT_EQ(parse("http://localhost:8080"), "http://localhost:8080/");
++  EXPECT_EQ(parse("http://127.0.0.1:8080"), "http://127.0.0.1:8080/");
++  EXPECT_EQ(parse("http://[::1]:8080"), "http://[::1]:8080/");
++  for (const char* wrong :
++       {"", "sync.example", "http://sync.example", "http://192.168.1.2",
++        "https://sync.example/path", "https://sync.example/?a",
++        "https://sync.example/#a", "https://user@sync.example",
++        "https://user:word@sync.example", "ftp://sync.example", "file:///tmp",
++        "javascript:alert(1)", "https://"}) {
++    EXPECT_EQ(parse(wrong), "") << wrong;
++  }
++}
++
++TEST_F(StainlessSyncServerTest, SendsSignedRequests) {
++  struct {
++    base::OnceCallback<void(SyncServer::Callback)> send;
++    std::string method;
++    std::string body;
++    std::string path;
++  } cases[] = {
++      {base::BindOnce(&SyncServer::GetEntries, base::Unretained(server_.get()),
++                      3),
++       "GET", "", "/v1/entries?from=3"},
++      {base::BindOnce(&SyncServer::SendEntry, base::Unretained(server_.get()),
++                      std::vector<uint8_t>{'e'}),
++       "POST", "e", "/v1/entries"},
++      {base::BindOnce(&SyncServer::GetBatches, base::Unretained(server_.get()),
++                      7, 2, base::Seconds(30)),
++       "GET", "", "/v1/batches?after=7&entries=2&wait=30"},
++      {base::BindOnce(&SyncServer::GetBatches, base::Unretained(server_.get()),
++                      7, 2, base::Hours(1)),
++       "GET", "", "/v1/batches?after=7&entries=2&wait=50"},
++      {base::BindOnce(&SyncServer::SendBatch, base::Unretained(server_.get()),
++                      std::vector<uint8_t>{'b', 0}),
++       "POST", std::string("b\0", 2), "/v1/batches"},
++      {base::BindOnce(&SyncServer::GetSnapshot, base::Unretained(server_.get()),
++                      9),
++       "GET", "", "/v1/snapshots/9"},
++      {base::BindOnce(&SyncServer::SendSnapshot,
++                      base::Unretained(server_.get()),
++                      std::vector<uint8_t>{'s'}),
++       "POST", "s", "/v1/snapshots"},
++  };
++  for (auto& test : cases) {
++    Future future;
++    std::move(test.send).Run(future.GetCallback());
++    EXPECT_EQ(Sent(test.method, test.body), test.path);
++    Answer(net::HTTP_OK, "answer");
++    const Reply reply = future.Take();
++    ASSERT_TRUE(reply.has_value());
++    EXPECT_EQ(reply->body,
++              base::ToVector(base::as_byte_span("answer").first(6u)));
++  }
++}
++
++TEST_F(StainlessSyncServerTest, TellsErrorsApart) {
++  const std::pair<net::HttpStatusCode, ServerError> cases[] = {
++      {net::HTTP_UNAUTHORIZED, ServerError::kNotAMember},
++      {net::HTTP_FORBIDDEN, ServerError::kNotAllowed},
++      {net::HTTP_NOT_FOUND, ServerError::kNotFound},
++      {net::HTTP_CONFLICT, ServerError::kOutdated},
++      {net::HTTP_REQUEST_ENTITY_TOO_LARGE, ServerError::kTooLarge},
++      {net::HTTP_TOO_MANY_REQUESTS, ServerError::kTooManyRequests},
++      {net::HTTP_INSUFFICIENT_STORAGE, ServerError::kFull},
++      {net::HTTP_BAD_GATEWAY, ServerError::kFailed},
++  };
++  for (const auto& [status, error] : cases) {
++    Future future;
++    server_->GetEntries(0, future.GetCallback());
++    Answer(status, "text");
++    EXPECT_EQ(future.Take().error(), error) << status;
++  }
++}
++
++TEST_F(StainlessSyncServerTest, NeedsAConnectionAndASignature) {
++  const GURL url(std::string(kAddress) + "/v1/entries?from=0");
++  Future failed;
++  server_->GetEntries(0, failed.GetCallback());
++  factory_.SimulateResponseForPendingRequest(
++      url, network::URLLoaderCompletionStatus(net::ERR_CONNECTION_REFUSED),
++      network::mojom::URLResponseHead::New(), "");
++  EXPECT_EQ(failed.Take().error(), ServerError::kUnreachable);
++
++  // The connection breaks after a part of the answer.
++  Future broken;
++  server_->GetEntries(0, broken.GetCallback());
++  AnswerInParts({"part"}, net::ERR_CONNECTION_RESET);
++  EXPECT_EQ(broken.Take().error(), ServerError::kUnreachable);
++
++  Future late;
++  server_->GetEntries(0, late.GetCallback());
++  environment_.FastForwardBy(base::Seconds(89));
++  EXPECT_FALSE(late.IsReady());
++  environment_.FastForwardBy(base::Seconds(2));
++  ASSERT_TRUE(late.IsReady());
++  EXPECT_EQ(late.Take().error(), ServerError::kUnreachable);
++
++  signs_ = false;
++  const size_t sent = factory_.total_requests();
++  Future unsigned_request;
++  server_->GetEntries(0, unsigned_request.GetCallback());
++  EXPECT_EQ(unsigned_request.Take().error(), ServerError::kNoSignature);
++  EXPECT_EQ(factory_.total_requests(), sent);
++}
++
++TEST_F(StainlessSyncServerTest, FollowsNoRedirect) {
++  net::RedirectInfo redirect;
++  redirect.status_code = net::HTTP_TEMPORARY_REDIRECT;
++  redirect.new_url = GURL("https://other.example/v1/entries?from=0");
++  redirect.new_method = "GET";
++  network::TestURLLoaderFactory::Redirects redirects;
++  redirects.emplace_back(redirect, network::mojom::URLResponseHead::New());
++  factory_.AddResponse(GURL(std::string(kAddress) + "/v1/entries?from=0"),
++                       network::CreateURLResponseHead(net::HTTP_OK), "answer",
++                       network::URLLoaderCompletionStatus(net::OK),
++                       std::move(redirects));
++  Future future;
++  server_->GetEntries(0, future.GetCallback());
++  EXPECT_EQ(future.Take().error(), ServerError::kBadAnswer);
++}
++
++TEST_F(StainlessSyncServerTest, LimitsTheAnswer) {
++  constexpr size_t kLimit = 40 * 1024 * 1024;
++  Future fits;
++  server_->GetSnapshot(1, fits.GetCallback());
++  Answer(net::HTTP_OK, std::string(kLimit, 'a'));
++  const Reply reply = fits.Take();
++  ASSERT_TRUE(reply.has_value());
++  EXPECT_EQ(reply->body.size(), kLimit);
++
++  Future future;
++  server_->GetSnapshot(1, future.GetCallback());
++  Answer(net::HTTP_OK, std::string(kLimit + 1, 'a'));
++  EXPECT_EQ(future.Take().error(), ServerError::kBadAnswer);
++
++  Future parts;
++  server_->GetSnapshot(1, parts.GetCallback());
++  const std::string half(kLimit / 2, 'a');
++  AnswerInParts({half, half, "a"}, net::OK);
++  EXPECT_EQ(parts.Take().error(), ServerError::kBadAnswer);
++}
++
++TEST_F(StainlessSyncServerTest, TellsTheTimeOfTheServer) {
++  const GURL url(std::string(kAddress) + "/v1/entries?from=0");
++  for (const bool has_date : {true, false}) {
++    auto head = network::CreateURLResponseHead(net::HTTP_OK);
++    if (has_date) {
++      head->headers->SetHeader("Date", "Fri, 15 Jan 2027 08:00:00 GMT");
++    }
++    Future future;
++    server_->GetEntries(0, future.GetCallback());
++    factory_.SimulateResponseForPendingRequest(
++        url, network::URLLoaderCompletionStatus(net::OK), std::move(head), "");
++    const Reply reply = future.Take();
++    ASSERT_TRUE(reply.has_value());
++    EXPECT_EQ(reply->time,
++              has_date ? std::optional(
++                             base::Time::FromSecondsSinceUnixEpoch(1800000000))
++                       : std::nullopt);
++  }
++}
++
++TEST_F(StainlessSyncServerTest, EndsWithoutCallbacks) {
++  Future waiting;
++  server_->GetEntries(0, waiting.GetCallback());
++  holds_signature_ = true;
++  Future signing;
++  server_->GetEntries(1, signing.GetCallback());
++  server_.reset();
++  std::move(held_).Run(std::nullopt);
++  environment_.FastForwardBy(base::Minutes(5));
++  EXPECT_FALSE(waiting.IsReady());
++  EXPECT_FALSE(signing.IsReady());
++}
++
++TEST_F(StainlessSyncServerTest, CanBeDestroyedInACallback) {
++  base::test::TestFuture<void> done;
++  server_->GetEntries(0, base::BindOnce(
++                             [](std::unique_ptr<SyncServer>* server,
++                                base::OnceClosure done, Reply) {
++                               server->reset();
++                               std::move(done).Run();
++                             },
++                             &server_, done.GetCallback()));
++  Answer(net::HTTP_OK);
++  EXPECT_TRUE(done.Wait());
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 7edf6a4e57d0c4c19a98753350e90463da153114..5c39a6da267132665a515036fb49ed89592a845a 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1479,6 +1479,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_search:unit_tests",
+         "//chrome/browser/stainless_spaces:unit_tests",
+         "//chrome/browser/stainless_startup:unit_tests",
++        "//chrome/browser/stainless_sync:unit_tests",
+         "//chrome/browser/stainless_threats:unit_tests",
+         "//chrome/browser/stainless_updates:unit_tests",
+         "//chrome/browser/stainless_vault:unit_tests",
