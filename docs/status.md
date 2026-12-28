@@ -193,6 +193,8 @@ Open for the current source:
   send those events themselves.
 - An [encrypted backup](profile-isolation.md#encrypted-backup-files) of a real profile: the dialogs in the app, the macOS question for its
   Keychain keys, and saved passwords and cookies in the browser after a restore, best on another Mac.
+- [Sync](sync-design.md) from the browser to a real server, and its worker started in its own sandboxed process by
+  the service of a profile. Nothing makes a group in the app yet, so no smoke gets there.
 
 ## Open release gates
 

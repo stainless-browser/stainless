@@ -75,6 +75,33 @@ fn imports_via_a_verified_backup_and_restores_into_a_new_profile_without_overwri
 }
 
 #[test]
+fn copies_are_not_the_same_sync_device() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Store::for_home(home.path()).unwrap();
+    let preview = preview(home.path());
+    let app = synthetic_app(home.path(), &browser(2));
+    let files = ["Default/Stainless Sync", "Default/Stainless Sync-journal"];
+    let write = |data: &Path| {
+        for file in files {
+            fs::write(data.join(file), b"synthetic state").unwrap();
+        }
+    };
+    let count = |data: &Path| files.iter().filter(|file| data.join(file).exists()).count();
+    write(&preview);
+    let imported = store.import_preview("Synthetic", &app).unwrap();
+    let managed = data(home.path(), &imported.profile.id);
+    assert_eq!(count(&managed), 0);
+    assert!(managed.join("Default/Bookmarks").exists());
+    assert_eq!(count(&preview), 2);
+
+    write(&managed);
+    let backup = store.backup(&imported.profile.id).unwrap();
+    let restored = store.restore(&backup, "Synthetic restored").unwrap();
+    assert_eq!(count(&data(home.path(), &restored.id)), 0);
+    assert_eq!(count(&managed), 2);
+}
+
+#[test]
 fn cold_operations_share_the_updater_lock_and_refuse_pending_or_unknown_transactions() {
     use fs2::FileExt;
 

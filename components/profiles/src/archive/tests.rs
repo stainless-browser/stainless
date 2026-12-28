@@ -152,6 +152,32 @@ fn restores_a_whole_profile_from_one_encrypted_file() {
 }
 
 #[test]
+fn a_restored_profile_is_not_the_same_sync_device() {
+    let fixture = fixture();
+    let sync = |id: &ProfileId| data(fixture.home.path(), id).join("Default/Stainless Sync");
+    let original = sync(&fixture.profile.id);
+    fs::write(&original, b"synthetic state").unwrap();
+    fixture.export().unwrap();
+    let restored = fixture
+        .store
+        .import(
+            &fixture.file(),
+            PASSPHRASE,
+            "Restored",
+            None,
+            &safe_storage::keychain(fixture.home.path()),
+        )
+        .unwrap();
+    assert!(!sync(&restored.id).exists());
+    assert!(
+        sync(&restored.id)
+            .with_file_name("Stainless Vault")
+            .exists()
+    );
+    assert!(original.exists());
+}
+
+#[test]
 fn backs_up_the_profile_without_the_chooser() {
     let fixture = fixture();
     let main = |build| {

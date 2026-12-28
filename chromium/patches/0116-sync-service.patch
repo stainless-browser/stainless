@@ -1,0 +1,1597 @@
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index b67fda72324495108425c4de003d60df2a3bd346..a6d5b4a0810d03b981d5ebe610f603ab44d6f993 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1857,6 +1857,7 @@ source_set("core") {
+       "//chrome/browser/stainless_search:engine",
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_startup",
++      "//chrome/browser/stainless_sync",
+       "//chrome/browser/stainless_audit",
+       "//chrome/browser/stainless_blocker",
+       "//chrome/browser/stainless_threats",
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index 799714b2c9dee7ae3f0ec0bfba575280541c88f8..0d4ed842b0ff841a6469d7132d6427da0537dd55 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -218,6 +218,7 @@
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_local/local_models.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
++#include "chrome/browser/stainless_sync/sync_service_factory.h"
+ #include "chrome/browser/stainless_vault/ssh_agent_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #endif
+@@ -1388,6 +1389,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+   stainless::EnsurePushMessagingServiceFactory();
+   stainless_blocker::GetCustomRulesFactory();
+   stainless_audit::EnsureProfilePrivacyAuditFactory();
++  stainless_sync::SyncServiceFactory::GetInstance();
+   stainless_vault::SshAgentServiceFactory::GetInstance();
+   stainless_vault::VaultServiceFactory::GetInstance();
+   stainless_local::EnsureLocalModelsFactory();
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index b28c55f846b70657f798f541db6d54faec088f70..94aa2fa91b615e83aceff6a43872a0f407b0d878 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -33,13 +33,58 @@ source_set("engine") {
+   ]
+ }
+ 
++# Tests replace the Mac's part of it.
++source_set("core") {
++  sources = [
++    "sync_file.cc",
++    "sync_file.h",
++    "sync_platform.h",
++    "sync_service.cc",
++    "sync_service.h",
++  ]
++  public_deps = [
++    ":engine",
++    "//base",
++    "//components/keyed_service/core",
++    "//components/stainless_sync/enclave",
++    "//components/stainless_sync/public/mojom",
++    "//mojo/public/cpp/bindings",
++    "//services/network/public/cpp",
++    "//sql",
++  ]
++  deps = [
++    ":server",
++    "//third_party/sqlite",
++  ]
++}
++
++source_set("stainless_sync") {
++  sources = [
++    "sync_platform.cc",
++    "sync_service_factory.cc",
++    "sync_service_factory.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//chrome/browser/profiles:profile",
++  ]
++  deps = [
++    "//content/public/browser",
++    "//services/network/public/cpp",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+     "sync_engine_unittest.cc",
++    "sync_file_unittest.cc",
+     "sync_server_unittest.cc",
++    "sync_service_unittest.cc",
+   ]
+   deps = [
++    ":core",
+     ":engine",
+     ":server",
+     "//base/test:test_support",
+@@ -52,6 +97,8 @@ source_set("unit_tests") {
+     "//services/network:test_support",
+     "//services/network/public/cpp",
+     "//services/network/public/mojom",
++    "//sql",
++    "//sql:test_support",
+     "//testing/gtest",
+   ]
+ }
+diff --git a/chrome/browser/stainless_sync/DEPS b/chrome/browser/stainless_sync/DEPS
+index 89a82b78fdbec73ec5cd0820c619358438d19a97..d1ad004af16116084a61b5fba1f695cd98882d12 100644
+--- a/chrome/browser/stainless_sync/DEPS
++++ b/chrome/browser/stainless_sync/DEPS
+@@ -1,4 +1,7 @@
+ include_rules = [
+   "+components/stainless_sync",
++  "+components/stainless_vault/enclave",
+   "+mojo/core/test",
++  "+sql",
++  "+third_party/sqlite",
+ ]
+diff --git a/chrome/browser/stainless_sync/sync_file.cc b/chrome/browser/stainless_sync/sync_file.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1749a61cb431675ed0de46061b9738d4612a43e4
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_file.cc
+@@ -0,0 +1,220 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_file.h"
++
++#include <utility>
++
++#include "base/files/file_util.h"
++#include "base/logging.h"
++#include "sql/error_delegate_util.h"
++#include "sql/meta_table.h"
++#include "sql/statement.h"
++#include "sql/transaction.h"
++#include "third_party/sqlite/sqlite3.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr int kFileVersion = 1;
++
++constexpr char kDeviceSchema[] =
++    "CREATE TABLE device("
++    "id INTEGER PRIMARY KEY CHECK(id=1),"
++    "server TEXT NOT NULL,"
++    "sign_public BLOB NOT NULL,"
++    "sign_saved BLOB NOT NULL,"
++    "agree_public BLOB NOT NULL,"
++    "agree_saved BLOB NOT NULL,"
++    "state BLOB)";
++// In the order of the list, from 0.
++constexpr char kEntriesSchema[] =
++    "CREATE TABLE entries("
++    "number INTEGER PRIMARY KEY,"
++    "entry BLOB NOT NULL)";
++
++std::unique_ptr<sql::Database> NewDatabase() {
++  return std::make_unique<sql::Database>(
++      sql::DatabaseOptions().set_exclusive_locking(true),
++      sql::Database::Tag("StainlessSync"));
++}
++
++}  // namespace
++
++SyncFile::Contents::Contents() = default;
++SyncFile::Contents::Contents(Contents&&) = default;
++SyncFile::Contents& SyncFile::Contents::operator=(Contents&&) = default;
++SyncFile::Contents::~Contents() = default;
++
++SyncFile::SyncFile(base::FilePath path) : path_(std::move(path)) {}
++SyncFile::~SyncFile() = default;
++
++base::expected<SyncFile::Contents, SyncFile::Error> SyncFile::Open() {
++  Close();
++  if (!base::PathExists(path_)) {
++    return base::unexpected(Error::kMissing);
++  }
++  db_ = NewDatabase();
++  auto contents = db_->Open(path_) ? Read() : base::unexpected(Error::kDamaged);
++  if (contents.has_value()) {
++    entry_count_ = contents->entries.size();
++    return contents;
++  }
++  // Without an SQLite error, something that must be there is missing.
++  const int error = db_->GetErrorCode();
++  if (error != SQLITE_OK && error != SQLITE_ROW && error != SQLITE_DONE &&
++      !sql::IsErrorCatastrophic(error)) {
++    contents = base::unexpected(Error::kUnavailable);
++  }
++  LOG(ERROR) << "Sync: cannot read the file, error "
++             << static_cast<int>(contents.error()) << ": "
++             << db_->GetErrorMessage();
++  Close();
++  return contents;
++}
++
++base::expected<SyncFile::Contents, SyncFile::Error> SyncFile::Read() {
++  sql::MetaTable meta;
++  if (!sql::MetaTable::DoesTableExist(db_.get()) ||
++      !meta.Init(db_.get(), kFileVersion, kFileVersion)) {
++    return base::unexpected(Error::kDamaged);
++  }
++  if (meta.GetCompatibleVersionNumber() > kFileVersion) {
++    return base::unexpected(Error::kNewerVersion);
++  }
++  if (!db_->DoesTableExist("device") || !db_->DoesTableExist("entries")) {
++    return base::unexpected(Error::kDamaged);
++  }
++  Contents contents;
++  sql::Statement device(db_->GetUniqueStatement(
++      "SELECT server,sign_public,sign_saved,agree_public,agree_saved,state "
++      "FROM device"));
++  if (!device.Step()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  contents.server = device.ColumnString(0);
++  contents.keys.sign.public_key = device.ColumnBlobAsVector(1);
++  contents.keys.sign.saved_key = device.ColumnBlobAsVector(2);
++  contents.keys.agree.public_key = device.ColumnBlobAsVector(3);
++  contents.keys.agree.saved_key = device.ColumnBlobAsVector(4);
++  if (device.GetColumnType(5) != sql::ColumnType::kNull) {
++    contents.state = device.ColumnBlobAsVector(5);
++  }
++  sql::Statement entries(db_->GetUniqueStatement(
++      "SELECT number,entry FROM entries ORDER BY number"));
++  while (entries.Step()) {
++    if (entries.ColumnInt64(0) !=
++        static_cast<int64_t>(contents.entries.size())) {
++      return base::unexpected(Error::kDamaged);
++    }
++    contents.entries.push_back(entries.ColumnBlobAsVector(1));
++  }
++  if (!entries.Succeeded() || contents.entries.empty()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return contents;
++}
++
++bool SyncFile::Create(const Contents& contents) {
++  Close();
++  if (base::PathExists(path_)) {
++    LOG(ERROR) << "Sync: there is a file already";
++    return false;
++  }
++  db_ = NewDatabase();
++  if (db_->Open(path_) && Write(contents)) {
++    return true;
++  }
++  LOG(ERROR) << "Sync: cannot create the file: " << db_->GetErrorMessage();
++  // Nothing was in it: the file did not exist before.
++  Delete();
++  return false;
++}
++
++bool SyncFile::Write(const Contents& contents) {
++  sql::Transaction transaction(db_.get());
++  sql::MetaTable meta;
++  if (!transaction.Begin() ||
++      !meta.Init(db_.get(), kFileVersion, kFileVersion) ||
++      !db_->Execute(kDeviceSchema) || !db_->Execute(kEntriesSchema)) {
++    return false;
++  }
++  sql::Statement device(db_->GetUniqueStatement(
++      "INSERT INTO device(id,server,sign_public,sign_saved,agree_public,"
++      "agree_saved,state)VALUES(1,?,?,?,?,?,?)"));
++  device.BindString(0, contents.server);
++  device.BindBlob(1, base::span(contents.keys.sign.public_key));
++  device.BindBlob(2, base::span(contents.keys.sign.saved_key));
++  device.BindBlob(3, base::span(contents.keys.agree.public_key));
++  device.BindBlob(4, base::span(contents.keys.agree.saved_key));
++  if (contents.state) {
++    device.BindBlob(5, base::span(*contents.state));
++  } else {
++    device.BindNull(5);
++  }
++  if (!device.Run() || !InsertEntries(contents.entries) ||
++      !transaction.Commit()) {
++    return false;
++  }
++  entry_count_ = contents.entries.size();
++  return true;
++}
++
++bool SyncFile::AddEntries(const std::vector<std::vector<uint8_t>>& entries) {
++  if (!db_) {
++    return false;
++  }
++  sql::Transaction transaction(db_.get());
++  if (!transaction.Begin() || !InsertEntries(entries) ||
++      !transaction.Commit()) {
++    LOG(ERROR) << "Sync: cannot save the list of members: "
++               << db_->GetErrorMessage();
++    return false;
++  }
++  entry_count_ += entries.size();
++  return true;
++}
++
++bool SyncFile::InsertEntries(const std::vector<std::vector<uint8_t>>& entries) {
++  size_t number = entry_count_;
++  for (const auto& entry : entries) {
++    sql::Statement insert(db_->GetCachedStatement(
++        SQL_FROM_HERE, "INSERT INTO entries(number,entry)VALUES(?,?)"));
++    insert.BindInt64(0, static_cast<int64_t>(number++));
++    insert.BindBlob(1, base::span(entry));
++    if (!insert.Run()) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool SyncFile::SaveState(const std::vector<uint8_t>& state) {
++  if (!db_) {
++    return false;
++  }
++  sql::Statement update(db_->GetCachedStatement(
++      SQL_FROM_HERE, "UPDATE device SET state=? WHERE id=1"));
++  update.BindBlob(0, base::span(state));
++  if (!update.Run() || db_->GetLastChangeCount() != 1) {
++    LOG(ERROR) << "Sync: cannot save the state: " << db_->GetErrorMessage();
++    return false;
++  }
++  return true;
++}
++
++bool SyncFile::Delete() {
++  Close();
++  if (!sql::Database::Delete(path_)) {
++    LOG(ERROR) << "Sync: cannot delete the file";
++    return false;
++  }
++  return true;
++}
++
++void SyncFile::Close() {
++  db_.reset();
++  entry_count_ = 0;
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_file.h b/chrome/browser/stainless_sync/sync_file.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8e1bd4c4d2cfa1ba6180c75fbcbd3146dddfad5
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_file.h
+@@ -0,0 +1,72 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_FILE_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_FILE_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/types/expected.h"
++#include "components/stainless_sync/enclave/device_keys.h"
++#include "sql/database.h"
++
++namespace stainless_sync {
++
++// What one profile keeps to sync, on a sequence that may block. It has nothing
++// to read without the Secure Enclave of this Mac, except the address of the
++// server and the list of members. A file that cannot be used is left as it is.
++class SyncFile {
++ public:
++  enum class Error {
++    // This profile does not sync.
++    kMissing,
++    kDamaged,
++    kNewerVersion,
++    // It could not be read, or is in use.
++    kUnavailable,
++  };
++
++  struct Contents {
++    Contents();
++    Contents(Contents&&);
++    Contents& operator=(Contents&&);
++    ~Contents();
++
++    std::string server;
++    DeviceKeys::Saved keys;
++    std::vector<std::vector<uint8_t>> entries;
++    // From the worker. Nothing before the first one was saved.
++    std::optional<std::vector<uint8_t>> state;
++  };
++
++  explicit SyncFile(base::FilePath path);
++  SyncFile(const SyncFile&) = delete;
++  SyncFile& operator=(const SyncFile&) = delete;
++  ~SyncFile();
++
++  // Both leave the file open if they succeed. Create() fails if there is one.
++  base::expected<Contents, Error> Open();
++  bool Create(const Contents& contents);
++
++  bool AddEntries(const std::vector<std::vector<uint8_t>>& entries);
++  bool SaveState(const std::vector<uint8_t>& state);
++  bool Delete();
++
++ private:
++  void Close();
++  base::expected<Contents, Error> Read();
++  bool Write(const Contents& contents);
++  bool InsertEntries(const std::vector<std::vector<uint8_t>>& entries);
++
++  const base::FilePath path_;
++  std::unique_ptr<sql::Database> db_;
++  size_t entry_count_ = 0;
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_FILE_H_
+diff --git a/chrome/browser/stainless_sync/sync_file_unittest.cc b/chrome/browser/stainless_sync/sync_file_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0c06297a2727835f3bda774d2e67541fa717bd7
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_file_unittest.cc
+@@ -0,0 +1,133 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_file.h"
++
++#include <initializer_list>
++#include <optional>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "sql/database.h"
++#include "sql/test/test_helpers.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using Error = SyncFile::Error;
++using Bytes = std::vector<uint8_t>;
++
++class StainlessSyncFileTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    ASSERT_TRUE(directory_.CreateUniqueTempDir());
++    path_ = directory_.GetPath().AppendASCII("Stainless Sync");
++    contents_.server = "https://sync.example/";
++    contents_.keys.sign.public_key = {1};
++    contents_.keys.sign.saved_key = {2, 2};
++    contents_.keys.agree.public_key = {3};
++    contents_.keys.agree.saved_key = {4, 4};
++    contents_.entries = {{5}, {6}};
++  }
++
++  Error OpenError() {
++    SyncFile file(path_);
++    const auto contents = file.Open();
++    EXPECT_FALSE(contents.has_value());
++    EXPECT_FALSE(file.SaveState({1}));
++    EXPECT_TRUE(base::PathExists(path_));
++    return contents.error();
++  }
++
++  void Execute(base::cstring_view statement) {
++    sql::Database db(sql::test::kTestTag);
++    ASSERT_TRUE(db.Open(path_));
++    ASSERT_TRUE(db.Execute(statement));
++  }
++
++  base::ScopedTempDir directory_;
++  base::FilePath path_;
++  SyncFile::Contents contents_;
++};
++
++TEST_F(StainlessSyncFileTest, KeepsWhatIsWritten) {
++  {
++    SyncFile file(path_);
++    ASSERT_TRUE(file.Create(contents_));
++    EXPECT_TRUE(file.AddEntries({{7}}));
++  }
++  SyncFile file(path_);
++  auto contents = file.Open();
++  ASSERT_TRUE(contents.has_value());
++  EXPECT_EQ(contents->server, "https://sync.example/");
++  EXPECT_EQ(contents->keys.sign.public_key, Bytes({1}));
++  EXPECT_EQ(contents->keys.sign.saved_key, Bytes({2, 2}));
++  EXPECT_EQ(contents->keys.agree.public_key, Bytes({3}));
++  EXPECT_EQ(contents->keys.agree.saved_key, Bytes({4, 4}));
++  EXPECT_EQ(contents->entries, std::vector<Bytes>({{5}, {6}, {7}}));
++  EXPECT_FALSE(contents->state);
++
++  EXPECT_TRUE(file.AddEntries({{8}}));
++  EXPECT_TRUE(file.AddEntries({{9}}));
++  EXPECT_TRUE(file.SaveState({10}));
++  EXPECT_TRUE(file.SaveState({11, 11}));
++  contents = file.Open();
++  ASSERT_TRUE(contents.has_value());
++  EXPECT_EQ(contents->entries, std::vector<Bytes>({{5}, {6}, {7}, {8}, {9}}));
++  EXPECT_EQ(contents->state, Bytes({11, 11}));
++}
++
++TEST_F(StainlessSyncFileTest, ReplacesNothing) {
++  SyncFile file(path_);
++  EXPECT_EQ(file.Open().error(), Error::kMissing);
++  EXPECT_FALSE(file.AddEntries({{7}}));
++  EXPECT_FALSE(file.SaveState({7}));
++  EXPECT_FALSE(base::PathExists(path_));
++
++  ASSERT_TRUE(file.Create(contents_));
++  contents_.server = "https://other.example/";
++  EXPECT_FALSE(file.Create(contents_));
++  EXPECT_EQ(file.Open()->server, "https://sync.example/");
++
++  EXPECT_TRUE(file.Delete());
++  EXPECT_FALSE(base::PathExists(path_));
++  EXPECT_FALSE(file.SaveState({7}));
++  EXPECT_TRUE(file.Create(contents_));
++}
++
++TEST_F(StainlessSyncFileTest, LeavesDamagedFiles) {
++  ASSERT_TRUE(base::WriteFile(path_, std::string(5000, 'x')));
++  EXPECT_EQ(OpenError(), Error::kDamaged);
++  ASSERT_TRUE(base::WriteFile(path_, ""));
++  EXPECT_EQ(OpenError(), Error::kDamaged);
++
++  for (const base::cstring_view change :
++       std::initializer_list<base::cstring_view>{
++           "DELETE FROM device", "DROP TABLE device", "DROP TABLE entries",
++           "DROP TABLE meta", "DELETE FROM entries",
++           "DELETE FROM entries WHERE number=0"}) {
++    SCOPED_TRACE(change);
++    ASSERT_TRUE(base::DeleteFile(path_));
++    ASSERT_TRUE(SyncFile(path_).Create(contents_));
++    Execute(change);
++    EXPECT_EQ(OpenError(), Error::kDamaged);
++  }
++}
++
++TEST_F(StainlessSyncFileTest, LeavesNewerFiles) {
++  ASSERT_TRUE(SyncFile(path_).Create(contents_));
++  Execute("UPDATE meta SET value=2 WHERE key='version'");
++  EXPECT_TRUE(SyncFile(path_).Open().has_value());
++  Execute("UPDATE meta SET value=2 WHERE key='last_compatible_version'");
++  EXPECT_EQ(OpenError(), Error::kNewerVersion);
++}
++
++TEST_F(StainlessSyncFileTest, NoticesOneThatIsInUse) {
++  SyncFile first(path_);
++  ASSERT_TRUE(first.Create(contents_));
++  EXPECT_EQ(OpenError(), Error::kUnavailable);
++  EXPECT_TRUE(first.SaveState({7}));
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_platform.cc b/chrome/browser/stainless_sync/sync_platform.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..91943b7f830a71c5ef5a6a4f76fa3ecd7929c289
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_platform.cc
+@@ -0,0 +1,50 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_platform.h"
++
++#include <utility>
++
++#include "base/memory/raw_ref.h"
++#include "chrome/browser/profiles/profile.h"
++#include "content/public/browser/service_process_host.h"
++#include "content/public/browser/storage_partition.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++
++namespace stainless_sync {
++
++namespace {
++
++class MacSyncPlatform final : public SyncPlatform {
++ public:
++  explicit MacSyncPlatform(Profile& profile) : profile_(profile) {}
++
++  // SyncPlatform:
++  mojo::PendingRemote<mojom::SyncWorker> StartWorker() override {
++    mojo::PendingRemote<mojom::SyncWorker> worker;
++    content::ServiceProcessHost::Launch(worker.InitWithNewPipeAndPassReceiver(),
++                                        content::ServiceProcessHost::Options()
++                                            .WithDisplayName("Stainless sync")
++                                            .Pass());
++    return worker;
++  }
++
++  std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) override {
++    return DeviceKeys::Load(std::move(saved));
++  }
++
++  scoped_refptr<network::SharedURLLoaderFactory> GetLoaderFactory() override {
++    return profile_->GetDefaultStoragePartition()
++        ->GetURLLoaderFactoryForBrowserProcess();
++  }
++
++ private:
++  const raw_ref<Profile> profile_;
++};
++
++}  // namespace
++
++std::unique_ptr<SyncPlatform> CreateSyncPlatform(Profile& profile) {
++  return std::make_unique<MacSyncPlatform>(profile);
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_platform.h b/chrome/browser/stainless_sync/sync_platform.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..289624d93e65ee4a1393f9e138f3b8d158f8b2a2
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_platform.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_PLATFORM_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_PLATFORM_H_
++
++#include <memory>
++
++#include "base/memory/scoped_refptr.h"
++#include "components/stainless_sync/enclave/device_keys.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++
++class Profile;
++
++namespace network {
++class SharedURLLoaderFactory;
++}
++
++namespace stainless_sync {
++
++// What SyncService needs of the Mac and the profile. Tests replace it.
++class SyncPlatform {
++ public:
++  virtual ~SyncPlatform() = default;
++
++  // In a new sandboxed process, which ends with the connection.
++  virtual mojo::PendingRemote<mojom::SyncWorker> StartWorker() = 0;
++  // Null if they are damaged.
++  virtual std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) = 0;
++  // The one of the profile, so that its proxy and firewall count.
++  virtual scoped_refptr<network::SharedURLLoaderFactory> GetLoaderFactory() = 0;
++};
++
++std::unique_ptr<SyncPlatform> CreateSyncPlatform(Profile& profile);
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_PLATFORM_H_
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f03a827f8910cb5db4665a8b927b30cc2c56def
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -0,0 +1,226 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_service.h"
++
++#include <algorithm>
++#include <optional>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/stainless_sync/sync_platform.h"
++#include "chrome/browser/stainless_sync/sync_server.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr base::TimeDelta kFirstRestart = base::Seconds(5);
++constexpr base::TimeDelta kLastRestart = base::Hours(1);
++
++SyncState ToState(SyncFile::Error error) {
++  switch (error) {
++    case SyncFile::Error::kMissing:
++      return SyncState::kOff;
++    case SyncFile::Error::kDamaged:
++      return SyncState::kDamaged;
++    case SyncFile::Error::kNewerVersion:
++      return SyncState::kNewerVersion;
++    case SyncFile::Error::kUnavailable:
++      return SyncState::kUnavailable;
++  }
++}
++
++// Signs requests to the server. The worker cannot ask for that.
++void SignRequest(DeviceKeys* keys,
++                 std::vector<uint8_t> message,
++                 base::OnceCallback<void(std::optional<Signature>)> callback) {
++  keys->Sign(
++      message,
++      base::BindOnce([](base::expected<Signature, stainless_vault::EnclaveError>
++                            signature) -> std::optional<Signature> {
++        if (!signature.has_value()) {
++          LOG(ERROR) << "Sync: the device key did not sign a request, "
++                     << "error " << static_cast<int>(signature.error());
++          return std::nullopt;
++        }
++        return *signature;
++      }).Then(std::move(callback)));
++}
++
++}  // namespace
++
++SyncService::SyncService(const base::FilePath& path,
++                         std::unique_ptr<SyncPlatform> platform,
++                         network::NetworkConnectionTracker& network)
++    : platform_(std::move(platform)),
++      network_(network),
++      file_(base::ThreadPool::CreateSequencedTaskRunner(
++                {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++                 base::TaskShutdownBehavior::BLOCK_SHUTDOWN}),
++            path) {
++  network_->AddNetworkConnectionObserver(this);
++  Load();
++}
++
++SyncService::~SyncService() {
++  network_->RemoveNetworkConnectionObserver(this);
++}
++
++void SyncService::Shutdown() {
++  weak_factory_.InvalidateWeakPtrs();
++  restart_timer_.Stop();
++  StopEngine();
++}
++
++void SyncService::AddObserver(Observer* observer) {
++  observers_.AddObserver(observer);
++}
++
++void SyncService::RemoveObserver(Observer* observer) {
++  observers_.RemoveObserver(observer);
++}
++
++void SyncService::ChangeBookmarks(
++    std::vector<mojom::BookmarkChangePtr> changes) {
++  CHECK(engine_);
++  engine_->ChangeBookmarks(std::move(changes));
++}
++
++void SyncService::AnswerDeletions(bool accept) {
++  CHECK(engine_);
++  engine_->AnswerDeletions(accept);
++}
++
++void SyncService::TurnOff(base::OnceCallback<void(bool)> done) {
++  // Also ends loading.
++  weak_factory_.InvalidateWeakPtrs();
++  restart_timer_.Stop();
++  StopEngine();
++  file_.AsyncCall(&SyncFile::Delete)
++      .Then(base::BindOnce(
++          [](base::WeakPtr<SyncService> service,
++             base::OnceCallback<void(bool)> done, bool deleted) {
++            if (service) {
++              service->SetState(deleted ? SyncState::kOff
++                                        : SyncState::kUnavailable);
++            }
++            std::move(done).Run(deleted);
++          },
++          weak_factory_.GetWeakPtr(), std::move(done)));
++}
++
++void SyncService::OnConnectionChanged(
++    net::NetworkChangeNotifier::ConnectionType type) {
++  if (engine_ && type != net::NetworkChangeNotifier::CONNECTION_NONE) {
++    engine_->RetryNow();
++  }
++}
++
++void SyncService::Load() {
++  file_.AsyncCall(&SyncFile::Open)
++      .Then(base::BindOnce(&SyncService::OnLoaded, weak_factory_.GetWeakPtr()));
++}
++
++void SyncService::OnLoaded(
++    base::expected<SyncFile::Contents, SyncFile::Error> contents) {
++  StopEngine();
++  if (!contents.has_value()) {
++    SetState(ToState(contents.error()));
++    return;
++  }
++  SetState(StartEngine(*std::move(contents)) ? SyncState::kOn
++                                             : SyncState::kDamaged);
++}
++
++bool SyncService::StartEngine(SyncFile::Contents contents) {
++  const auto address = SyncServer::ParseAddress(contents.server);
++  keys_ = platform_->LoadKeys(std::move(contents.keys));
++  if (!address || !keys_) {
++    LOG(ERROR) << "Sync: the file has a wrong address or wrong keys";
++    return false;
++  }
++  signer_ = std::make_unique<DeviceSigner>(*keys_);
++  std::optional<mojo_base::BigBuffer> state;
++  if (contents.state && !forget_state_) {
++    state.emplace(*contents.state);
++  }
++  forget_state_ = false;
++  const Member& member = keys_->member();
++  engine_ = std::make_unique<SyncEngine>(
++      platform_->StartWorker(),
++      mojom::PublicKeys::New(member.sign, member.agree),
++      signer_->BindNewRemote(),
++      std::make_unique<SyncServer>(
++          *address, platform_->GetLoaderFactory(), member.id(),
++          base::BindRepeating(&SignRequest, base::Unretained(keys_.get()))),
++      std::move(contents.entries), std::move(state), *this);
++  return true;
++}
++
++void SyncService::StopEngine() {
++  engine_.reset();
++  signer_.reset();
++  keys_.reset();
++  group_.reset();
++}
++
++void SyncService::SetState(SyncState state) {
++  state_ = state;
++  observers_.Notify(&Observer::OnSyncChanged);
++}
++
++void SyncService::SaveEntries(const SyncEngine::Entries& entries, Saved saved) {
++  file_.AsyncCall(&SyncFile::AddEntries)
++      .WithArgs(entries)
++      .Then(std::move(saved));
++}
++
++void SyncService::SaveState(mojo_base::BigBuffer sealed, Saved saved) {
++  const base::span<const uint8_t> bytes = sealed;
++  file_.AsyncCall(&SyncFile::SaveState)
++      .WithArgs(std::vector<uint8_t>(bytes.begin(), bytes.end()))
++      .Then(std::move(saved));
++}
++
++void SyncService::OnGroupChanged(const mojom::GroupState& group) {
++  group_ = group.Clone();
++  observers_.Notify(&Observer::OnSyncChanged);
++}
++
++void SyncService::OnBookmarks(std::vector<mojom::BookmarkPtr> bookmarks) {
++  observers_.Notify(&Observer::OnSyncedBookmarks, bookmarks);
++}
++
++void SyncService::OnChangesRefused(
++    std::vector<mojom::BookmarkChangePtr> changes) {
++  observers_.Notify(&Observer::OnBookmarkChangesRefused, changes);
++}
++
++void SyncService::OnStatusChanged() {
++  const SyncEngine::Status status = engine_->status();
++  if (status == SyncEngine::Status::kUpToDate) {
++    restarts_ = 0;
++  }
++  const auto error = engine_->worker_error();
++  forget_state_ = status == SyncEngine::Status::kStopped &&
++                  error == mojom::SyncError::kOldState;
++  // The process ended by itself, or the disk was full. Other errors would only
++  // come back.
++  if (forget_state_ || status == SyncEngine::Status::kCannotSave ||
++      (status == SyncEngine::Status::kStopped && !error)) {
++    LOG(WARNING) << "Sync: starting again, after status "
++                 << static_cast<int>(status);
++    const base::TimeDelta delay =
++        std::min(kLastRestart, kFirstRestart * (1 << std::min(restarts_, 20)));
++    ++restarts_;
++    // It reads the file again, because the engine may have saved something that
++    // it did not hear of. The engine must not be destroyed here.
++    restart_timer_.Start(FROM_HERE, delay, this, &SyncService::Load);
++  }
++  observers_.Notify(&Observer::OnSyncChanged);
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c331a51ea17cfad23b65199813367642c26da809
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -0,0 +1,124 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVICE_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVICE_H_
++
++#include <memory>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/observer_list.h"
++#include "base/observer_list_types.h"
++#include "base/threading/sequence_bound.h"
++#include "base/timer/timer.h"
++#include "base/types/expected.h"
++#include "chrome/browser/stainless_sync/sync_engine.h"
++#include "chrome/browser/stainless_sync/sync_file.h"
++#include "components/keyed_service/core/keyed_service.h"
++#include "components/stainless_sync/enclave/device_signer.h"
++#include "services/network/public/cpp/network_connection_tracker.h"
++
++namespace stainless_sync {
++
++class SyncPlatform;
++
++enum class SyncState {
++  kLoading,
++  // This profile does not sync. There is no process and no request.
++  kOff,
++  // The engine says how it goes.
++  kOn,
++  // The file cannot be used. It is left as it is.
++  kDamaged,
++  kNewerVersion,
++  kUnavailable,
++};
++
++// Syncs one profile as long as it is open, if it belongs to a group.
++class SyncService
++    : public KeyedService,
++      public SyncEngine::Client,
++      public network::NetworkConnectionTracker::NetworkConnectionObserver {
++ public:
++  class Observer : public base::CheckedObserver {
++   public:
++    // The state, the engine's status or the group.
++    virtual void OnSyncChanged() {}
++    // See SyncEngine::Client.
++    virtual void OnSyncedBookmarks(
++        const std::vector<mojom::BookmarkPtr>& bookmarks) {}
++    virtual void OnBookmarkChangesRefused(
++        const std::vector<mojom::BookmarkChangePtr>& changes) {}
++  };
++
++  SyncService(const base::FilePath& path,
++              std::unique_ptr<SyncPlatform> platform,
++              network::NetworkConnectionTracker& network);
++  SyncService(const SyncService&) = delete;
++  SyncService& operator=(const SyncService&) = delete;
++  ~SyncService() override;
++
++  void AddObserver(Observer* observer);
++  void RemoveObserver(Observer* observer);
++
++  SyncState state() const { return state_; }
++  // Only while it is on.
++  const SyncEngine* engine() const { return engine_.get(); }
++  const mojom::GroupState* group() const { return group_.get(); }
++
++  // Only while it is on.
++  void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes);
++  void AnswerDeletions(bool accept);
++
++  // Forgets the group on this Mac. Bookmarks stay. The other devices still list
++  // this one until one of them removes it.
++  void TurnOff(base::OnceCallback<void(bool)> done);
++
++  // KeyedService:
++  void Shutdown() override;
++
++  // network::NetworkConnectionTracker::NetworkConnectionObserver:
++  void OnConnectionChanged(
++      net::NetworkChangeNotifier::ConnectionType type) override;
++
++ private:
++  // SyncEngine::Client:
++  void SaveEntries(const SyncEngine::Entries& entries, Saved saved) override;
++  void SaveState(mojo_base::BigBuffer sealed, Saved saved) override;
++  void OnGroupChanged(const mojom::GroupState& group) override;
++  void OnBookmarks(std::vector<mojom::BookmarkPtr> bookmarks) override;
++  void OnChangesRefused(std::vector<mojom::BookmarkChangePtr> changes) override;
++  void OnStatusChanged() override;
++
++  void Load();
++  void OnLoaded(base::expected<SyncFile::Contents, SyncFile::Error> contents);
++  bool StartEngine(SyncFile::Contents contents);
++  void StopEngine();
++  void SetState(SyncState state);
++
++  const std::unique_ptr<SyncPlatform> platform_;
++  const raw_ref<network::NetworkConnectionTracker> network_;
++  base::SequenceBound<SyncFile> file_;
++
++  SyncState state_ = SyncState::kLoading;
++  mojom::GroupStatePtr group_;
++  // The saved state is an old copy, so read everything again.
++  bool forget_state_ = false;
++  int restarts_ = 0;
++  base::OneShotTimer restart_timer_;
++
++  std::unique_ptr<DeviceKeys> keys_;
++  std::unique_ptr<DeviceSigner> signer_;
++  // Uses the keys and the signer.
++  std::unique_ptr<SyncEngine> engine_;
++
++  base::ObserverList<Observer> observers_;
++  base::WeakPtrFactory<SyncService> weak_factory_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVICE_H_
+diff --git a/chrome/browser/stainless_sync/sync_service_factory.cc b/chrome/browser/stainless_sync/sync_service_factory.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f0c787b9525ca3ad381770d9874c188ad5a707d
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_service_factory.cc
+@@ -0,0 +1,59 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_service_factory.h"
++
++#include <memory>
++
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_sync/sync_platform.h"
++#include "chrome/browser/stainless_sync/sync_service.h"
++#include "content/public/browser/network_service_instance.h"
++
++namespace stainless_sync {
++
++namespace {
++
++// New profiles that are copies must not have it: see `forget_sync` of the
++// profile tool.
++constexpr base::FilePath::CharType kFileName[] =
++    FILE_PATH_LITERAL("Stainless Sync");
++
++}  // namespace
++
++// static
++SyncServiceFactory* SyncServiceFactory::GetInstance() {
++  static base::NoDestructor<SyncServiceFactory> factory;
++  return factory.get();
++}
++
++// static
++SyncService* SyncServiceFactory::GetForProfile(Profile* profile) {
++  return static_cast<SyncService*>(
++      GetInstance()->GetServiceForBrowserContext(profile, /*create=*/true));
++}
++
++SyncServiceFactory::SyncServiceFactory()
++    : ProfileKeyedServiceFactory("StainlessSync",
++                                 ProfileSelections::BuildForRegularProfile()) {}
++
++SyncServiceFactory::~SyncServiceFactory() = default;
++
++std::unique_ptr<KeyedService>
++SyncServiceFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  return std::make_unique<SyncService>(
++      context->GetPath().Append(kFileName),
++      CreateSyncPlatform(*Profile::FromBrowserContext(context)),
++      *content::GetNetworkConnectionTracker());
++}
++
++bool SyncServiceFactory::ServiceIsCreatedWithBrowserContext() const {
++  return true;
++}
++
++// It would read the disk in all tests that have a profile.
++bool SyncServiceFactory::ServiceIsNULLWhileTesting() const {
++  return true;
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_service_factory.h b/chrome/browser/stainless_sync/sync_service_factory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..147c430d9e59601a0f6a6a9cac01508259ece6cb
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_service_factory.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVICE_FACTORY_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVICE_FACTORY_H_
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++class Profile;
++
++namespace stainless_sync {
++
++class SyncService;
++
++// Starts with the profile. Incognito and Guest never sync.
++class SyncServiceFactory final : public ProfileKeyedServiceFactory {
++ public:
++  static SyncServiceFactory* GetInstance();
++  static SyncService* GetForProfile(Profile* profile);
++
++ private:
++  friend base::NoDestructor<SyncServiceFactory>;
++
++  SyncServiceFactory();
++  ~SyncServiceFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++  bool ServiceIsCreatedWithBrowserContext() const override;
++  bool ServiceIsNULLWhileTesting() const override;
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVICE_FACTORY_H_
+diff --git a/chrome/browser/stainless_sync/sync_service_unittest.cc b/chrome/browser/stainless_sync/sync_service_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f5be71998ea36dae031efff93205964863fca59
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_service_unittest.cc
+@@ -0,0 +1,416 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_service.h"
++
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/i18n/time_formatting.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_view_util.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "chrome/browser/stainless_sync/sync_platform.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/worker/sync_worker.h"
++#include "components/stainless_sync/worker/test_support.h"
++#include "mojo/core/test/scoped_mojo_support.h"
++#include "net/base/net_errors.h"
++#include "net/base/url_util.h"
++#include "net/http/http_status_code.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
++#include "services/network/test/test_network_connection_tracker.h"
++#include "services/network/test/test_url_loader_factory.h"
++#include "services/network/test/test_utils.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using Bytes = std::vector<uint8_t>;
++using Status = SyncEngine::Status;
++using Titles = std::vector<std::string>;
++
++// Keys that work without a Secure Enclave.
++class FakeDeviceKeys : public DeviceKeys {
++ public:
++  FakeDeviceKeys(Saved saved, const SecretKeys& keys)
++      : DeviceKeys(std::move(saved), keys.member()), keys_(keys) {}
++
++  void Sign(base::span<const uint8_t> message, SignCallback callback) override {
++    std::move(callback).Run(keys_->Sign(message));
++  }
++  void Agree(base::span<const uint8_t> peer_key,
++             AgreeCallback callback) override {
++    std::move(callback).Run(*keys_->Agree(peer_key));
++  }
++
++ private:
++  const raw_ref<const SecretKeys> keys_;
++};
++
++// The Mac and the server.
++struct World {
++  const SecretKeys keys = SecretKeys::Derive(Role::kDevice,
++                                             SecretKey::Random(),
++                                             SecretKey::Random());
++  network::TestURLLoaderFactory factory;
++  bool is_online = true;
++  int requests = 0;
++  // By their position.
++  std::map<uint64_t, Bytes> batches;
++
++  std::unique_ptr<SyncWorker> worker;
++  int workers = 0;
++  bool workers_end = false;
++  bool has_damaged_keys = false;
++};
++
++class FakePlatform : public SyncPlatform {
++ public:
++  explicit FakePlatform(World& world) : world_(world) {}
++
++  mojo::PendingRemote<mojom::SyncWorker> StartWorker() override {
++    ++world_->workers;
++    mojo::PendingRemote<mojom::SyncWorker> remote;
++    auto receiver = remote.InitWithNewPipeAndPassReceiver();
++    world_->worker = world_->workers_end
++                         ? nullptr
++                         : std::make_unique<SyncWorker>(std::move(receiver));
++    return remote;
++  }
++  std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) override {
++    EXPECT_EQ(saved.sign.saved_key, Bytes({1}));
++    EXPECT_EQ(saved.agree.saved_key, Bytes({2}));
++    return world_->has_damaged_keys ? nullptr
++                                    : std::make_unique<FakeDeviceKeys>(
++                                          std::move(saved), world_->keys);
++  }
++  scoped_refptr<network::SharedURLLoaderFactory> GetLoaderFactory() override {
++    return base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
++        &world_->factory);
++  }
++
++ private:
++  const raw_ref<World> world_;
++};
++
++class StainlessSyncServiceTest : public testing::Test,
++                                 public SyncService::Observer {
++ protected:
++  void SetUp() override {
++    ASSERT_TRUE(directory_.CreateUniqueTempDir());
++    path_ = directory_.GetPath().AppendASCII("Stainless Sync");
++    world_.factory.SetInterceptor(base::BindRepeating(
++        &StainlessSyncServiceTest::Answer, base::Unretained(this)));
++  }
++
++  void TearDown() override { End(); }
++
++  void Join(const std::string& server = "https://sync.example/") {
++    auto entry =
++        Group::Create(world_.keys.member(),
++                      SecretKeys::FromRecoveryKey(SecretKey::Random()), 1);
++    ASSERT_TRUE(entry.has_value());
++    entry->signature = world_.keys.Sign(entry->Message());
++    SyncFile::Contents contents;
++    contents.server = server;
++    contents.keys.sign.saved_key = {1};
++    contents.keys.agree.saved_key = {2};
++    contents.entries = {entry->Serialize()};
++    ASSERT_TRUE(SyncFile(path_).Create(contents));
++  }
++
++  void Start() {
++    service_ = std::make_unique<SyncService>(
++        path_, std::make_unique<FakePlatform>(world_), *network_);
++    service_->AddObserver(this);
++    Run(base::Seconds(1));
++  }
++
++  // As if the browser ended.
++  void End() {
++    if (service_) {
++      service_->RemoveObserver(this);
++      service_->Shutdown();
++      service_.reset();
++    }
++    world_.worker.reset();
++    environment_.RunUntilIdle();
++  }
++
++  void Run(base::TimeDelta time) {
++    environment_.RunUntilIdle();
++    environment_.FastForwardBy(time);
++    environment_.RunUntilIdle();
++  }
++
++  void Add(uint8_t id, const std::string& title, const Id& folder = {1}) {
++    std::vector<mojom::BookmarkChangePtr> changes;
++    changes.push_back(mojom::BookmarkChange::NewPut(mojom::Bookmark::New(
++        Id{id}, folder, false, title, "https://example.com/")));
++    service_->ChangeBookmarks(std::move(changes));
++  }
++
++  Status status() const { return service_->engine()->status(); }
++
++  // SyncService::Observer:
++  void OnSyncChanged() override { ++changes_; }
++  void OnSyncedBookmarks(
++      const std::vector<mojom::BookmarkPtr>& bookmarks) override {
++    titles_.clear();
++    for (const auto& bookmark : bookmarks) {
++      titles_.push_back(bookmark->title);
++    }
++  }
++  void OnBookmarkChangesRefused(
++      const std::vector<mojom::BookmarkChangePtr>& changes) override {
++    refused_ += changes.size();
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  mojo::core::test::ScopedMojoSupport mojo_support_;
++  std::unique_ptr<network::TestNetworkConnectionTracker> network_ =
++      network::TestNetworkConnectionTracker::CreateInstance();
++  base::ScopedTempDir directory_;
++  base::FilePath path_;
++  World world_;
++  std::unique_ptr<SyncService> service_;
++  int changes_ = 0;
++  Titles titles_;
++  size_t refused_ = 0;
++
++ private:
++  void Answer(const network::ResourceRequest& request) {
++    ++world_.requests;
++    world_.factory.ClearResponses();
++    if (!world_.is_online) {
++      world_.factory.AddResponse(
++          request.url, network::mojom::URLResponseHead::New(), "",
++          network::URLLoaderCompletionStatus(net::ERR_CONNECTION_REFUSED));
++      return;
++    }
++    if (request.url.path() == "/v1/entries") {
++      // There is never a new one.
++      Reply(request.url, EntriesAnswer({}));
++      return;
++    }
++    ASSERT_EQ(request.url.path(), "/v1/batches");
++    if (request.method == "POST") {
++      const std::string data = network::GetUploadData(request);
++      const auto bytes = base::as_byte_span(data);
++      world_.batches[world_.batches.size() + 1] = {bytes.begin(), bytes.end()};
++      Reply(request.url, {}, net::HTTP_NO_CONTENT);
++      return;
++    }
++    std::string text;
++    uint64_t after = 0;
++    ASSERT_TRUE(net::GetValueForKeyInQuery(request.url, "after", &text));
++    ASSERT_TRUE(base::StringToUint64(text, &after));
++    ASSERT_TRUE(net::GetValueForKeyInQuery(request.url, "wait", &text));
++    const std::vector<std::pair<uint64_t, Bytes>> news(
++        world_.batches.upper_bound(after), world_.batches.end());
++    // It never waits for long enough here.
++    if (!news.empty() || text == "0") {
++      Reply(request.url, PageAnswer({}, news, false, world_.batches.size()));
++    }
++  }
++
++  void Reply(const GURL& url,
++             const Bytes& body,
++             net::HttpStatusCode status = net::HTTP_OK) {
++    auto head = network::CreateURLResponseHead(status);
++    head->headers->SetHeader("Date", base::TimeFormatHTTP(base::Time::Now()));
++    world_.factory.AddResponse(url, std::move(head),
++                               std::string(base::as_string_view(body)),
++                               network::URLLoaderCompletionStatus(net::OK));
++  }
++};
++
++TEST_F(StainlessSyncServiceTest, DoesNothingWithoutAGroup) {
++  Start();
++  EXPECT_EQ(service_->state(), SyncState::kOff);
++  EXPECT_EQ(changes_, 1);
++  EXPECT_FALSE(service_->engine());
++  network_->SetConnectionType(net::NetworkChangeNotifier::CONNECTION_WIFI);
++  Run(base::Hours(1));
++  EXPECT_EQ(world_.workers, 0);
++  EXPECT_EQ(world_.requests, 0);
++  EXPECT_FALSE(base::PathExists(path_));
++}
++
++TEST_F(StainlessSyncServiceTest, KeepsWhatItSynced) {
++  Join();
++  Start();
++  EXPECT_EQ(service_->state(), SyncState::kOn);
++  EXPECT_EQ(status(), Status::kUpToDate);
++  EXPECT_EQ(service_->group()->members.size(), 2u);
++  Add(7, "One");
++  Run(base::Seconds(5));
++  EXPECT_EQ(world_.batches.size(), 1u);
++  // Not sent, but stored.
++  world_.is_online = false;
++  Add(8, "Two");
++  Run(base::Seconds(5));
++  End();
++
++  Start();
++  EXPECT_EQ(titles_, Titles({"One", "Two"}));
++  EXPECT_EQ(world_.batches.size(), 1u);
++  world_.is_online = true;
++  Run(base::Minutes(1));
++  EXPECT_EQ(status(), Status::kUpToDate);
++  EXPECT_EQ(world_.batches.size(), 2u);
++  EXPECT_EQ(world_.workers, 2);
++}
++
++TEST_F(StainlessSyncServiceTest, GoesOnWhenTheNetworkIsBack) {
++  Join();
++  world_.is_online = false;
++  Start();
++  Run(base::Hours(1));
++  EXPECT_EQ(status(), Status::kRetrying);
++  world_.is_online = true;
++  network_->SetConnectionType(net::NetworkChangeNotifier::CONNECTION_NONE);
++  Run(base::Seconds(1));
++  EXPECT_EQ(status(), Status::kRetrying);
++  network_->SetConnectionType(net::NetworkChangeNotifier::CONNECTION_WIFI);
++  Run(base::Seconds(1));
++  EXPECT_EQ(status(), Status::kUpToDate);
++}
++
++TEST_F(StainlessSyncServiceTest, StartsTheWorkerAgain) {
++  Join();
++  Start();
++  Add(7, "One");
++  Run(base::Seconds(5));
++  // As fast each time, because it worked in between.
++  for (int i = 2; i < 6; ++i) {
++    world_.worker.reset();
++    Run(base::Seconds(1));
++    EXPECT_EQ(status(), Status::kStopped);
++    titles_.clear();
++    Run(base::Seconds(5));
++    EXPECT_EQ(status(), Status::kUpToDate);
++    EXPECT_EQ(titles_, Titles({"One"}));
++    EXPECT_EQ(world_.workers, i);
++  }
++
++  // One that always ends is not started all the time.
++  world_.workers = 0;
++  world_.workers_end = true;
++  world_.worker.reset();
++  Run(base::Hours(1));
++  EXPECT_GE(world_.workers, 8);
++  EXPECT_LE(world_.workers, 14);
++  world_.workers = 0;
++  Run(base::Hours(10));
++  EXPECT_GE(world_.workers, 9);
++  EXPECT_LE(world_.workers, 11);
++  world_.workers_end = false;
++  Run(base::Hours(1));
++  EXPECT_NE(status(), Status::kStopped);
++}
++
++TEST_F(StainlessSyncServiceTest, ReadsEverythingAgainAfterAnOldCopy) {
++  Join();
++  Start();
++  Add(7, "One");
++  Run(base::Seconds(5));
++  End();
++  world_.is_online = false;
++  Start();
++  Add(8, "Two");
++  Run(base::Seconds(5));
++  End();
++  // The copy does not know that this was sent, together with another change.
++  const base::FilePath copy = path_.AddExtensionASCII("copy");
++  ASSERT_TRUE(base::CopyFile(path_, copy));
++  Start();
++  Add(9, "Three");
++  world_.is_online = true;
++  Run(base::Minutes(1));
++  End();
++  ASSERT_EQ(world_.batches.size(), 2u);
++  ASSERT_TRUE(base::ReplaceFile(copy, path_, nullptr));
++
++  Start();
++  EXPECT_EQ(status(), Status::kStopped);
++  Run(base::Seconds(6));
++  EXPECT_EQ(status(), Status::kUpToDate);
++  EXPECT_EQ(titles_, Titles({"One", "Two", "Three"}));
++  Add(10, "Four");
++  Run(base::Seconds(5));
++  EXPECT_EQ(world_.batches.size(), 3u);
++  EXPECT_EQ(world_.workers, 5);
++}
++
++TEST_F(StainlessSyncServiceTest, StaysStoppedWithDamagedData) {
++  Join();
++  world_.batches[1] = {1, 2, 3};
++  Start();
++  EXPECT_EQ(status(), Status::kStopped);
++  EXPECT_TRUE(service_->engine()->worker_error());
++  Run(base::Days(1));
++  EXPECT_EQ(world_.workers, 1);
++}
++
++TEST_F(StainlessSyncServiceTest, LeavesAFileThatItCannotUse) {
++  Join();
++  world_.has_damaged_keys = true;
++  Start();
++  EXPECT_EQ(service_->state(), SyncState::kDamaged);
++  End();
++  world_.has_damaged_keys = false;
++  Start();
++  EXPECT_EQ(service_->state(), SyncState::kOn);
++  End();
++
++  ASSERT_TRUE(base::DeleteFile(path_));
++  Join("http://sync.example/");
++  Start();
++  EXPECT_EQ(service_->state(), SyncState::kDamaged);
++  EXPECT_FALSE(service_->engine());
++  End();
++
++  ASSERT_TRUE(base::WriteFile(path_, "synthetic"));
++  Start();
++  EXPECT_EQ(service_->state(), SyncState::kDamaged);
++  EXPECT_TRUE(base::PathExists(path_));
++}
++
++TEST_F(StainlessSyncServiceTest, ForgetsTheGroup) {
++  Join();
++  Start();
++  base::test::TestFuture<bool> done;
++  service_->TurnOff(done.GetCallback());
++  EXPECT_FALSE(service_->engine());
++  EXPECT_TRUE(done.Get());
++  EXPECT_EQ(service_->state(), SyncState::kOff);
++  EXPECT_FALSE(service_->group());
++  EXPECT_FALSE(base::PathExists(path_));
++  world_.requests = 0;
++  Run(base::Hours(1));
++  EXPECT_EQ(world_.requests, 0);
++  EXPECT_EQ(world_.workers, 1);
++}
++
++TEST_F(StainlessSyncServiceTest, ReturnsImpossibleChanges) {
++  Join();
++  Start();
++  Add(7, "One", {99});
++  Run(base::Seconds(5));
++  EXPECT_EQ(refused_, 1u);
++  EXPECT_TRUE(world_.batches.empty());
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/enclave/device_keys.h b/components/stainless_sync/enclave/device_keys.h
+index 7ccb8640e68d74a66d19e763b25060f5437ce9ba..43dd5ce03b24309c6f68a35f9a5fc38bd697d955 100644
+--- a/components/stainless_sync/enclave/device_keys.h
++++ b/components/stainless_sync/enclave/device_keys.h
+@@ -34,7 +34,7 @@ class DeviceKeys {
+ 
+   DeviceKeys(const DeviceKeys&) = delete;
+   DeviceKeys& operator=(const DeviceKeys&) = delete;
+-  ~DeviceKeys();
++  virtual ~DeviceKeys();
+ 
+   const Saved& saved() const { return saved_; }
+   const Member& member() const { return member_; }
+@@ -42,15 +42,18 @@ class DeviceKeys {
+   // The callbacks do not run after this is destroyed.
+   using SignCallback = base::OnceCallback<void(
+       base::expected<Signature, stainless_vault::EnclaveError>)>;
+-  void Sign(base::span<const uint8_t> message, SignCallback callback);
++  virtual void Sign(base::span<const uint8_t> message, SignCallback callback);
+ 
+   // For GroupKeys::PeerKey().
+   using AgreeCallback = stainless_vault::EnclavePrompt::Callback;
+-  void Agree(base::span<const uint8_t> peer_key, AgreeCallback callback);
++  virtual void Agree(base::span<const uint8_t> peer_key,
++                     AgreeCallback callback);
+ 
+- private:
++ protected:
++  // For tests, which replace the Secure Enclave.
+   DeviceKeys(Saved saved, const Member& member);
+ 
++ private:
+   const Saved saved_;
+   const Member member_;
+   stainless_vault::EnclavePrompt enclave_;
+diff --git a/tools/metrics/histograms/metadata/sql/histograms.xml b/tools/metrics/histograms/metadata/sql/histograms.xml
+index 124c97fccc4ca23c261b3fea914d91900cbfe24c..ea7c294f5fbb6ebe3bfaa4e9e923847f5c32d7e8 100644
+--- a/tools/metrics/histograms/metadata/sql/histograms.xml
++++ b/tools/metrics/histograms/metadata/sql/histograms.xml
+@@ -97,6 +97,7 @@ chromium-metrics-reviews@google.com.
+   <variant name="SharedDictionary" summary="SharedDictionary"/>
+   <variant name="Shortcuts" summary="Shortcuts"/>
+   <variant name="SQLiteDiagnostics" summary="SQLiteDiagnostics"/>
++  <variant name="StainlessSync" summary="StainlessSync"/>
+   <variant name="StainlessVault" summary="StainlessVault"/>
+   <variant name="TabStateStorage" summary="TabStateStorage"/>
+   <variant name="Test" summary="Test"/>

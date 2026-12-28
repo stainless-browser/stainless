@@ -272,7 +272,9 @@ impl Store {
         profile: ProfileMetadata,
         directory: &Path,
     ) -> Result<ProfileMetadata> {
-        files::existing_directory(&directory.join("data"))?;
+        let data = directory.join("data");
+        files::existing_directory(&data)?;
+        forget_sync(&data)?;
         File::open(directory)?.sync_all()?;
         File::open(self.root.join("profiles"))?.sync_all()?;
         registry.profiles.push(profile.clone());
@@ -345,6 +347,26 @@ impl Store {
         .context("Quit every Stainless browser and finish any update before profile maintenance")?;
         Ok(lock)
     }
+}
+
+/// Each profile is one device of a sync group, so a new profile that is a copy has to join again.
+fn forget_sync(data: &Path) -> Result<()> {
+    for folder in fs::read_dir(data)? {
+        let folder = folder?;
+        if !folder.file_type()?.is_dir() {
+            continue;
+        }
+        for name in ["Stainless Sync", "Stainless Sync-journal"] {
+            match fs::remove_file(folder.path().join(name)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error).context("Cannot remove the sync state of the original");
+                }
+                _ => {}
+            }
+        }
+        File::open(folder.path())?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn validate_label(label: &str) -> Result<()> {
