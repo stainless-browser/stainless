@@ -1,0 +1,560 @@
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index a1547bb29b275fec1e4e4a1b20f4424bdca6be40..57a7982f7f95a9ecd28c7b402bbf7fee6b36c3ea 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -129,7 +129,10 @@ source_set("ui") {
+     ":stainless_sync",
+     ":url",
+     "//base",
++    "//chrome/browser/device_reauth",
+     "//chrome/browser/profiles:profile",
++    "//components/device_reauth",
++    "//components/sync_device_info",
+     "//content/public/common",
+   ]
+ }
+diff --git a/chrome/browser/stainless_sync/DEPS b/chrome/browser/stainless_sync/DEPS
+index 9cd49e38846b8e88b11c4b5a1770712bd7217c0b..d5c4fbcc6c77b8d68178af4244f276c773156cf6 100644
+--- a/chrome/browser/stainless_sync/DEPS
++++ b/chrome/browser/stainless_sync/DEPS
+@@ -1,8 +1,10 @@
+ include_rules = [
+   "+components/bookmarks",
++  "+components/device_reauth",
+   "+components/stainless_sync",
+   "+components/stainless_vault/enclave",
+   "+components/stainless_vault/recovery_key_check.h",
++  "+components/sync_device_info/local_device_info_util.h",
+   "+mojo/core/test",
+   "+sql",
+   "+third_party/sqlite",
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+index e17fe1b9b779ddcff6c7e63118ee0ee0b70cb924..75863e51fe8ab9f6879123488b6eed64704275a1 100644
+--- a/chrome/browser/stainless_sync/sync_page.cc
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -27,8 +27,23 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ <section data-state="off" hidden>
+   <p>Sync will keep your own devices the same, through a server that you or
+   someone you trust runs. The server cannot read your data.</p>
+-  <p><strong>This version only keeps the bookmarks of this profile on the server,
+-  encrypted. It cannot add a second device yet.</strong></p>
++  <p><strong>This version syncs only bookmarks.</strong></p>
++  <h2>Join your other devices</h2>
++  <p>On a device that syncs, open this page and choose <b>Add a device</b>. The
++  bookmarks of both are added up. Nothing is deleted, so some may be there
++  twice.</p>
++  <form id="join">
++    <label for="join-server">Address of the server</label>
++    <input id="join-server" type="url" autocomplete="off" spellcheck="false"
++        required placeholder="https://sync.example.com">
++    <label for="code">Code from the other device</label>
++    <input id="code" type="text" autocomplete="off" spellcheck="false" required>
++    <label for="name">Name of this Mac, for the other device</label>
++    <input id="name" type="text" autocomplete="off" spellcheck="false" required
++        maxlength="100">
++    <button>Join</button>
++  </form>
++  <h2>Or start with this Mac</h2>
+   <form id="create">
+     <label for="server">Address of the server</label>
+     <input id="server" type="url" autocomplete="off" spellcheck="false" required
+@@ -37,6 +52,12 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   </form>
+ </section>
+ 
++<section data-state="joining" hidden>
++  <h2>Say yes on the other device</h2>
++  <p>It shows the name of this Mac and asks whether to add it.</p>
++  <button id="cancel-join" type="button">Cancel</button>
++</section>
++
+ <section data-state="confirming" hidden>
+   <h2>Write down your recovery key</h2>
+   <p>It brings your synced data back if all your devices are gone. Whoever has it
+@@ -60,8 +81,35 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ <section data-state="on" hidden>
+   <p id="engine"></p>
+   <p id="devices"></p>
+-  <p>The bookmarks of this profile are on the server, encrypted. This version
+-  cannot add a second device or sync anything else yet.</p>
++  <p>The bookmarks of this profile sync through the server, encrypted. This
++  version does not sync anything else yet.</p>
++
++  <div id="deletions" hidden>
++    <h2 id="deletions-question"></h2>
++    <p>Sync waits for your answer.</p>
++    <button id="delete" type="button">Delete them here too</button>
++    <button id="keep" type="button">Keep them on all devices</button>
++  </div>
++
++  <h2>Add a device</h2>
++  <div data-pairing="none">
++    <button id="add" type="button">Add a device</button>
++  </div>
++  <div data-pairing="waiting" hidden>
++    <p>On the other device, open <b>chrome://sync</b> and enter the address of
++    your server and this code. It works once, for 9 minutes. Do not send it to
++    anyone.</p>
++    <div id="pairing-code"></div>
++    <button data-cancel type="button">Cancel</button>
++  </div>
++  <div data-pairing="asking" hidden>
++    <p id="pairing-question"></p>
++    <p>It will get all synced data. The other device chose this name, so say yes
++    only if you entered the code there just now.</p>
++    <button id="accept" type="button">Add this device</button>
++    <button data-cancel type="button">Cancel</button>
++  </div>
++  <p id="pairing-status" role="status" aria-live="polite"></p>
+ </section>
+ 
+ <section data-state="damaged" hidden>
+@@ -102,7 +150,7 @@ input, button { font: inherit; padding: .4rem .6rem; }
+ input { width: 100%; box-sizing: border-box; }
+ button { margin-top: .75rem; }
+ #status { min-height: 1.5rem; font-weight: 600; }
+-#recovery-key { font: 1.2rem/1.8 ui-monospace, monospace; border: 1px solid;
++#recovery-key, #pairing-code { font: 1.2rem/1.8 ui-monospace, monospace; border: 1px solid;
+   border-radius: .5rem; padding: .75rem 1rem; }
+ #groups { display: flex; flex-wrap: wrap; gap: 1rem; }
+ #groups input { font-family: ui-monospace, monospace; }
+@@ -122,6 +170,11 @@ const failures = {
+       'sync needs one.',
+   worker: 'Stainless could not make the keys. Try again.',
+   wrong_groups: 'That does not match the recovery key.',
++  wrong_code: 'This code has a typing mistake.',
++  unknown_code: 'The server does not know this code. It may be too old, or ' +
++      'the address is wrong. Ask for a new one on the other device.',
++  used_code: 'This code was used already. Ask for a new one on the other ' +
++      'device.',
+   cannot_save: 'Stainless could not write to the disk. Make room and try ' +
+       'again. The invitation still works for this.',
+ };
+@@ -142,26 +195,51 @@ const serverErrors = {
+ };
+ const statuses = {
+   starting: 'Starting.',
+-  syncing: 'Connecting to the server.',
+-  up_to_date: 'This Mac is connected to the server.',
++  syncing: 'Syncing.',
++  up_to_date: 'Everything is synced.',
+   retrying: 'Something went wrong. Stainless tries again by itself.',
+-  asking: 'Many bookmarks were deleted on another device.',
++  asking: 'Sync is waiting for you.',
+   removed: 'Another device removed this Mac.',
+   stopped: 'Sync stopped because of an error. Restart Stainless to try again.',
+   cannot_save: 'Sync stopped, because Stainless could not write to the disk.',
+ };
+ 
++const pairingStates = {
++  none: '',
++  preparing: 'Asking the server for a place to meet.',
++  waiting: '',
++  asking: '',
++  adding: 'Adding the device.',
++  done: 'The device was added.',
++};
++const pairingFailures = {
++  expired: 'Nobody was added in time. Ask for a new code.',
++  not_told: 'The device was added, but it did not hear of that in time. It ' +
++      'cannot sync. Try again there with a new code.',
++  bad_request: 'Someone answered without the right code. Ask for a new one.',
++  server: 'The device was not added.',
++  worker: 'Stainless could not add the device. Try again.',
++};
++
+ let confirming = false;
++let joining = false;
+ 
+ function say(text) {
+   $('status').textContent = text;
+ }
+ 
+ function explain(reply) {
+-  say(reply.result === 'server' ? serverErrors[reply.serverError] :
++  say(reply.result === 'server' ? serverError(reply.serverError) :
+       failures[reply.result]);
+ }
+ 
++function serverError(error) {
++  // Only a new group needs an invitation.
++  return error === 'not_allowed' && !confirming ?
++      'The server refused. The group may have too many devices.' :
++      serverErrors[error];
++}
++
+ function forgetKey() {
+   confirming = false;
+   $('recovery-key').textContent = '';
+@@ -171,7 +249,8 @@ function forgetKey() {
+ 
+ function render(reply) {
+   if (reply.state !== 'off') forgetKey();
+-  const state = confirming ? 'confirming' : reply.state;
++  const state = reply.state !== 'off' ? reply.state :
++      confirming ? 'confirming' : joining ? 'joining' : 'off';
+   document.body.dataset.state = state;
+   for (const section of document.querySelectorAll('section')) {
+     section.hidden = section.dataset.state !== state;
+@@ -181,12 +260,32 @@ function render(reply) {
+   if (state !== 'on') return;
+   document.body.dataset.engine = reply.status;
+   $('engine').textContent = statuses[reply.status] +
+-      (reply.serverError ? ' ' + serverErrors[reply.serverError] : '');
++      (reply.serverError ? ' ' + serverError(reply.serverError) : '');
++  $('deletions').hidden = reply.status !== 'asking';
++  $('deletions-question').textContent = reply.deletedBookmarks +
++      ' bookmarks were deleted on another device.';
++  renderPairing(reply.pairing);
+   $('devices').textContent = reply.devices === 1 ?
+       'It is the only device.' :
+       reply.devices ? reply.devices + ' devices sync with each other.' : '';
+ }
+ 
++function renderPairing(pairing) {
++  const state = pairing?.state ?? 'none';
++  document.body.dataset.pairing = state;
++  const over = ['none', 'done', 'failed'].includes(state);
++  for (const part of document.querySelectorAll('div[data-pairing]')) {
++    part.hidden = part.dataset.pairing !== (over ? 'none' : state);
++  }
++  $('pairing-code').textContent = pairing?.code ?? '';
++  $('pairing-question').textContent = pairing ?
++      'Add the device \u201c' + pairing.name + '\u201d?' : '';
++  $('pairing-status').textContent = state !== 'failed' ? pairingStates[state] :
++      pairingFailures[pairing.failure] +
++      (pairing.failure === 'server' ? ' ' + serverError(pairing.serverError) :
++                                      '');
++}
++
+ async function update() {
+   render(await sendWithPromise('getState'));
+ }
+@@ -229,6 +328,18 @@ onSubmit('create', async () => {
+   await update();
+ });
+ 
++onSubmit('join', async () => {
++  const reply = sendWithPromise(
++      'joinGroup', $('join-server').value, $('code').value, $('name').value);
++  joining = true;
++  await update();
++  const result = await reply;
++  joining = false;
++  $('code').value = '';
++  if (result.result !== 'ok') explain(result);
++  await update();
++});
++
+ onSubmit('confirm', async () => {
+   const groups =
+       [...$('groups').querySelectorAll('input')].map(input => input.value);
+@@ -243,17 +354,39 @@ onSubmit('confirm', async () => {
+   await update();
+ });
+ 
+-$('cancel').addEventListener('click', async () => {
+-  await sendWithPromise('cancelSetup');
+-  // The answer to a request that was cancelled never comes.
+-  location.reload();
++for (const id of ['cancel', 'cancel-join']) {
++  $(id).addEventListener('click', async () => {
++    await sendWithPromise('cancelSetup');
++    // The answer to a request that was cancelled never comes.
++    location.reload();
++  });
++}
++$('add').addEventListener('click', async () => {
++  $('add').disabled = true;
++  await sendWithPromise('startPairing');
++  $('add').disabled = false;
++  await update();
+ });
++for (const button of document.querySelectorAll('[data-cancel]')) {
++  button.addEventListener('click', async () => {
++    await sendWithPromise('cancelPairing');
++    await update();
++  });
++}
++$('accept').addEventListener('click', () => sendWithPromise('acceptDevice'));
++$('delete').addEventListener('click',
++    () => sendWithPromise('answerDeletions', true));
++$('keep').addEventListener('click',
++    () => sendWithPromise('answerDeletions', false));
+ $('turn-off-now').addEventListener('click', async () => {
+   $('turn-off').open = false;
+   const {result} = await sendWithPromise('turnOff');
+   say(result === 'ok' ? 'Sync is off.' :
+       'Stainless could not delete the sync file.');
+ });
++sendWithPromise('getDeviceName').then(name => {
++  $('name').value ||= name;
++});
+ addWebUiListener('sync-changed', update);
+ update();
+ )JS";
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+index a3c55e39a11cf70c69492454743b0bef41f6e5d5..01d17757e72c34d427e4e5f72c47ceeeb2f6ccd2 100644
+--- a/chrome/browser/stainless_sync/sync_ui.cc
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -13,12 +13,18 @@
+ #include "base/memory/ref_counted_memory.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
++#include "base/strings/string_util.h"
++#include "base/task/thread_pool.h"
+ #include "base/values.h"
++#include "chrome/browser/device_reauth/chrome_device_authenticator_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/stainless_sync/sync_page.h"
+ #include "chrome/browser/stainless_sync/sync_service.h"
+ #include "chrome/browser/stainless_sync/sync_service_factory.h"
+ #include "chrome/browser/stainless_sync/sync_url.h"
++#include "components/device_reauth/device_authenticator.h"
++#include "components/device_reauth/device_authenticator_common.h"
++#include "components/sync_device_info/local_device_info_util.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_data_source.h"
+@@ -28,6 +34,9 @@
+ namespace stainless_sync {
+ namespace {
+ 
++// In bytes.
++constexpr size_t kMaxDeviceName = 100;
++
+ const char* Name(SyncState state) {
+   switch (state) {
+     case SyncState::kLoading:
+@@ -93,6 +102,52 @@ const char* Name(ServerError error) {
+   }
+ }
+ 
++const char* Name(SyncPairing::State state) {
++  switch (state) {
++    case SyncPairing::State::kPreparing:
++      return "preparing";
++    case SyncPairing::State::kWaiting:
++      return "waiting";
++    case SyncPairing::State::kAsking:
++      return "asking";
++    case SyncPairing::State::kAdding:
++      return "adding";
++    case SyncPairing::State::kDone:
++      return "done";
++    case SyncPairing::State::kFailed:
++      return "failed";
++  }
++}
++
++const char* Name(SyncPairing::Failure failure) {
++  switch (failure) {
++    case SyncPairing::Failure::kExpired:
++      return "expired";
++    case SyncPairing::Failure::kNotTold:
++      return "not_told";
++    case SyncPairing::Failure::kBadRequest:
++      return "bad_request";
++    case SyncPairing::Failure::kServer:
++      return "server";
++    case SyncPairing::Failure::kWorker:
++      return "worker";
++  }
++}
++
++base::DictValue ToValue(const SyncPairing& pairing) {
++  auto value = base::DictValue()
++                   .Set("state", Name(pairing.state()))
++                   .Set("code", pairing.code())
++                   .Set("name", pairing.name());
++  if (pairing.state() == SyncPairing::State::kFailed) {
++    value.Set("failure", Name(pairing.failure()));
++    if (pairing.server_error()) {
++      value.Set("serverError", Name(*pairing.server_error()));
++    }
++  }
++  return value;
++}
++
+ const char* Name(SetupFailure::Reason reason) {
+   switch (reason) {
+     case SetupFailure::Reason::kNotNow:
+@@ -130,13 +185,19 @@ class SyncHandler final : public content::WebUIMessageHandler,
+                           public SyncService::Observer {
+  public:
+   SyncHandler() = default;
+-  ~SyncHandler() override { AbandonSetup(); }
++  ~SyncHandler() override { Abandon(); }
+ 
+   void RegisterMessages() override {
+     Register("getState", 1, &SyncHandler::GetState);
+     Register("createGroup", 2, &SyncHandler::CreateGroup);
+     Register("confirmGroup", 4, &SyncHandler::ConfirmGroup);
+     Register("cancelSetup", 1, &SyncHandler::CancelSetup);
++    Register("getDeviceName", 1, &SyncHandler::GetDeviceName);
++    Register("joinGroup", 4, &SyncHandler::JoinGroup);
++    Register("startPairing", 1, &SyncHandler::StartPairing);
++    Register("acceptDevice", 1, &SyncHandler::AcceptDevice);
++    Register("cancelPairing", 1, &SyncHandler::CancelPairing);
++    Register("answerDeletions", 2, &SyncHandler::AnswerDeletions);
+     Register("turnOff", 1, &SyncHandler::TurnOff);
+   }
+ 
+@@ -147,7 +208,8 @@ class SyncHandler final : public content::WebUIMessageHandler,
+   }
+ 
+   void OnJavascriptDisallowed() override {
+-    AbandonSetup();
++    Abandon();
++    authenticator_.reset();
+     observation_.Reset();
+     weak_.InvalidateWeakPtrs();
+   }
+@@ -196,6 +258,16 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     }
+   }
+ 
++  // The page with the code or the question is gone.
++  void Abandon() {
++    AbandonSetup();
++    if (std::exchange(pairing_, false)) {
++      if (SyncService* sync = service(); sync && sync->engine()) {
++        sync->CancelPairing();
++      }
++    }
++  }
++
+   void GetState(SyncService& sync,
+                 const base::Value& callback,
+                 const base::ListValue&) {
+@@ -205,6 +277,12 @@ class SyncHandler final : public content::WebUIMessageHandler,
+       if (engine->server_error()) {
+         value.Set("serverError", Name(*engine->server_error()));
+       }
++      value.Set("deletedBookmarks",
++                static_cast<int>(engine->deleted_bookmarks()));
++      // The others did not ask the user who is there.
++      if (pairing_ && engine->pairing()) {
++        value.Set("pairing", ToValue(*engine->pairing()));
++      }
+     }
+     if (const mojom::GroupState* group = sync.group()) {
+       value.Set("devices", static_cast<int>(std::ranges::count(
+@@ -272,6 +350,103 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     ResolveJavascriptCallback(callback, base::DictValue());
+   }
+ 
++  void GetDeviceName(SyncService&,
++                     const base::Value& callback,
++                     const base::ListValue&) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock()},
++        base::BindOnce(&syncer::GetPersonalizableDeviceNameBlocking),
++        base::BindOnce(&SyncHandler::SendDeviceName, weak_.GetWeakPtr(),
++                       callback.Clone()));
++  }
++
++  void SendDeviceName(base::Value callback, std::string name) {
++    ResolveJavascriptCallback(callback, name);
++  }
++
++  void JoinGroup(SyncService& sync,
++                 const base::Value& callback,
++                 const base::ListValue& args) {
++    AbandonSetup();
++    setting_up_ = true;
++    std::string name;
++    base::TruncateUTF8ToByteSize(args[3].GetString(), kMaxDeviceName, &name);
++    sync.JoinGroup(args[1].GetString(), args[2].GetString(), std::move(name),
++                   base::BindOnce(&SyncHandler::OnJoined, weak_.GetWeakPtr(),
++                                  callback.Clone()));
++  }
++
++  void OnJoined(base::Value callback,
++                base::expected<void, SetupFailure> result) {
++    setting_up_ = false;
++    OnConfirmed(std::move(callback), std::move(result));
++  }
++
++  void StartPairing(SyncService&,
++                    const base::Value& callback,
++                    const base::ListValue&) {
++    if (authenticator_) {
++      ResolveJavascriptCallback(callback, false);
++      return;
++    }
++    // Whoever has the code and this page can read all synced data.
++    authenticator_ = ChromeDeviceAuthenticatorFactory::GetForProfile(
++        Profile::FromWebUI(web_ui()),
++        web_ui()->GetWebContents()->GetTopLevelNativeWindow(),
++        device_reauth::DeviceAuthParams(
++            base::TimeDelta(),
++            device_reauth::DeviceAuthSource::kPasswordManager));
++    if (!authenticator_->CanAuthenticateWithBiometricOrScreenLock()) {
++      // This Mac account has no password.
++      OnAuthenticated(callback.Clone(), true);
++      return;
++    }
++    authenticator_->AuthenticateWithMessage(
++        u"add a device to sync",
++        base::BindOnce(&SyncHandler::OnAuthenticated, weak_.GetWeakPtr(),
++                       callback.Clone()));
++  }
++
++  void OnAuthenticated(base::Value callback, bool success) {
++    authenticator_.reset();
++    SyncService* sync = service();
++    // Sync may have ended in between.
++    const bool can_pair = success && sync && sync->engine();
++    if (can_pair) {
++      pairing_ = true;
++      sync->StartPairing();
++    }
++    ResolveJavascriptCallback(callback, can_pair);
++  }
++
++  void AcceptDevice(SyncService& sync,
++                    const base::Value& callback,
++                    const base::ListValue&) {
++    if (pairing_ && sync.engine()) {
++      sync.AcceptDevice();
++    }
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
++  void CancelPairing(SyncService& sync,
++                     const base::Value& callback,
++                     const base::ListValue&) {
++    if (pairing_ && sync.engine()) {
++      sync.CancelPairing();
++      pairing_ = sync.engine()->pairing();
++    }
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
++  void AnswerDeletions(SyncService& sync,
++                       const base::Value& callback,
++                       const base::ListValue& args) {
++    if (sync.engine()) {
++      sync.AnswerDeletions(args[1].GetBool());
++    }
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
+   void TurnOff(SyncService& sync,
+                const base::Value& callback,
+                const base::ListValue&) {
+@@ -284,8 +459,12 @@ class SyncHandler final : public content::WebUIMessageHandler,
+         callback, base::DictValue().Set("result", deleted ? "ok" : "failed"));
+   }
+ 
+-  // This page has the recovery key of a group that is not sent yet.
++  // This page has the recovery key of a group that is not sent yet, or waits to
++  // join one.
+   bool setting_up_ = false;
++  // The user asked for a code on this page.
++  bool pairing_ = false;
++  std::unique_ptr<device_reauth::DeviceAuthenticator> authenticator_;
+   base::ScopedObservation<SyncService, SyncService::Observer> observation_{
+       this};
+   base::WeakPtrFactory<SyncHandler> weak_{this};
