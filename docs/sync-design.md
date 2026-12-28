@@ -132,14 +132,15 @@ Each entry has the hash of the one before and the signature of a member. Every d
 ## Adding a device
 
 1. On a paired Mac, choose **Add a device**. Stainless asks for Touch ID or the login password and shows a code of 26
-   letters and digits, also as a QR code. It works once and for 10 minutes.
+   letters and digits. A QR code can come with phones. It works once and for 10 minutes.
 2. On the new Mac, choose **Join** and enter the server's address and the code. The Mac
    makes its keys and sends the public ones, encrypted with a key from the one-time code. The server never sees the
    code.
 3. The paired Mac shows the new device's name and asks **Add this device?** After your yes it signs the
    entry and wraps the group key for it. It also tells the new Mac, encrypted in the same way, which list of members is the
    right one.
-4. The new Mac shows what will change before it changes anything: what it gets, what it adds, and duplicates.
+4. The new Mac adds up the bookmarks of both sides and deletes nothing. It says so before you join. It does not list the
+   changes or duplicates yet.
 
 If the connection fails in between, both Macs go on once it is back, as long as the code works. The code ends on the paired
 Mac after 9 minutes, so that there is time to add the new one. If the new Mac did not hear of the yes in time, it is in
@@ -326,8 +327,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
 5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
    worker, the browser's requests to the server, the engine that decides when to send and read, and the file and
    service of a profile, which can also make a new group, are *in the source*. `chrome://sync` makes a group and turns
-   sync off, and the browser's bookmarks sync. Pairing is *in the source* without its page. No menu links to it, because a second device
-   cannot join yet
+   sync off, adds and joins devices, and asks before large deletions. The browser's bookmarks sync. Still missing are the list of
+   devices, removing one and snapshots, so no menu links to the page
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault

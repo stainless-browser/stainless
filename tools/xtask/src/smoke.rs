@@ -2,6 +2,7 @@ use crate::{Workspace, output, run};
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
+use stainless_sync_client::{Device, Folder, Server};
 use stainless_sync_server::Store;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -1524,7 +1525,8 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
             eprintln!("The sync server ended: {error:#}");
         }
     });
-    let invitation = Store::open(&database)?.invite(stainless_sync_server::unix_seconds())?;
+    let invite = || Store::open(&database)?.invite(stainless_sync_server::unix_seconds());
+    let invitation = invite()?;
 
     let run = |what: &str, script: &str| -> Result<Value> {
         let page = driver.post(
@@ -1674,7 +1676,54 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
     ensure!(!file.exists(), "Turning sync off left its file");
     until("its process to end", &|| Ok(workers()? == 0))?;
     // The bookmarks stay.
-    until("the bookmarks without sync", &|| stored(false))
+    until("the bookmarks without sync", &|| stored(false))?;
+
+    // Now as the second device. Adding one from the page needs Touch ID.
+    let mut first = Device::create(
+        Folder::open(&folder.path().join("first"))?,
+        Server::new(&address, None)?,
+        &invite()?,
+        |_| Ok(()),
+    )?;
+    let code = first.offer()?;
+    let before = batches()?;
+    run(
+        "asking to join",
+        &r#"
+        $('join-server').value = address;
+        $('name').value = 'Synthetic Mac';
+        $('code').value = CODE.slice(1);
+        submit('join');
+        await until(() => state() === 'off' && status().includes('typing mistake'));
+        $('code').value = CODE;
+        submit('join');
+        await until(() => state() === 'joining');
+        return {};
+    "#
+        .replace("CODE", &json!(code.to_text().as_str()).to_string()),
+    )?;
+    let is_added = first.add(&code, |name| Ok(name == "Synthetic Mac"))?;
+    ensure!(is_added, "The page sent another name");
+    run(
+        "joining",
+        r#"
+        await until(() => document.body.dataset.engine === 'up_to_date');
+        await until(() => $('devices').textContent === '2 devices sync with each other.');
+        if ($('add').getBoundingClientRect().height === 0) {
+            throw new Error('The page cannot add a device');
+        }
+        return {};
+    "#,
+    )?;
+    until("the bookmarks for the other device", &|| {
+        Ok(batches()? > before)
+    })?;
+    until("the bookmarks after joining", &|| stored(true))?;
+    run(
+        "leaving",
+        "$('turn-off-now').click(); await until(() => state() === 'off'); return {};",
+    )?;
+    until("its process to end again", &|| Ok(workers()? == 0))
 }
 
 /// Creates a vault and uses it on its own page. macOS cannot ask for the user here, so everything that

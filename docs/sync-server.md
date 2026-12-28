@@ -1,6 +1,6 @@
 # Sync server
 
-*The app sends its bookmarks to the server, but a second device cannot join yet. This is for trying it.*
+*The app syncs bookmarks through the server, but it cannot remove a device yet. This is for trying it.*
 
 The server keeps the encrypted data of your devices and passes it on. It cannot read it, reset a key or add a device. The
 [sync design](sync-design.md) explains why, and the [protocol](sync-protocol.md#requests) has the requests.
@@ -47,8 +47,9 @@ stainless-sync --device ~/sync-b receive bookmarks
 this computer does not know, add `--certificate FILE.pem`. When you are done, delete the two folders and
 run `cargo uninstall stainless-sync-client`.
 
-Stainless built from the source can connect too: open `chrome://sync` and enter the address and an invitation. It shows that
-this Mac is connected, but does not sync bookmarks or anything else yet.
+Stainless built from the source can connect too: open `chrome://sync` and enter the address and an invitation. For
+another device, choose **Add a device** there, and enter the code on `chrome://sync` of the other one. Only bookmarks
+sync yet. The command-line client can join too, but it sends texts that are not bookmarks, so use a group of its own for it.
 
 ## Settings
 
