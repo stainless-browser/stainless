@@ -1,0 +1,1034 @@
+diff --git a/components/stainless_sync/BUILD.gn b/components/stainless_sync/BUILD.gn
+index f8e0ff3d8f7cc01946883fac316abbe31283c781..2adb59b2c189e96aacbc8d84e761d0fdda440926 100644
+--- a/components/stainless_sync/BUILD.gn
++++ b/components/stainless_sync/BUILD.gn
+@@ -24,6 +24,8 @@ source_set("stainless_sync") {
+     "records.h",
+     "requests.cc",
+     "requests.h",
++    "store.cc",
++    "store.h",
+     "sync_crypto.cc",
+     "sync_crypto.h",
+     "types.h",
+@@ -59,6 +61,7 @@ source_set("unit_tests") {
+     "records_unittest.cc",
+     "stainless_sync_fuzz_unittest.cc",
+     "stainless_sync_unittest.cc",
++    "store_unittest.cc",
+     "worker/sync_worker_unittest.cc",
+   ]
+   data = [ "test_vectors.json" ]
+diff --git a/components/stainless_sync/data.cc b/components/stainless_sync/data.cc
+index 4dfa3346169390924a268cfc2d54b5f39d5de69f..0107a48df7a47ac2568e6a3b0259484405f78096 100644
+--- a/components/stainless_sync/data.cc
++++ b/components/stainless_sync/data.cc
+@@ -389,4 +389,18 @@ uint64_t Progress::Applied(Kind kind, const Id& device) const {
+   return applied == applied_.end() ? 0 : applied->second;
+ }
+ 
++std::map<Id, uint64_t> Progress::AppliedBy(Kind kind) const {
++  std::map<Id, uint64_t> devices;
++  for (const auto& [from, number] : applied_) {
++    if (from.first == kind) {
++      devices[from.second] = number;
++    }
++  }
++  return devices;
++}
++
++void Progress::Set(Kind kind, const Id& device, uint64_t number) {
++  applied_[{kind, device}] = number;
++}
++
+ }  // namespace stainless_sync
+diff --git a/components/stainless_sync/data.h b/components/stainless_sync/data.h
+index a733181480ae436752e18644d2c75e66b514469d..c6ee33bda2d6bbc9558e470d284b745b36b41ae8 100644
+--- a/components/stainless_sync/data.h
++++ b/components/stainless_sync/data.h
+@@ -111,6 +111,9 @@ class Progress {
+   // Call it once the changes are stored.
+   void Advance(const OpenedData& data);
+   uint64_t Applied(Kind kind, const Id& device) const;
++  // The same for all devices that sent something.
++  std::map<Id, uint64_t> AppliedBy(Kind kind) const;
++  void Set(Kind kind, const Id& device, uint64_t number);
+ 
+  private:
+   std::map<std::pair<Kind, Id>, uint64_t> applied_;
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index 42de9c0b6123d4936792664aeeda7aaf44e097db..4b80455def1c9489e0c10ed772a7e8f492a59d99 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -25,6 +25,8 @@ enum SyncError {
+   kMissingBatches,
+   // This device has no key for the data.
+   kNoKey,
++  // This device sent more than it knows of, so its state is an old copy.
++  kOldState,
+   // The Secure Enclave did not sign or agree, or with other keys.
+   kDeviceKeys,
+   // The recovery key or the pairing code.
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index c8803cf4c77b5e64a30a5aaed396500c1994b911..0045682ebac7819c2a178605c1f60c0b28463256 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -172,6 +172,10 @@ void Records::Restore(const Id& record, uint64_t unix_milliseconds) {
+   }
+ }
+ 
++bool Records::HasChanges() const {
++  return SeenOf(device_) > sent_;
++}
++
+ std::optional<Records::Batch> Records::NextBatch() const {
+   struct Unsent {
+     Id record;
+@@ -233,13 +237,13 @@ void Records::MarkSent(const Batch& batch) {
+       }
+     }
+   }
+-  if (SeenOf(device_) <= sent_) {
++  if (!HasChanges()) {
+     TrimDeletions();
+   }
+ }
+ 
+ void Records::Expire(uint64_t now) {
+-  if (SeenOf(device_) > sent_) {
++  if (HasChanges()) {
+     return;
+   }
+   std::map<Stamp, uint64_t> known_since;
+@@ -391,6 +395,9 @@ Result<void> Records::ApplyBatch(const Id& author,
+     seen_[author] = last_time;
+     clock_ = std::max(clock_, last_time);
+   }
++  if (author == device_) {
++    sent_ = std::max(sent_, last_time);
++  }
+   const auto lost = Drop(content->dropped);
+   for (const Stamp& stamp : content->dropped) {
+     dropped_.erase(stamp);
+@@ -401,7 +408,7 @@ Result<void> Records::ApplyBatch(const Id& author,
+ }
+ 
+ std::optional<std::vector<uint8_t>> Records::WriteSnapshot() const {
+-  if (SeenOf(device_) > sent_) {
++  if (HasChanges() || !dropped_.empty()) {
+     return std::nullopt;
+   }
+   Content content;
+@@ -480,20 +487,71 @@ Result<void> Records::MergeSnapshot(base::span<const uint8_t> bytes) {
+     uint64_t& seen = seen_[device];
+     seen = std::max(seen, time);
+     clock_ = std::max(clock_, time);
++    if (device == device_) {
++      sent_ = std::max(sent_, time);
++    }
+   }
+   KeepContent(lost);
+   TrimDeletions();
+   return base::ok();
+ }
+ 
++std::vector<uint8_t> Records::Save() const {
++  Content content;
++  content.seen = seen_;
++  content.dropped = dropped_;
++  content.records = records_;
++  CborWriter writer;
++  writer.Array(4);
++  writer.Number(clock_);
++  writer.Number(sent_);
++  writer.Bytes(WriteContent(content));
++  writer.Array(known_since_.size());
++  for (const auto& [stamp, since] : known_since_) {
++    writer.Array(3);
++    writer.Number(stamp.time);
++    writer.Bytes(stamp.device);
++    writer.Number(since);
++  }
++  return writer.Take();
++}
++
++// static
++Result<Records> Records::Load(const Id& device,
++                              base::span<const uint8_t> bytes) {
++  Records records(device);
++  CborReader reader(bytes);
++  reader.ArrayOf(4);
++  records.clock_ = reader.Number();
++  records.sent_ = reader.Number();
++  auto content = Read(reader.Bytes());
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    reader.ArrayOf(3);
++    const uint64_t time = reader.Number();
++    const Id author = reader.Fixed<16>();
++    records.known_since_[{time, author}] = reader.Number();
++  }
++  if (!reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  if (!content.has_value()) {
++    return base::unexpected(content.error());
++  }
++  records.seen_ = std::move(content->seen);
++  records.dropped_ = std::move(content->dropped);
++  records.records_ = std::move(content->records);
++  return records;
++}
++
+ // static
+ Result<Records::Content> Records::Read(base::span<const uint8_t> bytes) {
+   CborReader reader(bytes);
+   const uint64_t parts = reader.Array();
+-  if (reader.Number() > kVersion) {
++  const uint64_t version = reader.Number();
++  if (version > kVersion) {
+     return base::unexpected(Error::kNewerVersion);
+   }
+-  if (parts != 5) {
++  if (parts != 5 || version != kVersion) {
+     return base::unexpected(Error::kDamaged);
+   }
+   bool ok = true;
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index 7b6a6fc705c3f2ab4427405d9f3c79230f83688d..3ba0fda531e9d09680f75e2f16129d5b36fcf312 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -96,6 +96,8 @@ class Records {
+   // Does nothing if its content is gone.
+   void Restore(const Id& record, uint64_t unix_milliseconds);
+ 
++  // Whether something was written here that was not sent.
++  bool HasChanges() const;
+   // The next changes that were not sent, or nothing.
+   std::optional<Batch> NextBatch() const;
+   // The server took the batch.
+@@ -120,11 +122,17 @@ class Records {
+   Result<void> ApplyBatch(const Id& author, base::span<const uint8_t> content);
+ 
+   // Everything. The same records have the same bytes. Nothing if there are
+-  // changes to send first: others could get an answer to a change before it.
++  // changes to send first, or others could get an answer to a change before it,
++  // and never learn what this device dropped.
+   std::optional<std::vector<uint8_t>> WriteSnapshot() const;
+   // Merges with everything that another device has.
+   Result<void> MergeSnapshot(base::span<const uint8_t> content);
+ 
++  // For this device only, with what it still has to send.
++  std::vector<uint8_t> Save() const;
++  static Result<Records> Load(const Id& device,
++                              base::span<const uint8_t> bytes);
++
+  private:
+   struct Write {
+     Write();
+diff --git a/components/stainless_sync/store.cc b/components/stainless_sync/store.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..075492983776a4ee98c0be5d2bc2fa674923aa5a
+--- /dev/null
++++ b/components/stainless_sync/store.cc
+@@ -0,0 +1,286 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/store.h"
++
++#include <algorithm>
++#include <array>
++#include <string_view>
++#include <utility>
++
++#include "base/containers/to_vector.h"
++#include "components/stainless_sync/cbor.h"
++#include "components/stainless_sync/sync_crypto.h"
++#include "crypto/random.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr std::string_view kStateLabel = "Stainless sync state 1";
++
++constexpr std::array kRecordKinds = {Kind::kDevices, Kind::kBookmarks,
++                                     Kind::kSettings};
++
++}  // namespace
++
++Store::Pending::Pending() = default;
++Store::Pending::Pending(Pending&&) = default;
++Store::Pending& Store::Pending::operator=(Pending&&) = default;
++Store::Pending::~Pending() = default;
++
++// static
++bool Store::HasRecords(Kind kind) {
++  return std::ranges::contains(kRecordKinds, kind);
++}
++
++Store::Store(const Id& device) : device_(device) {
++  for (const Kind kind : kRecordKinds) {
++    records_.emplace(kind, Records(device));
++  }
++}
++Store::Store(Store&&) = default;
++Store& Store::operator=(Store&&) = default;
++Store::~Store() = default;
++
++Records& Store::records(Kind kind) {
++  return records_.at(kind);
++}
++
++const Records& Store::records(Kind kind) const {
++  return records_.at(kind);
++}
++
++Result<void> Store::Apply(const OpenedData& data) {
++  if (!data.kind || !HasRecords(*data.kind)) {
++    return base::ok();
++  }
++  const Position& position = data.position;
++  uint64_t own_number = 0;
++  if (!position.is_snapshot()) {
++    own_number = data.author == device_ ? position.number : 0;
++  } else if (const auto own = position.covers.find(device_);
++             own != position.covers.end()) {
++    own_number = own->second;
++  }
++  if (own_number > last_number_) {
++    // Only the answer to it was lost.
++    const bool is_pending =
++        pending_ && own_number == last_number_ + 1 &&
++        pending_->kind == *data.kind &&
++        (position.is_snapshot() ||
++         std::ranges::equal(pending_->batch.content, *data.content));
++    if (is_pending) {
++      MarkSent(own_number);
++    } else if (HasChanges()) {
++      // They would get numbers that other batches have.
++      return base::unexpected(Error::kOldState);
++    }
++  }
++
++  const auto is_new = progress_.IsNew(data);
++  if (!is_new.has_value()) {
++    return base::unexpected(is_new.error());
++  }
++  if (!*is_new) {
++    return base::ok();
++  }
++  Records& records = records_.at(*data.kind);
++  const auto applied = position.is_snapshot()
++                           ? records.MergeSnapshot(*data.content)
++                           : records.ApplyBatch(data.author, *data.content);
++  if (!applied.has_value()) {
++    return applied;
++  }
++  progress_.Advance(data);
++  last_number_ = std::max(last_number_, own_number);
++  return base::ok();
++}
++
++std::optional<Store::Outgoing> Store::NextBatch() {
++  if (!pending_) {
++    for (const auto& [kind, records] : records_) {
++      if (auto batch = records.NextBatch()) {
++        pending_.emplace();
++        pending_->kind = kind;
++        pending_->batch = *std::move(batch);
++        break;
++      }
++    }
++  }
++  if (!pending_) {
++    return std::nullopt;
++  }
++  return Outgoing{pending_->kind,
++                  Position::Batch(last_number_ + 1,
++                                  progress_.Applied(pending_->kind, device_)),
++                  pending_->batch.content};
++}
++
++void Store::MarkSent(uint64_t number) {
++  if (!pending_ || number != last_number_ + 1) {
++    return;
++  }
++  records_.at(pending_->kind).MarkSent(pending_->batch);
++  progress_.Set(pending_->kind, device_, number);
++  last_number_ = number;
++  pending_.reset();
++}
++
++std::optional<Store::Outgoing> Store::Snapshot(Kind kind) const {
++  const Records& records = records_.at(kind);
++  auto covers = progress_.AppliedBy(kind);
++  auto content = records.WriteSnapshot();
++  if (covers.empty() || !content || (pending_ && pending_->kind == kind)) {
++    return std::nullopt;
++  }
++  return Outgoing{kind, Position::Snapshot(std::move(covers)),
++                  *std::move(content)};
++}
++
++bool Store::HasChanges() const {
++  return pending_ || std::ranges::any_of(records_, [](const auto& records) {
++           return records.second.HasChanges();
++         });
++}
++
++std::vector<uint8_t> Store::Save() const {
++  CborWriter writer;
++  writer.Array(6);
++  writer.Number(kVersion);
++  writer.Bytes(device_);
++  writer.Number(server_position_);
++  writer.Number(last_number_);
++  writer.Array(records_.size());
++  for (const auto& [kind, records] : records_) {
++    writer.Array(3);
++    writer.Number(std::to_underlying(kind));
++    writer.Bytes(records.Save());
++    const auto applied = progress_.AppliedBy(kind);
++    writer.Array(applied.size());
++    for (const auto& [device, number] : applied) {
++      writer.Array(2);
++      writer.Bytes(device);
++      writer.Number(number);
++    }
++  }
++  if (!pending_) {
++    writer.Array(0);
++    return writer.Take();
++  }
++  writer.Array(4);
++  writer.Number(std::to_underlying(pending_->kind));
++  writer.Bytes(pending_->batch.content);
++  writer.Number(pending_->batch.last_time);
++  writer.Array(pending_->batch.dropped.size());
++  for (const Stamp& stamp : pending_->batch.dropped) {
++    writer.Array(2);
++    writer.Number(stamp.time);
++    writer.Bytes(stamp.device);
++  }
++  return writer.Take();
++}
++
++// static
++Result<Store> Store::Load(const Id& device, base::span<const uint8_t> bytes) {
++  CborReader reader(bytes);
++  const uint64_t parts = reader.Array();
++  const uint64_t version = reader.Number();
++  if (version > kVersion) {
++    return base::unexpected(Error::kNewerVersion);
++  }
++  Store store(device);
++  bool ok = parts == 6 && version == kVersion && reader.Fixed<16>() == device;
++  store.server_position_ = reader.Number();
++  store.last_number_ = reader.Number();
++  const auto read_kind = [&] {
++    const uint64_t number = reader.Number();
++    for (const Kind kind : kRecordKinds) {
++      if (number == std::to_underlying(kind)) {
++        return kind;
++      }
++    }
++    ok = false;
++    return Kind::kDevices;
++  };
++  size_t kinds = 0;
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok() && ok; --left) {
++    reader.ArrayOf(3);
++    const Kind kind = read_kind();
++    auto records = Records::Load(device, reader.Bytes());
++    if (!records.has_value()) {
++      return base::unexpected(records.error());
++    }
++    store.records_.insert_or_assign(kind, *std::move(records));
++    for (uint64_t devices = reader.Array(); devices > 0 && reader.ok();
++         --devices) {
++      reader.ArrayOf(2);
++      const Id id = reader.Fixed<16>();
++      store.progress_.Set(kind, id, reader.Number());
++    }
++    ++kinds;
++  }
++  if (kinds != kRecordKinds.size()) {
++    store.server_position_ = 0;
++  }
++  if (const uint64_t pending = reader.Array(); pending > 0) {
++    ok &= pending == 4;
++    store.pending_.emplace();
++    store.pending_->kind = read_kind();
++    Records::Batch& batch = store.pending_->batch;
++    batch.content = base::ToVector(reader.Bytes());
++    batch.last_time = reader.Number();
++    for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++      reader.ArrayOf(2);
++      const uint64_t time = reader.Number();
++      batch.dropped.push_back({time, reader.Fixed<16>()});
++    }
++  }
++  if (!ok || !reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  return store;
++}
++
++Result<std::vector<uint8_t>> SealState(const Group& group,
++                                       const GroupKeys& keys,
++                                       const Id& device,
++                                       base::span<const uint8_t> state) {
++  const SecretKey* first_key = keys.Get(1);
++  if (!first_key) {
++    return base::unexpected(Error::kNoKey);
++  }
++  std::array<uint8_t, 32> salt;
++  crypto::RandBytes(salt);
++  CborWriter writer;
++  writer.Array(3);
++  writer.Number(kVersion);
++  writer.Bytes(salt);
++  writer.Bytes(Encrypt(Derive(first_key->bytes(), salt, kStateLabel, device),
++                       group.id(), state));
++  return writer.Take();
++}
++
++Result<SecretBytes> OpenState(const Group& group,
++                              const GroupKeys& keys,
++                              const Id& device,
++                              base::span<const uint8_t> sealed) {
++  CborReader reader(sealed);
++  const uint64_t parts = reader.Array();
++  const uint64_t version = reader.Number();
++  if (version > kVersion) {
++    return base::unexpected(Error::kNewerVersion);
++  }
++  const auto salt = reader.Fixed<32>();
++  const auto ciphertext = reader.Bytes();
++  if (parts != 3 || version != kVersion || !reader.IsComplete()) {
++    return base::unexpected(Error::kDamaged);
++  }
++  const SecretKey* first_key = keys.Get(1);
++  if (!first_key) {
++    return base::unexpected(Error::kNoKey);
++  }
++  return Decrypt(Derive(first_key->bytes(), salt, kStateLabel, device),
++                 group.id(), ciphertext);
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/store.h b/components/stainless_sync/store.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f912c4266aaad82e9d9c609ee52fe4606fe84ec
+--- /dev/null
++++ b/components/stainless_sync/store.h
+@@ -0,0 +1,104 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_STORE_H_
++#define COMPONENTS_STAINLESS_SYNC_STORE_H_
++
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_sync/data.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/records.h"
++#include "components/stainless_sync/types.h"
++
++namespace stainless_sync {
++
++// All that this device knows: the records of each kind, how far it has read,
++// and what it still has to send.
++//
++// Save it before each batch goes out and after each answer of the server. If
++// the browser ends in between, the same batch goes out again.
++class Store {
++ public:
++  // To encrypt and send.
++  struct Outgoing {
++    Kind kind = Kind::kBookmarks;
++    Position position;
++    std::vector<uint8_t> content;
++  };
++
++  // The kinds that have records. The vault gets a format of its own.
++  static bool HasRecords(Kind kind);
++
++  explicit Store(const Id& device);
++  Store(Store&&);
++  Store& operator=(Store&&);
++  ~Store();
++
++  // Only for kinds that have records.
++  Records& records(Kind kind);
++  const Records& records(Kind kind) const;
++
++  // Where to go on reading. It starts at 0 again if a newer version of
++  // Stainless knows more kinds, because the one before skipped them.
++  uint64_t server_position() const { return server_position_; }
++  void set_server_position(uint64_t position) { server_position_ = position; }
++
++  // Adds a batch or snapshot of the server, in their order. Changes nothing if
++  // it returns an error. With kOldState, start again with an empty store.
++  Result<void> Apply(const OpenedData& data);
++
++  // The next batch, or nothing. The same one until Apply() gets it or the
++  // server takes it. If the server refuses it, read what is new and ask again.
++  std::optional<Outgoing> NextBatch();
++  // The server took the batch.
++  void MarkSent(uint64_t number);
++
++  // Everything of a kind, to replace all batches so far. Nothing while there
++  // are changes to send, or if nobody sent anything.
++  std::optional<Outgoing> Snapshot(Kind kind) const;
++
++  std::vector<uint8_t> Save() const;
++  static Result<Store> Load(const Id& device, base::span<const uint8_t> bytes);
++
++ private:
++  struct Pending {
++    Pending();
++    Pending(Pending&&);
++    Pending& operator=(Pending&&);
++    ~Pending();
++
++    Kind kind = Kind::kBookmarks;
++    Records::Batch batch;
++  };
++
++  bool HasChanges() const;
++
++  Id device_;
++  uint64_t server_position_ = 0;
++  // Of all batches of this device that the server took.
++  uint64_t last_number_ = 0;
++  std::map<Kind, Records> records_;
++  Progress progress_;
++  // Its number is the next one.
++  std::optional<Pending> pending_;
++};
++
++// For the disk. The key comes from the first key of the group, which each
++// member has, so a copy of the file is of no use without the Secure Enclave.
++Result<std::vector<uint8_t>> SealState(const Group& group,
++                                       const GroupKeys& keys,
++                                       const Id& device,
++                                       base::span<const uint8_t> state);
++Result<SecretBytes> OpenState(const Group& group,
++                              const GroupKeys& keys,
++                              const Id& device,
++                              base::span<const uint8_t> sealed);
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_STORE_H_
+diff --git a/components/stainless_sync/store_unittest.cc b/components/stainless_sync/store_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae027ce1f6409e9c376cead2d01301925bc8e990
+--- /dev/null
++++ b/components/stainless_sync/store_unittest.cc
+@@ -0,0 +1,373 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/store.h"
++
++#include <random>
++#include <string>
++#include <utility>
++
++#include "base/containers/to_vector.h"
++#include "base/strings/string_number_conversions.h"
++#include "components/stainless_sync/cbor.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++constexpr uint64_t kNow = 1800000000000;
++constexpr uint64_t kDay = uint64_t{24} * 60 * 60 * 1000;
++constexpr Id kA = {0xa};
++constexpr Id kB = {0xb};
++constexpr Id kRecord = {1};
++
++Records::Value V(std::string_view text) {
++  return base::ToVector(base::as_byte_span(text));
++}
++
++// Like the server, but without encryption.
++class FakeServer {
++ public:
++  struct Item {
++    uint64_t position;
++    Id author;
++    Store::Outgoing data;
++  };
++
++  // False if the number is not the next one.
++  bool Take(const Id& author, const Store::Outgoing& batch) {
++    if (batch.position.number != last_[author] + 1) {
++      return false;
++    }
++    last_[author] = batch.position.number;
++    batches_.push_back({++position_, author, batch});
++    return true;
++  }
++
++  void TakeSnapshot(const Id& author, const Store::Outgoing& snapshot) {
++    const auto& covers = snapshot.position.covers;
++    if (const auto old = snapshots_.find(snapshot.kind);
++        old != snapshots_.end()) {
++      for (const auto& [device, number] : old->second.data.position.covers) {
++        const auto found = covers.find(device);
++        if (found == covers.end() || found->second < number) {
++          return;
++        }
++      }
++    }
++    std::erase_if(batches_, [&](const Item& item) {
++      const auto found = covers.find(item.author);
++      return item.data.kind == snapshot.kind && found != covers.end() &&
++             item.data.position.number <= found->second;
++    });
++    snapshots_[snapshot.kind] = {++position_, author, snapshot};
++  }
++
++  // Snapshots first.
++  Result<void> Read(Store& store) const {
++    std::vector<Item> items;
++    for (const auto& [kind, item] : snapshots_) {
++      items.push_back(item);
++    }
++    items.insert(items.end(), batches_.begin(), batches_.end());
++    for (const Item& item : items) {
++      if (item.position <= store.server_position()) {
++        continue;
++      }
++      OpenedData data;
++      data.author = item.author;
++      data.kind = item.data.kind;
++      data.position = item.data.position;
++      data.content.emplace(item.data.content.begin(), item.data.content.end());
++      const auto applied = store.Apply(data);
++      if (!applied.has_value()) {
++        return applied;
++      }
++    }
++    store.set_server_position(position_);
++    return base::ok();
++  }
++
++ private:
++  uint64_t position_ = 0;
++  std::map<Id, uint64_t> last_;
++  std::vector<Item> batches_;
++  std::map<Kind, Item> snapshots_;
++};
++
++Store Restart(const Id& device, const Store& store) {
++  auto loaded = Store::Load(device, store.Save());
++  EXPECT_TRUE(loaded.has_value());
++  EXPECT_EQ(loaded->Save(), store.Save());
++  return *std::move(loaded);
++}
++
++class StainlessSyncStoreTest : public testing::Test {
++ protected:
++  void Set(Store& store, std::string_view text) {
++    store.records(Kind::kBookmarks).Set(kRecord, 1, V(text), kNow);
++  }
++  std::string Get(const Store& store) {
++    const auto* value = store.records(Kind::kBookmarks).Get(kRecord, 1);
++    return value ? std::string(value->begin(), value->end()) : "(none)";
++  }
++  void Send(const Id& device, Store& store) {
++    while (const auto batch = store.NextBatch()) {
++      ASSERT_TRUE(server_.Take(device, *batch));
++      store.MarkSent(batch->position.number);
++    }
++  }
++
++  FakeServer server_;
++  Store a_{kA};
++  Store b_{kB};
++};
++
++TEST_F(StainlessSyncStoreTest, KeepsWhatItHasToSend) {
++  Set(a_, "one");
++  const auto batch = a_.NextBatch();
++  a_ = Restart(kA, a_);
++  // A later change does not change the batch that may be on its way.
++  Set(a_, "two");
++  a_ = Restart(kA, a_);
++  EXPECT_EQ(a_.NextBatch()->content, batch->content);
++  EXPECT_EQ(a_.NextBatch()->position, batch->position);
++  EXPECT_FALSE(a_.Snapshot(Kind::kBookmarks));
++  Send(kA, a_);
++  EXPECT_TRUE(a_.Snapshot(Kind::kBookmarks));
++
++  ASSERT_TRUE(server_.Read(b_).has_value());
++  EXPECT_EQ(Get(b_), "two");
++  EXPECT_TRUE(b_.records(Kind::kBookmarks).Conflicts().empty());
++}
++
++TEST_F(StainlessSyncStoreTest, SendsWhatItDropsBeforeASnapshot) {
++  Set(a_, "one");
++  Send(kA, a_);
++  a_.records(Kind::kBookmarks).Delete(kRecord, kNow);
++  Send(kA, a_);
++  a_.records(Kind::kBookmarks).Expire(kNow);
++  EXPECT_TRUE(a_.Snapshot(Kind::kBookmarks));
++  a_.records(Kind::kBookmarks).Expire(kNow + 31 * kDay);
++  EXPECT_FALSE(a_.Snapshot(Kind::kBookmarks));
++  Send(kA, a_);
++  EXPECT_TRUE(a_.Snapshot(Kind::kBookmarks));
++}
++
++TEST_F(StainlessSyncStoreTest, NoticesThatTheServerTookIt) {
++  // The answer of the server is lost, and it has the batch or a snapshot.
++  for (const bool snapshot : {false, true}) {
++    Set(a_, snapshot ? "two" : "one");
++    ASSERT_TRUE(server_.Take(kA, *a_.NextBatch()));
++    Set(a_, snapshot ? "newer 2" : "newer 1");
++    a_ = Restart(kA, a_);
++    if (snapshot) {
++      ASSERT_TRUE(server_.Read(b_).has_value());
++      server_.TakeSnapshot(kB, *b_.Snapshot(Kind::kBookmarks));
++    }
++    ASSERT_TRUE(server_.Read(a_).has_value());
++    Send(kA, a_);
++    ASSERT_TRUE(server_.Read(b_).has_value());
++    EXPECT_EQ(Get(b_), snapshot ? "newer 2" : "newer 1");
++    EXPECT_TRUE(b_.records(Kind::kBookmarks).Conflicts().empty());
++  }
++}
++
++TEST_F(StainlessSyncStoreTest, NoticesAnOldState) {
++  Set(a_, "one");
++  Send(kA, a_);
++  const auto backup = a_.Save();
++  Set(a_, "two");
++  Send(kA, a_);
++
++  // Without changes it just reads its own ones.
++  Store restored = *Store::Load(kA, backup);
++  ASSERT_TRUE(server_.Read(restored).has_value());
++  EXPECT_EQ(Get(restored), "two");
++  EXPECT_FALSE(restored.NextBatch());
++  Set(restored, "three");
++  EXPECT_EQ(restored.NextBatch()->position.number, 3u);
++
++  // A change has the number of another one, whether it was tried or not.
++  for (const bool tried : {false, true}) {
++    Store changed = *Store::Load(kA, backup);
++    Set(changed, "other");
++    if (tried) {
++      EXPECT_FALSE(server_.Take(kA, *changed.NextBatch()));
++    }
++    EXPECT_EQ(server_.Read(changed).error(), Error::kOldState);
++    EXPECT_EQ(Get(changed), "other");
++  }
++
++  Store empty(kA);
++  ASSERT_TRUE(server_.Read(empty).has_value());
++  EXPECT_EQ(Get(empty), "two");
++  Set(empty, "after");
++  Send(kA, empty);
++  ASSERT_TRUE(server_.Read(b_).has_value());
++  EXPECT_EQ(Get(b_), "after");
++}
++
++TEST_F(StainlessSyncStoreTest, KeepsKindsApart) {
++  Set(a_, "bookmark");
++  a_.records(Kind::kSettings).Set(kRecord, 1, V("setting"), kNow);
++  Send(kA, a_);
++  ASSERT_TRUE(server_.Read(b_).has_value());
++  EXPECT_EQ(Get(b_), "bookmark");
++  EXPECT_EQ(*b_.records(Kind::kSettings).Get(kRecord, 1), V("setting"));
++
++  // The vault is not for here, and unknown kinds are skipped.
++  EXPECT_FALSE(Store::HasRecords(Kind::kVault));
++  OpenedData data;
++  data.author = kA;
++  data.position = Position::Batch(9, 8);
++  EXPECT_TRUE(b_.Apply(data).has_value());
++}
++
++TEST_F(StainlessSyncStoreTest, ReadsAgainWhatAnOlderVersionSkipped) {
++  a_.set_server_position(5);
++  EXPECT_EQ(Restart(kA, a_).server_position(), 5u);
++  // This one knew no kinds at all.
++  CborWriter writer;
++  writer.Array(6);
++  writer.Number(kVersion);
++  writer.Bytes(kA);
++  writer.Number(5);
++  writer.Number(0);
++  writer.Array(0);
++  writer.Array(0);
++  const auto store = Store::Load(kA, writer.Take());
++  ASSERT_TRUE(store.has_value());
++  EXPECT_EQ(store->server_position(), 0u);
++}
++
++TEST_F(StainlessSyncStoreTest, RefusesDamagedState) {
++  Set(a_, "one");
++  (void)a_.NextBatch();
++  const auto state = a_.Save();
++  EXPECT_FALSE(Store::Load(kB, state).has_value());
++  for (size_t size = 0; size < state.size(); ++size) {
++    EXPECT_FALSE(Store::Load(kA, base::span(state).first(size)).has_value());
++  }
++}
++
++TEST_F(StainlessSyncStoreTest, EncryptsTheState) {
++  const auto new_keys = [](Role role) {
++    return SecretKeys::Derive(role, SecretKey::Random(), SecretKey::Random());
++  };
++  const SecretKeys device = new_keys(Role::kDevice);
++  auto entry = Group::Create(device.member(), new_keys(Role::kRecovery), 1);
++  ASSERT_TRUE(entry.has_value());
++  entry->signature = device.Sign(entry->Message());
++  const auto group = Group::Replay(base::span_from_ref(*entry));
++  ASSERT_TRUE(group.has_value());
++  const auto keys = GroupKeys::Unlock(
++      *group, device.id(),
++      *device.Agree(*GroupKeys::PeerKey(*group, device.id())));
++  ASSERT_TRUE(keys.has_value());
++
++  const auto state = V("a synthetic state");
++  auto sealed = *SealState(*group, *keys, device.id(), state);
++  EXPECT_NE(sealed, *SealState(*group, *keys, device.id(), state));
++  EXPECT_TRUE(std::ranges::search(sealed, state).empty());
++  const auto opened = OpenState(*group, *keys, device.id(), sealed);
++  ASSERT_TRUE(opened.has_value());
++  EXPECT_EQ(base::ToVector(*opened), state);
++  EXPECT_FALSE(OpenState(*group, *keys, kA, sealed).has_value());
++  for (uint8_t& byte : sealed) {
++    byte ^= 1;
++    EXPECT_FALSE(OpenState(*group, *keys, device.id(), sealed).has_value());
++    byte ^= 1;
++  }
++}
++
++// The browser can end at any time, and answers get lost.
++void CrashesWithSeed(uint32_t seed) {
++  SCOPED_TRACE(seed);
++  std::mt19937 random(seed);
++  const auto pick = [&](int count) {
++    return static_cast<int>(random() % static_cast<uint32_t>(count));
++  };
++  struct Device {
++    Id id;
++    Store store;
++    std::vector<uint8_t> disk;
++  };
++  FakeServer server;
++  std::vector<Device> devices;
++  for (uint8_t i = 1; i <= 3; ++i) {
++    devices.push_back({Id{i}, Store(Id{i}), Store(Id{i}).Save()});
++  }
++  uint64_t now = kNow;
++  for (int step = 0; step < 150; ++step) {
++    now += static_cast<uint64_t>(pick(4)) * kDay;
++    Device& device = devices[static_cast<size_t>(pick(3))];
++    Store& store = device.store;
++    const Kind kind = pick(3) ? Kind::kBookmarks : Kind::kSettings;
++    Records& records = store.records(kind);
++    const Id id = {static_cast<uint8_t>(pick(3)), 7};
++    switch (pick(8)) {
++      case 0:
++      case 1:
++        records.Set(id, 1, V("value " + base::NumberToString(pick(50))), now);
++        break;
++      case 2:
++        records.Delete(id, now);
++        break;
++      case 3:
++        records.Expire(now);
++        break;
++      case 4:
++        // What was not saved is gone.
++        store = *Store::Load(device.id, device.disk);
++        break;
++      case 5:
++        if (const auto snapshot = store.Snapshot(kind)) {
++          server.TakeSnapshot(device.id, *snapshot);
++        }
++        break;
++      default: {
++        if (const auto batch = store.NextBatch()) {
++          device.disk = store.Save();
++          const bool taken = server.Take(device.id, *batch);
++          if (pick(3) == 0) {
++            break;
++          }
++          if (taken) {
++            store.MarkSent(batch->position.number);
++          }
++        }
++        ASSERT_TRUE(server.Read(store).has_value());
++        device.disk = store.Save();
++      }
++    }
++  }
++  for (int round = 0; round < 4; ++round) {
++    for (Device& device : devices) {
++      ASSERT_TRUE(server.Read(device.store).has_value());
++      while (const auto batch = device.store.NextBatch()) {
++        ASSERT_TRUE(server.Take(device.id, *batch));
++        device.store.MarkSent(batch->position.number);
++      }
++    }
++  }
++  Store fresh({0xff});
++  ASSERT_TRUE(server.Read(fresh).has_value());
++  for (const Kind kind : {Kind::kBookmarks, Kind::kSettings}) {
++    for (Device& device : devices) {
++      ASSERT_EQ(device.store.records(kind).WriteSnapshot(),
++                fresh.records(kind).WriteSnapshot());
++    }
++  }
++}
++
++TEST(StainlessSyncConvergenceTest, SurvivesCrashesAndLostAnswers) {
++  for (uint32_t seed = 0; seed < 2000; ++seed) {
++    CrashesWithSeed(seed);
++    if (testing::Test::HasFatalFailure()) {
++      return;
++    }
++  }
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/types.h b/components/stainless_sync/types.h
+index ddbf55344b500e33eba22e2e8b2f4b8792e63696..1490c1815a676e2e408b9783e04a2f7728d762c7 100644
+--- a/components/stainless_sync/types.h
++++ b/components/stainless_sync/types.h
+@@ -40,6 +40,8 @@ enum class Error {
+   kMissingBatches,
+   // This member has no key for the data.
+   kNoKey,
++  // This device sent more than it knows of, so its state is an old copy.
++  kOldState,
+ };
+ 
+ template <typename T>
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 30ef0e57d6a31b8f866af42ceefdc90f81e0193b..b6f3f324c6c1145e9313d31cd597185a59aadd67 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -52,6 +52,8 @@ SyncError ToMojom(Error error) {
+       return SyncError::kMissingBatches;
+     case Error::kNoKey:
+       return SyncError::kNoKey;
++    case Error::kOldState:
++      return SyncError::kOldState;
+   }
+ }
+ 
