@@ -71,6 +71,10 @@ flowchart LR
   comes from the server is untrusted, so it is parsed there and never in the browser process.
   The browser process signs for it, but only batches, and one change to the list of devices each time you agree to one.
   So a flaw in the worker is not enough to add a device.
+- **State of a device:** the merged records, how far it has read, and what it still has to send. The worker encrypts it,
+  and the browser stores it before each batch goes out and after each answer. So after a crash the same batch goes out
+  again, never another one with its number. If the state turns out to be an old copy, for example from a backup, and has
+  changes of its own, the device reads everything again and then adds what differs.
 - **The browser process** applies changes to bookmarks and settings, which it holds in plaintext anyway. It checks each
   change once more: known kind, known field, valid address, within limits.
 - **Chromium's own sync** is not used for the protocol, keys or server. Its conflict handling picks the local or the remote value
@@ -296,7 +300,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
    and the worker itself (all *in the source*). The app starts it from step 5 on
 4. Merging, with random tests on many devices: records, conflicts, deletions, the time limits, when to
    ask before large deletions, and folders (*in the source*)
-5. Setup, pairing, **Devices** and bookmarks
+5. Setup, pairing, **Devices** and bookmarks. The state of a device is *in the source*
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault

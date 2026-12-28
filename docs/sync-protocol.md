@@ -153,7 +153,7 @@ time, then device. Records and fields are never empty.
 - **A batch** only has writes of its author, all later than those in the batches before. The author leaves out writes
   that it replaced itself before sending, and then lists what those saw. A device that has not applied a write of another
   device in `saw` fetches more first.
-- **A snapshot** is only made when the author has nothing left to send. What it has seen but does not have was replaced.
+- **A snapshot** is only made when the author has nothing left to send, also no dropped writes. What it has seen but does not have was replaced.
   Two devices merge by keeping a write if both have it, or if one has it and the other has not seen it.
 - **Dropping:** a device that has nothing else to send drops the content of a record 30 days after its deletion, the
   deletion after 180 days, and writes that lost after 90 days, or the oldest ones if there are more than 500 conflicts. It
