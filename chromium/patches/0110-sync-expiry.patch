@@ -1,0 +1,869 @@
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index 84418f05480f1b625d73277c045414e331218127..8790532a72e208fc10566b8142be608b45d0884d 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -22,6 +22,14 @@ constexpr uint8_t kExistsValue = 1;
+ // Far more than any clock says, and far from an overflow.
+ constexpr uint64_t kMaxTime = uint64_t{1} << 63;
+ 
++constexpr uint64_t kDay = uint64_t{24} * 60 * 60 * 1000;
++constexpr uint64_t kContentTime = 30 * kDay;
++constexpr uint64_t kConflictTime = 90 * kDay;
++constexpr uint64_t kDeletionTime = 180 * kDay;
++
++// Far less than a batch may have.
++constexpr size_t kMaxDroppedInBatch = 10000;
++
+ bool IsDeletion(const std::vector<uint8_t>& value) {
+   return value.front() == kDeletedValue;
+ }
+@@ -32,6 +40,8 @@ bool IsDeletion(const std::vector<uint8_t>& value) {
+ struct Records::Content {
+   // Empty in a batch.
+   std::map<Id, uint64_t> seen;
++  // Empty in a snapshot.
++  std::set<Stamp> dropped;
+   std::map<Id, Fields> records;
+ };
+ 
+@@ -138,7 +148,7 @@ void Records::Delete(const Id& record, uint64_t unix_milliseconds) {
+ 
+ void Records::Restore(const Id& record, uint64_t unix_milliseconds) {
+   const auto found = records_.find(record);
+-  if (found == records_.end()) {
++  if (found == records_.end() || found->second.rbegin()->first == kExists) {
+     return;
+   }
+   std::set<Stamp> saw;
+@@ -171,11 +181,22 @@ std::optional<Records::Batch> Records::NextBatch() const {
+       }
+     }
+   }
+-  if (unsent.empty()) {
+-    return std::nullopt;
+-  }
+   Batch batch;
+   Content content;
++  if (unsent.empty()) {
++    if (dropped_.empty()) {
++      return std::nullopt;
++    }
++    for (const Stamp& stamp : dropped_) {
++      if (batch.dropped.size() == kMaxDroppedInBatch) {
++        break;
++      }
++      batch.dropped.push_back(stamp);
++      content.dropped.insert(stamp);
++    }
++    batch.content = WriteContent(content);
++    return batch;
++  }
+   size_t size = 0;
+   for (const auto& [time, next] : unsent) {
+     // At most what the encoding needs, with a device for each stamp.
+@@ -190,8 +211,11 @@ std::optional<Records::Batch> Records::NextBatch() const {
+   return batch;
+ }
+ 
+-void Records::MarkSent(uint64_t last_time) {
+-  sent_ = std::max(sent_, last_time);
++void Records::MarkSent(const Batch& batch) {
++  sent_ = std::max(sent_, batch.last_time);
++  for (const Stamp& stamp : batch.dropped) {
++    dropped_.erase(stamp);
++  }
+   for (auto& [id, fields] : records_) {
+     for (auto& [field, writes] : fields) {
+       for (auto& [stamp, write] : writes) {
+@@ -202,6 +226,108 @@ void Records::MarkSent(uint64_t last_time) {
+       }
+     }
+   }
++  if (SeenOf(device_) <= sent_) {
++    TrimDeletions();
++  }
++}
++
++void Records::Expire(uint64_t now) {
++  if (SeenOf(device_) > sent_) {
++    return;
++  }
++  std::map<Stamp, uint64_t> known_since;
++  const auto age = [&](const Stamp& stamp) {
++    const auto known = known_since_.find(stamp);
++    const uint64_t since =
++        known == known_since_.end() ? now : std::min(known->second, now);
++    known_since[stamp] = since;
++    return now - since;
++  };
++  std::set<Stamp> expired;
++  // By when they were first known.
++  std::set<std::pair<uint64_t, Stamp>> conflicts;
++  for (const auto& [id, fields] : records_) {
++    const auto exists = fields.find(kExists);
++    if (IsDeleted(fields)) {
++      uint64_t newest = now;
++      for (const auto& [stamp, write] : exists->second) {
++        newest = std::min(newest, age(stamp));
++      }
++      for (const auto& [field, writes] : fields) {
++        if (newest > (field == kExists ? kDeletionTime : kContentTime)) {
++          for (const auto& [stamp, write] : writes) {
++            expired.insert(stamp);
++          }
++        }
++      }
++      continue;
++    }
++    // A conflict of a field can be what keeps the record, so a deletion that is
++    // not used goes first.
++    bool has_deletion = false;
++    if (exists != fields.end()) {
++      for (const auto& [stamp, write] : exists->second) {
++        if (IsDeletion(write.value)) {
++          has_deletion = true;
++          if (age(stamp) > kConflictTime) {
++            expired.insert(stamp);
++          } else {
++            conflicts.emplace(known_since[stamp], stamp);
++          }
++        }
++      }
++    }
++    for (const auto& [field, writes] : fields) {
++      const auto& [used, used_write] = *writes.rbegin();
++      for (const auto& [stamp, write] : writes) {
++        if (stamp == used || (field == kExists && IsDeletion(write.value))) {
++          continue;
++        }
++        const bool is_old = age(stamp) > kConflictTime;
++        if (has_deletion) {
++          continue;
++        }
++        if (is_old) {
++          expired.insert(stamp);
++        } else if (write.value != used_write.value) {
++          conflicts.emplace(known_since[stamp], stamp);
++        }
++      }
++    }
++  }
++  while (conflicts.size() > kMaxConflicts) {
++    expired.insert(conflicts.begin()->second);
++    conflicts.erase(conflicts.begin());
++  }
++
++  for (const Stamp& stamp : expired) {
++    known_since.erase(stamp);
++  }
++  known_since_ = std::move(known_since);
++  Drop(expired);
++  dropped_.merge(expired);
++  TrimDeletions();
++}
++
++bool Records::DeletesMuch(const Records& before) const {
++  const std::vector<Id> ids = before.List();
++  const auto deleted = static_cast<size_t>(
++      std::ranges::count_if(ids, [&](const Id& id) { return !Has(id); }));
++  return deleted > 50 || (deleted >= 10 && deleted * 4 > ids.size());
++}
++
++void Records::BringBack(const Records& before, uint64_t unix_milliseconds) {
++  for (const Id& id : before.List()) {
++    if (Has(id)) {
++      continue;
++    }
++    for (const auto& [field, writes] : before.records_.at(id)) {
++      if (field != kExists && !Get(id, field)) {
++        Set(id, field, writes.rbegin()->second.value, unix_milliseconds);
++      }
++    }
++    Restore(id, unix_milliseconds);
++  }
+ }
+ 
+ Result<void> Records::ApplyBatch(const Id& author,
+@@ -227,9 +353,14 @@ Result<void> Records::ApplyBatch(const Id& author,
+       }
+     }
+   }
+-  if (!content->seen.empty() || last_time == 0) {
++  if (!content->seen.empty() || (last_time == 0 && content->dropped.empty())) {
+     return base::unexpected(Error::kDamaged);
+   }
++  for (const Stamp& stamp : content->dropped) {
++    if (stamp.time > SeenOf(stamp.device)) {
++      return base::unexpected(Error::kMissingBatches);
++    }
++  }
+ 
+   const uint64_t seen = SeenOf(author);
+   for (auto& [id, fields] : content->records) {
+@@ -249,8 +380,16 @@ Result<void> Records::ApplyBatch(const Id& author,
+       }
+     }
+   }
+-  seen_[author] = std::max(seen, last_time);
+-  clock_ = std::max(clock_, last_time);
++  if (last_time > seen) {
++    seen_[author] = last_time;
++    clock_ = std::max(clock_, last_time);
++  }
++  const auto lost = Drop(content->dropped);
++  for (const Stamp& stamp : content->dropped) {
++    dropped_.erase(stamp);
++  }
++  KeepContent(lost);
++  TrimDeletions();
+   return base::ok();
+ }
+ 
+@@ -291,8 +430,12 @@ Result<void> Records::MergeSnapshot(base::span<const uint8_t> bytes) {
+       }
+     }
+   }
++  if (!other->dropped.empty()) {
++    return base::unexpected(Error::kDamaged);
++  }
+ 
+-  // What the other one saw but does not have was replaced.
++  // What the other one saw but does not have was replaced or dropped.
++  std::map<Id, Fields> lost;
+   for (auto record = records_.begin(); record != records_.end();) {
+     auto& [id, fields] = *record;
+     const auto other_record = other->records.find(id);
+@@ -305,8 +448,12 @@ Result<void> Records::MergeSnapshot(base::span<const uint8_t> bytes) {
+         }
+       }
+       std::erase_if(field->second, [&](const auto& write) {
+-        return other_saw(write.first) &&
+-               !(other_writes && other_writes->contains(write.first));
++        if (!other_saw(write.first) ||
++            (other_writes && other_writes->contains(write.first))) {
++          return false;
++        }
++        lost[id][field->first].insert(write);
++        return true;
+       });
+       field = field->second.empty() ? fields.erase(field) : std::next(field);
+     }
+@@ -327,6 +474,8 @@ Result<void> Records::MergeSnapshot(base::span<const uint8_t> bytes) {
+     seen = std::max(seen, time);
+     clock_ = std::max(clock_, time);
+   }
++  KeepContent(lost);
++  TrimDeletions();
+   return base::ok();
+ }
+ 
+@@ -337,7 +486,7 @@ Result<Records::Content> Records::Read(base::span<const uint8_t> bytes) {
+   if (reader.Number() > kVersion) {
+     return base::unexpected(Error::kNewerVersion);
+   }
+-  if (parts != 4) {
++  if (parts != 5) {
+     return base::unexpected(Error::kDamaged);
+   }
+   bool ok = true;
+@@ -365,6 +514,12 @@ Result<Records::Content> Records::Read(base::span<const uint8_t> bytes) {
+     ok &= content.seen.empty() || content.seen.rbegin()->first < stamp.device;
+     content.seen[stamp.device] = stamp.time;
+   }
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    reader.ArrayOf(2);
++    const Stamp stamp = read_stamp();
++    ok &= content.dropped.empty() || *content.dropped.rbegin() < stamp;
++    content.dropped.insert(stamp);
++  }
+   for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
+     reader.ArrayOf(2);
+     const Id id = reader.Fixed<16>();
+@@ -412,6 +567,9 @@ std::vector<uint8_t> Records::WriteContent(const Content& content) {
+   for (const auto& [device, time] : content.seen) {
+     devices[device];
+   }
++  for (const Stamp& stamp : content.dropped) {
++    devices[stamp.device];
++  }
+   for (const auto& [id, fields] : content.records) {
+     for (const auto& [field, writes] : fields) {
+       for (const auto& [stamp, write] : writes) {
+@@ -423,7 +581,7 @@ std::vector<uint8_t> Records::WriteContent(const Content& content) {
+     }
+   }
+   CborWriter writer;
+-  writer.Array(4);
++  writer.Array(5);
+   writer.Number(kVersion);
+   writer.Array(devices.size());
+   uint64_t next = 0;
+@@ -440,6 +598,11 @@ std::vector<uint8_t> Records::WriteContent(const Content& content) {
+     writer.Array(2);
+     write_stamp({time, device});
+   }
++  writer.Array(content.dropped.size());
++  for (const Stamp& stamp : content.dropped) {
++    writer.Array(2);
++    write_stamp(stamp);
++  }
+   writer.Array(content.records.size());
+   for (const auto& [id, fields] : content.records) {
+     writer.Array(2);
+@@ -519,4 +682,63 @@ uint64_t Records::SeenOf(const Id& device) const {
+   return found == seen_.end() ? 0 : found->second;
+ }
+ 
++std::map<Id, Records::Fields> Records::Drop(const std::set<Stamp>& stamps) {
++  std::map<Id, Fields> removed;
++  if (stamps.empty()) {
++    return removed;
++  }
++  for (auto record = records_.begin(); record != records_.end();) {
++    auto& [id, fields] = *record;
++    for (auto field = fields.begin(); field != fields.end();) {
++      std::erase_if(field->second, [&](const auto& write) {
++        if (!stamps.contains(write.first)) {
++          return false;
++        }
++        removed[id][field->first].insert(write);
++        return true;
++      });
++      field = field->second.empty() ? fields.erase(field) : std::next(field);
++    }
++    record = fields.empty() ? records_.erase(record) : std::next(record);
++  }
++  return removed;
++}
++
++void Records::TrimDeletions() {
++  for (auto& [id, fields] : records_) {
++    const auto exists = fields.find(kExists);
++    if (exists == fields.end()) {
++      continue;
++    }
++    for (auto& [stamp, write] : exists->second) {
++      if (stamp.device == device_ && stamp.time > sent_) {
++        // The others need all of it.
++        continue;
++      }
++      std::erase_if(write.saw, [&](const Stamp& saw) {
++        return std::ranges::none_of(fields, [&](const auto& field) {
++          return field.second.contains(saw);
++        });
++      });
++    }
++  }
++}
++
++void Records::KeepContent(const std::map<Id, Fields>& lost) {
++  for (const auto& [id, fields] : lost) {
++    if (!Has(id)) {
++      continue;
++    }
++    for (const auto& [field, writes] : fields) {
++      if (field == kExists || Get(id, field)) {
++        continue;
++      }
++      // Also its conflicts. Any change by a user counts as later.
++      for (const auto& [stamp, write] : writes) {
++        Change(id, field, write.value, {stamp}, 0);
++      }
++    }
++  }
++}
++
+ }  // namespace stainless_sync
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index 2423eebe4d271ce804ae7f6e29c4a60a5703ba67..fa5d972bbb6de201d0385222110ff60e7e717a1b 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -18,6 +18,9 @@ namespace stainless_sync {
+ // The most bytes of one value.
+ inline constexpr size_t kMaxValueSize = 64 * 1024;
+ 
++// The most conflicts that stay. The oldest ones go first.
++inline constexpr size_t kMaxConflicts = 500;
++
+ // When a device wrote something. The time is a hybrid logical clock: Unix
+ // milliseconds and 16 bits that count, and always later than all that the
+ // device saw. So a wrong clock cannot make a change older than what it changes.
+@@ -56,6 +59,7 @@ class Records {
+     std::vector<uint8_t> content;
+     // For MarkSent().
+     uint64_t last_time = 0;
++    std::vector<Stamp> dropped;
+   };
+ 
+   explicit Records(const Id& device);
+@@ -87,12 +91,27 @@ class Records {
+               uint64_t unix_milliseconds);
+   void Delete(const Id& record, uint64_t unix_milliseconds);
+   // Brings a deleted record back, or keeps one that another device deleted.
++  // Does nothing if its content is gone.
+   void Restore(const Id& record, uint64_t unix_milliseconds);
+ 
+   // The next changes that were not sent, or nothing.
+   std::optional<Batch> NextBatch() const;
+   // The server took the batch.
+-  void MarkSent(uint64_t last_time);
++  void MarkSent(const Batch& batch);
++
++  // Drops the content of records 30 days after their deletion, what is left of
++  // them after 180, and conflicts after 90 days or if there are too many. The
++  // time counts from the first call that finds them here, not from the clock of
++  // another device. Does nothing if there are changes to send first.
++  //
++  // Only call it if the clock agrees with the server's.
++  void Expire(uint64_t unix_milliseconds);
++
++  // Whether so many records of `before` are deleted here that the user should
++  // be asked first: more than 50, or more than a quarter and at least 10.
++  bool DeletesMuch(const Records& before) const;
++  // For a no: brings back all that `before` had, also if the content is gone.
++  void BringBack(const Records& before, uint64_t unix_milliseconds);
+ 
+   // Adds the changes of another device. Its batches have to come in their
+   // order, and after what their author saw. Otherwise it changes nothing.
+@@ -133,6 +152,13 @@ class Records {
+               std::set<Stamp> saw,
+               uint64_t unix_milliseconds);
+   uint64_t SeenOf(const Id& device) const;
++  // Removes writes, and returns those that were here.
++  std::map<Id, Fields> Drop(const std::set<Stamp>& stamps);
++  // Forgets what deletions saw that is not here any more.
++  void TrimDeletions();
++  // Writes the last values of fields again if their record is still in use.
++  // Another device dropped them, not knowing that.
++  void KeepContent(const std::map<Id, Fields>& lost);
+ 
+   Id device_;
+   uint64_t clock_ = 0;
+@@ -141,6 +167,10 @@ class Records {
+   // it. An older write that is not here was replaced.
+   std::map<Id, uint64_t> seen_;
+   std::map<Id, Fields> records_;
++  // Writes that this device dropped and that others have to drop too.
++  std::set<Stamp> dropped_;
++  // When this device first knew of a deletion or a conflict, by its own clock.
++  std::map<Stamp, uint64_t> known_since_;
+ };
+ 
+ }  // namespace stainless_sync
+diff --git a/components/stainless_sync/records_unittest.cc b/components/stainless_sync/records_unittest.cc
+index 86b62f9e0879deed53251fcbfae56abdd7e911ff..70d22e9db4b50846a874febf0264dc52ed2c9e29 100644
+--- a/components/stainless_sync/records_unittest.cc
++++ b/components/stainless_sync/records_unittest.cc
+@@ -19,6 +19,7 @@ namespace stainless_sync {
+ namespace {
+ 
+ constexpr uint64_t kNow = 1800000000000;
++constexpr uint64_t kDay = uint64_t{24} * 60 * 60 * 1000;
+ constexpr uint64_t kTitle = 1;
+ constexpr uint64_t kAddress = 2;
+ constexpr Id kRecord = {1};
+@@ -46,11 +47,11 @@ class StainlessSyncRecordsTest : public testing::Test {
+     auto from_b = b_.NextBatch();
+     if (from_a) {
+       ASSERT_TRUE(b_.ApplyBatch(kA, from_a->content).has_value());
+-      a_.MarkSent(from_a->last_time);
++      a_.MarkSent(*from_a);
+     }
+     if (from_b) {
+       ASSERT_TRUE(a_.ApplyBatch(kB, from_b->content).has_value());
+-      b_.MarkSent(from_b->last_time);
++      b_.MarkSent(*from_b);
+     }
+     EXPECT_EQ(a_.WriteSnapshot(), b_.WriteSnapshot());
+     EXPECT_EQ(a_.Conflicts(), b_.Conflicts());
+@@ -173,12 +174,12 @@ TEST_F(StainlessSyncRecordsTest, ASnapshotDoesNotBringBackOldValues) {
+   // First a has to send what it changed.
+   EXPECT_FALSE(a_.WriteSnapshot());
+   const auto batch = a_.NextBatch();
+-  a_.MarkSent(batch->last_time);
++  a_.MarkSent(*batch);
+   ASSERT_TRUE(b_.MergeSnapshot(*a_.WriteSnapshot()).has_value());
+   EXPECT_FALSE(b_.Has(kRecord));
+   EXPECT_TRUE(b_.Has(kOther));
+   // The batch itself has nothing new for b.
+-  b_.MarkSent(b_.NextBatch()->last_time);
++  b_.MarkSent(*b_.NextBatch());
+   const auto before = b_.WriteSnapshot();
+   ASSERT_TRUE(before);
+   ASSERT_TRUE(b_.ApplyBatch(kA, batch->content).has_value());
+@@ -202,6 +203,191 @@ TEST_F(StainlessSyncRecordsTest, NeedsWhatTheAuthorSaw) {
+   EXPECT_TRUE(other.Conflicts().empty());
+ }
+ 
++TEST_F(StainlessSyncRecordsTest, DropsDeletedRecordsInSteps) {
++  a_.Delete(kRecord, kNow);
++  Exchange();
++  a_.Expire(kNow);
++  a_.Expire(kNow + 30 * kDay);
++  EXPECT_FALSE(a_.NextBatch());
++  EXPECT_EQ(Text(a_, kRecord, kTitle), "title");
++
++  a_.Expire(kNow + 31 * kDay);
++  Exchange();
++  EXPECT_EQ(Text(b_, kRecord, kTitle), "(none)");
++  EXPECT_LT(b_.WriteSnapshot()->size(), 150u);
++  // There is nothing to bring back.
++  b_.Restore(kRecord, kNow);
++  EXPECT_FALSE(b_.Has(kRecord));
++  EXPECT_FALSE(b_.NextBatch());
++
++  a_.Expire(kNow + 180 * kDay);
++  EXPECT_FALSE(a_.NextBatch());
++  a_.Expire(kNow + 181 * kDay);
++  Exchange();
++  // Only how far each device has read.
++  EXPECT_LT(b_.WriteSnapshot()->size(), 60u);
++}
++
++TEST_F(StainlessSyncRecordsTest, KeepsTheContentOfWhatIsStillUsed) {
++  // Both ways to learn what others dropped.
++  for (const bool snapshot : {false, true}) {
++    Records away = b_;
++    away.Set(kRecord, kTitle, V("changed while away"), kNow);
++    Records a = a_;
++    a.Delete(kRecord, kNow);
++    a.Expire(kNow);
++    const auto deletion = a.NextBatch();
++    a.MarkSent(*deletion);
++    a.Expire(kNow);
++    a.Expire(kNow + 40 * kDay);
++    const auto drop = a.NextBatch();
++    ASSERT_TRUE(drop);
++    a.MarkSent(*drop);
++    EXPECT_EQ(Text(a, kRecord, kAddress), "(none)");
++
++    if (snapshot) {
++      ASSERT_TRUE(away.MergeSnapshot(*a.WriteSnapshot()).has_value());
++    } else {
++      ASSERT_TRUE(away.ApplyBatch(kA, deletion->content).has_value());
++      ASSERT_TRUE(away.ApplyBatch(kA, drop->content).has_value());
++    }
++    const auto change = away.NextBatch();
++    away.MarkSent(*change);
++    ASSERT_TRUE(a.ApplyBatch(kB, change->content).has_value());
++    for (const Records* records : {&a, &away}) {
++      EXPECT_TRUE(records->Has(kRecord));
++      EXPECT_EQ(Text(*records, kRecord, kTitle), "changed while away");
++      EXPECT_EQ(Text(*records, kRecord, kAddress), "address");
++    }
++    EXPECT_EQ(a.WriteSnapshot(), away.WriteSnapshot());
++  }
++}
++
++TEST_F(StainlessSyncRecordsTest, DropsConflicts) {
++  a_.Set(kRecord, kTitle, V("from a"), kNow + 1);
++  b_.Set(kRecord, kTitle, V("from b"), kNow + 2);
++  Exchange();
++  // It counts from when it is known here, not from when it was written.
++  const uint64_t later = kNow + 1000 * kDay;
++  a_.Expire(later);
++  a_.Expire(later + 90 * kDay);
++  EXPECT_EQ(a_.Conflicts().size(), 1u);
++  // A clock that went back starts again.
++  a_.Expire(kNow);
++  a_.Expire(kNow + 90 * kDay);
++  EXPECT_EQ(a_.Conflicts().size(), 1u);
++  a_.Expire(kNow + 91 * kDay);
++  Exchange();
++  EXPECT_TRUE(b_.Conflicts().empty());
++  EXPECT_EQ(Text(b_, kRecord, kTitle), "from b");
++}
++
++TEST_F(StainlessSyncRecordsTest, DroppingADeletionKeepsTheRecord) {
++  a_.Delete(kRecord, kNow);
++  // The one that is not used is what keeps the record.
++  b_.Set(kRecord, kTitle, V("changed"), kNow);
++  Exchange();
++  a_.Expire(kNow);
++  a_.Expire(kNow + 91 * kDay);
++  Exchange();
++  EXPECT_TRUE(b_.Has(kRecord));
++  EXPECT_TRUE(b_.Conflicts().empty());
++  EXPECT_EQ(Text(b_, kRecord, kAddress), "address");
++}
++
++TEST_F(StainlessSyncRecordsTest, KeepsAnOldConflictThatKeepsTheRecord) {
++  Records other({0xc});
++  ASSERT_TRUE(other.MergeSnapshot(*a_.WriteSnapshot()).has_value());
++  other.Set(kRecord, kTitle, V("from c"), kNow + 1);
++  a_.Set(kRecord, kTitle, V("from a"), kNow + 2);
++  Exchange();
++  ASSERT_TRUE(a_.ApplyBatch({0xc}, other.NextBatch()->content).has_value());
++  a_.Expire(kNow);
++  // b never saw what c wrote. Its deletion comes much later.
++  b_.Delete(kRecord, kNow);
++  ASSERT_TRUE(a_.ApplyBatch(kB, b_.NextBatch()->content).has_value());
++  a_.Expire(kNow + 80 * kDay);
++  a_.Expire(kNow + 91 * kDay);
++  EXPECT_TRUE(a_.Has(kRecord));
++  EXPECT_EQ(a_.Conflicts().size(), 2u);
++  a_.Expire(kNow + 171 * kDay);
++  a_.MarkSent(*a_.NextBatch());
++  a_.Expire(kNow + 172 * kDay);
++  EXPECT_TRUE(a_.Has(kRecord));
++  EXPECT_TRUE(a_.Conflicts().empty());
++}
++
++TEST_F(StainlessSyncRecordsTest, HasALimitOfConflicts) {
++  const auto id = [](int i) {
++    return Id{static_cast<uint8_t>(i), static_cast<uint8_t>(i >> 8), 7};
++  };
++  for (int i = 0; i < 510; ++i) {
++    a_.Set(id(i), kTitle, V("from a"), kNow);
++    b_.Set(id(i), kTitle, V("from b"), kNow);
++    if (i == 9) {
++      Exchange();
++      a_.Expire(kNow);
++    }
++  }
++  Exchange();
++  EXPECT_EQ(a_.Conflicts().size(), 510u);
++  a_.Expire(kNow + kDay);
++  Exchange();
++  EXPECT_EQ(b_.Conflicts().size(), kMaxConflicts);
++  // The oldest ones went.
++  for (const auto& conflict : b_.Conflicts()) {
++    EXPECT_TRUE(conflict.record[1] > 0 || conflict.record[0] > 9);
++  }
++}
++
++TEST_F(StainlessSyncRecordsTest, AsksBeforeLargeDeletions) {
++  const auto id = [](int i) { return Id{static_cast<uint8_t>(i), 7}; };
++  const auto delete_some = [&](int all, int deleted) {
++    Records before({1});
++    for (int i = 0; i < all; ++i) {
++      before.Set(id(i), kTitle, V("title"), kNow);
++    }
++    Records after = before;
++    for (int i = 0; i < deleted; ++i) {
++      after.Delete(id(i), kNow);
++    }
++    return after.DeletesMuch(before);
++  };
++  EXPECT_FALSE(delete_some(3, 3));
++  EXPECT_FALSE(delete_some(40, 10));
++  EXPECT_TRUE(delete_some(39, 10));
++  EXPECT_FALSE(delete_some(250, 50));
++  EXPECT_TRUE(delete_some(250, 51));
++}
++
++TEST_F(StainlessSyncRecordsTest, BringsBackWhatOthersDeleted) {
++  // Right after the deletion, without the content, and without any mark.
++  for (const uint64_t days : {0, 40, 200}) {
++    Records a = a_;
++    Records b = b_;
++    a.Delete(kRecord, kNow);
++    a.MarkSent(*a.NextBatch());
++    a.Expire(kNow);
++    a.Expire(kNow + days * kDay);
++    if (const auto drop = a.NextBatch()) {
++      a.MarkSent(*drop);
++    }
++    const Records before = b;
++    ASSERT_TRUE(b.MergeSnapshot(*a.WriteSnapshot()).has_value());
++    EXPECT_FALSE(b.Has(kRecord));
++    b.BringBack(before, kNow);
++    while (const auto batch = b.NextBatch()) {
++      b.MarkSent(*batch);
++      ASSERT_TRUE(a.ApplyBatch(kB, batch->content).has_value());
++    }
++    EXPECT_TRUE(a.Has(kRecord));
++    EXPECT_EQ(Text(a, kRecord, kTitle), "title");
++    EXPECT_EQ(Text(a, kRecord, kAddress), "address");
++    EXPECT_TRUE(a.Conflicts().empty());
++    EXPECT_EQ(a.WriteSnapshot(), b.WriteSnapshot());
++  }
++}
++
+ TEST_F(StainlessSyncRecordsTest, SendsLargeChangesInParts) {
+   for (uint8_t i = 0; i < 40; ++i) {
+     a_.Set({i, 1}, kTitle, Records::Value(kMaxValueSize, i), kNow);
+@@ -210,7 +396,7 @@ TEST_F(StainlessSyncRecordsTest, SendsLargeChangesInParts) {
+   int batches = 0;
+   while (auto batch = a_.NextBatch()) {
+     ASSERT_TRUE(b_.ApplyBatch(kA, batch->content).has_value());
+-    a_.MarkSent(batch->last_time);
++    a_.MarkSent(*batch);
+     ++batches;
+   }
+   EXPECT_EQ(batches, 3);
+@@ -220,11 +406,11 @@ TEST_F(StainlessSyncRecordsTest, SendsLargeChangesInParts) {
+ TEST_F(StainlessSyncRecordsTest, HasTheDocumentedForm) {
+   Records records({0xaa});
+   records.Set({0xbb}, kTitle, V("x"), 1);
+-  // [1, [device], [], [[record, [[1, [[0, 65536, "x", []]]]]]]]
++  // [1, [device], [], [], [[record, [[1, [[0, 65536, "x", []]]]]]]]
+   EXPECT_EQ(base::HexEncodeLower(records.NextBatch()->content),
+-            "8401"
++            "8501"
+             "8150aa000000000000000000000000000000"
+-            "80"
++            "8080"
+             "818250bb000000000000000000000000000000"
+             "818201"
+             "8184"
+@@ -342,7 +528,7 @@ void ConvergeWithSeed(uint32_t seed) {
+ 
+   const auto send = [&](Device& device) {
+     if (auto batch = device.records.NextBatch()) {
+-      device.records.MarkSent(batch->last_time);
++      device.records.MarkSent(*batch);
+       log.push_back(
+           {device.id, batch->content, std::exchange(unsent[device.id], {})});
+     }
+@@ -493,12 +679,149 @@ TEST(StainlessSyncConvergenceTest, AllDevicesEndWithTheSame) {
+   }
+ }
+ 
++// Devices that are away for months, while others drop what is old.
++void ExpireWithSeed(uint32_t seed) {
++  SCOPED_TRACE(seed);
++  std::mt19937 random(seed);
++  const auto pick = [&](int count) {
++    return static_cast<int>(random() % static_cast<uint32_t>(count));
++  };
++  struct Device {
++    Id id;
++    Records records;
++    size_t position = 0;
++  };
++  std::vector<std::pair<Id, std::vector<uint8_t>>> log;
++  std::vector<Device> devices;
++  const int count = 2 + pick(3);
++  for (int i = 0; i < count; ++i) {
++    const Id id = {static_cast<uint8_t>(i + 1)};
++    devices.push_back({id, Records(id)});
++  }
++  const auto send = [&](Device& device) {
++    while (auto batch = device.records.NextBatch()) {
++      device.records.MarkSent(*batch);
++      log.emplace_back(device.id, batch->content);
++    }
++  };
++  const auto receive = [&](Device& device) {
++    for (; device.position < log.size(); ++device.position) {
++      const auto& [author, content] = log[device.position];
++      if (author != device.id) {
++        ASSERT_TRUE(device.records.ApplyBatch(author, content).has_value());
++      }
++    }
++  };
++  const auto finish = [&] {
++    // Keeping content writes again, so this takes more than one round.
++    for (int round = 0; round < 5; ++round) {
++      for (Device& device : devices) {
++        receive(device);
++        send(device);
++      }
++    }
++    for (Device& device : devices) {
++      ASSERT_EQ(device.position, log.size());
++      ASSERT_FALSE(device.records.NextBatch());
++      ASSERT_EQ(device.records.WriteSnapshot(),
++                devices[0].records.WriteSnapshot());
++      ASSERT_EQ(device.records.Conflicts(), devices[0].records.Conflicts());
++    }
++  };
++
++  // Nobody ever deletes this one.
++  devices[0].records.Set(kOther, kTitle, V("kept"), kNow);
++  devices[0].records.Set(kOther, kAddress, V("kept"), kNow);
++  uint64_t now = kNow;
++  for (int step = 0; step < 150; ++step) {
++    now += static_cast<uint64_t>(pick(5)) * kDay;
++    Device& device = devices[static_cast<size_t>(pick(count))];
++    const Id id = {static_cast<uint8_t>(pick(3)), 9};
++    const std::string value = "value " + base::NumberToString(pick(100));
++    switch (pick(8)) {
++      case 0:
++        device.records.Set(id, kTitle, V(value), now);
++        device.records.Set(id, kAddress, V(value), now);
++        break;
++      case 1:
++        device.records.Set(pick(3) ? id : kOther, kTitle, V(value), now);
++        break;
++      case 2:
++        device.records.Delete(id, now);
++        break;
++      case 3:
++        device.records.Restore(id, now);
++        break;
++      case 4:
++        device.records.Expire(now);
++        break;
++      case 5: {
++        Device& other = devices[static_cast<size_t>(pick(count))];
++        send(other);
++        ASSERT_TRUE(device.records.MergeSnapshot(*other.records.WriteSnapshot())
++                        .has_value());
++        break;
++      }
++      default:
++        receive(device);
++        send(device);
++        device.records.Expire(now);
++        break;
++    }
++    if (testing::Test::HasFatalFailure()) {
++      return;
++    }
++  }
++  finish();
++  if (testing::Test::HasFatalFailure()) {
++    return;
++  }
++  for (Device& device : devices) {
++    ASSERT_TRUE(device.records.Has(kOther));
++    ASSERT_EQ(Text(device.records, kOther, kAddress), "kept");
++  }
++
++  // In the end nothing is left but what is used.
++  for (int i = 0; i < 4; ++i) {
++    now += 200 * kDay;
++    for (Device& device : devices) {
++      device.records.Expire(now);
++    }
++    finish();
++    if (testing::Test::HasFatalFailure()) {
++      return;
++    }
++  }
++  ASSERT_TRUE(devices[0].records.Conflicts().empty());
++  Records clean({0xff});
++  for (const Id& id : devices[0].records.List()) {
++    for (const uint64_t field : {kTitle, kAddress}) {
++      if (const auto* value = devices[0].records.Get(id, field)) {
++        clean.Set(id, field, *value, now);
++      }
++    }
++  }
++  clean.MarkSent(*clean.NextBatch());
++  // The same but for restored marks and the devices.
++  ASSERT_LT(devices[0].records.WriteSnapshot()->size(),
++            clean.WriteSnapshot()->size() + 60u * 5 + 40u * 4);
++}
++
++TEST(StainlessSyncConvergenceTest, DropsTheSameEverywhere) {
++  for (uint32_t seed = 0; seed < 3000; ++seed) {
++    ExpireWithSeed(seed);
++    if (testing::Test::HasFatalFailure()) {
++      return;
++    }
++  }
++}
++
+ void ReadsAnyRecords(const std::vector<uint8_t>& bytes) {
+   Records records({1});
+   records.Set({2}, 1, {3}, kNow);
+   (void)records.ApplyBatch({4}, bytes);
+   if (records.MergeSnapshot(bytes).has_value()) {
+-    records.MarkSent(records.NextBatch()->last_time);
++    records.MarkSent(*records.NextBatch());
+     Records other({5});
+     EXPECT_TRUE(other.MergeSnapshot(*records.WriteSnapshot()).has_value());
+   }

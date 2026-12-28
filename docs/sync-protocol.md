@@ -137,23 +137,30 @@ conflicts if their value differs. If two have the same time, the higher device I
   the list of one of them. So a change that the deletion did not see keeps the record.
 - **Values** have at most 64 KiB. Their meaning depends on the kind and field.
 
-The content is `[1, devices, seen, records]`:
+The content is `[1, devices, seen, dropped, records]`:
 
 | Part | Content |
 | --- | --- |
 | Devices | The IDs that the rest names by their position in this list |
 | Seen | For a snapshot, `[device, time]` for the last write of each device that its author applied. Empty in a batch |
+| Dropped | `[device, time]` of writes that are too old to keep. Empty in a snapshot |
 | Records | `[ID, fields]`, with each field as `[number, writes]` |
-| Write | `[device, time, value, saw]`, where `saw` lists `[device, time]`. In a snapshot, only deletions have that list |
+| Write | `[device, time, value, saw]`, where `saw` lists `[device, time]`. In a snapshot, only deletions have that list, and only with writes that are still there |
 
-All lists are sorted, without duplicates: devices and records by ID, fields by number, writes and `saw` by time, then
-device. Records and fields are never empty.
+All lists are sorted, without duplicates: devices and records by ID, fields by number, writes, `saw` and `dropped` by
+time, then device. Records and fields are never empty.
 
 - **A batch** only has writes of its author, all later than those in the batches before. The author leaves out writes
   that it replaced itself before sending, and then lists what those saw. A device that has not applied a write of another
   device in `saw` fetches more first.
 - **A snapshot** is only made when the author has nothing left to send. What it has seen but does not have was replaced.
   Two devices merge by keeping a write if both have it, or if one has it and the other has not seen it.
+- **Dropping:** a device that has nothing else to send drops the content of a record 30 days after its deletion, the
+  deletion after 180 days, and writes that lost after 90 days, or the oldest ones if there are more than 500 conflicts. It
+  counts from when it first knew of them itself, and only does so if its clock agrees with the server's. In a record with
+  a deletion that lost, that one goes first, because one of the other writes is what keeps the record.
+- **Keeping:** if a drop, or merging with a snapshot, leaves a field empty in a record that is still in use on this
+  device, it writes the values that it had again. This happens if it changed the record without knowing of the deletion.
 
 ## Requests
 
