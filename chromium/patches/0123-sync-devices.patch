@@ -1,0 +1,1007 @@
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index 57a7982f7f95a9ecd28c7b402bbf7fee6b36c3ea..b5c96edab91baab2c7325023aaa53e9dcf356461 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -111,6 +111,7 @@ source_set("stainless_sync") {
+   deps = [
+     ":bookmarks",
+     "//chrome/browser/bookmarks",
++    "//components/sync_device_info",
+     "//content/public/browser",
+     "//services/network/public/cpp",
+   ]
+@@ -132,7 +133,6 @@ source_set("ui") {
+     "//chrome/browser/device_reauth",
+     "//chrome/browser/profiles:profile",
+     "//components/device_reauth",
+-    "//components/sync_device_info",
+     "//content/public/common",
+   ]
+ }
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index 05dfbf89b3f88e43619485a5ea471b7137934ff6..d78f74ffba43f15867ebb2e1717e3c0eeb8f98ab 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -7,6 +7,7 @@
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/bindings/clone_traits.h"
+ 
+ namespace stainless_sync {
+@@ -82,6 +83,25 @@ void SyncEngine::AnswerDeletions(bool accept) {
+                                base::Unretained(this)));
+ }
+ 
++void SyncEngine::SetDeviceName(std::string name, bool replace) {
++  new_name_.emplace(std::move(name), replace);
++  Next();
++}
++
++void SyncEngine::GetDevices(
++    base::OnceCallback<void(std::vector<mojom::DeviceInfoPtr>)> callback) {
++  using Devices =
++      base::expected<std::vector<mojom::DeviceInfoPtr>, mojom::SyncError>;
++  auto on_devices = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++      base::BindOnce([](Devices devices) {
++        return std::move(devices).value_or({});
++      }).Then(std::move(callback)),
++      Devices());
++  if (worker_) {
++    worker_->GetDevices(std::move(on_devices));
++  }
++}
++
+ void SyncEngine::StartPairing() {
+   if (!worker_ || IsAddingDevice()) {
+     return;
+@@ -161,6 +181,15 @@ void SyncEngine::Next() {
+     DropOld();
+     return;
+   }
++  if (new_name_ && !must_read_) {
++    busy_ = true;
++    may_have_to_send_ = true;
++    const NewName name = *std::exchange(new_name_, std::nullopt);
++    worker_->SetDeviceName(
++        name.text, name.replace, UnixMilliseconds(),
++        base::BindOnce(&SyncEngine::SaveThenDone, base::Unretained(this)));
++    return;
++  }
+   if (may_have_to_send_ && !must_read_ && !send_timer_.IsRunning()) {
+     SendNext();
+     return;
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index ed303ae425ec14a06b8636676304a5417c50efc5..5be11d0fbd26efafc8e2f8d2613d9befbd73e0ab 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -105,6 +105,13 @@ class SyncEngine {
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes);
+   void AnswerDeletions(bool accept);
+ 
++  // Names this device once it read everything. If it has a name, only with
++  // `replace`. The name has to fit IsDeviceName().
++  void SetDeviceName(std::string name, bool replace);
++  // Runs the callback with an empty list if that does not work now.
++  void GetDevices(
++      base::OnceCallback<void(std::vector<mojom::DeviceInfoPtr>)> callback);
++
+   // Makes a code for a new device, and forgets the one before. Not while a
+   // device is being added, and not after the end.
+   void StartPairing();
+@@ -238,6 +245,11 @@ class SyncEngine {
+   std::optional<Page> page_;
+   // Not in the worker yet.
+   std::vector<mojom::BookmarkChangePtr> changes_;
++  struct NewName {
++    std::string text;
++    bool replace;
++  };
++  std::optional<NewName> new_name_;
+   bool must_list_ = true;
+   // Because of something that the client did not do.
+   bool has_unlisted_news_ = true;
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+index eeb26d76c626d70ccb4005557d64825ddbfb9a83..4ddb0029b16607ce678836333f03d20cfd05d6f0 100644
+--- a/chrome/browser/stainless_sync/sync_engine_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -259,6 +259,17 @@ class Device : public SyncEngine::Client {
+   void OnPairingChanged() override {}
+   void AllowOneEntry() override { ADD_FAILURE(); }
+ 
++  // "Name", or "(none)", in the order in which they were added.
++  Titles Names() {
++    base::test::TestFuture<std::vector<mojom::DeviceInfoPtr>> future;
++    engine->GetDevices(future.GetCallback());
++    Titles names;
++    for (const auto& device : future.Get()) {
++      names.push_back(device->name.value_or("(none)"));
++    }
++    return names;
++  }
++
+   Status status() const { return engine->status(); }
+ 
+   const SecretKeys keys = SecretKeys::Derive(Role::kDevice,
+@@ -565,6 +576,46 @@ TEST_F(StainlessSyncEngineTest, ReplacesManyBatchesWithASnapshot) {
+   EXPECT_EQ(server_.sent_snapshots, 2);
+ }
+ 
++TEST_F(StainlessSyncEngineTest, KnowsTheNamesOfDevices) {
++  Start();
++  EXPECT_EQ(a_.Names(), Titles({"(none)", "(none)"}));
++  a_.engine->SetDeviceName("First", /*replace=*/false);
++  b_.engine->SetDeviceName("Second", /*replace=*/false);
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.Names(), Titles({"First", "Second"}));
++  EXPECT_EQ(b_.Names(), Titles({"First", "Second"}));
++  // It has one, and nothing goes out.
++  const size_t sent = server_.batches.size();
++  a_.engine->SetDeviceName("Other", /*replace=*/false);
++  Run(base::Seconds(3));
++  EXPECT_EQ(server_.batches.size(), sent);
++  const int lists = b_.lists;
++  a_.engine->SetDeviceName("New", /*replace=*/true);
++  Run(base::Seconds(3));
++  EXPECT_EQ(b_.Names(), Titles({"New", "Second"}));
++  // So the client hears of it.
++  EXPECT_GT(b_.lists, lists);
++
++  // Without its state, it reads its old name before it takes another.
++  a_.End();
++  a_.state.reset();
++  a_.is_online = false;
++  a_.Start();
++  a_.engine->SetDeviceName("Other", /*replace=*/false);
++  Run(base::Seconds(1));
++  EXPECT_EQ(a_.Names(), Titles({"(none)", "(none)"}));
++  a_.is_online = true;
++  a_.engine->RetryNow();
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.Names(), Titles({"New", "Second"}));
++  EXPECT_EQ(b_.Names(), Titles({"New", "Second"}));
++
++  // The process ended.
++  a_.worker.reset();
++  Run(base::Seconds(1));
++  EXPECT_EQ(a_.Names(), Titles());
++}
++
+ TEST_F(StainlessSyncEngineTest, AsksBeforeManyAreDeleted) {
+   Start();
+   for (const bool accept : {false, true}) {
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+index 75863e51fe8ab9f6879123488b6eed64704275a1..e24cb2df7abddfedba2faf7543d127a1df4f8e24 100644
+--- a/chrome/browser/stainless_sync/sync_page.cc
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -91,6 +91,15 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <button id="keep" type="button">Keep them on all devices</button>
+   </div>
+ 
++  <h2>Devices</h2>
++  <ul id="device-list"></ul>
++  <form id="rename">
++    <label for="new-name">Name of this Mac</label>
++    <input id="new-name" type="text" autocomplete="off" spellcheck="false"
++        required maxlength="100">
++    <button>Rename</button>
++  </form>
++
+   <h2>Add a device</h2>
+   <div data-pairing="none">
+     <button id="add" type="button">Add a device</button>
+@@ -286,8 +295,36 @@ function renderPairing(pairing) {
+                                       '');
+ }
+ 
++function formatDate(milliseconds) {
++  const date = new Date(milliseconds);
++  // The clock of another device can be very wrong.
++  return Number.isNaN(date.getTime()) ? 'at an unknown time' :
++      date.toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
++}
++
++function renderDevices(devices) {
++  $('device-list').replaceChildren(...devices.map(device => {
++    const item = document.createElement('li');
++    const name = document.createElement('bdi');
++    name.textContent = device.name || 'Device without a name';
++    const details = document.createElement('div');
++    details.textContent = 'Added ' + formatDate(device.added) + '. ' +
++        (device.lastChange ?
++            'Last change ' + formatDate(device.lastChange) + '.' :
++            'It has not changed anything.');
++    item.append(name, device.isThis ? ' (this Mac)' : '', details);
++    return item;
++  }));
++  const own = devices.find(device => device.isThis);
++  if (own?.name && document.activeElement !== $('new-name')) {
++    $('new-name').value = own.name;
++  }
++}
++
+ async function update() {
+-  render(await sendWithPromise('getState'));
++  const reply = await sendWithPromise('getState');
++  render(reply);
++  if (reply.state === 'on') renderDevices(await sendWithPromise('getDevices'));
+ }
+ 
+ // Runs `action` with the buttons of the form disabled.
+@@ -340,6 +377,11 @@ onSubmit('join', async () => {
+   await update();
+ });
+ 
++onSubmit('rename', async () => {
++  $('new-name').blur();
++  await sendWithPromise('renameDevice', $('new-name').value);
++});
++
+ onSubmit('confirm', async () => {
+   const groups =
+       [...$('groups').querySelectorAll('input')].map(input => input.value);
+diff --git a/chrome/browser/stainless_sync/sync_pairing_unittest.cc b/chrome/browser/stainless_sync/sync_pairing_unittest.cc
+index f2918244c685eab8a0aa0395943aa22bd02d475b..5f3fa7093869531cb00dfc1d43ddb0fc0bfaf2c7 100644
+--- a/chrome/browser/stainless_sync/sync_pairing_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_pairing_unittest.cc
+@@ -18,6 +18,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/string_view_util.h"
+ #include "base/test/task_environment.h"
++#include "base/test/test_future.h"
+ #include "chrome/browser/stainless_sync/sync_file.h"
+ #include "chrome/browser/stainless_sync/sync_service.h"
+ #include "chrome/browser/stainless_sync/test_platform.h"
+@@ -375,6 +376,12 @@ TEST_F(StainlessSyncPairingTest, AddsADevice) {
+   EXPECT_EQ(b_.joined, true);
+   EXPECT_EQ(b_.titles, Titles({"From the old Mac"}));
+   EXPECT_EQ(a_.devices(), 2u);
++  base::test::TestFuture<std::vector<mojom::DeviceInfoPtr>> list;
++  a_.service->GetDevices(list.GetCallback());
++  ASSERT_EQ(list.Get().size(), 2u);
++  EXPECT_TRUE(list.Get()[0]->is_this);
++  EXPECT_FALSE(list.Get()[1]->is_this);
++  EXPECT_EQ(list.Get()[1]->name, kName);
+ 
+   // It is in the file of the new device.
+   b_.End();
+diff --git a/chrome/browser/stainless_sync/sync_platform.cc b/chrome/browser/stainless_sync/sync_platform.cc
+index beed2326732b116670550d114f4f0c4f943606ff..50540bef331363682db5faea94be8f1cab800c86 100644
+--- a/chrome/browser/stainless_sync/sync_platform.cc
++++ b/chrome/browser/stainless_sync/sync_platform.cc
+@@ -4,8 +4,11 @@
+ 
+ #include <utility>
+ 
++#include "base/functional/bind.h"
+ #include "base/memory/raw_ref.h"
++#include "base/task/thread_pool.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "components/sync_device_info/local_device_info_util.h"
+ #include "content/public/browser/service_process_host.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+@@ -41,6 +44,13 @@ class MacSyncPlatform final : public SyncPlatform {
+         ->GetURLLoaderFactoryForBrowserProcess();
+   }
+ 
++  void GetDeviceName(base::OnceCallback<void(std::string)> callback) override {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock()},
++        base::BindOnce(&syncer::GetPersonalizableDeviceNameBlocking),
++        std::move(callback));
++  }
++
+  private:
+   const raw_ref<Profile> profile_;
+ };
+diff --git a/chrome/browser/stainless_sync/sync_platform.h b/chrome/browser/stainless_sync/sync_platform.h
+index 64e533b584afbd17bca9ddebba2610bd761460d6..ed2c052df849a1a670ce304c751d0a3398d9162c 100644
+--- a/chrome/browser/stainless_sync/sync_platform.h
++++ b/chrome/browser/stainless_sync/sync_platform.h
+@@ -31,6 +31,9 @@ class SyncPlatform {
+   virtual std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) = 0;
+   // The one of the profile, so that its proxy and firewall count.
+   virtual scoped_refptr<network::SharedURLLoaderFactory> GetLoaderFactory() = 0;
++  // What the user calls this Mac. May be empty.
++  virtual void GetDeviceName(
++      base::OnceCallback<void(std::string)> callback) = 0;
+ };
+ 
+ std::unique_ptr<SyncPlatform> CreateSyncPlatform(Profile& profile);
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index 75ad06db4a7bb1f19fb5de83990c4ac09f0e9ab9..b9ec555faad2724a0ce1cc815dd5a1a2dc1dad31 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -8,9 +8,11 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
++#include "base/strings/string_util.h"
+ #include "base/task/thread_pool.h"
+ #include "chrome/browser/stainless_sync/sync_platform.h"
+ #include "chrome/browser/stainless_sync/sync_server.h"
++#include "components/stainless_sync/pairing.h"
+ #include "crypto/random.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+ 
+@@ -105,6 +107,36 @@ void SyncService::AnswerDeletions(bool accept) {
+   engine_->AnswerDeletions(accept);
+ }
+ 
++void SyncService::GetDevices(
++    base::OnceCallback<void(std::vector<mojom::DeviceInfoPtr>)> callback) {
++  if (engine_) {
++    engine_->GetDevices(std::move(callback));
++  } else {
++    std::move(callback).Run({});
++  }
++}
++
++void SyncService::RenameDevice(std::string name) {
++  if (engine_ && IsDeviceName(name)) {
++    engine_->SetDeviceName(std::move(name), /*replace=*/true);
++  }
++}
++
++void SyncService::SuggestDeviceName(
++    base::OnceCallback<void(std::string)> callback) {
++  platform_->GetDeviceName(base::BindOnce([](std::string name) {
++                             base::TruncateUTF8ToByteSize(
++                                 name, kMaxDeviceNameSize, &name);
++                             return name;
++                           }).Then(std::move(callback)));
++}
++
++void SyncService::OnNameSuggested(std::string name) {
++  if (engine_ && IsDeviceName(name)) {
++    engine_->SetDeviceName(std::move(name), /*replace=*/false);
++  }
++}
++
+ void SyncService::StartPairing() {
+   CHECK(engine_);
+   engine_->StartPairing();
+@@ -129,6 +161,7 @@ void SyncService::CreateGroup(std::string_view address,
+   }
+   setup_ = std::make_unique<SyncSetup>(*platform_);
+   is_setup_busy_ = true;
++  device_name_.clear();
+   setup_->CreateGroup(
+       address, base::BindOnce(&SyncService::OnGroupCreated,
+                               base::Unretained(this), std::move(callback)));
+@@ -145,6 +178,7 @@ void SyncService::JoinGroup(std::string_view address,
+   }
+   setup_ = std::make_unique<SyncSetup>(*platform_);
+   is_setup_busy_ = true;
++  device_name_ = name;
+   setup_->Join(address, std::move(code), std::move(name),
+                base::BindOnce(&SyncService::OnJoined, base::Unretained(this),
+                               std::move(callback)));
+@@ -290,6 +324,12 @@ bool SyncService::StartEngine(SyncFile::Contents contents) {
+       std::make_unique<SyncServer>(*address, platform_->GetLoaderFactory(),
+                                    member.id(), RequestSigner(*keys_)),
+       std::move(contents.entries), std::move(state), *this);
++  if (device_name_.empty()) {
++    SuggestDeviceName(base::BindOnce(&SyncService::OnNameSuggested,
++                                     weak_factory_.GetWeakPtr()));
++  } else {
++    OnNameSuggested(device_name_);
++  }
+   return true;
+ }
+ 
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index ed066559014723e7c43567e83d72a5750114b743..de86f580c8bb7f21a1c05d1ba36eb4f7335d0c2f 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -72,6 +72,13 @@ class SyncService
+ 
+   // Only while it is on.
+   void AnswerDeletions(bool accept);
++  // Runs the callback with an empty list if it does not work now.
++  void GetDevices(
++      base::OnceCallback<void(std::vector<mojom::DeviceInfoPtr>)> callback);
++  // Of this Mac in the group. Ignores one that is not possible.
++  void RenameDevice(std::string name);
++  // What the user calls this Mac outside of sync. May be empty.
++  void SuggestDeviceName(base::OnceCallback<void(std::string)> callback);
+   // Only while it is on. See SyncEngine.
+   void StartPairing();
+   void AcceptDevice();
+@@ -131,6 +138,7 @@ class SyncService
+   void Load();
+   void OnLoaded(base::expected<SyncFile::Contents, SyncFile::Error> contents);
+   bool StartEngine(SyncFile::Contents contents);
++  void OnNameSuggested(std::string name);
+   void StopEngine();
+   void SetState(SyncState state);
+ 
+@@ -149,6 +157,9 @@ class SyncService
+   std::unique_ptr<SyncSetup> setup_;
+   bool is_setup_busy_ = false;
+   bool is_saving_group_ = false;
++  // The name that the user chose when joining, for the first engine. Empty for
++  // the one that the Mac has.
++  std::string device_name_;
+ 
+   std::unique_ptr<DeviceKeys> keys_;
+   std::unique_ptr<DeviceSigner> signer_;
+diff --git a/chrome/browser/stainless_sync/sync_service_unittest.cc b/chrome/browser/stainless_sync/sync_service_unittest.cc
+index f27176e8441d964bdb97168b3da9ea056bc63574..74317d97a8898076f6b4e4894992d4b262bfadef 100644
+--- a/chrome/browser/stainless_sync/sync_service_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_service_unittest.cc
+@@ -136,6 +136,14 @@ class StainlessSyncServiceTest : public testing::Test,
+     return result.has_value() ? std::nullopt : std::optional(result.error());
+   }
+ 
++  // Of the only device.
++  std::string DeviceName() {
++    base::test::TestFuture<std::vector<mojom::DeviceInfoPtr>> future;
++    service_->GetDevices(future.GetCallback());
++    return future.Get().empty() ? "(no device)"
++                                : future.Get()[0]->name.value_or("(none)");
++  }
++
+   Status status() const { return service_->engine()->status(); }
+ 
+   // SyncService::Observer:
+@@ -282,6 +290,34 @@ TEST_F(StainlessSyncServiceTest, KeepsWhatItSynced) {
+   EXPECT_EQ(world_.workers, 2);
+ }
+ 
++TEST_F(StainlessSyncServiceTest, NamesThisMac) {
++  Start();
++  EXPECT_EQ(DeviceName(), "(no device)");
++  End();
++  Join();
++  Start();
++  EXPECT_EQ(DeviceName(), "(none)");
++  End();
++  world_.name = "Synthetic Mac";
++  Start();
++  EXPECT_EQ(DeviceName(), "Synthetic Mac");
++  service_->RenameDevice("Mine");
++  service_->RenameDevice("");
++  service_->RenameDevice("a\nb");
++  service_->RenameDevice(std::string(101, 'x'));
++  Run(base::Seconds(3));
++  EXPECT_EQ(DeviceName(), "Mine");
++  End();
++  Start();
++  EXPECT_EQ(DeviceName(), "Mine");
++  EXPECT_EQ(status(), Status::kUpToDate);
++
++  world_.name = std::string(200, 'x');
++  base::test::TestFuture<std::string> suggested;
++  service_->SuggestDeviceName(suggested.GetCallback());
++  EXPECT_EQ(suggested.Get(), std::string(100, 'x'));
++}
++
+ TEST_F(StainlessSyncServiceTest, GoesOnWhenTheNetworkIsBack) {
+   Join();
+   world_.is_online = false;
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+index 01d17757e72c34d427e4e5f72c47ceeeb2f6ccd2..92fe2948a11fefc016c1d9278fb01113db160a16 100644
+--- a/chrome/browser/stainless_sync/sync_ui.cc
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -14,7 +14,6 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
+ #include "base/strings/string_util.h"
+-#include "base/task/thread_pool.h"
+ #include "base/values.h"
+ #include "chrome/browser/device_reauth/chrome_device_authenticator_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -24,7 +23,7 @@
+ #include "chrome/browser/stainless_sync/sync_url.h"
+ #include "components/device_reauth/device_authenticator.h"
+ #include "components/device_reauth/device_authenticator_common.h"
+-#include "components/sync_device_info/local_device_info_util.h"
++#include "components/stainless_sync/pairing.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_data_source.h"
+@@ -34,9 +33,6 @@
+ namespace stainless_sync {
+ namespace {
+ 
+-// In bytes.
+-constexpr size_t kMaxDeviceName = 100;
+-
+ const char* Name(SyncState state) {
+   switch (state) {
+     case SyncState::kLoading:
+@@ -181,6 +177,12 @@ base::DictValue ToValue(const SetupFailure& failure) {
+   return value;
+ }
+ 
++std::string ToDeviceName(const std::string& typed) {
++  std::string name;
++  base::TruncateUTF8ToByteSize(typed, kMaxDeviceNameSize, &name);
++  return name;
++}
++
+ class SyncHandler final : public content::WebUIMessageHandler,
+                           public SyncService::Observer {
+  public:
+@@ -193,6 +195,8 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     Register("confirmGroup", 4, &SyncHandler::ConfirmGroup);
+     Register("cancelSetup", 1, &SyncHandler::CancelSetup);
+     Register("getDeviceName", 1, &SyncHandler::GetDeviceName);
++    Register("getDevices", 1, &SyncHandler::GetDevices);
++    Register("renameDevice", 2, &SyncHandler::RenameDevice);
+     Register("joinGroup", 4, &SyncHandler::JoinGroup);
+     Register("startPairing", 1, &SyncHandler::StartPairing);
+     Register("acceptDevice", 1, &SyncHandler::AcceptDevice);
+@@ -216,6 +220,10 @@ class SyncHandler final : public content::WebUIMessageHandler,
+ 
+   // SyncService::Observer:
+   void OnSyncChanged() override { FireWebUIListener("sync-changed"); }
++  void OnSyncedBookmarks(const std::vector<mojom::BookmarkPtr>&) override {
++    // Names may be new too.
++    FireWebUIListener("sync-changed");
++  }
+ 
+  private:
+   using Method = void (SyncHandler::*)(SyncService&,
+@@ -350,28 +358,54 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     ResolveJavascriptCallback(callback, base::DictValue());
+   }
+ 
+-  void GetDeviceName(SyncService&,
++  void GetDeviceName(SyncService& sync,
+                      const base::Value& callback,
+                      const base::ListValue&) {
+-    base::ThreadPool::PostTaskAndReplyWithResult(
+-        FROM_HERE, {base::MayBlock()},
+-        base::BindOnce(&syncer::GetPersonalizableDeviceNameBlocking),
+-        base::BindOnce(&SyncHandler::SendDeviceName, weak_.GetWeakPtr(),
+-                       callback.Clone()));
++    sync.SuggestDeviceName(base::BindOnce(
++        &SyncHandler::SendDeviceName, weak_.GetWeakPtr(), callback.Clone()));
+   }
+ 
+   void SendDeviceName(base::Value callback, std::string name) {
+     ResolveJavascriptCallback(callback, name);
+   }
+ 
++  void GetDevices(SyncService& sync,
++                  const base::Value& callback,
++                  const base::ListValue&) {
++    sync.GetDevices(base::BindOnce(&SyncHandler::SendDevices,
++                                   weak_.GetWeakPtr(), callback.Clone()));
++  }
++
++  void SendDevices(base::Value callback,
++                   std::vector<mojom::DeviceInfoPtr> devices) {
++    base::ListValue list;
++    for (const auto& device : devices) {
++      list.Append(
++          base::DictValue()
++              .Set("isThis", device->is_this)
++              .Set("name", device->name.value_or(""))
++              .Set("added",
++                   static_cast<double>(device->added_unix_seconds) * 1000)
++              .Set("lastChange",
++                   static_cast<double>(device->last_change_unix_milliseconds)));
++    }
++    ResolveJavascriptCallback(callback, list);
++  }
++
++  void RenameDevice(SyncService& sync,
++                    const base::Value& callback,
++                    const base::ListValue& args) {
++    sync.RenameDevice(ToDeviceName(args[1].GetString()));
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
+   void JoinGroup(SyncService& sync,
+                  const base::Value& callback,
+                  const base::ListValue& args) {
+     AbandonSetup();
+     setting_up_ = true;
+-    std::string name;
+-    base::TruncateUTF8ToByteSize(args[3].GetString(), kMaxDeviceName, &name);
+-    sync.JoinGroup(args[1].GetString(), args[2].GetString(), std::move(name),
++    sync.JoinGroup(args[1].GetString(), args[2].GetString(),
++                   ToDeviceName(args[3].GetString()),
+                    base::BindOnce(&SyncHandler::OnJoined, weak_.GetWeakPtr(),
+                                   callback.Clone()));
+   }
+diff --git a/chrome/browser/stainless_sync/test_platform.cc b/chrome/browser/stainless_sync/test_platform.cc
+index fc603671257a4101123b0247744cae689692da35..a84d20d4a8ebffbaa41acac1ac74983b2a5ccfd4 100644
+--- a/chrome/browser/stainless_sync/test_platform.cc
++++ b/chrome/browser/stainless_sync/test_platform.cc
+@@ -76,4 +76,9 @@ FakePlatform::GetLoaderFactory() {
+       &mac_->factory);
+ }
+ 
++void FakePlatform::GetDeviceName(
++    base::OnceCallback<void(std::string)> callback) {
++  std::move(callback).Run(mac_->name);
++}
++
+ }  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/test_platform.h b/chrome/browser/stainless_sync/test_platform.h
+index c98ac06463b3ce677e84c464b085eedbfe010a24..85e66581b0c0d94894a3390f832574d970876ea6 100644
+--- a/chrome/browser/stainless_sync/test_platform.h
++++ b/chrome/browser/stainless_sync/test_platform.h
+@@ -25,6 +25,7 @@ struct FakeMac {
+   network::TestURLLoaderFactory factory;
+   std::unique_ptr<SyncWorker> worker;
+   int workers = 0;
++  std::string name;
+   bool workers_end = false;
+ };
+ 
+@@ -37,6 +38,7 @@ class FakePlatform : public SyncPlatform {
+   std::unique_ptr<DeviceKeys> CreateKeys() override;
+   std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) override;
+   scoped_refptr<network::SharedURLLoaderFactory> GetLoaderFactory() override;
++  void GetDeviceName(base::OnceCallback<void(std::string)> callback) override;
+ 
+  private:
+   const raw_ref<FakeMac> mac_;
+diff --git a/components/stainless_sync/pairing.cc b/components/stainless_sync/pairing.cc
+index d4b4e335cc2d8f18d70cf92bd5692683d705366a..d17e2ae72d6bb2fcb9b6b829a6d705b038476c35 100644
+--- a/components/stainless_sync/pairing.cc
++++ b/components/stainless_sync/pairing.cc
+@@ -34,13 +34,16 @@ bool HasControlCharacter(std::string_view text) {
+ 
+ }  // namespace
+ 
+-bool JoinRequest::IsValid() const {
+-  return member.role == Role::kDevice && member.IsValid() && !name.empty() &&
+-         name.size() <= kMaxDeviceNameSize &&
++bool IsDeviceName(std::string_view name) {
++  return !name.empty() && name.size() <= kMaxDeviceNameSize &&
+          base::IsStringUTF8AllowingNoncharacters(name) &&
+          !HasControlCharacter(name);
+ }
+ 
++bool JoinRequest::IsValid() const {
++  return member.role == Role::kDevice && member.IsValid() && IsDeviceName(name);
++}
++
+ // static
+ JoinAnswer JoinAnswer::For(const Group& group) {
+   return {group.id(), group.last_entry(), group.last_hash()};
+diff --git a/components/stainless_sync/pairing.h b/components/stainless_sync/pairing.h
+index 8287df7517c0e012863201d25c5da620a68c88e2..f90f54e761f0cba3ebb42ed810af3b8a7eff7e3b 100644
+--- a/components/stainless_sync/pairing.h
++++ b/components/stainless_sync/pairing.h
+@@ -22,6 +22,9 @@ class Group;
+ inline constexpr size_t kMaxPairingSize = 1024;
+ inline constexpr size_t kMaxDeviceNameSize = 100;
+ 
++// Whether it is UTF-8, not empty or too long, and has no control characters.
++bool IsDeviceName(std::string_view name);
++
+ // What a new device sends to a paired one.
+ struct JoinRequest {
+   // A device with a name of 1 to 100 bytes without control characters.
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index 27cb7a9abf8d9bae6e161539685d4aa13a34d74b..613da5001fdf41906aeccac4f08a90dd40c46538 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -85,6 +85,18 @@ struct GroupState {
+   array<GroupMember> members;
+ };
+ 
++// A device that belongs to the group now.
++struct DeviceInfo {
++  Id id;
++  bool is_this;
++  // Without control characters. The device chose it. Nothing if it has none, or
++  // not yet.
++  string? name;
++  uint64 added_unix_seconds;
++  // By its own clock. 0 if it never changed anything.
++  uint64 last_change_unix_milliseconds;
++};
++
+ struct EntryWithRecoveryKey {
+   // The next entry of the list. It counts once the server took it.
+   array<uint8> entry;
+@@ -295,6 +307,12 @@ interface SyncWorker {
+   AnswerDeletions(bool accept, uint64 unix_milliseconds)
+       => result<SyncState, SyncError>;
+ 
++  // In the order in which they were added.
++  GetDevices() => result<array<DeviceInfo>, SyncError>;
++  // Of this device. If it has a name, only with `replace`.
++  SetDeviceName(string name, bool replace, uint64 unix_milliseconds)
++      => result<SyncState, SyncError>;
++
+   // Folders come before what is in them, and items in their order.
+   GetBookmarks() => result<array<Bookmark>, SyncError>;
+   // Does all of them, or none if one is not possible.
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index 558db509cec24b60d45e72f5be0ae56b5e53307b..8b5cef4679585c50ab7d31dfc23b6d1009941743 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -22,6 +22,8 @@ constexpr uint8_t kExistsValue = 1;
+ // Far more than any clock says, and far from an overflow.
+ constexpr uint64_t kMaxTime = uint64_t{1} << 63;
+ 
++// Of a time, after the milliseconds.
++constexpr int kCounterBits = 16;
+ constexpr uint64_t kDay = uint64_t{24} * 60 * 60 * 1000;
+ constexpr uint64_t kContentTime = 30 * kDay;
+ constexpr uint64_t kConflictTime = 90 * kDay;
+@@ -176,6 +178,10 @@ bool Records::HasChanges() const {
+   return SeenOf(device_) > sent_;
+ }
+ 
++uint64_t Records::LastWrite(const Id& device) const {
++  return SeenOf(device) >> kCounterBits;
++}
++
+ std::optional<Records::Batch> Records::NextBatch() const {
+   struct Unsent {
+     Id record;
+@@ -728,8 +734,9 @@ void Records::Change(const Id& record,
+                      uint64_t unix_milliseconds) {
+   CHECK_LE(value.size(), kMaxValueSize);
+   // Also right with a clock that is wrong by years.
+-  clock_ =
+-      std::max(clock_ + 1, std::min(unix_milliseconds, kMaxTime >> 17) << 16);
++  clock_ = std::max(clock_ + 1,
++                    std::min(unix_milliseconds, kMaxTime >> (kCounterBits + 1))
++                        << kCounterBits);
+   Writes& writes = records_[record][field];
+   Write write;
+   write.value = std::move(value);
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index b20f96b03cee356b6f32b8ab60a5296fc528cffd..44d0ed1a12bfd98aeb72df1a23bf3f1223428b1a 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -80,6 +80,10 @@ class Records {
+   // Only of records that are not deleted, and only for other values.
+   std::vector<Conflict> Conflicts() const;
+ 
++  // When a device last wrote something, in Unix milliseconds by its clock, as
++  // far as this one knows. 0 if it never did.
++  uint64_t LastWrite(const Id& device) const;
++
+   // Changes by the user. Fields count from 1. Nothing is written if the value
+   // is the same.
+   void Set(const Id& record,
+diff --git a/components/stainless_sync/store.cc b/components/stainless_sync/store.cc
+index 20cdb2587c3e062bb66e39e17839087c6da1cd7f..1f66891355123ab73e6903446033c85adb09382d 100644
+--- a/components/stainless_sync/store.cc
++++ b/components/stainless_sync/store.cc
+@@ -56,6 +56,14 @@ const Records& Store::records(Kind kind) const {
+   return records_.at(kind);
+ }
+ 
++uint64_t Store::LastWrite(const Id& device) const {
++  uint64_t last = 0;
++  for (const auto& [kind, records] : records_) {
++    last = std::max(last, records.LastWrite(device));
++  }
++  return last;
++}
++
+ Result<void> Store::Apply(const OpenedData& data) {
+   if (!data.kind || !HasRecords(*data.kind)) {
+     return base::ok();
+diff --git a/components/stainless_sync/store.h b/components/stainless_sync/store.h
+index 11b29d129cc0ad502d86d4455292be6c038bb733..e66eb48964a6d226349d09cec1e67ec87c29fedc 100644
+--- a/components/stainless_sync/store.h
++++ b/components/stainless_sync/store.h
+@@ -43,6 +43,9 @@ class Store {
+   Records& records(Kind kind);
+   const Records& records(Kind kind) const;
+ 
++  // Of any kind. See Records::LastWrite().
++  uint64_t LastWrite(const Id& device) const;
++
+   // Where to go on reading. It starts at 0 again if a newer version of
+   // Stainless knows more kinds, because the one before skipped them.
+   uint64_t server_position() const { return server_position_; }
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index b735860d646877e0ca8f2250a8a8e86c14bcddec..4bdd5bf350b61aa10e2c7c86e151aafe5dca6b50 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "components/stainless_sync/worker/sync_worker.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <map>
+ #include <string>
+@@ -10,6 +11,7 @@
+ #include "base/functional/bind.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "components/stainless_sync/bookmarks.h"
++#include "components/stainless_sync/pairing.h"
+ #include "components/stainless_sync/requests.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ 
+@@ -59,6 +61,9 @@ SyncError ToMojom(Error error) {
+   }
+ }
+ 
++// The record of a device has its ID. Part of the format.
++constexpr uint64_t kDeviceNameField = 1;
++
+ base::unexpected<SyncError> Failed(Error error) {
+   return base::unexpected(ToMojom(error));
+ }
+@@ -620,6 +625,57 @@ void SyncWorker::AnswerDeletions(bool accept,
+   std::move(callback).Run(SaveState());
+ }
+ 
++void SyncWorker::GetDevices(GetDevicesCallback callback) {
++  if (!store_) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const Records& names = store_->records(Kind::kDevices);
++  std::vector<mojom::DeviceInfoPtr> result;
++  std::vector<std::pair<uint64_t, Id>> order;
++  for (const auto& [id, record] : group_->records()) {
++    if (record.member.role == Role::kDevice && !record.removed) {
++      order.emplace_back(record.added, id);
++    }
++  }
++  std::ranges::sort(order);
++  for (const auto& [added, id] : order) {
++    auto device = mojom::DeviceInfo::New();
++    device->id = id;
++    device->is_this = id == device_->id();
++    if (const Records::Value* name = names.Get(id, kDeviceNameField)) {
++      std::string text(name->begin(), name->end());
++      if (IsDeviceName(text)) {
++        device->name = std::move(text);
++      }
++    }
++    device->added_unix_seconds = group_->records().at(id).added_unix_seconds;
++    device->last_change_unix_milliseconds = store_->LastWrite(id);
++    result.push_back(std::move(device));
++  }
++  std::move(callback).Run(std::move(result));
++}
++
++void SyncWorker::SetDeviceName(const std::string& name,
++                               bool replace,
++                               uint64_t unix_milliseconds,
++                               SetDeviceNameCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  if (!IsDeviceName(name)) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotAllowed));
++    return;
++  }
++  Records& names = store_->records(Kind::kDevices);
++  if (replace || !names.Get(device_->id(), kDeviceNameField)) {
++    names.Set(device_->id(), kDeviceNameField, {name.begin(), name.end()},
++              unix_milliseconds);
++  }
++  std::move(callback).Run(SaveState());
++}
++
+ void SyncWorker::GetBookmarks(GetBookmarksCallback callback) {
+   if (!IsReady()) {
+     std::move(callback).Run(base::unexpected(SyncError::kNotReady));
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index b089fe5bb1bbc4913b43187dc39cf5ae2ac3d8e3..8091208c2d426aa901f2afe85917adea4eff86eb 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -89,6 +89,11 @@ class SyncWorker : public mojom::SyncWorker {
+   void AnswerDeletions(bool accept,
+                        uint64_t unix_milliseconds,
+                        AnswerDeletionsCallback callback) override;
++  void GetDevices(GetDevicesCallback callback) override;
++  void SetDeviceName(const std::string& name,
++                     bool replace,
++                     uint64_t unix_milliseconds,
++                     SetDeviceNameCallback callback) override;
+   void GetBookmarks(GetBookmarksCallback callback) override;
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes,
+                        uint64_t unix_milliseconds,
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index c3aa669d7978991b0094f2f33beccb6fab1005c7..491a47c6dacc663a40443885ce99217f4d715558 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -9,6 +9,8 @@
+ 
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
++#include "components/stainless_sync/data.h"
++#include "components/stainless_sync/records.h"
+ #include "components/stainless_sync/worker/test_support.h"
+ #include "mojo/core/test/scoped_mojo_support.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -127,6 +129,21 @@ class StainlessSyncWorkerTest : public testing::Test {
+     entries_.push_back(entry);
+   }
+ 
++  Group ReplayGroup() const {
++    std::vector<Entry> list;
++    for (const auto& entry : entries_) {
++      list.push_back(*Entry::Parse(entry));
++    }
++    return *Group::Replay(list);
++  }
++
++  GroupKeys KeysOfSecond() const {
++    const Group group = ReplayGroup();
++    const Id id = second_.keys.id();
++    return *GroupKeys::Unlock(
++        group, id, *second_.keys.Agree(*GroupKeys::PeerKey(group, id)));
++  }
++
+   base::test::TaskEnvironment environment_;
+   mojo::core::test::ScopedMojoSupport mojo_support_;
+   Device first_;
+@@ -300,6 +317,63 @@ TEST_F(StainlessSyncWorkerTest, PairsANewDevice) {
+   EXPECT_EQ((*page)->data.size(), 1u);
+ }
+ 
++TEST_F(StainlessSyncWorkerTest, ListsDevices) {
++  AddSecond();
++  constexpr uint64_t kTime = uint64_t{kNow} * 1000 + 5;
++  const auto list = [&] {
++    return *Get<std::vector<mojom::DeviceInfoPtr>>(
++        [&](auto callback) { first_.remote->GetDevices(std::move(callback)); });
++  };
++  first_.remote->LoadState(std::nullopt, base::DoNothing());
++  auto devices = list();
++  ASSERT_EQ(devices.size(), 2u);
++  EXPECT_EQ(devices[0]->id, first_.keys.id());
++  EXPECT_TRUE(devices[0]->is_this);
++  EXPECT_EQ(devices[0]->added_unix_seconds, kNow);
++  EXPECT_EQ(devices[0]->last_change_unix_milliseconds, 0u);
++  EXPECT_EQ(devices[1]->id, second_.keys.id());
++  EXPECT_FALSE(devices[1]->is_this);
++
++  const auto set_name = [&](const std::string& name) {
++    return Get<mojom::SyncStatePtr>([&](auto callback) {
++      first_.remote->SetDeviceName(name, /*replace=*/true, kTime,
++                                   std::move(callback));
++    });
++  };
++  EXPECT_EQ(set_name("a\nb").error(), SyncError::kNotAllowed);
++  EXPECT_TRUE(set_name("First").has_value());
++
++  // Another device can send any name.
++  Records names(second_.keys.id());
++  uint64_t number = 0;
++  Bytes sent;
++  const auto send = [&](std::string_view name) {
++    names.Set(second_.keys.id(), 1, ToVector(base::as_byte_span(name)), kTime);
++    const auto batch = names.NextBatch();
++    names.MarkSent(*batch);
++    const auto sealed = SealData(
++        ReplayGroup(), KeysOfSecond(), second_.keys.id(), Kind::kDevices,
++        Position::Batch(number + 1, number), batch->content);
++    ++number;
++    sent = sealed->Finish(second_.keys.Sign(sealed->Message()));
++    const auto read = Get<mojom::ReadResultPtr>([&](auto callback) {
++      first_.remote->ReadBatches(
++          mojo_base::BigBuffer(stainless_sync::PageAnswer(
++              {}, {{number, sent}}, /*has_more=*/false, number)),
++          kTime, std::move(callback));
++    });
++    EXPECT_FALSE((*read)->error);
++  };
++  send("Second");
++  devices = list();
++  EXPECT_EQ(devices[0]->name, "First");
++  EXPECT_EQ(devices[0]->last_change_unix_milliseconds, kTime);
++  EXPECT_EQ(devices[1]->name, "Second");
++  EXPECT_EQ(devices[1]->last_change_unix_milliseconds, kTime);
++  send("Second\nline");
++  EXPECT_EQ(list()[1]->name, std::nullopt);
++}
++
+ TEST_F(StainlessSyncWorkerTest, RemovesDevicesAndReplacesTheRecoveryKey) {
+   AddSecond();
+   const auto remove = [&](const Id& id) {

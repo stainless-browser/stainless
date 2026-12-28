@@ -1712,6 +1712,14 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         if ($('add').getBoundingClientRect().height === 0) {
             throw new Error('The page cannot add a device');
         }
+        const devices = () => [...$('device-list').children].map(item => item.innerText);
+        await until(() => devices().length === 2 && devices()[1].startsWith('Synthetic Mac (this Mac)'));
+        if (!devices()[0].startsWith('Device without a name')) {
+            throw new Error('The page lists ' + devices());
+        }
+        $('new-name').value = 'Renamed Mac';
+        submit('rename');
+        await until(() => devices()[1].startsWith('Renamed Mac (this Mac)'));
         return {};
     "#,
     )?;

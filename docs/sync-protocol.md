@@ -123,8 +123,8 @@ previous one. If it names a later one, something is missing. A snapshot moves th
 
 ## Records
 
-The content of batches and snapshots of bookmarks and settings. A record has a random ID of 16 bytes and numbered
-fields. So far only the browser's code reads it; for the server and the Rust library it is just bytes.
+The content of batches and snapshots of bookmarks, settings and the names of devices. A record has a random ID of 16
+bytes and numbered fields. So far only the browser's code reads it; for the server and the Rust library it is just bytes.
 
 A **write** is a new value for a field. It has a time, its device, and a list of the writes that its author saw and
 replaces. A field has all writes that no other write replaced. The latest one is used, and others that are left are
@@ -161,6 +161,11 @@ time, then device. Records and fields are never empty.
   a deletion that lost, that one goes first, because one of the other writes is what keeps the record.
 - **Keeping:** if a drop, or merging with a snapshot, leaves a field empty in a record that is still in use on this
   device, it writes the values that it had again. This happens if it changed the record without knowing of the deletion.
+
+### Devices
+
+The record of a device has the device's ID. Field 1 is its name: UTF-8 with 1 to 100 bytes and no control characters. Any
+device of the group can write it, so a name proves nothing. A device whose name is missing or not valid is shown without one.
 
 ### Bookmarks
 
