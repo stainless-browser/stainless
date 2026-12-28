@@ -1736,6 +1736,39 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         Ok(batches()? > before)
     })?;
     until("the bookmarks after joining", &|| stored(true))?;
+    driver.post(session, "/url", json!({"url": "chrome://bookmarks/"}))?;
+    let deleted = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+                const [title, done] = arguments;
+                chrome.bookmarks.search({title})
+                    .then(([node]) => chrome.bookmarks.remove(node.id))
+                    .then(() => done({}), error => done({error: String(error)}));
+            "#,
+            "args": [SYNCED_BOOKMARK]
+        }),
+    )?;
+    ensure!(deleted["error"].is_null(), "Cannot delete it: {deleted}");
+    driver.post(session, "/url", json!({"url": "chrome://sync/"}))?;
+    // It is sent after 10 seconds, in which the user can undo it.
+    run(
+        "restoring a deleted bookmark",
+        &r#"
+        const items = () => [...$('deleted-list').children];
+        await until(() => items().length === 1);
+        const text = items()[0].innerText;
+        if (!text.startsWith(TITLE) || !text.includes('on this Mac')) {
+            throw new Error('The page lists ' + text);
+        }
+        items()[0].querySelector('button').click();
+        await until(() => items().length === 0 && !$('no-deleted').hidden);
+        return {};
+    "#
+        .replace("TITLE", &json!(SYNCED_BOOKMARK).to_string()),
+    )?;
+    until("the restored bookmark", &|| stored(true))?;
     // The client cannot read bookmarks, so it cannot use its own command here.
     let own = first.id();
     drop(first);
