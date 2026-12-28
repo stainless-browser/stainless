@@ -79,6 +79,10 @@ flowchart LR
   it gets the state to store first.
 - **Requests to the server** go through the network context of the profile, so its proxy and its firewall count. They
   have no cookies, need https unless the server is on this Mac, and never follow a redirect to another address.
+- **When:** a waiting request at the server brings news within seconds. Changes of this device go out after 2 seconds,
+  together. After an error it tries again after 5 seconds, then after longer and longer times up to 15 minutes. Local
+  changes are stored meanwhile. Old data is dropped once a day, and only while this Mac's clock and the server's differ by
+  at most 5 minutes.
 - **The browser process** applies changes to bookmarks and settings, which it holds in plaintext anyway. It checks each
   change once more: known kind, known field, valid address, within limits.
 - **Chromium's own sync** is not used for the protocol, keys or server. Its conflict handling picks the local or the remote value
@@ -305,7 +309,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
 4. Merging, with random tests on many devices: records, conflicts, deletions, the time limits, when to
    ask before large deletions, and folders (*in the source*)
 5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
-   worker, and the browser's requests to the server are *in the source*
+   worker, the browser's requests to the server, and the engine that decides when to send and read are *in the
+   source*
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault

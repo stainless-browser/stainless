@@ -1,0 +1,1768 @@
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index a0641c8a2c93cbb93f0d03438256858e900abcc9..b28c55f846b70657f798f541db6d54faec088f70 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -20,13 +20,32 @@ source_set("server") {
+   ]
+ }
+ 
++source_set("engine") {
++  sources = [
++    "sync_engine.cc",
++    "sync_engine.h",
++  ]
++  public_deps = [
++    ":server",
++    "//base",
++    "//components/stainless_sync/public/mojom",
++    "//mojo/public/cpp/bindings",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "sync_server_unittest.cc" ]
++  sources = [
++    "sync_engine_unittest.cc",
++    "sync_server_unittest.cc",
++  ]
+   deps = [
++    ":engine",
+     ":server",
+     "//base/test:test_support",
+     "//components/stainless_sync",
++    "//components/stainless_sync:test_support",
++    "//components/stainless_sync:worker",
+     "//mojo/core/test:test_support",
+     "//mojo/public/cpp/system",
+     "//net",
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..85bb98d7b5351c1b195ba08535e14f433eeb6984
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -0,0 +1,523 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_engine.h"
++
++#include <algorithm>
++#include <iterator>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "mojo/public/cpp/bindings/clone_traits.h"
++
++namespace stainless_sync {
++namespace {
++
++using mojom::SyncError;
++
++// How long the server may wait for news.
++constexpr base::TimeDelta kWait = base::Seconds(50);
++// A server that answers faster without news would be asked all the time.
++constexpr base::TimeDelta kShortestWait = base::Seconds(5);
++// To send changes that belong together at once.
++constexpr base::TimeDelta kSendDelay = base::Seconds(2);
++constexpr base::TimeDelta kFirstRetry = base::Seconds(5);
++constexpr base::TimeDelta kLastRetry = base::Minutes(15);
++constexpr base::TimeDelta kDropInterval = base::Days(1);
++constexpr base::TimeDelta kClockTolerance = base::Minutes(5);
++
++uint64_t UnixMilliseconds() {
++  return static_cast<uint64_t>(
++      std::max<int64_t>(0, base::Time::Now().InMillisecondsSinceUnixEpoch()));
++}
++
++}  // namespace
++
++SyncEngine::SyncEngine(mojo::PendingRemote<mojom::SyncWorker> worker,
++                       mojom::PublicKeysPtr device,
++                       mojo::PendingRemote<mojom::DeviceSigner> signer,
++                       std::unique_ptr<SyncServer> server,
++                       Entries entries,
++                       std::optional<mojo_base::BigBuffer> state,
++                       Client& client)
++    : client_(client),
++      server_(std::move(server)),
++      worker_(std::move(worker)),
++      first_state_(std::move(state)),
++      entry_count_(entries.size()) {
++  worker_.set_disconnect_handler(
++      base::BindOnce(&SyncEngine::OnWorkerGone, base::Unretained(this)));
++  worker_->Start(std::move(device), std::move(signer));
++  worker_->LoadEntries(
++      std::move(entries),
++      base::BindOnce(&SyncEngine::OnEntriesLoaded, base::Unretained(this)));
++}
++
++SyncEngine::~SyncEngine() = default;
++
++void SyncEngine::ChangeBookmarks(
++    std::vector<mojom::BookmarkChangePtr> changes) {
++  std::ranges::move(changes, std::back_inserter(changes_));
++  Next();
++}
++
++void SyncEngine::AnswerDeletions(bool accept) {
++  if (status_ != Status::kAsking || busy_) {
++    return;
++  }
++  busy_ = true;
++  worker_->AnswerDeletions(accept, UnixMilliseconds(),
++                           base::BindOnce(
++                               [](SyncEngine* engine, StateResult state) {
++                                 engine->deleted_bookmarks_ = 0;
++                                 engine->must_list_ = true;
++                                 engine->may_have_to_send_ = true;
++                                 engine->must_read_ = true;
++                                 engine->SetStatus(Status::kSyncing);
++                                 engine->SaveThenDone(std::move(state));
++                               },
++                               base::Unretained(this)));
++}
++
++void SyncEngine::RetryNow() {
++  if (retry_timer_.IsRunning()) {
++    retry_timer_.FireNow();
++  }
++}
++
++void SyncEngine::Done() {
++  busy_ = false;
++  Next();
++}
++
++void SyncEngine::Next() {
++  if (busy_ || status_ == Status::kAsking) {
++    return;
++  }
++  // These work without the server.
++  if (!changes_.empty()) {
++    ApplyChanges();
++    return;
++  }
++  if (must_list_ && !has_more_) {
++    ListBookmarks();
++    return;
++  }
++  if (retry_timer_.IsRunning()) {
++    return;
++  }
++  if (page_) {
++    ReadPage();
++    return;
++  }
++  if (may_drop_ && (last_drop_.is_null() ||
++                    base::TimeTicks::Now() - last_drop_ >= kDropInterval)) {
++    DropOld();
++    return;
++  }
++  if (may_have_to_send_ && !must_read_ && !send_timer_.IsRunning()) {
++    SendNext();
++    return;
++  }
++  if (!polling_) {
++    Poll();
++  }
++  if (!must_read_ && !may_have_to_send_) {
++    SetStatus(Status::kUpToDate);
++  }
++}
++
++void SyncEngine::OnEntriesLoaded(
++    base::expected<mojom::GroupStatePtr, SyncError> group) {
++  if (!group.has_value()) {
++    worker_error_ = group.error();
++    Stop(Status::kStopped);
++    return;
++  }
++  client_->OnGroupChanged(**group);
++  if (!(*group)->is_member) {
++    Stop(Status::kRemoved);
++    return;
++  }
++  worker_->LoadState(
++      std::exchange(first_state_, std::nullopt),
++      base::BindOnce(&SyncEngine::OnStateLoaded, base::Unretained(this)));
++}
++
++void SyncEngine::OnStateLoaded(base::expected<uint64_t, SyncError> position) {
++  if (!position.has_value()) {
++    worker_error_ = position.error();
++    Stop(Status::kStopped);
++    return;
++  }
++  position_ = *position;
++  Done();
++}
++
++void SyncEngine::Poll() {
++  polling_ = true;
++  const bool wait = !must_read_;
++  server_->GetBatches(
++      position_, entry_count_, wait ? kWait : base::TimeDelta(),
++      base::BindOnce(&SyncEngine::OnPolled, base::Unretained(this),
++                     base::TimeTicks::Now(), wait));
++}
++
++void SyncEngine::OnPolled(base::TimeTicks start,
++                          bool waited,
++                          ServerResult reply) {
++  polling_ = false;
++  if (!reply.has_value()) {
++    // A step that is running goes on. If it fails too, that is one failure.
++    if (!retry_timer_.IsRunning()) {
++      Retry(reply.error(), std::nullopt);
++    }
++    return;
++  }
++  Page& page = page_.emplace();
++  page.body = std::move(reply->body);
++  page.server_time = reply->time;
++  page.waited = waited;
++  page.came_at_once = waited && base::TimeTicks::Now() - start < kShortestWait;
++  Next();
++}
++
++void SyncEngine::ReadPage() {
++  busy_ = true;
++  page_->start_position = position_;
++  page_->start_entries = entry_count_;
++  server_->GetEntries(entry_count_, base::BindOnce(&SyncEngine::OnEntries,
++                                                   base::Unretained(this)));
++}
++
++void SyncEngine::OnEntries(ServerResult reply) {
++  if (!reply.has_value()) {
++    busy_ = false;
++    Retry(reply.error(), std::nullopt);
++    return;
++  }
++  worker_->AddEntries(
++      mojo_base::BigBuffer(reply->body),
++      base::BindOnce(&SyncEngine::OnEntriesAdded, base::Unretained(this)));
++}
++
++void SyncEngine::OnEntriesAdded(
++    base::expected<mojom::NewEntriesPtr, SyncError> added) {
++  if (!added.has_value()) {
++    OnWorkerError(added.error());
++    return;
++  }
++  if ((*added)->entries.empty()) {
++    ReadData();
++    return;
++  }
++  entry_count_ += (*added)->entries.size();
++  const bool is_member = (*added)->group->is_member;
++  client_->OnGroupChanged(*(*added)->group);
++  client_->SaveEntries(
++      (*added)->entries,
++      base::BindOnce(
++          &SyncEngine::OnSaved, weak_factory_.GetWeakPtr(),
++          is_member
++              ? base::BindOnce(&SyncEngine::ReadData, base::Unretained(this))
++              : base::BindOnce(&SyncEngine::Stop, base::Unretained(this),
++                               Status::kRemoved)));
++}
++
++void SyncEngine::ReadData() {
++  worker_->ListSnapshots(
++      mojo_base::BigBuffer(page_->body),
++      base::BindOnce(&SyncEngine::OnSnapshots, base::Unretained(this)));
++}
++
++void SyncEngine::OnSnapshots(
++    base::expected<std::vector<uint64_t>, SyncError> snapshots) {
++  if (!snapshots.has_value()) {
++    OnWorkerError(snapshots.error());
++    return;
++  }
++  page_->snapshots = *std::move(snapshots);
++  std::ranges::reverse(page_->snapshots);
++  ReadNext();
++}
++
++void SyncEngine::ReadNext() {
++  if (page_->snapshots.empty()) {
++    worker_->ReadBatches(
++        mojo_base::BigBuffer(page_->body), UnixMilliseconds(),
++        base::BindOnce(&SyncEngine::OnRead, base::Unretained(this),
++                       /*is_last=*/true));
++    return;
++  }
++  const uint64_t id = page_->snapshots.back();
++  page_->snapshots.pop_back();
++  must_list_ = true;
++  server_->GetSnapshot(
++      id, base::BindOnce(&SyncEngine::OnSnapshot, base::Unretained(this)));
++}
++
++void SyncEngine::OnSnapshot(ServerResult reply) {
++  if (!reply.has_value()) {
++    busy_ = false;
++    Retry(reply.error(), std::nullopt);
++    return;
++  }
++  worker_->ReadSnapshot(
++      mojo_base::BigBuffer(reply->body), UnixMilliseconds(),
++      base::BindOnce(&SyncEngine::OnRead, base::Unretained(this),
++                     /*is_last=*/false));
++}
++
++void SyncEngine::OnRead(bool is_last, ReadResult result) {
++  if (!result.has_value()) {
++    OnWorkerError(result.error());
++    return;
++  }
++  if (!(*result)->state) {
++    // Nothing of this page is stored, so it is read again after the answer.
++    page_.reset();
++    deleted_bookmarks_ = (*result)->deleted_bookmarks;
++    busy_ = false;
++    SetStatus(Status::kAsking);
++    return;
++  }
++  Save(std::move((*result)->state),
++       base::BindOnce(&SyncEngine::OnReadSaved, base::Unretained(this), is_last,
++                      (*result)->error, (*result)->has_more));
++}
++
++void SyncEngine::OnReadSaved(bool is_last,
++                             std::optional<SyncError> error,
++                             bool has_more) {
++  if (error) {
++    must_list_ = true;
++    OnWorkerError(*error);
++  } else if (is_last) {
++    FinishPage(has_more);
++  } else {
++    ReadNext();
++  }
++}
++
++void SyncEngine::FinishPage(bool has_more) {
++  const Page page = *std::exchange(page_, std::nullopt);
++  const bool has_news =
++      position_ != page.start_position || entry_count_ != page.start_entries;
++  if (has_news) {
++    must_list_ = true;
++    // Reading can undo moves and bring folders back.
++    may_have_to_send_ = true;
++    was_refused_ = false;
++  } else if (page.came_at_once || has_more) {
++    busy_ = false;
++    Retry(ServerError::kBadAnswer, std::nullopt);
++    return;
++  } else if (std::exchange(was_refused_, false)) {
++    // There is nothing new, so the server would refuse it again.
++    busy_ = false;
++    Retry(ServerError::kOutdated, std::nullopt);
++    return;
++  }
++  may_drop_ =
++      page.server_time &&
++      (*page.server_time - base::Time::Now()).magnitude() <= kClockTolerance;
++  has_more_ = has_more;
++  must_read_ = has_more;
++  if (has_news || page.waited) {
++    failures_ = 0;
++  }
++  Done();
++}
++
++void SyncEngine::ApplyChanges() {
++  busy_ = true;
++  std::vector<mojom::BookmarkChangePtr> changes = std::exchange(changes_, {});
++  std::vector<mojom::BookmarkChangePtr> copy = mojo::Clone(changes);
++  worker_->ChangeBookmarks(
++      std::move(copy), UnixMilliseconds(),
++      base::BindOnce(&SyncEngine::OnChangesApplied, base::Unretained(this),
++                     std::move(changes)));
++}
++
++void SyncEngine::OnChangesApplied(std::vector<mojom::BookmarkChangePtr> changes,
++                                  StateResult state) {
++  if (!state.has_value() && state.error() == SyncError::kNotAllowed) {
++    must_list_ = true;
++    client_->OnChangesRefused(std::move(changes));
++    Done();
++    return;
++  }
++  may_have_to_send_ = true;
++  if (!send_timer_.IsRunning()) {
++    send_timer_.Start(
++        FROM_HERE, kSendDelay,
++        base::BindOnce(&SyncEngine::Next, base::Unretained(this)));
++  }
++  SaveThenDone(std::move(state));
++}
++
++void SyncEngine::ListBookmarks() {
++  busy_ = true;
++  worker_->GetBookmarks(
++      base::BindOnce(&SyncEngine::OnBookmarksListed, base::Unretained(this)));
++}
++
++void SyncEngine::OnBookmarksListed(
++    base::expected<std::vector<mojom::BookmarkPtr>, SyncError> list) {
++  if (!list.has_value()) {
++    OnWorkerError(list.error());
++    return;
++  }
++  // Without the newest changes, the client would undo them.
++  if (changes_.empty()) {
++    must_list_ = false;
++    client_->OnBookmarks(*std::move(list));
++  }
++  Done();
++}
++
++void SyncEngine::DropOld() {
++  busy_ = true;
++  last_drop_ = base::TimeTicks::Now();
++  // The other devices have to know.
++  may_have_to_send_ = true;
++  worker_->DropOld(UnixMilliseconds(), base::BindOnce(&SyncEngine::SaveThenDone,
++                                                      base::Unretained(this)));
++}
++
++void SyncEngine::SendNext() {
++  busy_ = true;
++  worker_->GetNextBatch(
++      base::BindOnce(&SyncEngine::OnNextBatch, base::Unretained(this)));
++}
++
++void SyncEngine::OnNextBatch(
++    base::expected<mojom::NextBatchPtr, SyncError> next) {
++  if (!next.has_value()) {
++    OnWorkerError(next.error());
++    return;
++  }
++  if (!(*next)->batch) {
++    may_have_to_send_ = false;
++    Save(std::move((*next)->state),
++         base::BindOnce(&SyncEngine::Done, base::Unretained(this)));
++    return;
++  }
++  // If the app ends after this, the same batch goes out again.
++  Save(std::move((*next)->state),
++       base::BindOnce(&SyncEngine::SendBatch, base::Unretained(this),
++                      std::move((*next)->batch)));
++}
++
++void SyncEngine::SendBatch(mojom::SealedBatchPtr batch) {
++  SetStatus(Status::kSyncing);
++  const base::span<const uint8_t> sealed = batch->sealed;
++  server_->SendBatch({sealed.begin(), sealed.end()},
++                     base::BindOnce(&SyncEngine::OnSent, base::Unretained(this),
++                                    batch->number));
++}
++
++void SyncEngine::OnSent(uint64_t number, ServerResult reply) {
++  if (reply.has_value()) {
++    failures_ = 0;
++    worker_->MarkSent(number, base::BindOnce(&SyncEngine::SaveThenDone,
++                                             base::Unretained(this)));
++  } else if (reply.error() == ServerError::kOutdated) {
++    must_read_ = true;
++    was_refused_ = true;
++    Done();
++  } else {
++    busy_ = false;
++    Retry(reply.error(), std::nullopt);
++  }
++}
++
++void SyncEngine::Save(mojom::SyncStatePtr state, base::OnceClosure next) {
++  position_ = state->server_position;
++  client_->SaveState(
++      std::move(state->sealed),
++      base::BindOnce(&SyncEngine::OnSaved, weak_factory_.GetWeakPtr(),
++                     std::move(next)));
++}
++
++void SyncEngine::SaveThenDone(StateResult state) {
++  if (!state.has_value()) {
++    OnWorkerError(state.error());
++    return;
++  }
++  Save(*std::move(state),
++       base::BindOnce(&SyncEngine::Done, base::Unretained(this)));
++}
++
++void SyncEngine::OnSaved(base::OnceClosure next, bool saved) {
++  if (!saved) {
++    Stop(Status::kCannotSave);
++    return;
++  }
++  std::move(next).Run();
++}
++
++void SyncEngine::Retry(std::optional<ServerError> server_error,
++                       std::optional<SyncError> worker_error) {
++  page_.reset();
++  must_read_ = true;
++  server_error_ = server_error;
++  worker_error_ = worker_error;
++  base::TimeDelta delay = kLastRetry;
++  if (failures_ < 10) {
++    delay = std::min(kLastRetry, kFirstRetry * (1 << failures_));
++  }
++  ++failures_;
++  retry_timer_.Start(FROM_HERE, delay,
++                     base::BindOnce(&SyncEngine::Next, base::Unretained(this)));
++  if (status_ != Status::kAsking) {
++    SetStatus(Status::kRetrying);
++  }
++  // What works without the server.
++  Next();
++}
++
++void SyncEngine::OnWorkerError(SyncError error) {
++  switch (error) {
++    case SyncError::kMissingEntries:
++    case SyncError::kMissingBatches:
++    case SyncError::kNoKey:
++    case SyncError::kNotAMember:
++    case SyncError::kDeviceKeys:
++      // The list of members changed in between, or the Secure Enclave was not
++      // available.
++      busy_ = false;
++      Retry(std::nullopt, error);
++      return;
++    default:
++      worker_error_ = error;
++      Stop(Status::kStopped);
++  }
++}
++
++void SyncEngine::OnWorkerGone() {
++  Stop(Status::kStopped);
++}
++
++void SyncEngine::Stop(Status status) {
++  busy_ = true;
++  retry_timer_.Stop();
++  send_timer_.Stop();
++  weak_factory_.InvalidateWeakPtrs();
++  worker_.reset();
++  server_.reset();
++  SetStatus(status);
++}
++
++void SyncEngine::SetStatus(Status status) {
++  if (status_ == status) {
++    return;
++  }
++  status_ = status;
++  if (status == Status::kUpToDate || status == Status::kSyncing) {
++    server_error_.reset();
++    worker_error_.reset();
++  }
++  client_->OnStatusChanged();
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..705b94f5b7db58b7a7b6891117c7fffd1522be30
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -0,0 +1,216 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_ENGINE_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_ENGINE_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/types/expected.h"
++#include "chrome/browser/stainless_sync/sync_server.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++#include "mojo/public/cpp/base/big_buffer.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/remote.h"
++
++namespace stainless_sync {
++
++// Decides when to send and read, for one device of a group. It passes the
++// answers of the server to the sandboxed worker without looking into them, and
++// stores what the worker returns before it goes on.
++//
++// It does one thing at a time. Only the request that waits for news runs next
++// to the others.
++class SyncEngine {
++ public:
++  enum class Status {
++    kStarting,
++    kSyncing,
++    kUpToDate,
++    // server_error() or worker_error() says why. It tries again by itself.
++    kRetrying,
++    // Many bookmarks were deleted on another device. Nothing goes on until
++    // AnswerDeletions().
++    kAsking,
++    // The end: another device removed this one.
++    kRemoved,
++    // The end: worker_error() says why, or the worker itself ended. After
++    // kOldState, a new engine without a state can go on.
++    kStopped,
++    // The end: the disk is full or broken.
++    kCannotSave,
++  };
++
++  using Entries = std::vector<std::vector<uint8_t>>;
++
++  // Must outlive the engine, and must not destroy it in one of these calls.
++  class Client {
++   public:
++    using Saved = base::OnceCallback<void(bool)>;
++
++    // To add to the list that it started with.
++    virtual void SaveEntries(const Entries& entries, Saved saved) = 0;
++    // Replaces the one before.
++    virtual void SaveState(mojo_base::BigBuffer sealed, Saved saved) = 0;
++
++    virtual void OnGroupChanged(const mojom::GroupState& group) = 0;
++    // All bookmarks, with every change of ChangeBookmarks() so far. Folders
++    // come before what is in them, and items in their order. Addresses still
++    // have to be checked.
++    virtual void OnBookmarks(std::vector<mojom::BookmarkPtr> bookmarks) = 0;
++    // These did not count, for example because another device deleted their
++    // folder. OnBookmarks() follows.
++    virtual void OnChangesRefused(
++        std::vector<mojom::BookmarkChangePtr> changes) = 0;
++    virtual void OnStatusChanged() = 0;
++
++   protected:
++    virtual ~Client() = default;
++  };
++
++  // `entries` and `state` are what the client stored. Without a state it reads
++  // everything.
++  SyncEngine(mojo::PendingRemote<mojom::SyncWorker> worker,
++             mojom::PublicKeysPtr device,
++             mojo::PendingRemote<mojom::DeviceSigner> signer,
++             std::unique_ptr<SyncServer> server,
++             Entries entries,
++             std::optional<mojo_base::BigBuffer> state,
++             Client& client);
++  SyncEngine(const SyncEngine&) = delete;
++  SyncEngine& operator=(const SyncEngine&) = delete;
++  ~SyncEngine();
++
++  Status status() const { return status_; }
++  std::optional<ServerError> server_error() const { return server_error_; }
++  std::optional<mojom::SyncError> worker_error() const { return worker_error_; }
++  // For kAsking.
++  uint32_t deleted_bookmarks() const { return deleted_bookmarks_; }
++
++  // Sends them after a moment, together with others.
++  void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes);
++  void AnswerDeletions(bool accept);
++  // Does not wait any longer after an error, for example when the network is
++  // back.
++  void RetryNow();
++
++ private:
++  using ServerResult = base::expected<ServerReply, ServerError>;
++  using StateResult = base::expected<mojom::SyncStatePtr, mojom::SyncError>;
++  using ReadResult = base::expected<mojom::ReadResultPtr, mojom::SyncError>;
++
++  // An answer with batches.
++  struct Page {
++    std::vector<uint8_t> body;
++    std::optional<base::Time> server_time;
++    // The server had to wait for news.
++    bool waited = false;
++    // It did not.
++    bool came_at_once = false;
++    uint64_t start_position = 0;
++    size_t start_entries = 0;
++    // Still to read, the next one last.
++    std::vector<uint64_t> snapshots;
++  };
++
++  // Ends one step and starts the next.
++  void Done();
++  void Next();
++
++  void OnEntriesLoaded(
++      base::expected<mojom::GroupStatePtr, mojom::SyncError> group);
++  void OnStateLoaded(base::expected<uint64_t, mojom::SyncError> position);
++
++  void Poll();
++  void OnPolled(base::TimeTicks start, bool waited, ServerResult reply);
++
++  // Reads new entries, then the snapshots of the page, then its batches.
++  void ReadPage();
++  void OnEntries(ServerResult reply);
++  void OnEntriesAdded(
++      base::expected<mojom::NewEntriesPtr, mojom::SyncError> added);
++  void ReadData();
++  void OnSnapshots(
++      base::expected<std::vector<uint64_t>, mojom::SyncError> snapshots);
++  void ReadNext();
++  void OnSnapshot(ServerResult reply);
++  void OnRead(bool is_last, ReadResult result);
++  void OnReadSaved(bool is_last,
++                   std::optional<mojom::SyncError> error,
++                   bool has_more);
++  void FinishPage(bool has_more);
++
++  void ApplyChanges();
++  void OnChangesApplied(std::vector<mojom::BookmarkChangePtr> changes,
++                        StateResult state);
++  void ListBookmarks();
++  void OnBookmarksListed(
++      base::expected<std::vector<mojom::BookmarkPtr>, mojom::SyncError> list);
++  void DropOld();
++
++  void SendNext();
++  void OnNextBatch(base::expected<mojom::NextBatchPtr, mojom::SyncError> next);
++  void SendBatch(mojom::SealedBatchPtr batch);
++  void OnSent(uint64_t number, ServerResult reply);
++
++  // Stores the state, then runs `next`.
++  void Save(mojom::SyncStatePtr state, base::OnceClosure next);
++  void SaveThenDone(StateResult state);
++  void OnSaved(base::OnceClosure next, bool saved);
++
++  // Ends the step, and tries again later.
++  void Retry(std::optional<ServerError> server_error,
++             std::optional<mojom::SyncError> worker_error);
++  void OnWorkerError(mojom::SyncError error);
++  void OnWorkerGone();
++  void Stop(Status status);
++  void SetStatus(Status status);
++
++  const raw_ref<Client> client_;
++  std::unique_ptr<SyncServer> server_;
++  mojo::Remote<mojom::SyncWorker> worker_;
++  std::optional<mojo_base::BigBuffer> first_state_;
++
++  Status status_ = Status::kStarting;
++  std::optional<ServerError> server_error_;
++  std::optional<mojom::SyncError> worker_error_;
++  uint32_t deleted_bookmarks_ = 0;
++
++  size_t entry_count_;
++  uint64_t position_ = 0;
++
++  // A step is running.
++  bool busy_ = true;
++  bool polling_ = false;
++  std::optional<Page> page_;
++  // Not in the worker yet.
++  std::vector<mojom::BookmarkChangePtr> changes_;
++  bool must_list_ = true;
++  // The last page was not the end, so the bookmarks are not complete yet.
++  bool has_more_ = false;
++  // Before sending, and without waiting for news: at the start, after an error,
++  // or when the server refused a batch because there is something new.
++  bool must_read_ = true;
++  bool may_have_to_send_ = true;
++  // The server refused the last batch.
++  bool was_refused_ = false;
++  // Nothing while the clock of this Mac is wrong.
++  bool may_drop_ = false;
++  base::TimeTicks last_drop_;
++
++  int failures_ = 0;
++  base::OneShotTimer retry_timer_;
++  base::OneShotTimer send_timer_;
++  base::WeakPtrFactory<SyncEngine> weak_factory_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_ENGINE_H_
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..bddc0e6e837a1cc8e32718f4ed76c6088aa7b82e
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -0,0 +1,695 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_engine.h"
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <random>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/i18n/time_formatting.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/string_view_util.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/worker/sync_worker.h"
++#include "components/stainless_sync/worker/test_support.h"
++#include "mojo/core/test/scoped_mojo_support.h"
++#include "net/base/net_errors.h"
++#include "net/base/url_util.h"
++#include "net/http/http_status_code.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
++#include "services/network/test/test_url_loader_factory.h"
++#include "services/network/test/test_utils.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using mojom::SyncError;
++using Bytes = std::vector<uint8_t>;
++using Status = SyncEngine::Status;
++using Titles = std::vector<std::string>;
++
++constexpr uint64_t kNow = 1800000000;
++
++Bytes ToVector(base::span<const uint8_t> bytes) {
++  return {bytes.begin(), bytes.end()};
++}
++
++// What the server keeps. It is the same for all devices.
++struct FakeServer {
++  std::vector<Bytes> entries;
++  // By their position.
++  std::map<uint64_t, Bytes> batches;
++  std::map<uint64_t, Bytes> snapshots;
++  uint64_t last_position = 0;
++  // At most this many batches in an answer.
++  size_t page_size = 100;
++  // For the next batches.
++  int refuse_batches = 0;
++  int lose_answers = 0;
++  bool never_waits = false;
++  base::TimeDelta clock_error;
++};
++
++class CountingWorker : public SyncWorker {
++ public:
++  using SyncWorker::SyncWorker;
++  void DropOld(uint64_t unix_milliseconds, DropOldCallback callback) override {
++    ++drops;
++    SyncWorker::DropOld(unix_milliseconds, std::move(callback));
++  }
++  void GetBookmarks(GetBookmarksCallback callback) override {
++    if (on_list) {
++      std::move(on_list).Run();
++    }
++    SyncWorker::GetBookmarks(std::move(callback));
++  }
++  int drops = 0;
++  base::OnceClosure on_list;
++};
++
++mojom::BookmarkChangePtr Put(const Id& id,
++                             const std::string& title,
++                             const Id& folder = {1}) {
++  return mojom::BookmarkChange::NewPut(
++      mojom::Bookmark::New(id, folder, false, title, "https://example.com/"));
++}
++
++mojom::BookmarkChangePtr Delete(const Id& id) {
++  return mojom::BookmarkChange::NewDeleted(id);
++}
++
++// A Mac with its disk.
++class Device : public SyncEngine::Client {
++ public:
++  explicit Device(FakeServer& server) : server_(server) {}
++  ~Device() override = default;
++
++  void Start() {
++    mojo::PendingRemote<mojom::SyncWorker> remote;
++    worker = std::make_unique<CountingWorker>(
++        remote.InitWithNewPipeAndPassReceiver());
++    signer = std::make_unique<FakeSigner>(keys);
++    engine = std::make_unique<SyncEngine>(
++        std::move(remote),
++        mojom::PublicKeys::New(keys.member().sign, keys.member().agree),
++        signer->receiver.BindNewPipeAndPassRemote(),
++        std::make_unique<SyncServer>(
++            *SyncServer::ParseAddress("https://sync.example"),
++            base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
++                factory.get()),
++            keys.id(),
++            base::BindRepeating(
++                [](const SecretKeys* keys, Bytes message,
++                   base::OnceCallback<void(std::optional<Signature>)>
++                       callback) {
++                  std::move(callback).Run(keys->Sign(message));
++                },
++                &keys)),
++        entries,
++        state ? std::optional(mojo_base::BigBuffer(*state)) : std::nullopt,
++        *this);
++  }
++
++  // As if the app ended.
++  void End() {
++    engine.reset();
++    worker.reset();
++    signer.reset();
++    waiting_since.reset();
++    factory = std::make_unique<network::TestURLLoaderFactory>();
++  }
++
++  void Change(mojom::BookmarkChangePtr change) {
++    std::vector<mojom::BookmarkChangePtr> changes;
++    changes.push_back(std::move(change));
++    engine->ChangeBookmarks(std::move(changes));
++  }
++
++  // Answers what the server can answer now. False if there was nothing.
++  bool Answer() {
++    for (int i = 0; i < factory->NumPending(); ++i) {
++      const auto* pending = factory->GetPendingRequest(i);
++      const network::ResourceRequest request = pending->request;
++      if (!is_online) {
++        ++requests;
++        waiting_since.reset();
++        Fail(request.url);
++        return true;
++      }
++      const std::string path(request.url.path());
++      const auto number = [&](std::string_view name) {
++        std::string text;
++        uint64_t value = 0;
++        EXPECT_TRUE(net::GetValueForKeyInQuery(request.url, name, &text));
++        EXPECT_TRUE(base::StringToUint64(text, &value));
++        return value;
++      };
++      if (path == "/v1/entries") {
++        std::vector<Bytes> found(
++            server_->entries.begin() + static_cast<ptrdiff_t>(number("from")),
++            server_->entries.end());
++        Reply(request.url, EntriesAnswer(found));
++      } else if (path == "/v1/batches" && request.method == "GET") {
++        const uint64_t after = number("after");
++        const bool has_news = server_->last_position > after ||
++                              server_->entries.size() > number("entries");
++        if (!waiting_since) {
++          waiting_since = base::TimeTicks::Now();
++        }
++        if (!has_news && !server_->never_waits &&
++            base::TimeTicks::Now() - *waiting_since <
++                base::Seconds(number("wait"))) {
++          continue;
++        }
++        waiting_since.reset();
++        ReplyWithPage(request.url, after);
++      } else if (path == "/v1/batches") {
++        const std::string data = network::GetUploadData(request);
++        const Bytes batch = ToVector(base::as_byte_span(data));
++        if (server_->refuse_batches > 0) {
++          --server_->refuse_batches;
++          Reply(request.url, {}, net::HTTP_CONFLICT);
++          ++requests;
++          return true;
++        }
++        const bool is_new = std::ranges::none_of(
++            server_->batches,
++            [&](const auto& other) { return other.second == batch; });
++        if (is_new) {
++          server_->batches[++server_->last_position] = batch;
++        }
++        if (server_->lose_answers > 0) {
++          --server_->lose_answers;
++          Fail(request.url);
++        } else {
++          Reply(request.url, {}, net::HTTP_NO_CONTENT);
++        }
++      } else {
++        uint64_t id = 0;
++        EXPECT_TRUE(base::RemovePrefix(path, "/v1/snapshots/") &&
++                    base::StringToUint64(
++                        *base::RemovePrefix(path, "/v1/snapshots/"), &id));
++        const auto found = server_->snapshots.find(id);
++        if (found == server_->snapshots.end()) {
++          Reply(request.url, {}, net::HTTP_NOT_FOUND);
++        } else {
++          Reply(request.url, found->second);
++        }
++      }
++      ++requests;
++      return true;
++    }
++    return false;
++  }
++
++  // SyncEngine::Client:
++  void SaveEntries(const SyncEngine::Entries& added, Saved saved) override {
++    if (can_save) {
++      entries.insert(entries.end(), added.begin(), added.end());
++    }
++    std::move(saved).Run(can_save);
++  }
++  void SaveState(mojo_base::BigBuffer sealed, Saved saved) override {
++    if (can_save) {
++      state = ToVector(sealed);
++    }
++    std::move(saved).Run(can_save);
++  }
++  void OnGroupChanged(const mojom::GroupState& group) override {
++    members = group.members.size();
++  }
++  void OnBookmarks(std::vector<mojom::BookmarkPtr> bookmarks) override {
++    ++lists;
++    titles.clear();
++    for (const auto& bookmark : bookmarks) {
++      titles.push_back(bookmark->title);
++    }
++  }
++  void OnChangesRefused(
++      std::vector<mojom::BookmarkChangePtr> changes) override {
++    refused += changes.size();
++  }
++  void OnStatusChanged() override {
++    was_up_to_date |= status() == Status::kUpToDate;
++  }
++
++  Status status() const { return engine->status(); }
++
++  const SecretKeys keys = SecretKeys::Derive(Role::kDevice,
++                                             SecretKey::Random(),
++                                             SecretKey::Random());
++  // The disk.
++  std::vector<Bytes> entries;
++  std::optional<Bytes> state;
++  bool can_save = true;
++
++  bool is_online = true;
++  int requests = 0;
++  // Of the only request that can wait.
++  std::optional<base::TimeTicks> waiting_since;
++  std::unique_ptr<network::TestURLLoaderFactory> factory =
++      std::make_unique<network::TestURLLoaderFactory>();
++
++  Titles titles;
++  int lists = 0;
++  size_t members = 0;
++  size_t refused = 0;
++  bool was_up_to_date = false;
++
++  std::unique_ptr<FakeSigner> signer;
++  std::unique_ptr<CountingWorker> worker;
++  std::unique_ptr<SyncEngine> engine;
++
++ private:
++  void Fail(const GURL& url) {
++    factory->SimulateResponseForPendingRequest(
++        url, network::URLLoaderCompletionStatus(net::ERR_CONNECTION_REFUSED),
++        network::mojom::URLResponseHead::New(), "");
++  }
++
++  void Reply(const GURL& url,
++             const Bytes& body,
++             net::HttpStatusCode status = net::HTTP_OK) {
++    auto head = network::CreateURLResponseHead(status);
++    head->headers->SetHeader(
++        "Date", base::TimeFormatHTTP(base::Time::Now() + server_->clock_error));
++    factory->SimulateResponseForPendingRequest(
++        url, network::URLLoaderCompletionStatus(net::OK), std::move(head),
++        std::string(base::as_string_view(body)));
++  }
++
++  void ReplyWithPage(const GURL& url, uint64_t after) {
++    std::vector<uint64_t> snapshots;
++    for (const auto& [id, snapshot] : server_->snapshots) {
++      if (id > after) {
++        snapshots.push_back(id);
++      }
++    }
++    std::vector<std::pair<uint64_t, Bytes>> batches;
++    auto next = server_->batches.upper_bound(after);
++    while (next != server_->batches.end() &&
++           batches.size() < server_->page_size) {
++      batches.push_back(*next++);
++    }
++    const bool has_more = next != server_->batches.end();
++    Reply(url,
++          PageAnswer(snapshots, batches, has_more,
++                     has_more ? batches.back().first : server_->last_position));
++  }
++
++  const raw_ref<FakeServer> server_;
++};
++
++class StainlessSyncEngineTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    environment_.AdvanceClock(base::Time::FromSecondsSinceUnixEpoch(kNow) -
++                              base::Time::Now());
++    mojo::Remote<mojom::SyncWorker> remote;
++    SyncWorker worker(remote.BindNewPipeAndPassReceiver());
++    FakeSigner signer(a_.keys);
++    remote->Start(
++        mojom::PublicKeys::New(a_.keys.member().sign, a_.keys.member().agree),
++        signer.receiver.BindNewPipeAndPassRemote());
++    base::test::TestFuture<
++        base::expected<mojom::EntryWithRecoveryKeyPtr, SyncError>>
++        created;
++    remote->CreateGroup(kNow, created.GetCallback());
++    server_.entries = {(*created.Get())->entry};
++    stainless_sync::Change change;
++    change.add_devices = {b_.keys.member()};
++    server_.entries.push_back(
++        NextEntry(server_.entries, a_.keys, change, kNow));
++    a_.entries = b_.entries = server_.entries;
++  }
++
++  // Lets the time pass for all devices.
++  void Run(base::TimeDelta time) {
++    const auto answer = [&] {
++      int answers = 0;
++      do {
++        environment_.RunUntilIdle();
++        ASSERT_LT(++answers, 1000) << "They ask all the time";
++      } while ((a_.engine && a_.Answer()) || (b_.engine && b_.Answer()));
++    };
++    answer();
++    for (; time.is_positive(); time -= base::Seconds(1)) {
++      environment_.FastForwardBy(base::Seconds(1));
++      answer();
++    }
++  }
++
++  void Start() {
++    a_.Start();
++    b_.Start();
++    Run(base::Seconds(1));
++    ASSERT_EQ(a_.status(), Status::kUpToDate);
++    ASSERT_EQ(b_.status(), Status::kUpToDate);
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  mojo::core::test::ScopedMojoSupport mojo_support_;
++  FakeServer server_;
++  Device a_{server_};
++  Device b_{server_};
++};
++
++TEST_F(StainlessSyncEngineTest, SyncsWithinSeconds) {
++  Start();
++  EXPECT_EQ(a_.members, 3u);
++  a_.Change(Put({7}, "One"));
++  a_.Change(Put({8}, "Two"));
++  Run(base::Seconds(3));
++  // Both together.
++  EXPECT_EQ(server_.batches.size(), 1u);
++  EXPECT_EQ(b_.titles, Titles({"One", "Two"}));
++  b_.Change(Delete({7}));
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.titles, Titles({"Two"}));
++
++  // Without news there are two requests each time that the server waited, and
++  // nothing for the client to do.
++  a_.requests = 0;
++  a_.lists = 0;
++  Run(base::Minutes(10));
++  EXPECT_LE(a_.requests, 26);
++  EXPECT_EQ(a_.lists, 0);
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++}
++
++TEST_F(StainlessSyncEngineTest, GoesOnAfterARestart) {
++  Start();
++  a_.Change(Put({7}, "One"));
++  Run(base::Seconds(3));
++  a_.Change(Put({8}, "Two"));
++  Run(base::TimeDelta());
++  // Stored, but not sent.
++  a_.End();
++  Run(base::Seconds(10));
++  EXPECT_EQ(b_.titles, Titles({"One"}));
++  a_.titles.clear();
++  a_.Start();
++  Run(base::Seconds(1));
++  EXPECT_EQ(a_.titles, Titles({"One", "Two"}));
++  EXPECT_EQ(b_.titles, Titles({"One", "Two"}));
++  EXPECT_EQ(server_.batches.size(), 2u);
++}
++
++TEST_F(StainlessSyncEngineTest, SendsTheSameAgainAfterALostAnswer) {
++  Start();
++  server_.lose_answers = 1;
++  a_.Change(Put({7}, "One"));
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.status(), Status::kRetrying);
++  EXPECT_EQ(a_.engine->server_error(), ServerError::kUnreachable);
++  Run(base::Seconds(10));
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_FALSE(a_.engine->server_error());
++  EXPECT_EQ(server_.batches.size(), 1u);
++  EXPECT_EQ(b_.titles, Titles({"One"}));
++}
++
++TEST_F(StainlessSyncEngineTest, WaitsLongerWhileOffline) {
++  Start();
++  a_.is_online = false;
++  Run(base::Minutes(1));
++  EXPECT_EQ(a_.status(), Status::kRetrying);
++  a_.was_up_to_date = false;
++  Run(base::Minutes(10));
++  EXPECT_FALSE(a_.was_up_to_date);
++  a_.requests = 0;
++  // Changes are stored meanwhile, and do not lead to more requests.
++  a_.Change(Put({7}, "One"));
++  const Bytes before = *a_.state;
++  Run(base::Hours(3));
++  EXPECT_NE(*a_.state, before);
++  EXPECT_GE(a_.requests, 10);
++  EXPECT_LE(a_.requests, 24);
++  EXPECT_FALSE(a_.was_up_to_date);
++  a_.is_online = true;
++  a_.engine->RetryNow();
++  Run(base::Seconds(1));
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_EQ(b_.titles, Titles({"One"}));
++}
++
++TEST_F(StainlessSyncEngineTest, ReadsFirstIfTheServerRefuses) {
++  Start();
++  server_.refuse_batches = 1;
++  a_.Change(Put({7}, "One"));
++  Run(base::Minutes(1));
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_EQ(b_.titles, Titles({"One"}));
++
++  // One that always refuses is not asked all the time.
++  server_.refuse_batches = 10000;
++  a_.Change(Put({8}, "Two"));
++  Run(base::Seconds(3));
++  a_.requests = 0;
++  Run(base::Minutes(10));
++  EXPECT_LE(a_.requests, 60);
++}
++
++TEST_F(StainlessSyncEngineTest, ReadsManyPages) {
++  Start();
++  for (uint8_t i = 0; i < 20; ++i) {
++    a_.Change(Put({i, 5}, base::NumberToString(i)));
++    Run(base::Seconds(3));
++  }
++  ASSERT_EQ(server_.batches.size(), 20u);
++  server_.page_size = 3;
++  b_.End();
++  b_.state.reset();
++  b_.lists = 0;
++  b_.Start();
++  Run(base::TimeDelta());
++  EXPECT_EQ(b_.titles, a_.titles);
++  // Nothing in between.
++  EXPECT_LE(b_.lists, 2);
++}
++
++TEST_F(StainlessSyncEngineTest, ReadsSnapshots) {
++  Start();
++  b_.End();
++  a_.Change(Put({7}, "One"));
++  Run(base::Seconds(3));
++  // The same device in another process, to get a snapshot.
++  mojo::Remote<mojom::SyncWorker> remote;
++  SyncWorker worker(remote.BindNewPipeAndPassReceiver());
++  FakeSigner signer(a_.keys);
++  remote->Start(
++      mojom::PublicKeys::New(a_.keys.member().sign, a_.keys.member().agree),
++      signer.receiver.BindNewPipeAndPassRemote());
++  remote->LoadEntries(a_.entries, base::DoNothing());
++  remote->LoadState(mojo_base::BigBuffer(*a_.state), base::DoNothing());
++  base::test::TestFuture<base::expected<mojo_base::BigBuffer, SyncError>>
++      snapshot;
++  remote->MakeSnapshot(mojom::Kind::kBookmarks, snapshot.GetCallback());
++  ASSERT_TRUE(snapshot.Get().has_value());
++  server_.batches.clear();
++  server_.snapshots[++server_.last_position] = ToVector(*snapshot.Get());
++
++  b_.Start();
++  Run(base::Seconds(1));
++  EXPECT_EQ(b_.titles, Titles({"One"}));
++  EXPECT_EQ(b_.status(), Status::kUpToDate);
++  a_.Change(Put({8}, "Two"));
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_EQ(b_.titles, Titles({"One", "Two"}));
++}
++
++TEST_F(StainlessSyncEngineTest, AsksBeforeManyAreDeleted) {
++  Start();
++  for (const bool accept : {false, true}) {
++    for (uint8_t i = 0; i < 20; ++i) {
++      a_.Change(Put({i, 5}, "Item"));
++    }
++    Run(base::Seconds(3));
++    ASSERT_EQ(b_.titles.size(), accept ? 21u : 20u);
++    for (uint8_t i = 0; i < 20; ++i) {
++      a_.Change(Delete({i, 5}));
++    }
++    Run(base::Seconds(3));
++    EXPECT_EQ(b_.status(), Status::kAsking);
++    EXPECT_EQ(b_.engine->deleted_bookmarks(), 20u);
++    // It asks again after a restart, and keeps changes until the answer.
++    if (accept) {
++      b_.End();
++      b_.Start();
++      Run(base::Seconds(3));
++      EXPECT_EQ(b_.status(), Status::kAsking);
++    }
++    b_.Change(Put({7}, "Mine"));
++    Run(base::Minutes(2));
++    EXPECT_EQ(b_.status(), Status::kAsking);
++    b_.engine->AnswerDeletions(accept);
++    Run(base::Seconds(10));
++    EXPECT_EQ(b_.status(), Status::kUpToDate);
++    EXPECT_EQ(a_.titles.size(), accept ? 1u : 21u);
++    EXPECT_EQ(b_.titles, a_.titles);
++  }
++}
++
++TEST_F(StainlessSyncEngineTest, EndsWhenItIsRemoved) {
++  Start();
++  a_.Change(Put({7}, "One"));
++  Run(base::Seconds(3));
++  stainless_sync::Change change;
++  change.remove_devices = {{b_.keys.id(), 0}};
++  server_.entries.push_back(NextEntry(server_.entries, a_.keys, change, kNow));
++  Run(base::Seconds(1));
++  EXPECT_EQ(b_.status(), Status::kRemoved);
++  EXPECT_EQ(b_.entries.size(), 3u);
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_EQ(a_.members, 2u);
++  b_.requests = 0;
++  b_.Change(Put({8}, "Two"));
++  Run(base::Minutes(10));
++  EXPECT_EQ(b_.requests, 0);
++  // Also from the start.
++  b_.End();
++  b_.Start();
++  Run(base::Seconds(1));
++  EXPECT_EQ(b_.status(), Status::kRemoved);
++  // The new key works.
++  a_.Change(Put({9}, "Three"));
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_EQ(server_.batches.size(), 2u);
++}
++
++TEST_F(StainlessSyncEngineTest, StopsWithDamagedData) {
++  Start();
++  b_.End();
++  a_.Change(Put({7}, "One"));
++  Run(base::Seconds(3));
++  server_.batches[1].back() ^= 1;
++  b_.Start();
++  Run(base::Seconds(1));
++  EXPECT_EQ(b_.status(), Status::kStopped);
++  EXPECT_EQ(b_.engine->worker_error(), SyncError::kBadSignature);
++}
++
++TEST_F(StainlessSyncEngineTest, StopsWhenTheWorkerEnds) {
++  Start();
++  a_.worker.reset();
++  Run(base::Seconds(1));
++  EXPECT_EQ(a_.status(), Status::kStopped);
++  EXPECT_FALSE(a_.engine->worker_error());
++}
++
++TEST_F(StainlessSyncEngineTest, SendsNothingThatItCannotSave) {
++  Start();
++  a_.can_save = false;
++  a_.Change(Put({7}, "One"));
++  Run(base::Seconds(10));
++  EXPECT_EQ(a_.status(), Status::kCannotSave);
++  EXPECT_TRUE(server_.batches.empty());
++}
++
++TEST_F(StainlessSyncEngineTest, DoesNotAskAFastServerAllTheTime) {
++  Start();
++  server_.never_waits = true;
++  a_.requests = 0;
++  Run(base::Hours(1));
++  EXPECT_LE(a_.requests, 60);
++  EXPECT_EQ(a_.engine->server_error(), ServerError::kBadAnswer);
++}
++
++TEST_F(StainlessSyncEngineTest, ReturnsImpossibleChanges) {
++  Start();
++  a_.Change(Put({7}, "One", {99}));
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.refused, 1u);
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_TRUE(server_.batches.empty());
++}
++
++// Or the client would undo its newest change.
++TEST_F(StainlessSyncEngineTest, ListsWithAllChangesSoFar) {
++  Start();
++  a_.worker->on_list =
++      base::BindOnce(&Device::Change, base::Unretained(&a_), Put({8}, "Mine"));
++  a_.lists = 0;
++  b_.Change(Put({7}, "One"));
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.lists, 1);
++  EXPECT_EQ(a_.titles, Titles({"One", "Mine"}));
++}
++
++TEST_F(StainlessSyncEngineTest, DropsOnlyWithTheRightTime) {
++  server_.clock_error = base::Hours(1);
++  Start();
++  Run(base::Minutes(5));
++  EXPECT_EQ(a_.worker->drops, 0);
++  server_.clock_error = base::Minutes(1);
++  Run(base::Hours(20));
++  EXPECT_EQ(a_.worker->drops, 1);
++  Run(base::Hours(5));
++  EXPECT_EQ(a_.worker->drops, 2);
++}
++
++TEST_F(StainlessSyncEngineTest, AllDevicesEndWithTheSame) {
++  std::mt19937 random(1);
++  Start();
++  for (int i = 0; i < 1500; ++i) {
++    Device& device = random() % 2 ? a_ : b_;
++    const Id id = {static_cast<uint8_t>(random() % 30), 5};
++    switch (random() % 12) {
++      case 0:
++        device.is_online = !device.is_online;
++        break;
++      case 1:
++        device.End();
++        device.Start();
++        break;
++      case 2:
++        server_.lose_answers = 1;
++        break;
++      case 3:
++        server_.page_size = 1 + random() % 5;
++        break;
++      case 4:
++      case 5:
++        device.Change(Delete(id));
++        break;
++      default:
++        device.Change(Put(id, base::NumberToString(i)));
++    }
++    Run(base::Seconds(random() % 4));
++    for (Device* each : {&a_, &b_}) {
++      if (each->status() == Status::kAsking) {
++        each->engine->AnswerDeletions(random() % 2);
++      }
++      ASSERT_NE(each->status(), Status::kStopped);
++    }
++  }
++  a_.is_online = b_.is_online = true;
++  for (int i = 0; i < 3; ++i) {
++    for (Device* each : {&a_, &b_}) {
++      if (each->status() == Status::kAsking) {
++        each->engine->AnswerDeletions(true);
++      }
++      each->engine->RetryNow();
++    }
++    Run(base::Minutes(1));
++  }
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_EQ(b_.status(), Status::kUpToDate);
++  EXPECT_FALSE(a_.titles.empty());
++  EXPECT_EQ(a_.titles, b_.titles);
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/BUILD.gn b/components/stainless_sync/BUILD.gn
+index 2adb59b2c189e96aacbc8d84e761d0fdda440926..66271ad19deb569f6ccc1a3fea365bb4937bb58a 100644
+--- a/components/stainless_sync/BUILD.gn
++++ b/components/stainless_sync/BUILD.gn
+@@ -54,6 +54,20 @@ source_set("worker") {
+   ]
+ }
+ 
++source_set("test_support") {
++  testonly = true
++  sources = [
++    "worker/test_support.cc",
++    "worker/test_support.h",
++  ]
++  public_deps = [
++    ":stainless_sync",
++    "//base",
++    "//components/stainless_sync/public/mojom",
++    "//mojo/public/cpp/bindings",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+@@ -67,6 +81,7 @@ source_set("unit_tests") {
+   data = [ "test_vectors.json" ]
+   deps = [
+     ":stainless_sync",
++    ":test_support",
+     ":worker",
+     "//base",
+     "//base/test:test_support",
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index dc2a5e0905c9b21a12f187b6659d118dc6f08ede..c3aa669d7978991b0094f2f33beccb6fab1005c7 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -9,7 +9,7 @@
+ 
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+-#include "components/stainless_sync/cbor.h"
++#include "components/stainless_sync/worker/test_support.h"
+ #include "mojo/core/test/scoped_mojo_support.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -20,33 +20,6 @@ using mojom::SyncError;
+ 
+ constexpr uint64_t kNow = 1800000000;
+ 
+-// Like the Secure Enclave, with keys of the test.
+-class FakeSigner : public mojom::DeviceSigner {
+- public:
+-  explicit FakeSigner(const SecretKeys& keys) : keys_(keys) {}
+-
+-  void Sign(const std::vector<uint8_t>& message,
+-            SignCallback callback) override {
+-    ++uses;
+-    std::move(callback).Run(refuses ? std::nullopt
+-                                    : std::optional(keys_->Sign(message)));
+-  }
+-  void Agree(const Point& peer_key, AgreeCallback callback) override {
+-    ++uses;
+-    std::optional<std::array<uint8_t, 32>> agreed;
+-    if (const auto secret = keys_->Agree(peer_key);
+-        !refuses && secret.has_value()) {
+-      base::span(agreed.emplace()).copy_from(secret->bytes());
+-    }
+-    std::move(callback).Run(agreed);
+-  }
+-
+-  bool refuses = false;
+-  int uses = 0;
+-  const raw_ref<const SecretKeys> keys_;
+-  mojo::Receiver<mojom::DeviceSigner> receiver{this};
+-};
+-
+ // A device with its worker, which runs in this process here.
+ struct Device {
+   Device() {
+@@ -109,30 +82,14 @@ base::expected<T, SyncError> Get(Call call) {
+ }
+ using Bytes = std::vector<uint8_t>;
+ 
+-std::vector<uint8_t> EntriesAnswer(
+-    const std::vector<std::vector<uint8_t>>& entries) {
+-  CborWriter writer;
+-  writer.Array(entries.size());
+-  for (const auto& entry : entries) {
+-    writer.Bytes(entry);
++// With all batches from the first one on.
++Bytes PageAnswer(const std::vector<Bytes>& batches) {
++  std::vector<std::pair<uint64_t, Bytes>> numbered;
++  for (const Bytes& batch : batches) {
++    numbered.emplace_back(numbered.size() + 1, batch);
+   }
+-  return writer.Take();
+-}
+-
+-std::vector<uint8_t> PageAnswer(
+-    const std::vector<std::vector<uint8_t>>& batches) {
+-  CborWriter writer;
+-  writer.Array(4);
+-  writer.Array(0);
+-  writer.Array(batches.size());
+-  for (size_t i = 0; i < batches.size(); ++i) {
+-    writer.Array(2);
+-    writer.Number(i + 1);
+-    writer.Bytes(batches[i]);
+-  }
+-  writer.Number(0);
+-  writer.Number(batches.size());
+-  return writer.Take();
++  return stainless_sync::PageAnswer({}, numbered, /*has_more=*/false,
++                                    batches.size());
+ }
+ 
+ std::vector<uint8_t> ToVector(base::span<const uint8_t> bytes) {
+@@ -155,18 +112,7 @@ class StainlessSyncWorkerTest : public testing::Test {
+ 
+   // The next entry, as the first device would make it.
+   std::vector<uint8_t> NextEntry(const Change& change) {
+-    std::vector<Entry> entries;
+-    for (const auto& bytes : entries_) {
+-      entries.push_back(*Entry::Parse(bytes));
+-    }
+-    const auto group = Group::Replay(entries);
+-    const auto agreed =
+-        first_.keys.Agree(*GroupKeys::PeerKey(*group, first_.keys.id()));
+-    const auto keys = GroupKeys::Unlock(*group, first_.keys.id(), *agreed);
+-    auto entry = group->NextEntry(first_.keys.id(), *keys, change, kNow);
+-    EXPECT_TRUE(entry.has_value());
+-    entry->signature = first_.keys.Sign(entry->Message());
+-    return entry->Serialize();
++    return stainless_sync::NextEntry(entries_, first_.keys, change, kNow);
+   }
+ 
+   // Adds the second device, and tells the first one.
+diff --git a/components/stainless_sync/worker/test_support.cc b/components/stainless_sync/worker/test_support.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e53aba74f90543db38217c84863d04f6a54ddc32
+--- /dev/null
++++ b/components/stainless_sync/worker/test_support.cc
+@@ -0,0 +1,77 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/worker/test_support.h"
++
++#include "components/stainless_sync/cbor.h"
++
++namespace stainless_sync {
++
++FakeSigner::FakeSigner(const SecretKeys& keys) : keys_(keys) {}
++FakeSigner::~FakeSigner() = default;
++
++void FakeSigner::Sign(const std::vector<uint8_t>& message,
++                      SignCallback callback) {
++  ++uses;
++  std::move(callback).Run(refuses ? std::nullopt
++                                  : std::optional(keys_->Sign(message)));
++}
++
++void FakeSigner::Agree(const Point& peer_key, AgreeCallback callback) {
++  ++uses;
++  std::optional<std::array<uint8_t, 32>> agreed;
++  if (const auto secret = keys_->Agree(peer_key);
++      !refuses && secret.has_value()) {
++    base::span(agreed.emplace()).copy_from(secret->bytes());
++  }
++  std::move(callback).Run(agreed);
++}
++
++std::vector<uint8_t> NextEntry(const std::vector<std::vector<uint8_t>>& entries,
++                               const SecretKeys& keys,
++                               const Change& change,
++                               uint64_t unix_seconds) {
++  std::vector<Entry> parsed;
++  for (const auto& bytes : entries) {
++    parsed.push_back(*Entry::Parse(bytes));
++  }
++  const auto group = Group::Replay(parsed);
++  const auto agreed = keys.Agree(*GroupKeys::PeerKey(*group, keys.id()));
++  const auto group_keys = GroupKeys::Unlock(*group, keys.id(), *agreed);
++  auto entry = group->NextEntry(keys.id(), *group_keys, change, unix_seconds);
++  entry->signature = keys.Sign(entry->Message());
++  return entry->Serialize();
++}
++
++std::vector<uint8_t> EntriesAnswer(
++    const std::vector<std::vector<uint8_t>>& entries) {
++  CborWriter writer;
++  writer.Array(entries.size());
++  for (const auto& entry : entries) {
++    writer.Bytes(entry);
++  }
++  return writer.Take();
++}
++
++std::vector<uint8_t> PageAnswer(
++    const std::vector<uint64_t>& snapshots,
++    const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& batches,
++    bool has_more,
++    uint64_t position) {
++  CborWriter writer;
++  writer.Array(4);
++  writer.Array(snapshots.size());
++  for (const uint64_t snapshot : snapshots) {
++    writer.Number(snapshot);
++  }
++  writer.Array(batches.size());
++  for (const auto& [number, batch] : batches) {
++    writer.Array(2);
++    writer.Number(number);
++    writer.Bytes(batch);
++  }
++  writer.Number(has_more ? 1 : 0);
++  writer.Number(position);
++  return writer.Take();
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/worker/test_support.h b/components/stainless_sync/worker/test_support.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..08a636dd57f834ab1b9fdce2fd59a2eae5042c16
+--- /dev/null
++++ b/components/stainless_sync/worker/test_support.h
+@@ -0,0 +1,51 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_WORKER_TEST_SUPPORT_H_
++#define COMPONENTS_STAINLESS_SYNC_WORKER_TEST_SUPPORT_H_
++
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++#include "base/memory/raw_ref.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++
++namespace stainless_sync {
++
++// Like the Secure Enclave, with keys of the test.
++class FakeSigner : public mojom::DeviceSigner {
++ public:
++  explicit FakeSigner(const SecretKeys& keys);
++  ~FakeSigner() override;
++
++  void Sign(const std::vector<uint8_t>& message,
++            SignCallback callback) override;
++  void Agree(const Point& peer_key, AgreeCallback callback) override;
++
++  bool refuses = false;
++  int uses = 0;
++  const raw_ref<const SecretKeys> keys_;
++  mojo::Receiver<mojom::DeviceSigner> receiver{this};
++};
++
++// The next entry of the list, made by the device with these keys.
++std::vector<uint8_t> NextEntry(const std::vector<std::vector<uint8_t>>& entries,
++                               const SecretKeys& keys,
++                               const Change& change,
++                               uint64_t unix_seconds);
++
++// The answers of a server.
++std::vector<uint8_t> EntriesAnswer(
++    const std::vector<std::vector<uint8_t>>& entries);
++std::vector<uint8_t> PageAnswer(
++    const std::vector<uint64_t>& snapshots,
++    const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& batches,
++    bool has_more,
++    uint64_t position);
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_WORKER_TEST_SUPPORT_H_
