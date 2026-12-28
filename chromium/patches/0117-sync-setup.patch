@@ -1,0 +1,1288 @@
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index 94aa2fa91b615e83aceff6a43872a0f407b0d878..a0731ed5c4990bf3e93ba4a4b15d74451d1c02b2 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -41,6 +41,8 @@ source_set("core") {
+     "sync_platform.h",
+     "sync_service.cc",
+     "sync_service.h",
++    "sync_setup.cc",
++    "sync_setup.h",
+   ]
+   public_deps = [
+     ":engine",
+@@ -54,6 +56,8 @@ source_set("core") {
+   ]
+   deps = [
+     ":server",
++    "//components/stainless_vault",
++    "//crypto",
+     "//third_party/sqlite",
+   ]
+ }
+diff --git a/chrome/browser/stainless_sync/DEPS b/chrome/browser/stainless_sync/DEPS
+index d1ad004af16116084a61b5fba1f695cd98882d12..d5cf1bececa71d421131130bf3bf189d8640929c 100644
+--- a/chrome/browser/stainless_sync/DEPS
++++ b/chrome/browser/stainless_sync/DEPS
+@@ -1,6 +1,7 @@
+ include_rules = [
+   "+components/stainless_sync",
+   "+components/stainless_vault/enclave",
++  "+components/stainless_vault/recovery_key_check.h",
+   "+mojo/core/test",
+   "+sql",
+   "+third_party/sqlite",
+diff --git a/chrome/browser/stainless_sync/sync_platform.cc b/chrome/browser/stainless_sync/sync_platform.cc
+index 91943b7f830a71c5ef5a6a4f76fa3ecd7929c289..beed2326732b116670550d114f4f0c4f943606ff 100644
+--- a/chrome/browser/stainless_sync/sync_platform.cc
++++ b/chrome/browser/stainless_sync/sync_platform.cc
+@@ -28,6 +28,10 @@ class MacSyncPlatform final : public SyncPlatform {
+     return worker;
+   }
+ 
++  std::unique_ptr<DeviceKeys> CreateKeys() override {
++    return DeviceKeys::Create();
++  }
++
+   std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) override {
+     return DeviceKeys::Load(std::move(saved));
+   }
+diff --git a/chrome/browser/stainless_sync/sync_platform.h b/chrome/browser/stainless_sync/sync_platform.h
+index 289624d93e65ee4a1393f9e138f3b8d158f8b2a2..64e533b584afbd17bca9ddebba2610bd761460d6 100644
+--- a/chrome/browser/stainless_sync/sync_platform.h
++++ b/chrome/browser/stainless_sync/sync_platform.h
+@@ -25,6 +25,8 @@ class SyncPlatform {
+ 
+   // In a new sandboxed process, which ends with the connection.
+   virtual mojo::PendingRemote<mojom::SyncWorker> StartWorker() = 0;
++  // Null without a Secure Enclave.
++  virtual std::unique_ptr<DeviceKeys> CreateKeys() = 0;
+   // Null if they are damaged.
+   virtual std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) = 0;
+   // The one of the profile, so that its proxy and firewall count.
+diff --git a/chrome/browser/stainless_sync/sync_server.cc b/chrome/browser/stainless_sync/sync_server.cc
+index 7727cd78710a4a8b0269b69fe6b280fb7d71d7cb..f33df74a39e3e0115792cea9b6d363ce9ff9c97c 100644
+--- a/chrome/browser/stainless_sync/sync_server.cc
++++ b/chrome/browser/stainless_sync/sync_server.cc
+@@ -111,11 +111,15 @@ class SyncServer::Request : public network::SimpleURLLoaderStreamConsumer {
+     return RequestMessage(server, method_, path_, unix_seconds_, body_);
+   }
+ 
++  std::string Authorization(const Id& device,
++                            const Signature& signature) const {
++    return AuthorizationHeader(device, unix_seconds_, signature);
++  }
++
+   // `done` may destroy this.
+   void Start(const GURL& address,
+              network::SharedURLLoaderFactory& factory,
+-             const Id& device,
+-             const Signature& signature,
++             std::string_view authorization,
+              Done done) {
+     done_ = std::move(done);
+     auto request = std::make_unique<network::ResourceRequest>();
+@@ -124,9 +128,10 @@ class SyncServer::Request : public network::SimpleURLLoaderStreamConsumer {
+     request->credentials_mode = network::mojom::CredentialsMode::kOmit;
+     request->load_flags = net::LOAD_DISABLE_CACHE;
+     request->referrer_policy = net::ReferrerPolicy::NO_REFERRER;
+-    request->headers.SetHeader(
+-        net::HttpRequestHeaders::kAuthorization,
+-        AuthorizationHeader(device, unix_seconds_, signature));
++    if (!authorization.empty()) {
++      request->headers.SetHeader(net::HttpRequestHeaders::kAuthorization,
++                                 authorization);
++    }
+     loader_ = network::SimpleURLLoader::Create(std::move(request),
+                                                kTrafficAnnotation);
+     loader_->SetTimeoutDuration(kTimeout);
+@@ -219,6 +224,28 @@ SyncServer::SyncServer(const GURL& address,
+ 
+ SyncServer::~SyncServer() = default;
+ 
++void SyncServer::CheckHealth(Callback callback) {
++  Start(std::make_unique<Request>(net::HttpRequestHeaders::kGetMethod,
++                                  "/v1/health", std::vector<uint8_t>(),
++                                  std::move(callback)),
++        {});
++}
++
++void SyncServer::CreateGroup(std::string_view invitation,
++                             std::vector<uint8_t> entry,
++                             Callback callback) {
++  invitation = base::TrimWhitespaceASCII(invitation, base::TRIM_ALL);
++  if (invitation.empty() ||
++      !std::ranges::all_of(invitation, &base::IsAsciiAlphaNumeric<char>)) {
++    std::move(callback).Run(base::unexpected(ServerError::kNotAllowed));
++    return;
++  }
++  Start(std::make_unique<Request>(net::HttpRequestHeaders::kPostMethod,
++                                  "/v1/group", std::move(entry),
++                                  std::move(callback)),
++        base::StrCat({"Stainless-Invitation ", invitation}));
++}
++
+ void SyncServer::GetEntries(uint64_t from, Callback callback) {
+   Send(net::HttpRequestHeaders::kGetMethod,
+        base::StrCat({"/v1/entries?from=", base::NumberToString(from)}), {},
+@@ -278,8 +305,14 @@ void SyncServer::OnSigned(std::unique_ptr<Request> request,
+     request->TakeCallback().Run(base::unexpected(ServerError::kNoSignature));
+     return;
+   }
++  const std::string authorization = request->Authorization(device_, *signature);
++  Start(std::move(request), authorization);
++}
++
++void SyncServer::Start(std::unique_ptr<Request> request,
++                       std::string_view authorization) {
+   Request& started = **requests_.insert(std::move(request)).first;
+-  started.Start(address_, *factory_, device_, *signature,
++  started.Start(address_, *factory_, authorization,
+                 base::BindOnce(&SyncServer::OnDone, base::Unretained(this)));
+ }
+ 
+diff --git a/chrome/browser/stainless_sync/sync_server.h b/chrome/browser/stainless_sync/sync_server.h
+index f226c986a1790f505fcaa04deffc1c9e435a76e4..dec68c76c85cd22691c062029b264003085a591f 100644
+--- a/chrome/browser/stainless_sync/sync_server.h
++++ b/chrome/browser/stainless_sync/sync_server.h
+@@ -85,6 +85,15 @@ class SyncServer {
+   SyncServer& operator=(const SyncServer&) = delete;
+   ~SyncServer();
+ 
++  // Whether there is a sync server at all. Says nothing about this device.
++  void CheckHealth(Callback callback);
++
++  // Makes a group with the first entry of its list. The administrator of the
++  // server made the invitation, which works once.
++  void CreateGroup(std::string_view invitation,
++                   std::vector<uint8_t> entry,
++                   Callback callback);
++
+   // The list of members from this number on.
+   void GetEntries(uint64_t from, Callback callback);
+   void SendEntry(std::vector<uint8_t> entry, Callback callback);
+@@ -109,6 +118,8 @@ class SyncServer {
+             Callback callback);
+   void OnSigned(std::unique_ptr<Request> request,
+                 std::optional<Signature> signature);
++  // `authorization` is a header, or empty.
++  void Start(std::unique_ptr<Request> request, std::string_view authorization);
+   void OnDone(Request* request, base::expected<ServerReply, ServerError> reply);
+ 
+   const GURL address_;
+diff --git a/chrome/browser/stainless_sync/sync_server_unittest.cc b/chrome/browser/stainless_sync/sync_server_unittest.cc
+index 5878dfa38b712d9f32e943c536b8e508ac935a83..bf424c3f479e9b10753ded591feeca5c39d6b62e 100644
+--- a/chrome/browser/stainless_sync/sync_server_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_server_unittest.cc
+@@ -185,6 +185,38 @@ TEST_F(StainlessSyncServerTest, SendsSignedRequests) {
+   }
+ }
+ 
++TEST_F(StainlessSyncServerTest, MakesAGroupWithAnInvitation) {
++  Future health;
++  server_->CheckHealth(health.GetCallback());
++  const auto* pending = factory_.GetPendingRequest(0);
++  EXPECT_EQ(pending->request.url.PathForRequest(), "/v1/health");
++  EXPECT_FALSE(pending->request.headers.HasHeader(
++      net::HttpRequestHeaders::kAuthorization));
++  Answer(net::HTTP_NO_CONTENT);
++  EXPECT_TRUE(health.Take().has_value());
++
++  Future created;
++  server_->CreateGroup(" 0aF9 ", {'e'}, created.GetCallback());
++  ASSERT_EQ(factory_.NumPending(), 1);
++  const auto& request = factory_.GetPendingRequest(0)->request;
++  EXPECT_EQ(request.method, "POST");
++  EXPECT_EQ(request.url.PathForRequest(), "/v1/group");
++  EXPECT_EQ(network::GetUploadData(request), "e");
++  EXPECT_EQ(request.headers.GetHeader(net::HttpRequestHeaders::kAuthorization),
++            "Stainless-Invitation 0aF9");
++  Answer(net::HTTP_CREATED);
++  EXPECT_TRUE(created.Take().has_value());
++  // Neither is signed.
++  EXPECT_TRUE(message_.empty());
++
++  for (const char* wrong : {"", " ", "0a f9", "0a\r\nHost: other", "\u00e9"}) {
++    Future refused;
++    server_->CreateGroup(wrong, {'e'}, refused.GetCallback());
++    EXPECT_EQ(refused.Take().error(), ServerError::kNotAllowed);
++    EXPECT_EQ(factory_.NumPending(), 0);
++  }
++}
++
+ TEST_F(StainlessSyncServerTest, TellsErrorsApart) {
+   const std::pair<net::HttpStatusCode, ServerError> cases[] = {
+       {net::HTTP_UNAUTHORIZED, ServerError::kNotAMember},
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index 9f03a827f8910cb5db4665a8b927b30cc2c56def..2154f92107e6e9d449e311f82bbaa4768ee5113f 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -33,23 +33,6 @@ SyncState ToState(SyncFile::Error error) {
+   }
+ }
+ 
+-// Signs requests to the server. The worker cannot ask for that.
+-void SignRequest(DeviceKeys* keys,
+-                 std::vector<uint8_t> message,
+-                 base::OnceCallback<void(std::optional<Signature>)> callback) {
+-  keys->Sign(
+-      message,
+-      base::BindOnce([](base::expected<Signature, stainless_vault::EnclaveError>
+-                            signature) -> std::optional<Signature> {
+-        if (!signature.has_value()) {
+-          LOG(ERROR) << "Sync: the device key did not sign a request, "
+-                     << "error " << static_cast<int>(signature.error());
+-          return std::nullopt;
+-        }
+-        return *signature;
+-      }).Then(std::move(callback)));
+-}
+-
+ }  // namespace
+ 
+ SyncService::SyncService(const base::FilePath& path,
+@@ -71,6 +54,7 @@ SyncService::~SyncService() {
+ 
+ void SyncService::Shutdown() {
+   weak_factory_.InvalidateWeakPtrs();
++  setup_.reset();
+   restart_timer_.Stop();
+   StopEngine();
+ }
+@@ -94,9 +78,89 @@ void SyncService::AnswerDeletions(bool accept) {
+   engine_->AnswerDeletions(accept);
+ }
+ 
++void SyncService::CreateGroup(std::string_view address,
++                              SyncSetup::KeyCallback callback) {
++  if (state_ != SyncState::kOff || setup_) {
++    std::move(callback).Run(
++        base::unexpected(SetupFailure{SetupFailure::Reason::kNotNow}));
++    return;
++  }
++  setup_ = std::make_unique<SyncSetup>(*platform_);
++  is_setup_busy_ = true;
++  setup_->CreateGroup(
++      address, base::BindOnce(&SyncService::OnGroupCreated,
++                              base::Unretained(this), std::move(callback)));
++}
++
++void SyncService::OnGroupCreated(
++    SyncSetup::KeyCallback callback,
++    base::expected<SyncSetup::NewRecoveryKey, SetupFailure> key) {
++  is_setup_busy_ = false;
++  if (!key.has_value()) {
++    setup_.reset();
++  }
++  std::move(callback).Run(std::move(key));
++}
++
++void SyncService::ConfirmGroup(const std::vector<std::string>& groups,
++                               std::string_view address,
++                               std::string_view invitation,
++                               SetupCallback callback) {
++  if (!setup_ || is_setup_busy_) {
++    std::move(callback).Run(
++        base::unexpected(SetupFailure{SetupFailure::Reason::kNotNow}));
++    return;
++  }
++  is_setup_busy_ = true;
++  setup_->SendGroup(
++      groups, address, invitation,
++      base::BindOnce(&SyncService::OnGroupSent, base::Unretained(this),
++                     std::move(callback)));
++}
++
++void SyncService::OnGroupSent(
++    SetupCallback callback,
++    base::expected<SyncFile::Contents, SetupFailure> contents) {
++  if (!contents.has_value()) {
++    is_setup_busy_ = false;
++    std::move(callback).Run(base::unexpected(contents.error()));
++    return;
++  }
++  is_saving_group_ = true;
++  file_.AsyncCall(&SyncFile::Create)
++      .WithArgs(*std::move(contents))
++      .Then(base::BindOnce(&SyncService::OnGroupSaved,
++                           weak_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void SyncService::OnGroupSaved(SetupCallback callback, bool saved) {
++  is_setup_busy_ = false;
++  is_saving_group_ = false;
++  if (!saved) {
++    // The user can try again: the server knows this device now.
++    std::move(callback).Run(
++        base::unexpected(SetupFailure{SetupFailure::Reason::kCannotSave}));
++    return;
++  }
++  setup_.reset();
++  SetState(SyncState::kLoading);
++  Load();
++  std::move(callback).Run(base::ok());
++}
++
++void SyncService::CancelSetup() {
++  // Once it is being saved, it is done.
++  if (!is_saving_group_) {
++    setup_.reset();
++    is_setup_busy_ = false;
++  }
++}
++
+ void SyncService::TurnOff(base::OnceCallback<void(bool)> done) {
+-  // Also ends loading.
++  // Also ends loading and setup.
+   weak_factory_.InvalidateWeakPtrs();
++  setup_.reset();
++  is_setup_busy_ = is_saving_group_ = false;
+   restart_timer_.Stop();
+   StopEngine();
+   file_.AsyncCall(&SyncFile::Delete)
+@@ -153,9 +217,8 @@ bool SyncService::StartEngine(SyncFile::Contents contents) {
+       platform_->StartWorker(),
+       mojom::PublicKeys::New(member.sign, member.agree),
+       signer_->BindNewRemote(),
+-      std::make_unique<SyncServer>(
+-          *address, platform_->GetLoaderFactory(), member.id(),
+-          base::BindRepeating(&SignRequest, base::Unretained(keys_.get()))),
++      std::make_unique<SyncServer>(*address, platform_->GetLoaderFactory(),
++                                   member.id(), RequestSigner(*keys_)),
+       std::move(contents.entries), std::move(state), *this);
+   return true;
+ }
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index c331a51ea17cfad23b65199813367642c26da809..a3e9e7667e4fccd2609dad8eaba4ecae2249e918 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -4,6 +4,8 @@
+ #define CHROME_BROWSER_STAINLESS_SYNC_SYNC_SERVICE_H_
+ 
+ #include <memory>
++#include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/files/file_path.h"
+@@ -17,6 +19,7 @@
+ #include "base/types/expected.h"
+ #include "chrome/browser/stainless_sync/sync_engine.h"
+ #include "chrome/browser/stainless_sync/sync_file.h"
++#include "chrome/browser/stainless_sync/sync_setup.h"
+ #include "components/keyed_service/core/keyed_service.h"
+ #include "components/stainless_sync/enclave/device_signer.h"
+ #include "services/network/public/cpp/network_connection_tracker.h"
+@@ -73,6 +76,19 @@ class SyncService
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes);
+   void AnswerDeletions(bool accept);
+ 
++  // Only while it is off. First makes a group for the server at `address`,
++  // whose recovery key the user has to save. ConfirmGroup() then sends it there
++  // with an invitation, and sync starts. See SyncSetup. Neither callback runs
++  // after CancelSetup().
++  void CreateGroup(std::string_view address, SyncSetup::KeyCallback callback);
++  using SetupCallback =
++      base::OnceCallback<void(base::expected<void, SetupFailure>)>;
++  void ConfirmGroup(const std::vector<std::string>& groups,
++                    std::string_view address,
++                    std::string_view invitation,
++                    SetupCallback callback);
++  void CancelSetup();
++
+   // Forgets the group on this Mac. Bookmarks stay. The other devices still list
+   // this one until one of them removes it.
+   void TurnOff(base::OnceCallback<void(bool)> done);
+@@ -93,6 +109,13 @@ class SyncService
+   void OnChangesRefused(std::vector<mojom::BookmarkChangePtr> changes) override;
+   void OnStatusChanged() override;
+ 
++  void OnGroupCreated(
++      SyncSetup::KeyCallback callback,
++      base::expected<SyncSetup::NewRecoveryKey, SetupFailure> key);
++  void OnGroupSent(SetupCallback callback,
++                   base::expected<SyncFile::Contents, SetupFailure> contents);
++  void OnGroupSaved(SetupCallback callback, bool saved);
++
+   void Load();
+   void OnLoaded(base::expected<SyncFile::Contents, SyncFile::Error> contents);
+   bool StartEngine(SyncFile::Contents contents);
+@@ -110,6 +133,10 @@ class SyncService
+   int restarts_ = 0;
+   base::OneShotTimer restart_timer_;
+ 
++  std::unique_ptr<SyncSetup> setup_;
++  bool is_setup_busy_ = false;
++  bool is_saving_group_ = false;
++
+   std::unique_ptr<DeviceKeys> keys_;
+   std::unique_ptr<DeviceSigner> signer_;
+   // Uses the keys and the signer.
+diff --git a/chrome/browser/stainless_sync/sync_service_unittest.cc b/chrome/browser/stainless_sync/sync_service_unittest.cc
+index 2f5be71998ea36dae031efff93205964863fca59..2260de3d09784658671dc79d93081442c4d50bbc 100644
+--- a/chrome/browser/stainless_sync/sync_service_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_service_unittest.cc
+@@ -12,6 +12,7 @@
+ #include "base/files/scoped_temp_dir.h"
+ #include "base/i18n/time_formatting.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "base/strings/string_view_util.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+@@ -37,6 +38,9 @@ namespace {
+ using Bytes = std::vector<uint8_t>;
+ using Status = SyncEngine::Status;
+ using Titles = std::vector<std::string>;
++using Reason = SetupFailure::Reason;
++
++constexpr char kAddress[] = "https://sync.example";
+ 
+ // Keys that work without a Secure Enclave.
+ class FakeDeviceKeys : public DeviceKeys {
+@@ -64,6 +68,10 @@ struct World {
+   network::TestURLLoaderFactory factory;
+   bool is_online = true;
+   int requests = 0;
++  // What setup asks the server for.
++  bool is_sync_server = true;
++  std::optional<Bytes> first_entry;
++  bool loses_answer = false;
+   // By their position.
+   std::map<uint64_t, Bytes> batches;
+ 
+@@ -71,6 +79,7 @@ struct World {
+   int workers = 0;
+   bool workers_end = false;
+   bool has_damaged_keys = false;
++  bool has_enclave = true;
+ };
+ 
+ class FakePlatform : public SyncPlatform {
+@@ -86,6 +95,15 @@ class FakePlatform : public SyncPlatform {
+                          : std::make_unique<SyncWorker>(std::move(receiver));
+     return remote;
+   }
++  std::unique_ptr<DeviceKeys> CreateKeys() override {
++    if (!world_->has_enclave) {
++      return nullptr;
++    }
++    DeviceKeys::Saved saved;
++    saved.sign.saved_key = {1};
++    saved.agree.saved_key = {2};
++    return std::make_unique<FakeDeviceKeys>(std::move(saved), world_->keys);
++  }
+   std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) override {
+     EXPECT_EQ(saved.sign.saved_key, Bytes({1}));
+     EXPECT_EQ(saved.agree.saved_key, Bytes({2}));
+@@ -159,6 +177,34 @@ class StainlessSyncServiceTest : public testing::Test,
+     service_->ChangeBookmarks(std::move(changes));
+   }
+ 
++  using KeyResult = base::expected<SyncSetup::NewRecoveryKey, SetupFailure>;
++  KeyResult CreateGroup(const std::string& address = kAddress) {
++    base::test::TestFuture<KeyResult> future;
++    service_->CreateGroup(address, future.GetCallback());
++    return future.Take();
++  }
++
++  // What the user types.
++  static std::vector<std::string> Asked(const SyncSetup::NewRecoveryKey& key) {
++    const auto all = base::SplitString(key.text, "-", base::KEEP_WHITESPACE,
++                                       base::SPLIT_WANT_ALL);
++    std::vector<std::string> asked;
++    for (size_t group : key.groups) {
++      asked.push_back(all[group]);
++    }
++    return asked;
++  }
++
++  // Nothing if it worked.
++  std::optional<SetupFailure> Confirm(const std::vector<std::string>& groups,
++                                      const std::string& invitation = "right",
++                                      const std::string& address = kAddress) {
++    base::test::TestFuture<base::expected<void, SetupFailure>> future;
++    service_->ConfirmGroup(groups, address, invitation, future.GetCallback());
++    const auto result = future.Take();
++    return result.has_value() ? std::nullopt : std::optional(result.error());
++  }
++
+   Status status() const { return service_->engine()->status(); }
+ 
+   // SyncService::Observer:
+@@ -198,6 +244,34 @@ class StainlessSyncServiceTest : public testing::Test,
+           network::URLLoaderCompletionStatus(net::ERR_CONNECTION_REFUSED));
+       return;
+     }
++    if (request.url.path() == "/v1/health") {
++      Reply(request.url, {},
++            world_.is_sync_server ? net::HTTP_NO_CONTENT : net::HTTP_NOT_FOUND);
++      return;
++    }
++    if (request.url.path() == "/v1/group") {
++      if (world_.first_entry || request.headers.GetHeader("Authorization") !=
++                                    "Stainless-Invitation right") {
++        Reply(request.url, {}, net::HTTP_FORBIDDEN);
++        return;
++      }
++      const std::string data = network::GetUploadData(request);
++      const auto bytes = base::as_byte_span(data);
++      world_.first_entry.emplace(bytes.begin(), bytes.end());
++      if (std::exchange(world_.loses_answer, false)) {
++        world_.factory.AddResponse(
++            request.url, network::mojom::URLResponseHead::New(), "",
++            network::URLLoaderCompletionStatus(net::ERR_CONNECTION_RESET));
++      } else {
++        Reply(request.url, {}, net::HTTP_CREATED);
++      }
++      return;
++    }
++    if (request.url.path() == "/v1/entries" && !service_->engine() &&
++        !world_.first_entry) {
++      Reply(request.url, {}, net::HTTP_UNAUTHORIZED);
++      return;
++    }
+     if (request.url.path() == "/v1/entries") {
+       // There is never a new one.
+       Reply(request.url, EntriesAnswer({}));
+@@ -403,6 +477,105 @@ TEST_F(StainlessSyncServiceTest, ForgetsTheGroup) {
+   EXPECT_EQ(world_.workers, 1);
+ }
+ 
++TEST_F(StainlessSyncServiceTest, MakesAGroup) {
++  Start();
++  const auto key = CreateGroup();
++  ASSERT_TRUE(key.has_value());
++  EXPECT_TRUE(SyncRecoveryKeyFromText(key->text));
++  EXPECT_EQ(key->groups.size(), 3u);
++  // The server and the disk do not know of it yet.
++  EXPECT_FALSE(world_.first_entry);
++  EXPECT_FALSE(base::PathExists(path_));
++  EXPECT_EQ(service_->state(), SyncState::kOff);
++
++  EXPECT_FALSE(Confirm(Asked(*key)));
++  Run(base::Seconds(1));
++  EXPECT_EQ(service_->state(), SyncState::kOn);
++  EXPECT_EQ(status(), Status::kUpToDate);
++  EXPECT_EQ(service_->group()->members.size(), 2u);
++  EXPECT_EQ(CreateGroup().error(), SetupFailure{Reason::kNotNow});
++
++  // The recovery key is the one of the group.
++  const auto group = Group::Replay({{*Entry::Parse(*world_.first_entry)}});
++  ASSERT_TRUE(group.has_value());
++  EXPECT_TRUE(group->FindEver(
++      SecretKeys::FromRecoveryKey(*SyncRecoveryKeyFromText(key->text)).id()));
++  End();
++  Start();
++  EXPECT_EQ(status(), Status::kUpToDate);
++}
++
++TEST_F(StainlessSyncServiceTest, MakesNoGroupWithoutItsNeeds) {
++  Start();
++  EXPECT_EQ(CreateGroup("sync.example").error(),
++            SetupFailure{Reason::kWrongAddress});
++  EXPECT_EQ(world_.requests, 0);
++  world_.has_enclave = false;
++  EXPECT_EQ(CreateGroup().error(), SetupFailure{Reason::kNoEnclave});
++  world_.has_enclave = true;
++  world_.is_sync_server = false;
++  EXPECT_EQ(CreateGroup().error(),
++            (SetupFailure{Reason::kServer, ServerError::kNotFound}));
++  world_.is_online = false;
++  EXPECT_EQ(CreateGroup().error(),
++            (SetupFailure{Reason::kServer, ServerError::kUnreachable}));
++  EXPECT_EQ(world_.workers, 0);
++  world_.is_sync_server = world_.is_online = true;
++  world_.workers_end = true;
++  EXPECT_EQ(CreateGroup().error(), SetupFailure{Reason::kWorker});
++  world_.workers_end = false;
++  EXPECT_EQ(Confirm({}), SetupFailure{Reason::kNotNow});
++  EXPECT_TRUE(CreateGroup().has_value());
++}
++
++TEST_F(StainlessSyncServiceTest, LetsTheUserTryAgain) {
++  Start();
++  const auto key = CreateGroup();
++  ASSERT_TRUE(key.has_value());
++  world_.requests = 0;
++  EXPECT_EQ(Confirm({"0000", "0000", "0000"}),
++            SetupFailure{Reason::kWrongGroups});
++  EXPECT_EQ(Confirm(Asked(*key), "right", "http://sync.example"),
++            SetupFailure{Reason::kWrongAddress});
++  EXPECT_EQ(world_.requests, 0);
++  EXPECT_EQ(Confirm(Asked(*key), "wrong"),
++            (SetupFailure{Reason::kServer, ServerError::kNotAllowed}));
++  world_.is_online = false;
++  EXPECT_EQ(Confirm(Asked(*key)),
++            (SetupFailure{Reason::kServer, ServerError::kUnreachable}));
++  EXPECT_FALSE(base::PathExists(path_));
++
++  // The server took it, but the answer got lost.
++  world_.is_online = true;
++  world_.loses_answer = true;
++  EXPECT_EQ(Confirm(Asked(*key)),
++            (SetupFailure{Reason::kServer, ServerError::kUnreachable}));
++  EXPECT_TRUE(world_.first_entry);
++  // The disk is broken.
++  ASSERT_TRUE(base::CreateDirectory(path_));
++  EXPECT_EQ(Confirm(Asked(*key)), SetupFailure{Reason::kCannotSave});
++  ASSERT_TRUE(base::DeletePathRecursively(path_));
++  EXPECT_FALSE(Confirm(Asked(*key)));
++  Run(base::Seconds(1));
++  EXPECT_EQ(status(), Status::kUpToDate);
++}
++
++TEST_F(StainlessSyncServiceTest, CancelsSetup) {
++  Start();
++  base::test::TestFuture<KeyResult> never;
++  service_->CreateGroup(kAddress, never.GetCallback());
++  EXPECT_EQ(CreateGroup().error(), SetupFailure{Reason::kNotNow});
++  EXPECT_EQ(Confirm({}), SetupFailure{Reason::kNotNow});
++  service_->CancelSetup();
++  const auto key = CreateGroup();
++  ASSERT_TRUE(key.has_value());
++  EXPECT_FALSE(never.IsReady());
++  service_->CancelSetup();
++  EXPECT_EQ(Confirm(Asked(*key)), SetupFailure{Reason::kNotNow});
++  EXPECT_FALSE(world_.first_entry);
++  EXPECT_FALSE(base::PathExists(path_));
++}
++
+ TEST_F(StainlessSyncServiceTest, ReturnsImpossibleChanges) {
+   Join();
+   Start();
+diff --git a/chrome/browser/stainless_sync/sync_setup.cc b/chrome/browser/stainless_sync/sync_setup.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..581f909c24c3c049d94dbda673224d291e334db6
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_setup.cc
+@@ -0,0 +1,195 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_setup.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/time/time.h"
++#include "chrome/browser/stainless_sync/sync_platform.h"
++#include "components/stainless_vault/recovery_key_check.h"
++#include "crypto/secure_util.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++
++namespace stainless_sync {
++
++namespace {
++
++using Reason = SetupFailure::Reason;
++
++std::optional<Signature> ToSignature(
++    base::expected<Signature, stainless_vault::EnclaveError> signature) {
++  if (!signature.has_value()) {
++    LOG(ERROR) << "Sync: the device key did not sign a request, error "
++               << static_cast<int>(signature.error());
++    return std::nullopt;
++  }
++  return *signature;
++}
++
++stainless_vault::EnclaveKeyPair Copy(
++    const stainless_vault::EnclaveKeyPair& key) {
++  stainless_vault::EnclaveKeyPair copy;
++  copy.public_key = key.public_key;
++  copy.saved_key = key.saved_key;
++  return copy;
++}
++
++}  // namespace
++
++SyncServer::Signer RequestSigner(DeviceKeys& keys) {
++  return base::BindRepeating(
++      [](DeviceKeys* keys, std::vector<uint8_t> message,
++         base::OnceCallback<void(std::optional<Signature>)> callback) {
++        keys->Sign(message,
++                   base::BindOnce(&ToSignature).Then(std::move(callback)));
++      },
++      base::Unretained(&keys));
++}
++
++SyncSetup::NewRecoveryKey::NewRecoveryKey() = default;
++SyncSetup::NewRecoveryKey::NewRecoveryKey(NewRecoveryKey&&) = default;
++SyncSetup::NewRecoveryKey& SyncSetup::NewRecoveryKey::operator=(
++    NewRecoveryKey&&) = default;
++SyncSetup::NewRecoveryKey::~NewRecoveryKey() {
++  crypto::SecureZeroBuffer(base::as_writable_byte_span(text));
++}
++
++SyncSetup::SyncSetup(SyncPlatform& platform) : platform_(platform) {}
++SyncSetup::~SyncSetup() = default;
++
++bool SyncSetup::SetServer(std::string_view address) {
++  const auto url = SyncServer::ParseAddress(address);
++  if (!url) {
++    return false;
++  }
++  address_ = url->spec();
++  server_ =
++      std::make_unique<SyncServer>(*url, platform_->GetLoaderFactory(),
++                                   keys_->member().id(), RequestSigner(*keys_));
++  return true;
++}
++
++void SyncSetup::CreateGroup(std::string_view address, KeyCallback callback) {
++  key_callback_ = std::move(callback);
++  keys_ = platform_->CreateKeys();
++  if (!keys_) {
++    FailCreating({Reason::kNoEnclave});
++    return;
++  }
++  if (!SetServer(address)) {
++    FailCreating({Reason::kWrongAddress});
++    return;
++  }
++  server_->CheckHealth(
++      base::BindOnce(&SyncSetup::OnHealth, base::Unretained(this)));
++}
++
++void SyncSetup::OnHealth(base::expected<ServerReply, ServerError> reply) {
++  if (!reply.has_value()) {
++    FailCreating({Reason::kServer, reply.error()});
++    return;
++  }
++  signer_ = std::make_unique<DeviceSigner>(*keys_);
++  worker_.Bind(platform_->StartWorker());
++  worker_.set_disconnect_handler(base::BindOnce(&SyncSetup::FailCreating,
++                                                base::Unretained(this),
++                                                SetupFailure{Reason::kWorker}));
++  const Member& member = keys_->member();
++  worker_->Start(mojom::PublicKeys::New(member.sign, member.agree),
++                 signer_->BindNewRemote());
++  // The user asked for a new group.
++  signer_->AllowOneEntry();
++  worker_->CreateGroup(
++      static_cast<uint64_t>(std::max<int64_t>(
++          0, base::Time::Now().InMillisecondsSinceUnixEpoch() / 1000)),
++      base::BindOnce(&SyncSetup::OnCreated, base::Unretained(this)));
++}
++
++void SyncSetup::OnCreated(
++    base::expected<mojom::EntryWithRecoveryKeyPtr, mojom::SyncError> created) {
++  // It knows the recovery key, so its process ends.
++  worker_.reset();
++  signer_.reset();
++  if (!created.has_value()) {
++    LOG(ERROR) << "Sync: cannot make a group, error " << created.error();
++    FailCreating({Reason::kWorker});
++    return;
++  }
++  entry_ = std::move((*created)->entry);
++  NewRecoveryKey key;
++  key.text = std::move((*created)->recovery_key);
++  check_ = std::make_unique<stainless_vault::RecoveryKeyCheck>(key.text);
++  key.groups = check_->groups();
++  std::move(key_callback_).Run(std::move(key));
++}
++
++void SyncSetup::FailCreating(SetupFailure failure) {
++  worker_.reset();
++  std::move(key_callback_).Run(base::unexpected(failure));
++}
++
++void SyncSetup::SendGroup(const std::vector<std::string>& groups,
++                          std::string_view address,
++                          std::string_view invitation,
++                          DoneCallback callback) {
++  CHECK(check_);
++  if (!check_->Matches(groups)) {
++    std::move(callback).Run(
++        base::unexpected(SetupFailure{Reason::kWrongGroups}));
++    return;
++  }
++  if (!SetServer(address)) {
++    std::move(callback).Run(
++        base::unexpected(SetupFailure{Reason::kWrongAddress}));
++    return;
++  }
++  server_->CreateGroup(
++      invitation, entry_,
++      base::BindOnce(&SyncSetup::OnSent, base::Unretained(this),
++                     std::move(callback)));
++}
++
++void SyncSetup::OnSent(DoneCallback callback,
++                       base::expected<ServerReply, ServerError> reply) {
++  if (reply.has_value()) {
++    Finish(std::move(callback));
++    return;
++  }
++  const ServerError error = reply.error();
++  if (error != ServerError::kNotAllowed && error != ServerError::kOutdated) {
++    std::move(callback).Run(
++        base::unexpected(SetupFailure{Reason::kServer, error}));
++    return;
++  }
++  // The answer to an earlier try may have been lost. Then the invitation is
++  // used, but the server knows this device.
++  server_->GetEntries(
++      0, base::BindOnce(&SyncSetup::OnLookedFor, base::Unretained(this),
++                        std::move(callback), error));
++}
++
++void SyncSetup::OnLookedFor(DoneCallback callback,
++                            ServerError error,
++                            base::expected<ServerReply, ServerError> reply) {
++  if (!reply.has_value()) {
++    std::move(callback).Run(
++        base::unexpected(SetupFailure{Reason::kServer, error}));
++    return;
++  }
++  Finish(std::move(callback));
++}
++
++void SyncSetup::Finish(DoneCallback callback) {
++  SyncFile::Contents contents;
++  contents.server = address_;
++  contents.keys.sign = Copy(keys_->saved().sign);
++  contents.keys.agree = Copy(keys_->saved().agree);
++  contents.entries = {entry_};
++  std::move(callback).Run(std::move(contents));
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_setup.h b/chrome/browser/stainless_sync/sync_setup.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c1cc4f704fb6dce8e03e46c578879a2edfdd8a3
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_setup.h
+@@ -0,0 +1,121 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_SETUP_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_SETUP_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/types/expected.h"
++#include "chrome/browser/stainless_sync/sync_file.h"
++#include "chrome/browser/stainless_sync/sync_server.h"
++#include "components/stainless_sync/enclave/device_signer.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++#include "mojo/public/cpp/bindings/remote.h"
++
++namespace stainless_vault {
++class RecoveryKeyCheck;
++}
++
++namespace stainless_sync {
++
++class SyncPlatform;
++
++// Signs requests to the server. The worker cannot ask for that. `keys` must
++// outlive it.
++SyncServer::Signer RequestSigner(DeviceKeys& keys);
++
++struct SetupFailure {
++  enum class Reason {
++    // This profile syncs already, or something else is still running.
++    kNotNow,
++    kWrongAddress,
++    kNoEnclave,
++    // The sandboxed process did not make the group.
++    kWorker,
++    // The typed groups are not those of the recovery key.
++    kWrongGroups,
++    // `server_error` says more. kNotAllowed is a wrong invitation.
++    kServer,
++    kCannotSave,
++  };
++
++  bool operator==(const SetupFailure&) const = default;
++
++  Reason reason = Reason::kNotNow;
++  std::optional<ServerError> server_error;
++};
++
++// Makes a new group with this device. Destroying it stops, without a callback.
++class SyncSetup {
++ public:
++  struct NewRecoveryKey {
++    NewRecoveryKey();
++    NewRecoveryKey(NewRecoveryKey&&);
++    NewRecoveryKey& operator=(NewRecoveryKey&&);
++    ~NewRecoveryKey();
++
++    // For the user to save. Nothing keeps it.
++    std::string text;
++    // The groups of it that SendGroup() wants, counted from 0.
++    std::vector<size_t> groups;
++  };
++
++  using KeyCallback =
++      base::OnceCallback<void(base::expected<NewRecoveryKey, SetupFailure>)>;
++  using DoneCallback = base::OnceCallback<void(
++      base::expected<SyncFile::Contents, SetupFailure>)>;
++
++  explicit SyncSetup(SyncPlatform& platform);
++  SyncSetup(const SyncSetup&) = delete;
++  SyncSetup& operator=(const SyncSetup&) = delete;
++  ~SyncSetup();
++
++  // The callbacks may destroy this. Call one after the other.
++  //
++  // Looks for the server, then makes the keys. The server does not hear of the
++  // group yet.
++  void CreateGroup(std::string_view address, KeyCallback callback);
++  // Can be called again after a failure, also with another server. `groups` are
++  // what the user typed.
++  void SendGroup(const std::vector<std::string>& groups,
++                 std::string_view address,
++                 std::string_view invitation,
++                 DoneCallback callback);
++
++ private:
++  bool SetServer(std::string_view address);
++  void OnHealth(base::expected<ServerReply, ServerError> reply);
++  void OnCreated(
++      base::expected<mojom::EntryWithRecoveryKeyPtr, mojom::SyncError> created);
++  void FailCreating(SetupFailure failure);
++
++  void OnSent(DoneCallback callback,
++              base::expected<ServerReply, ServerError> reply);
++  void OnLookedFor(DoneCallback callback,
++                   ServerError error,
++                   base::expected<ServerReply, ServerError> reply);
++  void Finish(DoneCallback callback);
++
++  const raw_ref<SyncPlatform> platform_;
++  std::unique_ptr<DeviceKeys> keys_;
++  // These use the keys.
++  std::unique_ptr<DeviceSigner> signer_;
++  std::unique_ptr<SyncServer> server_;
++  std::string address_;
++
++  mojo::Remote<mojom::SyncWorker> worker_;
++  KeyCallback key_callback_;
++  std::vector<uint8_t> entry_;
++  std::unique_ptr<stainless_vault::RecoveryKeyCheck> check_;
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_SETUP_H_
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 2cdc8159c4578ec775ede47a617016284db97ca6..12e8c88373104a8d32fc683801bc21924e703b3a 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -13,16 +13,14 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
+ #include "base/power_monitor/power_monitor.h"
+-#include "base/rand_util.h"
+ #include "base/strings/strcat.h"
+-#include "base/strings/string_split.h"
+-#include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversion_utils.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/thread_pool.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/stainless_vault/public/cpp/allowed_origin.h"
++#include "components/stainless_vault/recovery_key_check.h"
+ #include "crypto/secure_util.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ 
+@@ -33,7 +31,6 @@ namespace {
+ // Enough for the tabs that people have open.
+ constexpr size_t kMaxSiteHints = 100;
+ 
+-constexpr size_t kGroupsToConfirm = 3;
+ // Mojo does not send a message of any size.
+ constexpr size_t kLoadBytesPerMessage = 8 * 1024 * 1024;
+ 
+@@ -42,22 +39,6 @@ void Wipe(std::string& text) {
+   text.clear();
+ }
+ 
+-std::vector<std::string> Groups(std::string_view recovery_key) {
+-  return base::SplitString(recovery_key, " -\n", base::TRIM_WHITESPACE,
+-                           base::SPLIT_WANT_NONEMPTY);
+-}
+-
+-// The letters that the recovery key does not use are read as digits, as in
+-// RecoveryKeyFromText().
+-std::string NormalizeGroup(std::string_view group) {
+-  std::string normalized =
+-      base::ToUpperASCII(base::TrimWhitespaceASCII(group, base::TRIM_ALL));
+-  std::ranges::replace(normalized, 'O', '0');
+-  std::ranges::replace(normalized, 'I', '1');
+-  std::ranges::replace(normalized, 'L', '1');
+-  return normalized;
+-}
+-
+ size_t CountCharacters(std::string_view text) {
+   size_t count = 0;
+   for (size_t i = 0; i < text.size(); ++i) {
+@@ -141,14 +122,10 @@ VaultService::ResultCallback AlwaysRun(VaultService::ResultCallback callback) {
+ }  // namespace
+ 
+ struct VaultService::UnconfirmedKey {
+-  ~UnconfirmedKey() {
+-    for (std::string& group : groups) {
+-      Wipe(group);
+-    }
+-  }
++  explicit UnconfirmedKey(std::string_view recovery_key)
++      : check(recovery_key) {}
+ 
+-  // The parts of the recovery key that the user has to type.
+-  std::vector<std::string> groups;
++  const RecoveryKeyCheck check;
+   // Has a header. For a new vault this is all of it.
+   mojom::ChangePtr change;
+   bool new_vault = false;
+@@ -378,27 +355,8 @@ void VaultService::OnCreated(base::OnceCallback<void(Setup)> callback,
+ VaultService::Setup VaultService::ShowRecoveryKey(std::string recovery_key,
+                                                   mojom::ChangePtr change) {
+   Setup setup;
+-  const std::vector<std::string> groups = Groups(recovery_key);
+-  CHECK_GT(groups.size(), kGroupsToConfirm);
+-  const size_t parts = 1 + std::ranges::count(recovery_key, '\n');
+-  if (parts > 1) {
+-    // One of each part, so that none is forgotten.
+-    const size_t size = groups.size() / parts;
+-    for (size_t part = 0; part < parts; ++part) {
+-      setup.groups.push_back(part * size + base::RandGenerator(size));
+-    }
+-  }
+-  while (setup.groups.size() < kGroupsToConfirm) {
+-    const size_t group = base::RandGenerator(groups.size());
+-    if (!std::ranges::contains(setup.groups, group)) {
+-      setup.groups.push_back(group);
+-    }
+-  }
+-  std::ranges::sort(setup.groups);
+-  unconfirmed_key_ = std::make_unique<UnconfirmedKey>();
+-  for (size_t group : setup.groups) {
+-    unconfirmed_key_->groups.push_back(groups[group]);
+-  }
++  unconfirmed_key_ = std::make_unique<UnconfirmedKey>(recovery_key);
++  setup.groups = unconfirmed_key_->check.groups();
+   unconfirmed_key_->change = std::move(change);
+   setup.result = VaultResult::kOk;
+   setup.recovery_key = std::move(recovery_key);
+@@ -414,8 +372,7 @@ void VaultService::ConfirmRecoveryKey(const std::vector<std::string>& groups,
+     return;
+   }
+   OnUsed();
+-  if (!std::ranges::equal(groups, unconfirmed_key_->groups, {},
+-                          &NormalizeGroup)) {
++  if (!unconfirmed_key_->check.Matches(groups)) {
+     busy_ = false;
+     std::move(callback).Run(VaultResult::kWrongSecret);
+     return;
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index b1efe60f42bf34397831f20867b8aab4a9c761cc..c327750daca8a4fd5ec2917f1d68a93ee7b2999d 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -9,6 +9,8 @@ source_set("stainless_vault") {
+     "key_text.h",
+     "recovery_key.cc",
+     "recovery_key.h",
++    "recovery_key_check.cc",
++    "recovery_key_check.h",
+     "secret.cc",
+     "secret.h",
+     "slot.cc",
+@@ -96,6 +98,7 @@ source_set("unit_tests") {
+     "public/cpp/card_unittest.cc",
+     "public/cpp/email_alias_unittest.cc",
+     "public/cpp/one_time_code_unittest.cc",
++    "recovery_key_check_unittest.cc",
+     "recovery_key_unittest.cc",
+     "slot_unittest.cc",
+     "vault_fuzz_unittest.cc",
+diff --git a/components/stainless_vault/recovery_key_check.cc b/components/stainless_vault/recovery_key_check.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..06c70e23c2da3b87e026b6c2a2ba6485fecf4535
+--- /dev/null
++++ b/components/stainless_vault/recovery_key_check.cc
+@@ -0,0 +1,67 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/recovery_key_check.h"
++
++#include <algorithm>
++
++#include "base/check_op.h"
++#include "base/containers/span.h"
++#include "base/rand_util.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "crypto/secure_util.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr size_t kGroupsToConfirm = 3;
++
++// The letters that the recovery key does not use are read as digits, as in
++// RecoveryKeyFromText().
++std::string NormalizeGroup(std::string_view group) {
++  std::string normalized =
++      base::ToUpperASCII(base::TrimWhitespaceASCII(group, base::TRIM_ALL));
++  std::ranges::replace(normalized, 'O', '0');
++  std::ranges::replace(normalized, 'I', '1');
++  std::ranges::replace(normalized, 'L', '1');
++  return normalized;
++}
++
++}  // namespace
++
++RecoveryKeyCheck::RecoveryKeyCheck(std::string_view recovery_key) {
++  const std::vector<std::string_view> all = base::SplitStringPiece(
++      recovery_key, " -\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  CHECK_GT(all.size(), kGroupsToConfirm);
++  const size_t parts = 1 + std::ranges::count(recovery_key, '\n');
++  if (parts > 1) {
++    // One of each part, so that none is forgotten.
++    const size_t size = all.size() / parts;
++    for (size_t part = 0; part < parts; ++part) {
++      groups_.push_back(part * size + base::RandGenerator(size));
++    }
++  }
++  while (groups_.size() < kGroupsToConfirm) {
++    const size_t group = base::RandGenerator(all.size());
++    if (!std::ranges::contains(groups_, group)) {
++      groups_.push_back(group);
++    }
++  }
++  std::ranges::sort(groups_);
++  for (size_t group : groups_) {
++    expected_.emplace_back(all[group]);
++  }
++}
++
++RecoveryKeyCheck::~RecoveryKeyCheck() {
++  for (std::string& group : expected_) {
++    crypto::SecureZeroBuffer(base::as_writable_byte_span(group));
++  }
++}
++
++bool RecoveryKeyCheck::Matches(const std::vector<std::string>& typed) const {
++  return std::ranges::equal(typed, expected_, {}, &NormalizeGroup);
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/recovery_key_check.h b/components/stainless_vault/recovery_key_check.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..61051bc51d3a135cfdebc3c510843bc0c76e72c7
+--- /dev/null
++++ b/components/stainless_vault/recovery_key_check.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_RECOVERY_KEY_CHECK_H_
++#define COMPONENTS_STAINLESS_VAULT_RECOVERY_KEY_CHECK_H_
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace stainless_vault {
++
++// Asks the user to type some groups of a new recovery key, to see that it was
++// saved. It does not keep the rest of the key.
++class RecoveryKeyCheck {
++ public:
++  // `recovery_key` is the text that the user sees. If it has several lines,
++  // each is a part of its own, and one group of each is asked for.
++  explicit RecoveryKeyCheck(std::string_view recovery_key);
++  RecoveryKeyCheck(const RecoveryKeyCheck&) = delete;
++  RecoveryKeyCheck& operator=(const RecoveryKeyCheck&) = delete;
++  ~RecoveryKeyCheck();
++
++  // Which groups, counted from 0.
++  const std::vector<size_t>& groups() const { return groups_; }
++  bool Matches(const std::vector<std::string>& typed) const;
++
++ private:
++  std::vector<size_t> groups_;
++  std::vector<std::string> expected_;
++};
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_RECOVERY_KEY_CHECK_H_
+diff --git a/components/stainless_vault/recovery_key_check_unittest.cc b/components/stainless_vault/recovery_key_check_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2f7ac49021ba95d7f659924e4bfa78173b55edb
+--- /dev/null
++++ b/components/stainless_vault/recovery_key_check_unittest.cc
+@@ -0,0 +1,55 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/recovery_key_check.h"
++
++#include <set>
++#include <utility>
++
++#include "base/strings/string_util.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++using Groups = std::vector<std::string>;
++
++TEST(StainlessVaultRecoveryKeyCheckTest, AsksForThreeGroups) {
++  const Groups all = {"A001", "B001", "C001", "D001", "E001"};
++  std::set<size_t> asked;
++  for (int i = 0; i < 200; ++i) {
++    const RecoveryKeyCheck check(base::JoinString(all, "-"));
++    ASSERT_EQ(check.groups().size(), 3u);
++    // In their order, and none twice.
++    ASSERT_LT(check.groups()[0], check.groups()[1]);
++    ASSERT_LT(check.groups()[1], check.groups()[2]);
++    Groups typed;
++    for (size_t group : check.groups()) {
++      asked.insert(group);
++      typed.push_back(all[group]);
++    }
++    EXPECT_TRUE(check.Matches(typed));
++    typed[1] = " " + base::ToLowerASCII(typed[1]) + " ";
++    base::ReplaceChars(typed[1], "0", "o", &typed[1]);
++    base::ReplaceChars(typed[1], "1", "l", &typed[1]);
++    EXPECT_TRUE(check.Matches(typed));
++    std::swap(typed[0], typed[2]);
++    EXPECT_FALSE(check.Matches(typed));
++    typed.pop_back();
++    EXPECT_FALSE(check.Matches(typed));
++    EXPECT_FALSE(check.Matches({}));
++  }
++  EXPECT_EQ(asked.size(), all.size());
++}
++
++TEST(StainlessVaultRecoveryKeyCheckTest, AsksForEachPart) {
++  for (int i = 0; i < 50; ++i) {
++    const RecoveryKeyCheck check("A-B\nC-D\nE-F\nG-H\nJ-K");
++    ASSERT_EQ(check.groups().size(), 5u);
++    for (size_t part = 0; part < 5; ++part) {
++      EXPECT_EQ(check.groups()[part] / 2, part);
++    }
++  }
++}
++
++}  // namespace
++}  // namespace stainless_vault
