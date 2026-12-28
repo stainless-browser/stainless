@@ -194,7 +194,9 @@ Open for the current source:
 - An [encrypted backup](profile-isolation.md#encrypted-backup-files) of a real profile: the dialogs in the app, the macOS question for its
   Keychain keys, and saved passwords and cookies in the browser after a restore, best on another Mac.
 - [Sync](sync-design.md) from the browser through a proxy, with a firewall rule for the server, or to a public domain with
-  a real certificate. The headless smoke connects `chrome://sync` to a real server on the same Mac, without a proxy or HTTPS.
+  a real certificate. The headless smoke connects `chrome://sync` to a real server on the same Mac, without a proxy or HTTPS,
+  and checks that bookmarks reach it encrypted. Two real browsers never synced with each other: tests connect two bookmark models with
+  the real merging code.
 
 ## Open release gates
 

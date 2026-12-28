@@ -85,6 +85,12 @@ flowchart LR
   at most 5 minutes.
 - **The browser process** applies changes to bookmarks and settings, which it holds in plaintext anyway. It checks each
   change once more: known kind, known field, valid address, within limits.
+- **Bookmarks** keep the ID that Chromium gives them. The browser does not follow single changes. It compares its
+  bookmarks and the worker's with the list that both had last. That list, with hashes instead of titles and addresses, is
+  in the same file as Chromium's bookmarks, so both are always from the same time. So nothing is lost or deleted by
+  mistake after a crash or while Stainless is closed. If the worker had to start again, or its state is an older copy, there
+  is no such list, and both sides are added up. A bookmark with a title or address over 64 KB stays on
+  its device.
 - **Chromium's own sync** is not used for the protocol, keys or server. Its conflict handling picks the local or the remote value
   without telling anyone, which #12 rules out. Its code for reading and changing bookmarks is a candidate for reuse.
 - **Network:** requests use the profile's [proxy](proxy-dns.md) and obey its [firewall](firewall.md). Only
@@ -316,7 +322,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
 5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
    worker, the browser's requests to the server, the engine that decides when to send and read, and the file and
    service of a profile, which can also make a new group, are *in the source*. `chrome://sync` makes a group and turns
-   sync off. No menu links to it, because it syncs nothing yet
+   sync off, and the browser's bookmarks sync. No menu links to it, because a second device cannot join yet
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault
