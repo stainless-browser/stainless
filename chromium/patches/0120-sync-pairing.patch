@@ -1,0 +1,2247 @@
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index 333b0c2ff7814d1006af80baf1ebe99630f230a3..a1547bb29b275fec1e4e4a1b20f4424bdca6be40 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -8,6 +8,8 @@ source_set("url") {
+ 
+ source_set("server") {
+   sources = [
++    "sync_mailbox.cc",
++    "sync_mailbox.h",
+     "sync_server.cc",
+     "sync_server.h",
+   ]
+@@ -28,6 +30,8 @@ source_set("engine") {
+   sources = [
+     "sync_engine.cc",
+     "sync_engine.h",
++    "sync_pairing.cc",
++    "sync_pairing.h",
+   ]
+   public_deps = [
+     ":server",
+@@ -136,8 +140,11 @@ source_set("unit_tests") {
+     "bookmark_bridge_unittest.cc",
+     "sync_engine_unittest.cc",
+     "sync_file_unittest.cc",
++    "sync_pairing_unittest.cc",
+     "sync_server_unittest.cc",
+     "sync_service_unittest.cc",
++    "test_platform.cc",
++    "test_platform.h",
+   ]
+   deps = [
+     ":bookmarks",
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index e0bd4ae2252057a416284f5a3f7dc0f8ff7fac0e..bd11fc035758b4da3d6d571f24e9fd5cc512f8b2 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -24,6 +24,8 @@ constexpr base::TimeDelta kFirstRetry = base::Seconds(5);
+ constexpr base::TimeDelta kLastRetry = base::Minutes(15);
+ constexpr base::TimeDelta kDropInterval = base::Days(1);
+ constexpr base::TimeDelta kClockTolerance = base::Minutes(5);
++// Other devices can be faster, but not all the time.
++constexpr int kMaxEntriesMade = 5;
+ 
+ uint64_t UnixMilliseconds() {
+   return static_cast<uint64_t>(
+@@ -80,6 +82,37 @@ void SyncEngine::AnswerDeletions(bool accept) {
+                                base::Unretained(this)));
+ }
+ 
++void SyncEngine::StartPairing() {
++  if (!worker_ || IsAddingDevice()) {
++    return;
++  }
++  pairing_.reset();
++  pairing_ = std::make_unique<SyncPairing>(
++      *worker_.get(), *server_,
++      base::BindRepeating(&Client::OnPairingChanged,
++                          base::Unretained(&*client_)));
++}
++
++void SyncEngine::AcceptDevice() {
++  if (!pairing_ || !pairing_->Accept()) {
++    return;
++  }
++  must_add_device_ = true;
++  entries_made_ = 0;
++  RetryNow();
++  Next();
++}
++
++void SyncEngine::CancelPairing() {
++  if (!IsAddingDevice()) {
++    pairing_.reset();
++  }
++}
++
++bool SyncEngine::IsAddingDevice() const {
++  return pairing_ && pairing_->state() == SyncPairing::State::kAdding;
++}
++
+ void SyncEngine::RetryNow() {
+   if (retry_timer_.IsRunning()) {
+     retry_timer_.FireNow();
+@@ -92,7 +125,14 @@ void SyncEngine::Done() {
+ }
+ 
+ void SyncEngine::Next() {
+-  if (busy_ || status_ == Status::kAsking) {
++  if (busy_) {
++    return;
++  }
++  if (must_add_device_ && !retry_timer_.IsRunning()) {
++    AddDevice();
++    return;
++  }
++  if (status_ == Status::kAsking) {
+     return;
+   }
+   // These work without the server.
+@@ -166,10 +206,11 @@ void SyncEngine::Poll() {
+   server_->GetBatches(
+       position_, entry_count_, wait ? kWait : base::TimeDelta(),
+       base::BindOnce(&SyncEngine::OnPolled, base::Unretained(this),
+-                     base::TimeTicks::Now(), wait));
++                     base::TimeTicks::Now(), entry_count_, wait));
+ }
+ 
+ void SyncEngine::OnPolled(base::TimeTicks start,
++                          size_t entry_count,
+                           bool waited,
+                           ServerResult reply) {
+   polling_ = false;
+@@ -184,6 +225,8 @@ void SyncEngine::OnPolled(base::TimeTicks start,
+   page.body = std::move(reply->body);
+   page.server_time = reply->time;
+   page.waited = waited;
++  // AddDevice() may read the news before this page.
++  page.start_entries = entry_count;
+   page.came_at_once = waited && base::TimeTicks::Now() - start < kShortestWait;
+   Next();
+ }
+@@ -191,30 +234,35 @@ void SyncEngine::OnPolled(base::TimeTicks start,
+ void SyncEngine::ReadPage() {
+   busy_ = true;
+   page_->start_position = position_;
+-  page_->start_entries = entry_count_;
+-  server_->GetEntries(entry_count_, base::BindOnce(&SyncEngine::OnEntries,
+-                                                   base::Unretained(this)));
++  ReadEntries(base::BindOnce(&SyncEngine::ReadData, base::Unretained(this)));
++}
++
++void SyncEngine::ReadEntries(base::OnceClosure next) {
++  server_->GetEntries(entry_count_,
++                      base::BindOnce(&SyncEngine::OnEntries,
++                                     base::Unretained(this), std::move(next)));
+ }
+ 
+-void SyncEngine::OnEntries(ServerResult reply) {
++void SyncEngine::OnEntries(base::OnceClosure next, ServerResult reply) {
+   if (!reply.has_value()) {
+     busy_ = false;
+     Retry(reply.error(), std::nullopt);
+     return;
+   }
+-  worker_->AddEntries(
+-      mojo_base::BigBuffer(reply->body),
+-      base::BindOnce(&SyncEngine::OnEntriesAdded, base::Unretained(this)));
++  worker_->AddEntries(mojo_base::BigBuffer(reply->body),
++                      base::BindOnce(&SyncEngine::OnEntriesAdded,
++                                     base::Unretained(this), std::move(next)));
+ }
+ 
+ void SyncEngine::OnEntriesAdded(
++    base::OnceClosure next,
+     base::expected<mojom::NewEntriesPtr, SyncError> added) {
+   if (!added.has_value()) {
+     OnWorkerError(added.error());
+     return;
+   }
+   if ((*added)->entries.empty()) {
+-    ReadData();
++    std::move(next).Run();
+     return;
+   }
+   entry_count_ += (*added)->entries.size();
+@@ -224,10 +272,9 @@ void SyncEngine::OnEntriesAdded(
+       (*added)->entries,
+       base::BindOnce(
+           &SyncEngine::OnSaved, weak_factory_.GetWeakPtr(),
+-          is_member
+-              ? base::BindOnce(&SyncEngine::ReadData, base::Unretained(this))
+-              : base::BindOnce(&SyncEngine::Stop, base::Unretained(this),
+-                               Status::kRemoved)));
++          is_member ? std::move(next)
++                    : base::BindOnce(&SyncEngine::Stop, base::Unretained(this),
++                                     Status::kRemoved)));
+ }
+ 
+ void SyncEngine::ReadData() {
+@@ -393,6 +440,72 @@ void SyncEngine::DropOld() {
+                                                       base::Unretained(this)));
+ }
+ 
++void SyncEngine::AddDevice() {
++  busy_ = true;
++  ReadEntries(base::BindOnce(
++      [](SyncEngine* engine) {
++        engine->worker_->GetJoinAnswer(base::BindOnce(
++            &SyncEngine::OnJoinAnswer, base::Unretained(engine)));
++      },
++      base::Unretained(this)));
++}
++
++void SyncEngine::OnJoinAnswer(
++    base::expected<std::vector<uint8_t>, SyncError> answer) {
++  if (answer.has_value()) {
++    must_add_device_ = false;
++    pairing_->SendAnswer(*std::move(answer));
++    Done();
++    return;
++  }
++  // It is not in the list.
++  if (answer.error() != SyncError::kNotReady ||
++      entries_made_ >= kMaxEntriesMade) {
++    FailAddingDevice(SyncPairing::Failure::kWorker, std::nullopt);
++    return;
++  }
++  ++entries_made_;
++  client_->AllowOneEntry();
++  worker_->AcceptJoinRequest(
++      UnixMilliseconds() / 1000,
++      base::BindOnce(&SyncEngine::OnEntryMade, base::Unretained(this)));
++}
++
++void SyncEngine::OnEntryMade(
++    base::expected<std::vector<uint8_t>, SyncError> entry) {
++  if (!entry.has_value()) {
++    FailAddingDevice(SyncPairing::Failure::kWorker, std::nullopt);
++    return;
++  }
++  server_->SendEntry(*std::move(entry), base::BindOnce(&SyncEngine::OnEntrySent,
++                                                       base::Unretained(this)));
++}
++
++void SyncEngine::OnEntrySent(ServerResult reply) {
++  if (reply.has_value() || reply.error() == ServerError::kOutdated) {
++    AddDevice();
++    return;
++  }
++  switch (reply.error()) {
++    case ServerError::kNotAllowed:
++    case ServerError::kTooLarge:
++    case ServerError::kFull:
++      FailAddingDevice(SyncPairing::Failure::kServer, reply.error());
++      return;
++    default:
++      // The server may have it.
++      busy_ = false;
++      Retry(reply.error(), std::nullopt);
++  }
++}
++
++void SyncEngine::FailAddingDevice(SyncPairing::Failure failure,
++                                  std::optional<ServerError> error) {
++  must_add_device_ = false;
++  pairing_->Fail(failure, error);
++  Done();
++}
++
+ void SyncEngine::SendNext() {
+   busy_ = true;
+   worker_->GetNextBatch(
+@@ -512,6 +625,8 @@ void SyncEngine::Stop(Status status) {
+   retry_timer_.Stop();
+   send_timer_.Stop();
+   weak_factory_.InvalidateWeakPtrs();
++  must_add_device_ = false;
++  pairing_.reset();
+   worker_.reset();
+   server_.reset();
+   SetStatus(status);
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index 6cd5a1dcc878236214076cc927101b1611224385..ccd1fbab43846518683334188b02269f847f48dc 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -14,6 +14,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "base/types/expected.h"
++#include "chrome/browser/stainless_sync/sync_pairing.h"
+ #include "chrome/browser/stainless_sync/sync_server.h"
+ #include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
+ #include "mojo/public/cpp/base/big_buffer.h"
+@@ -70,6 +71,11 @@ class SyncEngine {
+     virtual void OnChangesRefused(
+         std::vector<mojom::BookmarkChangePtr> changes) = 0;
+     virtual void OnStatusChanged() = 0;
++    virtual void OnPairingChanged() = 0;
++
++    // The user agreed to another device. Lets the worker sign one entry of the
++    // list.
++    virtual void AllowOneEntry() = 0;
+ 
+    protected:
+     virtual ~Client() = default;
+@@ -98,6 +104,16 @@ class SyncEngine {
+   // the last OnBookmarks().
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes);
+   void AnswerDeletions(bool accept);
++
++  // Makes a code for a new device, and forgets the one before. Not while a
++  // device is being added, and not after the end.
++  void StartPairing();
++  // The user agreed to add the device with this name.
++  void AcceptDevice();
++  void CancelPairing();
++  // Null if there is none.
++  const SyncPairing* pairing() const { return pairing_.get(); }
++
+   // Does not wait any longer after an error, for example when the network is
+   // back.
+   void RetryNow();
+@@ -116,6 +132,7 @@ class SyncEngine {
+     // It did not.
+     bool came_at_once = false;
+     uint64_t start_position = 0;
++    // When it was asked.
+     size_t start_entries = 0;
+     // Still to read, the next one last.
+     std::vector<uint64_t> snapshots;
+@@ -130,12 +147,18 @@ class SyncEngine {
+   void OnStateLoaded(base::expected<uint64_t, mojom::SyncError> position);
+ 
+   void Poll();
+-  void OnPolled(base::TimeTicks start, bool waited, ServerResult reply);
++  void OnPolled(base::TimeTicks start,
++                size_t entry_count,
++                bool waited,
++                ServerResult reply);
+ 
+   // Reads new entries, then the snapshots of the page, then its batches.
+   void ReadPage();
+-  void OnEntries(ServerResult reply);
++  // Reads the end of the list of members, then runs `next`.
++  void ReadEntries(base::OnceClosure next);
++  void OnEntries(base::OnceClosure next, ServerResult reply);
+   void OnEntriesAdded(
++      base::OnceClosure next,
+       base::expected<mojom::NewEntriesPtr, mojom::SyncError> added);
+   void ReadData();
+   void OnSnapshots(
+@@ -156,6 +179,18 @@ class SyncEngine {
+       base::expected<std::vector<mojom::BookmarkPtr>, mojom::SyncError> list);
+   void DropOld();
+ 
++  bool IsAddingDevice() const;
++  // Reads the list of members and looks whether the device is in it. If not, it
++  // makes an entry, sends it and begins again. So it can stop anywhere.
++  void AddDevice();
++  void OnJoinAnswer(
++      base::expected<std::vector<uint8_t>, mojom::SyncError> answer);
++  void OnEntryMade(
++      base::expected<std::vector<uint8_t>, mojom::SyncError> entry);
++  void OnEntrySent(ServerResult reply);
++  void FailAddingDevice(SyncPairing::Failure failure,
++                        std::optional<ServerError> error);
++
+   void SendNext();
+   void OnNextBatch(base::expected<mojom::NextBatchPtr, mojom::SyncError> next);
+   void SendBatch(mojom::SealedBatchPtr batch);
+@@ -177,6 +212,11 @@ class SyncEngine {
+   const raw_ref<Client> client_;
+   std::unique_ptr<SyncServer> server_;
+   mojo::Remote<mojom::SyncWorker> worker_;
++  // Uses the server and the worker.
++  std::unique_ptr<SyncPairing> pairing_;
++  // The device is not in the list yet, as far as this one knows.
++  bool must_add_device_ = false;
++  int entries_made_ = 0;
+   std::optional<mojo_base::BigBuffer> first_state_;
+ 
+   Status status_ = Status::kStarting;
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+index 2bd945b74b2b6ace7269721a1696e953f49b5be2..0e35ea449048ca1b9a470c3512231abdaee29071 100644
+--- a/chrome/browser/stainless_sync/sync_engine_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -242,6 +242,9 @@ class Device : public SyncEngine::Client {
+     was_up_to_date |= status() == Status::kUpToDate;
+   }
+ 
++  void OnPairingChanged() override {}
++  void AllowOneEntry() override { ADD_FAILURE(); }
++
+   Status status() const { return engine->status(); }
+ 
+   const SecretKeys keys = SecretKeys::Derive(Role::kDevice,
+diff --git a/chrome/browser/stainless_sync/sync_mailbox.cc b/chrome/browser/stainless_sync/sync_mailbox.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bbb085db04bd6aa4c8acc420ffc766cf57fc880
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_mailbox.cc
+@@ -0,0 +1,94 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_mailbox.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/functional/bind.h"
++
++namespace stainless_sync {
++namespace {
++
++constexpr base::TimeDelta kLifetime = base::Minutes(10);
++constexpr base::TimeDelta kWait = base::Seconds(50);
++// Also between two answers without a message.
++constexpr base::TimeDelta kRetry = base::Seconds(5);
++
++bool MayWorkLater(ServerError error) {
++  return error == ServerError::kUnreachable || error == ServerError::kFailed ||
++         error == ServerError::kTooManyRequests;
++}
++
++}  // namespace
++
++SyncMailbox::SyncMailbox(SyncServer& server, const Id& id)
++    : server_(server), id_(id), end_(base::TimeTicks::Now() + kLifetime) {}
++
++SyncMailbox::~SyncMailbox() = default;
++
++bool SyncMailbox::IsOver() const {
++  return base::TimeTicks::Now() >= end_;
++}
++
++void SyncMailbox::Read(Side side, ReadCallback callback) {
++  if (IsOver()) {
++    std::move(callback).Run(base::unexpected(ServerError::kNotFound));
++    return;
++  }
++  server_->GetPairingMessage(
++      id_, side, std::min(kWait, end_ - base::TimeTicks::Now()),
++      base::BindOnce(&SyncMailbox::OnRead, weak_factory_.GetWeakPtr(), side,
++                     std::move(callback), base::TimeTicks::Now()));
++}
++
++void SyncMailbox::OnRead(Side side,
++                         ReadCallback callback,
++                         base::TimeTicks start,
++                         base::expected<ServerReply, ServerError> reply) {
++  if (reply.has_value() && !reply->body.empty()) {
++    std::move(callback).Run(std::move(reply->body));
++    return;
++  }
++  if (!reply.has_value() && !MayWorkLater(reply.error())) {
++    std::move(callback).Run(base::unexpected(reply.error()));
++    return;
++  }
++  const bool waited =
++      reply.has_value() && base::TimeTicks::Now() - start >= kRetry;
++  timer_.Start(FROM_HERE, waited ? base::TimeDelta() : kRetry,
++               base::BindOnce(&SyncMailbox::Read, base::Unretained(this), side,
++                              std::move(callback)));
++}
++
++void SyncMailbox::Send(Side side,
++                       std::vector<uint8_t> message,
++                       SendCallback callback) {
++  if (IsOver()) {
++    std::move(callback).Run(base::unexpected(ServerError::kNotFound));
++    return;
++  }
++  std::vector<uint8_t> copy = message;
++  server_->SendPairingMessage(
++      id_, side, std::move(copy),
++      base::BindOnce(&SyncMailbox::OnSent, weak_factory_.GetWeakPtr(), side,
++                     std::move(message), std::move(callback)));
++}
++
++void SyncMailbox::OnSent(Side side,
++                         std::vector<uint8_t> message,
++                         SendCallback callback,
++                         base::expected<ServerReply, ServerError> reply) {
++  if (reply.has_value()) {
++    std::move(callback).Run(base::ok());
++  } else if (!MayWorkLater(reply.error())) {
++    std::move(callback).Run(base::unexpected(reply.error()));
++  } else {
++    // The server takes the same message again.
++    timer_.Start(FROM_HERE, kRetry,
++                 base::BindOnce(&SyncMailbox::Send, base::Unretained(this),
++                                side, std::move(message), std::move(callback)));
++  }
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_mailbox.h b/chrome/browser/stainless_sync/sync_mailbox.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0442b70dcf1bbb6f60557f8ecd5543dd3b3921ce
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_mailbox.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_MAILBOX_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_MAILBOX_H_
++
++#include <cstdint>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/types/expected.h"
++#include "chrome/browser/stainless_sync/sync_server.h"
++#include "components/stainless_sync/types.h"
++
++namespace stainless_sync {
++
++// Where the server keeps the two messages of a pairing for 10 minutes. It tries
++// again after a problem with the connection. Destroying it ends that, without a
++// callback.
++class SyncMailbox {
++ public:
++  using Side = SyncServer::PairingSide;
++  // kNotFound if the time is over.
++  using ReadCallback = base::OnceCallback<void(
++      base::expected<std::vector<uint8_t>, ServerError>)>;
++  using SendCallback =
++      base::OnceCallback<void(base::expected<void, ServerError>)>;
++
++  // `server` must outlive it.
++  SyncMailbox(SyncServer& server, const Id& id);
++  SyncMailbox(const SyncMailbox&) = delete;
++  SyncMailbox& operator=(const SyncMailbox&) = delete;
++  ~SyncMailbox();
++
++  // One after the other. The callbacks may destroy this.
++  //
++  // Waits for the message.
++  void Read(Side side, ReadCallback callback);
++  void Send(Side side, std::vector<uint8_t> message, SendCallback callback);
++
++  bool IsOver() const;
++
++ private:
++  void OnRead(Side side,
++              ReadCallback callback,
++              base::TimeTicks start,
++              base::expected<ServerReply, ServerError> reply);
++  void OnSent(Side side,
++              std::vector<uint8_t> message,
++              SendCallback callback,
++              base::expected<ServerReply, ServerError> reply);
++
++  const raw_ref<SyncServer> server_;
++  const Id id_;
++  const base::TimeTicks end_;
++  base::OneShotTimer timer_;
++  base::WeakPtrFactory<SyncMailbox> weak_factory_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_MAILBOX_H_
+diff --git a/chrome/browser/stainless_sync/sync_pairing.cc b/chrome/browser/stainless_sync/sync_pairing.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a455f495790328ad7ced45fea7f365b66fb2203
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_pairing.cc
+@@ -0,0 +1,132 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_pairing.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "mojo/public/cpp/base/big_buffer.h"
++
++namespace stainless_sync {
++namespace {
++
++// A little less than on the server, so that there is time to add the device and
++// to tell it.
++constexpr base::TimeDelta kLifetime = base::Minutes(9);
++
++}  // namespace
++
++SyncPairing::SyncPairing(mojom::SyncWorker& worker,
++                         SyncServer& server,
++                         base::RepeatingClosure on_change)
++    : worker_(worker), server_(server), on_change_(std::move(on_change)) {
++  worker_->CreatePairingCode(
++      base::BindOnce(&SyncPairing::OnCode, weak_factory_.GetWeakPtr()));
++}
++
++SyncPairing::~SyncPairing() = default;
++
++void SyncPairing::OnCode(mojom::PairingCodePtr code) {
++  const Id mailbox = code->mailbox;
++  server_->OpenMailbox(
++      mailbox, base::BindOnce(&SyncPairing::OnOpened,
++                              weak_factory_.GetWeakPtr(), code->text, mailbox));
++}
++
++void SyncPairing::OnOpened(std::string code,
++                           const Id& mailbox,
++                           base::expected<ServerReply, ServerError> reply) {
++  if (!reply.has_value()) {
++    Fail(Failure::kServer, reply.error());
++    return;
++  }
++  timer_.Start(
++      FROM_HERE, kLifetime,
++      base::BindOnce(&SyncPairing::OnTimeOver, base::Unretained(this)));
++  mailbox_ = std::make_unique<SyncMailbox>(*server_, mailbox);
++  mailbox_->Read(
++      SyncMailbox::Side::kRequest,
++      base::BindOnce(&SyncPairing::OnRequest, base::Unretained(this)));
++  code_ = std::move(code);
++  SetState(State::kWaiting);
++}
++
++void SyncPairing::OnRequest(
++    base::expected<std::vector<uint8_t>, ServerError> request) {
++  if (!request.has_value()) {
++    if (request.error() == ServerError::kNotFound) {
++      Fail(Failure::kExpired);
++    } else {
++      Fail(Failure::kServer, request.error());
++    }
++    return;
++  }
++  worker_->ReadJoinRequest(
++      mojo_base::BigBuffer(*request),
++      base::BindOnce(&SyncPairing::OnRequestRead, weak_factory_.GetWeakPtr()));
++}
++
++void SyncPairing::OnRequestRead(
++    base::expected<mojom::JoinRequestPtr, mojom::SyncError> request) {
++  if (state_ != State::kWaiting) {
++    // The time was over in between.
++    return;
++  }
++  if (!request.has_value()) {
++    LOG(ERROR) << "Sync: cannot read who wants to join, error "
++               << request.error();
++    Fail(Failure::kBadRequest);
++    return;
++  }
++  // It works only once.
++  code_.clear();
++  name_ = (*request)->name;
++  SetState(State::kAsking);
++}
++
++bool SyncPairing::Accept() {
++  if (state_ != State::kAsking) {
++    return false;
++  }
++  timer_.Stop();
++  SetState(State::kAdding);
++  return true;
++}
++
++void SyncPairing::SendAnswer(std::vector<uint8_t> answer) {
++  mailbox_->Send(
++      SyncMailbox::Side::kAnswer, std::move(answer),
++      base::BindOnce(&SyncPairing::OnAnswerSent, base::Unretained(this)));
++}
++
++void SyncPairing::OnAnswerSent(base::expected<void, ServerError> result) {
++  if (!result.has_value()) {
++    Fail(Failure::kNotTold, result.error());
++    return;
++  }
++  SetState(State::kDone);
++}
++
++void SyncPairing::OnTimeOver() {
++  Fail(Failure::kExpired);
++}
++
++void SyncPairing::Fail(Failure failure, std::optional<ServerError> error) {
++  LOG(ERROR) << "Sync: did not add a device, failure "
++             << static_cast<int>(failure) << ", server error "
++             << (error ? static_cast<int>(*error) : -1);
++  timer_.Stop();
++  mailbox_.reset();
++  code_.clear();
++  failure_ = failure;
++  server_error_ = error;
++  SetState(State::kFailed);
++}
++
++void SyncPairing::SetState(State state) {
++  state_ = state;
++  on_change_.Run();
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_pairing.h b/chrome/browser/stainless_sync/sync_pairing.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1f74b63b5d1a87697a56f152462cdddc47fcf50
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_pairing.h
+@@ -0,0 +1,107 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_PAIRING_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_PAIRING_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/types/expected.h"
++#include "chrome/browser/stainless_sync/sync_mailbox.h"
++#include "chrome/browser/stainless_sync/sync_server.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++
++namespace stainless_sync {
++
++// Adds another device to the group, on a device that belongs to it. The engine
++// changes the list of members in between, see SyncEngine::AcceptDevice().
++class SyncPairing {
++ public:
++  enum class State {
++    kPreparing,
++    // code() is for the user to enter on the new device.
++    kWaiting,
++    // name() wants to join.
++    kAsking,
++    // The user said yes.
++    kAdding,
++    // The new device knows that it belongs to the group.
++    kDone,
++    // failure() says why.
++    kFailed,
++  };
++  enum class Failure {
++    // Nobody used the code in time.
++    kExpired,
++    // The new device belongs to the group, but it did not hear of that in time.
++    // It has to be removed.
++    kNotTold,
++    // Someone sent a message that was not made with the code.
++    kBadRequest,
++    // server_error() says more. kNotAllowed: the group has too many devices.
++    kServer,
++    // The sandboxed process did not add it.
++    kWorker,
++  };
++
++  // `worker` and `server` must outlive it. `on_change` must not destroy it.
++  SyncPairing(mojom::SyncWorker& worker,
++              SyncServer& server,
++              base::RepeatingClosure on_change);
++  SyncPairing(const SyncPairing&) = delete;
++  SyncPairing& operator=(const SyncPairing&) = delete;
++  ~SyncPairing();
++
++  State state() const { return state_; }
++  Failure failure() const { return failure_; }
++  std::optional<ServerError> server_error() const { return server_error_; }
++  // Empty except in kWaiting.
++  const std::string& code() const { return code_; }
++  // The new device chose it, so nothing proves it.
++  const std::string& name() const { return name_; }
++
++  // For the engine.
++  //
++  // False if there is nothing to accept.
++  bool Accept();
++  // After the device is in the list.
++  void SendAnswer(std::vector<uint8_t> answer);
++  void Fail(Failure failure, std::optional<ServerError> error = std::nullopt);
++
++ private:
++  void OnCode(mojom::PairingCodePtr code);
++  void OnOpened(std::string code,
++                const Id& mailbox,
++                base::expected<ServerReply, ServerError> reply);
++  void OnRequest(base::expected<std::vector<uint8_t>, ServerError> request);
++  void OnRequestRead(
++      base::expected<mojom::JoinRequestPtr, mojom::SyncError> request);
++  void OnAnswerSent(base::expected<void, ServerError> result);
++  void OnTimeOver();
++  void SetState(State state);
++
++  const raw_ref<mojom::SyncWorker> worker_;
++  const raw_ref<SyncServer> server_;
++  const base::RepeatingClosure on_change_;
++
++  State state_ = State::kPreparing;
++  Failure failure_ = Failure::kExpired;
++  std::optional<ServerError> server_error_;
++  std::string code_;
++  std::string name_;
++  std::unique_ptr<SyncMailbox> mailbox_;
++  base::OneShotTimer timer_;
++  base::WeakPtrFactory<SyncPairing> weak_factory_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_PAIRING_H_
+diff --git a/chrome/browser/stainless_sync/sync_pairing_unittest.cc b/chrome/browser/stainless_sync/sync_pairing_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2918244c685eab8a0aa0395943aa22bd02d475b
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_pairing_unittest.cc
+@@ -0,0 +1,615 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_pairing.h"
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/bind.h"
++#include "base/i18n/time_formatting.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/string_view_util.h"
++#include "base/test/task_environment.h"
++#include "chrome/browser/stainless_sync/sync_file.h"
++#include "chrome/browser/stainless_sync/sync_service.h"
++#include "chrome/browser/stainless_sync/test_platform.h"
++#include "components/stainless_sync/group.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/worker/test_support.h"
++#include "mojo/core/test/scoped_mojo_support.h"
++#include "net/base/net_errors.h"
++#include "net/base/url_util.h"
++#include "net/http/http_status_code.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/test/test_network_connection_tracker.h"
++#include "services/network/test/test_utils.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using Bytes = std::vector<uint8_t>;
++using State = SyncPairing::State;
++using Failure = SyncPairing::Failure;
++using Reason = SetupFailure::Reason;
++using Titles = std::vector<std::string>;
++
++constexpr char kAddress[] = "https://sync.example";
++constexpr char kName[] = "Synthetic Mac";
++
++struct FakeServer {
++  std::vector<Bytes> entries;
++  std::map<uint64_t, Bytes> batches;
++  // By the start of their path, with the time when they end.
++  std::map<std::string, base::TimeTicks> mailboxes;
++  std::map<std::string, Bytes> messages;
++  // The entry of another device comes first, once.
++  std::optional<Bytes> faster_entry;
++  std::optional<net::HttpStatusCode> refuses_entries;
++  // It takes the next request to such a path, but the answer gets lost.
++  std::string loses_answer_to;
++  // The same for the whole list of members.
++  bool loses_list = false;
++  bool never_waits = false;
++};
++
++// A Mac with a browser.
++class Device : public SyncService::Observer {
++ public:
++  Device(FakeServer& server, network::NetworkConnectionTracker& network)
++      : server_(server), network_(network) {
++    CHECK(directory_.CreateUniqueTempDir());
++  }
++  ~Device() override { End(); }
++
++  base::FilePath path() const {
++    return directory_.GetPath().AppendASCII("Stainless Sync");
++  }
++
++  void Start() {
++    service = std::make_unique<SyncService>(
++        path(), std::make_unique<FakePlatform>(mac), *network_);
++    service->AddObserver(this);
++  }
++
++  void End() {
++    if (service) {
++      service->RemoveObserver(this);
++      service->Shutdown();
++      service.reset();
++    }
++  }
++
++  void Join(const std::string& code) {
++    joined.reset();
++    failure.reset();
++    service->JoinGroup(
++        kAddress, code, kName,
++        base::BindOnce(
++            [](Device* device, base::expected<void, SetupFailure> result) {
++              device->joined = result.has_value();
++              if (!result.has_value()) {
++                device->failure = result.error();
++              }
++            },
++            base::Unretained(this)));
++  }
++
++  void Add(uint8_t id, const std::string& title) {
++    std::vector<mojom::BookmarkChangePtr> changes;
++    changes.push_back(mojom::BookmarkChange::NewPut(mojom::Bookmark::New(
++        Id{id}, Id{1}, false, title, "https://example.com/")));
++    service->ChangeBookmarks(std::move(changes));
++  }
++
++  const SyncPairing* pairing() const { return service->engine()->pairing(); }
++  // Without the recovery key, which is a member too.
++  size_t devices() const { return service->group()->members.size() - 1; }
++
++  // Answers one request. False if all of them wait.
++  bool Answer() {
++    for (size_t i = 0; auto* pending = mac.factory.GetPendingRequest(i); ++i) {
++      // Nobody waits for the others any more.
++      if (pending->client.is_connected()) {
++        const network::ResourceRequest request = pending->request;
++        if (AnswerTo(request)) {
++          return true;
++        }
++      }
++    }
++    return false;
++  }
++
++  // SyncService::Observer:
++  void OnSyncChanged() override {}
++  void OnSyncedBookmarks(
++      const std::vector<mojom::BookmarkPtr>& bookmarks) override {
++    titles.clear();
++    for (const auto& bookmark : bookmarks) {
++      titles.push_back(bookmark->title);
++    }
++  }
++  void OnBookmarkChangesRefused(
++      const std::vector<mojom::BookmarkChangePtr>&) override {}
++
++  FakeMac mac;
++  bool is_online = true;
++  std::unique_ptr<SyncService> service;
++  std::optional<bool> joined;
++  std::optional<SetupFailure> failure;
++  Titles titles;
++  int requests = 0;
++
++ private:
++  bool FollowsTheList(const Bytes& entry) const {
++    std::vector<Entry> list;
++    for (const Bytes& bytes : server_->entries) {
++      list.push_back(*Entry::Parse(bytes));
++    }
++    list.push_back(*Entry::Parse(entry));
++    return Group::Replay(list).has_value();
++  }
++
++  // A server never waits longer than it was asked to.
++  bool MustWait(const GURL& url, uint64_t seconds) {
++    const base::TimeTicks now = base::TimeTicks::Now();
++    const auto start = waiting_since_.emplace(url.spec(), now).first->second;
++    return !server_->never_waits && now - start < base::Seconds(seconds);
++  }
++
++  bool AnswerTo(const network::ResourceRequest& request) {
++    const std::string path(request.url.path());
++    if (!is_online) {
++      waiting_since_.erase(request.url.spec());
++      Fail(request.url);
++      return true;
++    }
++    const std::string body = network::GetUploadData(request);
++    const Bytes bytes(body.begin(), body.end());
++    const auto number = [&](std::string_view name) {
++      std::string text;
++      uint64_t value = 0;
++      net::GetValueForKeyInQuery(request.url, name, &text);
++      EXPECT_TRUE(base::StringToUint64(text, &value)) << request.url;
++      return value;
++    };
++    net::HttpStatusCode status = net::HTTP_NO_CONTENT;
++    Bytes answer;
++    if (path == "/v1/entries" && request.method == "GET") {
++      status = net::HTTP_OK;
++      const auto from = static_cast<ptrdiff_t>(number("from"));
++      if (from == 0 && std::exchange(server_->loses_list, false)) {
++        Fail(request.url);
++        return true;
++      }
++      answer = EntriesAnswer(
++          {server_->entries.begin() + from, server_->entries.end()});
++    } else if (path == "/v1/entries") {
++      if (server_->faster_entry) {
++        server_->entries.push_back(
++            *std::exchange(server_->faster_entry, std::nullopt));
++      }
++      if (server_->refuses_entries) {
++        status = *server_->refuses_entries;
++      } else if (!FollowsTheList(bytes)) {
++        status = net::HTTP_CONFLICT;
++      } else {
++        server_->entries.push_back(bytes);
++      }
++    } else if (path == "/v1/batches" && request.method == "GET") {
++      const std::vector<std::pair<uint64_t, Bytes>> news(
++          server_->batches.upper_bound(number("after")),
++          server_->batches.end());
++      if (news.empty() && server_->entries.size() <= number("entries") &&
++          MustWait(request.url, number("wait"))) {
++        return false;
++      }
++      status = net::HTTP_OK;
++      answer = PageAnswer({}, news, false, server_->batches.size());
++    } else if (path == "/v1/batches") {
++      server_->batches[server_->batches.size() + 1] = bytes;
++    } else if (path == "/v1/pairing") {
++      status = net::HTTP_CREATED;
++      server_->mailboxes["/v1/pairing/" + base::HexEncodeLower(bytes)] =
++          base::TimeTicks::Now() + base::Minutes(10);
++    } else if (path.starts_with("/v1/pairing/")) {
++      const auto box = server_->mailboxes.find(path.substr(0, path.rfind('/')));
++      const auto message = server_->messages.find(path);
++      if (box == server_->mailboxes.end() ||
++          box->second <= base::TimeTicks::Now()) {
++        status = net::HTTP_NOT_FOUND;
++      } else if (request.method == "PUT") {
++        if (message != server_->messages.end() && message->second != bytes) {
++          status = net::HTTP_CONFLICT;
++        } else {
++          server_->messages[path] = bytes;
++        }
++      } else if (message == server_->messages.end()) {
++        if (MustWait(request.url, number("wait"))) {
++          return false;
++        }
++      } else {
++        status = net::HTTP_OK;
++        answer = message->second;
++      }
++    } else {
++      EXPECT_EQ(path, "/v1/health");
++    }
++    ++requests;
++    waiting_since_.erase(request.url.spec());
++    if (!server_->loses_answer_to.empty() && request.method != "GET" &&
++        path.ends_with(server_->loses_answer_to)) {
++      server_->loses_answer_to.clear();
++      Fail(request.url);
++      return true;
++    }
++    auto head = network::CreateURLResponseHead(status);
++    head->headers->SetHeader("Date", base::TimeFormatHTTP(base::Time::Now()));
++    mac.factory.SimulateResponseForPendingRequest(
++        request.url, network::URLLoaderCompletionStatus(net::OK),
++        std::move(head), std::string(base::as_string_view(answer)));
++    return true;
++  }
++
++  void Fail(const GURL& url) {
++    mac.factory.SimulateResponseForPendingRequest(
++        url, network::URLLoaderCompletionStatus(net::ERR_CONNECTION_REFUSED),
++        network::mojom::URLResponseHead::New(), "");
++  }
++
++  // By the address of the request.
++  std::map<std::string, base::TimeTicks> waiting_since_;
++  const raw_ref<FakeServer> server_;
++  const raw_ref<network::NetworkConnectionTracker> network_;
++  base::ScopedTempDir directory_;
++};
++
++class StainlessSyncPairingTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    auto entry =
++        Group::Create(a_.mac.keys.member(),
++                      SecretKeys::FromRecoveryKey(SecretKey::Random()), 1);
++    ASSERT_TRUE(entry.has_value());
++    entry->signature = a_.mac.keys.Sign(entry->Message());
++    server_.entries = {entry->Serialize()};
++    SyncFile::Contents contents;
++    contents.server = "https://sync.example/";
++    contents.keys.sign.saved_key = {1};
++    contents.keys.agree.saved_key = {2};
++    contents.entries = server_.entries;
++    ASSERT_TRUE(SyncFile(a_.path()).Create(contents));
++    a_.Start();
++    b_.Start();
++    Run(base::Seconds(1));
++    ASSERT_EQ(a_.service->state(), SyncState::kOn);
++    ASSERT_EQ(b_.service->state(), SyncState::kOff);
++  }
++
++  void TearDown() override {
++    a_.End();
++    b_.End();
++    environment_.RunUntilIdle();
++  }
++
++  // Answers all requests that do not wait.
++  void Settle() {
++    do {
++      environment_.RunUntilIdle();
++    } while (a_.Answer() || b_.Answer());
++  }
++
++  void Run(base::TimeDelta time) {
++    Settle();
++    for (const base::TimeTicks end = base::TimeTicks::Now() + time;
++         base::TimeTicks::Now() < end;) {
++      environment_.FastForwardBy(
++          std::min(base::Seconds(1), end - base::TimeTicks::Now()));
++      Settle();
++    }
++  }
++
++  std::string MakeCode() {
++    a_.service->StartPairing();
++    Settle();
++    EXPECT_EQ(a_.pairing()->state(), State::kWaiting);
++    return a_.pairing()->code();
++  }
++
++  // Up to the question.
++  void Ask() {
++    b_.Join(MakeCode());
++    Settle();
++    ASSERT_EQ(a_.pairing()->state(), State::kAsking)
++        << (b_.failure ? static_cast<int>(b_.failure->reason) : -1);
++  }
++
++  void ExpectPaired(size_t devices = 2) {
++    EXPECT_EQ(a_.pairing()->state(), State::kDone);
++    EXPECT_EQ(b_.joined, true);
++    ASSERT_EQ(b_.service->state(), SyncState::kOn);
++    EXPECT_EQ(a_.devices(), devices);
++    EXPECT_EQ(b_.devices(), devices);
++    EXPECT_EQ(server_.entries.size(), devices);
++    b_.Add(8, "From the new Mac");
++    Run(base::Seconds(10));
++    EXPECT_EQ(a_.titles, Titles({"From the new Mac"}));
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  mojo::core::test::ScopedMojoSupport mojo_support_;
++  std::unique_ptr<network::TestNetworkConnectionTracker> network_ =
++      network::TestNetworkConnectionTracker::CreateInstance();
++  FakeServer server_;
++  Device a_{server_, *network_};
++  Device b_{server_, *network_};
++};
++
++TEST_F(StainlessSyncPairingTest, AddsADevice) {
++  a_.Add(7, "From the old Mac");
++  Run(base::Seconds(10));
++  const std::string code = MakeCode();
++  EXPECT_EQ(code.size(), 32u);
++  b_.Join(code);
++  Settle();
++  ASSERT_EQ(a_.pairing()->state(), State::kAsking);
++  EXPECT_EQ(a_.pairing()->name(), kName);
++  EXPECT_EQ(a_.pairing()->code(), "");
++  // Nothing without the answer of the user.
++  Run(base::Minutes(1));
++  EXPECT_EQ(server_.entries.size(), 1u);
++  EXPECT_FALSE(b_.joined);
++
++  a_.service->AcceptDevice();
++  Run(base::Seconds(10));
++  EXPECT_EQ(a_.pairing()->state(), State::kDone);
++  EXPECT_EQ(b_.joined, true);
++  EXPECT_EQ(b_.titles, Titles({"From the old Mac"}));
++  EXPECT_EQ(a_.devices(), 2u);
++
++  // It is in the file of the new device.
++  b_.End();
++  b_.Start();
++  Run(base::Seconds(1));
++  b_.Add(8, "From the new Mac");
++  Run(base::Seconds(10));
++  EXPECT_EQ(a_.titles, Titles({"From the old Mac", "From the new Mac"}));
++  a_.service->CancelPairing();
++  EXPECT_FALSE(a_.pairing());
++}
++
++TEST_F(StainlessSyncPairingTest, IsNotTheOnlyOneToChangeTheList) {
++  const SecretKeys third = SecretKeys::Derive(
++      Role::kDevice, SecretKey::Random(), SecretKey::Random());
++  Change change;
++  change.add_devices = {third.member()};
++  server_.faster_entry = NextEntry(server_.entries, a_.mac.keys, change, 2);
++  Ask();
++  a_.service->AcceptDevice();
++  Run(base::Seconds(10));
++  ExpectPaired(3);
++}
++
++class StainlessSyncPairingLossTest
++    : public StainlessSyncPairingTest,
++      public testing::WithParamInterface<const char*> {};
++
++INSTANTIATE_TEST_SUITE_P(
++    All,
++    StainlessSyncPairingLossTest,
++    testing::Values("/v1/pairing", "/request", "/v1/entries", "/answer"));
++
++TEST_P(StainlessSyncPairingLossTest, GoesOnAfterLostAnswers) {
++  server_.loses_answer_to = GetParam();
++  a_.service->StartPairing();
++  Settle();
++  if (a_.pairing()->state() == State::kFailed) {
++    // The user can ask for another code.
++    EXPECT_EQ(a_.pairing()->server_error(), ServerError::kUnreachable);
++    a_.service->StartPairing();
++    Settle();
++  }
++  b_.Join(a_.pairing()->code());
++  Run(base::Seconds(10));
++  ASSERT_EQ(a_.pairing()->state(), State::kAsking);
++  a_.service->AcceptDevice();
++  Run(base::Seconds(30));
++  EXPECT_EQ(server_.loses_answer_to, "");
++  ExpectPaired();
++}
++
++TEST_F(StainlessSyncPairingTest, WaitsForTheConnection) {
++  Ask();
++  a_.is_online = b_.is_online = false;
++  a_.service->AcceptDevice();
++  Run(base::Minutes(1));
++  EXPECT_EQ(a_.pairing()->state(), State::kAdding);
++  // Too late for that.
++  a_.service->CancelPairing();
++  a_.service->StartPairing();
++  EXPECT_EQ(a_.pairing()->state(), State::kAdding);
++  a_.is_online = b_.is_online = true;
++  Run(base::Minutes(2));
++  ExpectPaired();
++}
++
++TEST_F(StainlessSyncPairingTest, HasNoProblemWithEarlyNews) {
++  Ask();
++  // The engine asked for news a moment ago, and pairing reads them first.
++  a_.Add(7, "From the old Mac");
++  Run(base::Seconds(3));
++  a_.service->AcceptDevice();
++  Settle();
++  EXPECT_EQ(a_.pairing()->state(), State::kDone);
++  EXPECT_EQ(a_.service->engine()->status(), SyncEngine::Status::kUpToDate);
++  EXPECT_FALSE(a_.service->engine()->server_error());
++}
++
++TEST_F(StainlessSyncPairingTest, GoesOnWithoutTheList) {
++  Ask();
++  server_.loses_list = true;
++  a_.service->AcceptDevice();
++  Run(base::Seconds(10));
++  EXPECT_FALSE(server_.loses_list);
++  ExpectPaired();
++}
++
++TEST_F(StainlessSyncPairingTest, DoesNotAskAllTheTime) {
++  MakeCode();
++  server_.never_waits = true;
++  const int before = a_.requests;
++  Run(base::Minutes(1));
++  EXPECT_LT(a_.requests - before, 40);
++  EXPECT_EQ(a_.pairing()->state(), State::kWaiting);
++}
++
++TEST_F(StainlessSyncPairingTest, GoesOnAfterAYesAtTheLastMoment) {
++  Ask();
++  Run(base::Minutes(9) - base::Seconds(10));
++  a_.is_online = false;
++  a_.service->AcceptDevice();
++  Run(base::Seconds(20));
++  EXPECT_EQ(a_.pairing()->state(), State::kAdding);
++  a_.is_online = true;
++  Run(base::Seconds(30));
++  ExpectPaired();
++}
++
++TEST_F(StainlessSyncPairingTest, ACodeEnds) {
++  const std::string code = MakeCode();
++  Run(base::Minutes(9));
++  EXPECT_EQ(a_.pairing()->state(), State::kFailed);
++  EXPECT_EQ(a_.pairing()->failure(), Failure::kExpired);
++  EXPECT_EQ(a_.pairing()->code(), "");
++  a_.service->AcceptDevice();
++  EXPECT_EQ(a_.pairing()->state(), State::kFailed);
++
++  Run(base::Minutes(1));
++  b_.Join(code);
++  Settle();
++  EXPECT_EQ(b_.failure, SetupFailure(Reason::kUnknownCode));
++
++  // The user never says yes.
++  Ask();
++  Run(base::Minutes(10));
++  EXPECT_EQ(a_.pairing()->failure(), Failure::kExpired);
++  EXPECT_EQ(b_.failure, SetupFailure(Reason::kUnknownCode));
++  EXPECT_EQ(b_.service->state(), SyncState::kOff);
++  EXPECT_EQ(server_.entries.size(), 1u);
++  Ask();
++}
++
++TEST_F(StainlessSyncPairingTest, SaysWhenTheNewDeviceWasNotTold) {
++  Ask();
++  a_.service->AcceptDevice();
++  server_.mailboxes.clear();
++  Run(base::Seconds(10));
++  EXPECT_EQ(a_.devices(), 2u);
++  EXPECT_EQ(a_.pairing()->state(), State::kFailed);
++  EXPECT_EQ(a_.pairing()->failure(), Failure::kNotTold);
++}
++
++TEST_F(StainlessSyncPairingTest, TakesOneDevicePerCode) {
++  const std::string code = MakeCode();
++  b_.Join(code.substr(1));
++  Settle();
++  EXPECT_EQ(b_.failure, SetupFailure(Reason::kWrongCode));
++  EXPECT_EQ(a_.pairing()->state(), State::kWaiting);
++  b_.Join(code);
++  Settle();
++  Device c(server_, *network_);
++  c.Start();
++  environment_.RunUntilIdle();
++  c.Join(code);
++  while (environment_.RunUntilIdle(), c.Answer()) {
++  }
++  EXPECT_EQ(c.failure, SetupFailure(Reason::kUsedCode));
++  c.End();
++  a_.service->AcceptDevice();
++  Run(base::Seconds(10));
++  ExpectPaired();
++}
++
++TEST_F(StainlessSyncPairingTest, RefusesWhatIsNotMadeWithTheCode) {
++  MakeCode();
++  server_.messages[server_.mailboxes.begin()->first + "/request"] = {1, 2, 3};
++  Run(base::Seconds(1));
++  EXPECT_EQ(a_.pairing()->state(), State::kFailed);
++  EXPECT_EQ(a_.pairing()->failure(), Failure::kBadRequest);
++
++  // An answer that another device could not make.
++  server_.messages.clear();
++  server_.mailboxes.clear();
++  b_.Join(MakeCode());
++  Settle();
++  server_.messages[server_.mailboxes.begin()->first + "/answer"] = {1, 2, 3};
++  Run(base::Seconds(1));
++  EXPECT_EQ(b_.failure, SetupFailure(Reason::kWorker));
++  EXPECT_EQ(b_.service->state(), SyncState::kOff);
++}
++
++TEST_F(StainlessSyncPairingTest, SaysWhyTheServerRefuses) {
++  server_.refuses_entries = net::HTTP_FORBIDDEN;
++  Ask();
++  a_.service->AcceptDevice();
++  Run(base::Seconds(10));
++  EXPECT_EQ(a_.pairing()->failure(), Failure::kServer);
++  EXPECT_EQ(a_.pairing()->server_error(), ServerError::kNotAllowed);
++  EXPECT_EQ(a_.service->engine()->status(), SyncEngine::Status::kUpToDate);
++
++  // It says that there is something new, but there never is.
++  server_.refuses_entries = net::HTTP_CONFLICT;
++  b_.service->CancelSetup();
++  Ask();
++  const int before = a_.requests;
++  a_.service->AcceptDevice();
++  Run(base::Seconds(10));
++  EXPECT_EQ(a_.pairing()->failure(), Failure::kWorker);
++  EXPECT_LT(a_.requests - before, 20);
++}
++
++TEST_F(StainlessSyncPairingTest, StopsWaiting) {
++  Ask();
++  b_.service->CancelSetup();
++  a_.service->CancelPairing();
++  EXPECT_FALSE(a_.pairing());
++  Run(base::Minutes(11));
++  EXPECT_FALSE(b_.joined);
++  EXPECT_EQ(server_.entries.size(), 1u);
++  Ask();
++  a_.service->AcceptDevice();
++  Run(base::Seconds(10));
++  ExpectPaired();
++  // This one belongs to a group.
++  b_.Join(MakeCode());
++  EXPECT_EQ(b_.failure, SetupFailure(Reason::kNotNow));
++}
++
++TEST_F(StainlessSyncPairingTest, NeedsAServerAndAnEnclave) {
++  b_.is_online = false;
++  b_.Join("any");
++  Settle();
++  EXPECT_EQ(b_.failure,
++            SetupFailure(Reason::kServer, ServerError::kUnreachable));
++  b_.is_online = true;
++  b_.mac.has_enclave = false;
++  b_.Join("any");
++  EXPECT_EQ(b_.failure, SetupFailure(Reason::kNoEnclave));
++  b_.mac.has_enclave = true;
++  b_.mac.workers_end = true;
++  b_.Join("any");
++  Settle();
++  EXPECT_EQ(b_.failure, SetupFailure(Reason::kWorker));
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_server.cc b/chrome/browser/stainless_sync/sync_server.cc
+index f33df74a39e3e0115792cea9b6d363ce9ff9c97c..1c14bde3161443abd78ea449f3c0b16fd208588c 100644
+--- a/chrome/browser/stainless_sync/sync_server.cc
++++ b/chrome/browser/stainless_sync/sync_server.cc
+@@ -82,6 +82,17 @@ ServerError ErrorForStatus(int status) {
+   }
+ }
+ 
++std::string PairingPath(const Id& mailbox, SyncServer::PairingSide side) {
++  return base::StrCat(
++      {"/v1/pairing/", base::HexEncodeLower(mailbox),
++       side == SyncServer::PairingSide::kRequest ? "/request" : "/answer"});
++}
++
++std::string WaitSeconds(base::TimeDelta wait) {
++  return base::NumberToString(
++      std::clamp(wait, base::TimeDelta(), kMaxWait).InSeconds());
++}
++
+ }  // namespace
+ 
+ ServerReply::ServerReply() = default;
+@@ -142,7 +153,7 @@ class SyncServer::Request : public network::SimpleURLLoaderStreamConsumer {
+           request->Finish(base::unexpected(ServerError::kBadAnswer));
+         },
+         base::Unretained(this)));
+-    if (method_ == net::HttpRequestHeaders::kPostMethod) {
++    if (method_ != net::HttpRequestHeaders::kGetMethod) {
+       loader_->AttachStringForUpload(base::as_string_view(body_),
+                                      "application/cbor");
+     }
+@@ -261,12 +272,10 @@ void SyncServer::GetBatches(uint64_t position,
+                             uint64_t entries,
+                             base::TimeDelta wait,
+                             Callback callback) {
+-  const int64_t seconds =
+-      std::clamp(wait, base::TimeDelta(), kMaxWait).InSeconds();
+   Send(net::HttpRequestHeaders::kGetMethod,
+        base::StrCat({"/v1/batches?after=", base::NumberToString(position),
+                      "&entries=", base::NumberToString(entries),
+-                     "&wait=", base::NumberToString(seconds)}),
++                     "&wait=", WaitSeconds(wait)}),
+        {}, std::move(callback));
+ }
+ 
+@@ -287,6 +296,32 @@ void SyncServer::SendSnapshot(std::vector<uint8_t> snapshot,
+        std::move(snapshot), std::move(callback));
+ }
+ 
++void SyncServer::OpenMailbox(const Id& mailbox, Callback callback) {
++  Send(net::HttpRequestHeaders::kPostMethod, "/v1/pairing",
++       {mailbox.begin(), mailbox.end()}, std::move(callback));
++}
++
++void SyncServer::SendPairingMessage(const Id& mailbox,
++                                    PairingSide side,
++                                    std::vector<uint8_t> message,
++                                    Callback callback) {
++  Start(std::make_unique<Request>(net::HttpRequestHeaders::kPutMethod,
++                                  PairingPath(mailbox, side),
++                                  std::move(message), std::move(callback)),
++        {});
++}
++
++void SyncServer::GetPairingMessage(const Id& mailbox,
++                                   PairingSide side,
++                                   base::TimeDelta wait,
++                                   Callback callback) {
++  Start(std::make_unique<Request>(net::HttpRequestHeaders::kGetMethod,
++                                  base::StrCat({PairingPath(mailbox, side),
++                                                "?wait=", WaitSeconds(wait)}),
++                                  std::vector<uint8_t>(), std::move(callback)),
++        {});
++}
++
+ void SyncServer::Send(std::string_view method,
+                       std::string path,
+                       std::vector<uint8_t> body,
+diff --git a/chrome/browser/stainless_sync/sync_server.h b/chrome/browser/stainless_sync/sync_server.h
+index dec68c76c85cd22691c062029b264003085a591f..fe886bdd3a3c3928f7552878b1729b96a8705833 100644
+--- a/chrome/browser/stainless_sync/sync_server.h
++++ b/chrome/browser/stainless_sync/sync_server.h
+@@ -109,6 +109,25 @@ class SyncServer {
+   void GetSnapshot(uint64_t id, Callback callback);
+   void SendSnapshot(std::vector<uint8_t> snapshot, Callback callback);
+ 
++  // For pairing, see SyncMailbox. Only a member can open a mailbox. For the
++  // messages it is enough to know its ID.
++  enum class PairingSide {
++    // From the new device.
++    kRequest,
++    // From the paired one.
++    kAnswer,
++  };
++  void OpenMailbox(const Id& mailbox, Callback callback);
++  void SendPairingMessage(const Id& mailbox,
++                          PairingSide side,
++                          std::vector<uint8_t> message,
++                          Callback callback);
++  // The body is empty if there was none within `wait`.
++  void GetPairingMessage(const Id& mailbox,
++                         PairingSide side,
++                         base::TimeDelta wait,
++                         Callback callback);
++
+  private:
+   class Request;
+ 
+diff --git a/chrome/browser/stainless_sync/sync_server_unittest.cc b/chrome/browser/stainless_sync/sync_server_unittest.cc
+index bf424c3f479e9b10753ded591feeca5c39d6b62e..b3a4ce4dc9a68528a57d1dd64ae3ac36d8614412 100644
+--- a/chrome/browser/stainless_sync/sync_server_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_server_unittest.cc
+@@ -172,6 +172,9 @@ TEST_F(StainlessSyncServerTest, SendsSignedRequests) {
+                       base::Unretained(server_.get()),
+                       std::vector<uint8_t>{'s'}),
+        "POST", "s", "/v1/snapshots"},
++      {base::BindOnce(&SyncServer::OpenMailbox, base::Unretained(server_.get()),
++                      Id{'i'}),
++       "POST", std::string("i") + std::string(15, 0), "/v1/pairing"},
+   };
+   for (auto& test : cases) {
+     Future future;
+@@ -217,6 +220,37 @@ TEST_F(StainlessSyncServerTest, MakesAGroupWithAnInvitation) {
+   }
+ }
+ 
++TEST_F(StainlessSyncServerTest, PassesMessagesForPairing) {
++  using Side = SyncServer::PairingSide;
++  const Id mailbox = {0x0a, 0xff};
++  const std::string path = "/v1/pairing/0aff" + std::string(28, '0');
++  Future sent;
++  server_->SendPairingMessage(mailbox, Side::kRequest, {'m', 0},
++                              sent.GetCallback());
++  ASSERT_EQ(factory_.NumPending(), 1);
++  const network::ResourceRequest request =
++      factory_.GetPendingRequest(0)->request;
++  EXPECT_EQ(request.method, "PUT");
++  EXPECT_EQ(request.url.PathForRequest(), path + "/request");
++  EXPECT_EQ(network::GetUploadData(request), std::string("m\0", 2));
++  Answer(net::HTTP_NO_CONTENT);
++  EXPECT_TRUE(sent.Take().has_value());
++
++  Future received;
++  server_->GetPairingMessage(mailbox, Side::kAnswer, base::Seconds(20),
++                             received.GetCallback());
++  ASSERT_EQ(factory_.NumPending(), 1);
++  const network::ResourceRequest read = factory_.GetPendingRequest(0)->request;
++  EXPECT_EQ(read.method, "GET");
++  EXPECT_EQ(read.url.PathForRequest(), path + "/answer?wait=20");
++  Answer(net::HTTP_NO_CONTENT);
++  EXPECT_TRUE(received.Take()->body.empty());
++  // A new device cannot sign yet.
++  EXPECT_FALSE(
++      request.headers.HasHeader(net::HttpRequestHeaders::kAuthorization));
++  EXPECT_TRUE(message_.empty());
++}
++
+ TEST_F(StainlessSyncServerTest, TellsErrorsApart) {
+   const std::pair<net::HttpStatusCode, ServerError> cases[] = {
+       {net::HTTP_UNAUTHORIZED, ServerError::kNotAMember},
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index 9c2269cae8ef8c241e38fd8f83aaaea30b184a5c..75ad06db4a7bb1f19fb5de83990c4ac09f0e9ab9 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -105,9 +105,24 @@ void SyncService::AnswerDeletions(bool accept) {
+   engine_->AnswerDeletions(accept);
+ }
+ 
++void SyncService::StartPairing() {
++  CHECK(engine_);
++  engine_->StartPairing();
++}
++
++void SyncService::AcceptDevice() {
++  CHECK(engine_);
++  engine_->AcceptDevice();
++}
++
++void SyncService::CancelPairing() {
++  CHECK(engine_);
++  engine_->CancelPairing();
++}
++
+ void SyncService::CreateGroup(std::string_view address,
+                               SyncSetup::KeyCallback callback) {
+-  if (state_ != SyncState::kOff || setup_) {
++  if (state_ != SyncState::kOff || setup_ || is_saving_group_) {
+     std::move(callback).Run(
+         base::unexpected(SetupFailure{SetupFailure::Reason::kNotNow}));
+     return;
+@@ -119,6 +134,30 @@ void SyncService::CreateGroup(std::string_view address,
+                               base::Unretained(this), std::move(callback)));
+ }
+ 
++void SyncService::JoinGroup(std::string_view address,
++                            std::string code,
++                            std::string name,
++                            SetupCallback callback) {
++  if (state_ != SyncState::kOff || setup_ || is_saving_group_) {
++    std::move(callback).Run(
++        base::unexpected(SetupFailure{SetupFailure::Reason::kNotNow}));
++    return;
++  }
++  setup_ = std::make_unique<SyncSetup>(*platform_);
++  is_setup_busy_ = true;
++  setup_->Join(address, std::move(code), std::move(name),
++               base::BindOnce(&SyncService::OnJoined, base::Unretained(this),
++                              std::move(callback)));
++}
++
++void SyncService::OnJoined(
++    SetupCallback callback,
++    base::expected<SyncFile::Contents, SetupFailure> contents) {
++  // The code works only once, so another try needs all of it again.
++  setup_.reset();
++  OnGroupSent(std::move(callback), std::move(contents));
++}
++
+ void SyncService::OnGroupCreated(
+     SyncSetup::KeyCallback callback,
+     base::expected<SyncSetup::NewRecoveryKey, SetupFailure> key) {
+@@ -294,6 +333,14 @@ void SyncService::OnChangesRefused(
+   observers_.Notify(&Observer::OnBookmarkChangesRefused, changes);
+ }
+ 
++void SyncService::OnPairingChanged() {
++  observers_.Notify(&Observer::OnSyncChanged);
++}
++
++void SyncService::AllowOneEntry() {
++  signer_->AllowOneEntry();
++}
++
+ void SyncService::OnStatusChanged() {
+   const SyncEngine::Status status = engine_->status();
+   if (status == SyncEngine::Status::kUpToDate) {
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index d6632166920665c79ffc9056c6d96d3c5feaeb17..ed066559014723e7c43567e83d72a5750114b743 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -72,6 +72,10 @@ class SyncService
+ 
+   // Only while it is on.
+   void AnswerDeletions(bool accept);
++  // Only while it is on. See SyncEngine.
++  void StartPairing();
++  void AcceptDevice();
++  void CancelPairing();
+ 
+   // Only while it is off. First makes a group for the server at `address`,
+   // whose recovery key the user has to save. ConfirmGroup() then sends it there
+@@ -84,6 +88,13 @@ class SyncService
+                     std::string_view address,
+                     std::string_view invitation,
+                     SetupCallback callback);
++  // Also only while it is off. Joins the group of another device, which made
++  // `code`. Runs the callback when the user said yes there, and sync starts.
++  // CancelSetup() stops waiting.
++  void JoinGroup(std::string_view address,
++                 std::string code,
++                 std::string name,
++                 SetupCallback callback);
+   void CancelSetup();
+ 
+   // Forgets the group on this Mac. Bookmarks stay. The other devices still list
+@@ -105,12 +116,16 @@ class SyncService
+   void OnBookmarks(std::vector<mojom::BookmarkPtr> bookmarks) override;
+   void OnChangesRefused(std::vector<mojom::BookmarkChangePtr> changes) override;
+   void OnStatusChanged() override;
++  void OnPairingChanged() override;
++  void AllowOneEntry() override;
+ 
+   void OnGroupCreated(
+       SyncSetup::KeyCallback callback,
+       base::expected<SyncSetup::NewRecoveryKey, SetupFailure> key);
+   void OnGroupSent(SetupCallback callback,
+                    base::expected<SyncFile::Contents, SetupFailure> contents);
++  void OnJoined(SetupCallback callback,
++                base::expected<SyncFile::Contents, SetupFailure> contents);
+   void OnGroupSaved(SetupCallback callback, bool saved);
+ 
+   void Load();
+diff --git a/chrome/browser/stainless_sync/sync_service_unittest.cc b/chrome/browser/stainless_sync/sync_service_unittest.cc
+index e6ed604a12307faeb6ab11b6456e0030555fc512..f27176e8441d964bdb97168b3da9ea056bc63574 100644
+--- a/chrome/browser/stainless_sync/sync_service_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_service_unittest.cc
+@@ -16,19 +16,16 @@
+ #include "base/strings/string_view_util.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+-#include "chrome/browser/stainless_sync/sync_platform.h"
++#include "chrome/browser/stainless_sync/test_platform.h"
+ #include "components/stainless_sync/group.h"
+ #include "components/stainless_sync/keys.h"
+-#include "components/stainless_sync/worker/sync_worker.h"
+ #include "components/stainless_sync/worker/test_support.h"
+ #include "mojo/core/test/scoped_mojo_support.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/url_util.h"
+ #include "net/http/http_status_code.h"
+ #include "services/network/public/cpp/resource_request.h"
+-#include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
+ #include "services/network/test/test_network_connection_tracker.h"
+-#include "services/network/test/test_url_loader_factory.h"
+ #include "services/network/test/test_utils.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -42,30 +39,8 @@ using Reason = SetupFailure::Reason;
+ 
+ constexpr char kAddress[] = "https://sync.example";
+ 
+-// Keys that work without a Secure Enclave.
+-class FakeDeviceKeys : public DeviceKeys {
+- public:
+-  FakeDeviceKeys(Saved saved, const SecretKeys& keys)
+-      : DeviceKeys(std::move(saved), keys.member()), keys_(keys) {}
+-
+-  void Sign(base::span<const uint8_t> message, SignCallback callback) override {
+-    std::move(callback).Run(keys_->Sign(message));
+-  }
+-  void Agree(base::span<const uint8_t> peer_key,
+-             AgreeCallback callback) override {
+-    std::move(callback).Run(*keys_->Agree(peer_key));
+-  }
+-
+- private:
+-  const raw_ref<const SecretKeys> keys_;
+-};
+-
+ // The Mac and the server.
+-struct World {
+-  const SecretKeys keys = SecretKeys::Derive(Role::kDevice,
+-                                             SecretKey::Random(),
+-                                             SecretKey::Random());
+-  network::TestURLLoaderFactory factory;
++struct World : FakeMac {
+   bool is_online = true;
+   int requests = 0;
+   // What setup asks the server for.
+@@ -74,50 +49,6 @@ struct World {
+   bool loses_answer = false;
+   // By their position.
+   std::map<uint64_t, Bytes> batches;
+-
+-  std::unique_ptr<SyncWorker> worker;
+-  int workers = 0;
+-  bool workers_end = false;
+-  bool has_damaged_keys = false;
+-  bool has_enclave = true;
+-};
+-
+-class FakePlatform : public SyncPlatform {
+- public:
+-  explicit FakePlatform(World& world) : world_(world) {}
+-
+-  mojo::PendingRemote<mojom::SyncWorker> StartWorker() override {
+-    ++world_->workers;
+-    mojo::PendingRemote<mojom::SyncWorker> remote;
+-    auto receiver = remote.InitWithNewPipeAndPassReceiver();
+-    world_->worker = world_->workers_end
+-                         ? nullptr
+-                         : std::make_unique<SyncWorker>(std::move(receiver));
+-    return remote;
+-  }
+-  std::unique_ptr<DeviceKeys> CreateKeys() override {
+-    if (!world_->has_enclave) {
+-      return nullptr;
+-    }
+-    DeviceKeys::Saved saved;
+-    saved.sign.saved_key = {1};
+-    saved.agree.saved_key = {2};
+-    return std::make_unique<FakeDeviceKeys>(std::move(saved), world_->keys);
+-  }
+-  std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) override {
+-    EXPECT_EQ(saved.sign.saved_key, Bytes({1}));
+-    EXPECT_EQ(saved.agree.saved_key, Bytes({2}));
+-    return world_->has_damaged_keys ? nullptr
+-                                    : std::make_unique<FakeDeviceKeys>(
+-                                          std::move(saved), world_->keys);
+-  }
+-  scoped_refptr<network::SharedURLLoaderFactory> GetLoaderFactory() override {
+-    return base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
+-        &world_->factory);
+-  }
+-
+- private:
+-  const raw_ref<World> world_;
+ };
+ 
+ class StainlessSyncServiceTest : public testing::Test,
+diff --git a/chrome/browser/stainless_sync/sync_setup.cc b/chrome/browser/stainless_sync/sync_setup.cc
+index 581f909c24c3c049d94dbda673224d291e334db6..b42d00353c5ee806efa530bde2e178d1389a1eb8 100644
+--- a/chrome/browser/stainless_sync/sync_setup.cc
++++ b/chrome/browser/stainless_sync/sync_setup.cc
+@@ -30,6 +30,8 @@ std::optional<Signature> ToSignature(
+   return *signature;
+ }
+ 
++constexpr base::TimeDelta kRetry = base::Seconds(5);
++
+ stainless_vault::EnclaveKeyPair Copy(
+     const stainless_vault::EnclaveKeyPair& key) {
+   stainless_vault::EnclaveKeyPair copy;
+@@ -88,19 +90,23 @@ void SyncSetup::CreateGroup(std::string_view address, KeyCallback callback) {
+       base::BindOnce(&SyncSetup::OnHealth, base::Unretained(this)));
+ }
+ 
++void SyncSetup::StartWorker() {
++  signer_ = std::make_unique<DeviceSigner>(*keys_);
++  worker_.Bind(platform_->StartWorker());
++  const Member& member = keys_->member();
++  worker_->Start(mojom::PublicKeys::New(member.sign, member.agree),
++                 signer_->BindNewRemote());
++}
++
+ void SyncSetup::OnHealth(base::expected<ServerReply, ServerError> reply) {
+   if (!reply.has_value()) {
+     FailCreating({Reason::kServer, reply.error()});
+     return;
+   }
+-  signer_ = std::make_unique<DeviceSigner>(*keys_);
+-  worker_.Bind(platform_->StartWorker());
++  StartWorker();
+   worker_.set_disconnect_handler(base::BindOnce(&SyncSetup::FailCreating,
+                                                 base::Unretained(this),
+                                                 SetupFailure{Reason::kWorker}));
+-  const Member& member = keys_->member();
+-  worker_->Start(mojom::PublicKeys::New(member.sign, member.agree),
+-                 signer_->BindNewRemote());
+   // The user asked for a new group.
+   signer_->AllowOneEntry();
+   worker_->CreateGroup(
+@@ -119,7 +125,7 @@ void SyncSetup::OnCreated(
+     FailCreating({Reason::kWorker});
+     return;
+   }
+-  entry_ = std::move((*created)->entry);
++  entries_ = {std::move((*created)->entry)};
+   NewRecoveryKey key;
+   key.text = std::move((*created)->recovery_key);
+   check_ = std::make_unique<stainless_vault::RecoveryKeyCheck>(key.text);
+@@ -148,7 +154,7 @@ void SyncSetup::SendGroup(const std::vector<std::string>& groups,
+     return;
+   }
+   server_->CreateGroup(
+-      invitation, entry_,
++      invitation, entries_.front(),
+       base::BindOnce(&SyncSetup::OnSent, base::Unretained(this),
+                      std::move(callback)));
+ }
+@@ -188,8 +194,130 @@ void SyncSetup::Finish(DoneCallback callback) {
+   contents.server = address_;
+   contents.keys.sign = Copy(keys_->saved().sign);
+   contents.keys.agree = Copy(keys_->saved().agree);
+-  contents.entries = {entry_};
++  contents.entries = entries_;
+   std::move(callback).Run(std::move(contents));
+ }
+ 
++void SyncSetup::Join(std::string_view address,
++                     std::string code,
++                     std::string name,
++                     DoneCallback callback) {
++  join_callback_ = std::move(callback);
++  keys_ = platform_->CreateKeys();
++  if (!keys_) {
++    FailJoining({Reason::kNoEnclave});
++    return;
++  }
++  if (!SetServer(address)) {
++    FailJoining({Reason::kWrongAddress});
++    return;
++  }
++  server_->CheckHealth(base::BindOnce(&SyncSetup::OnHealthForJoining,
++                                      base::Unretained(this), std::move(code),
++                                      std::move(name)));
++}
++
++void SyncSetup::OnHealthForJoining(
++    std::string code,
++    std::string name,
++    base::expected<ServerReply, ServerError> reply) {
++  if (!reply.has_value()) {
++    FailJoining({Reason::kServer, reply.error()});
++    return;
++  }
++  StartWorker();
++  worker_.set_disconnect_handler(base::BindOnce(&SyncSetup::FailJoining,
++                                                base::Unretained(this),
++                                                SetupFailure{Reason::kWorker}));
++  worker_->StartJoining(
++      code, name,
++      base::BindOnce(&SyncSetup::OnJoining, base::Unretained(this)));
++}
++
++void SyncSetup::OnJoining(
++    base::expected<mojom::JoinStartPtr, mojom::SyncError> start) {
++  if (!start.has_value()) {
++    LOG(ERROR) << "Sync: cannot join, error " << start.error();
++    FailJoining({start.error() == mojom::SyncError::kMistyped
++                     ? Reason::kWrongCode
++                     : Reason::kWorker});
++    return;
++  }
++  mailbox_ = std::make_unique<SyncMailbox>(*server_, (*start)->mailbox);
++  mailbox_->Send(
++      SyncMailbox::Side::kRequest, std::move((*start)->request),
++      base::BindOnce(&SyncSetup::OnRequestSent, base::Unretained(this)));
++}
++
++void SyncSetup::OnRequestSent(base::expected<void, ServerError> result) {
++  if (!result.has_value()) {
++    switch (result.error()) {
++      case ServerError::kNotFound:
++        FailJoining({Reason::kUnknownCode});
++        return;
++      case ServerError::kOutdated:
++        FailJoining({Reason::kUsedCode});
++        return;
++      default:
++        FailJoining({Reason::kServer, result.error()});
++        return;
++    }
++  }
++  mailbox_->Read(SyncMailbox::Side::kAnswer,
++                 base::BindOnce(&SyncSetup::OnAnswer, base::Unretained(this)));
++}
++
++void SyncSetup::OnAnswer(
++    base::expected<std::vector<uint8_t>, ServerError> answer) {
++  if (!answer.has_value()) {
++    FailJoining(answer.error() == ServerError::kNotFound
++                    ? SetupFailure{Reason::kUnknownCode}
++                    : SetupFailure{Reason::kServer, answer.error()});
++    return;
++  }
++  answer_ = *std::move(answer);
++  ReadEntries();
++}
++
++void SyncSetup::ReadEntries() {
++  server_->GetEntries(
++      0, base::BindOnce(&SyncSetup::OnEntries, base::Unretained(this)));
++}
++
++void SyncSetup::OnEntries(base::expected<ServerReply, ServerError> reply) {
++  if (!reply.has_value()) {
++    // The group has this device already, so do not give up at once.
++    if (reply.error() == ServerError::kUnreachable && !mailbox_->IsOver()) {
++      retry_timer_.Start(
++          FROM_HERE, kRetry,
++          base::BindOnce(&SyncSetup::ReadEntries, base::Unretained(this)));
++    } else {
++      FailJoining({Reason::kServer, reply.error()});
++    }
++    return;
++  }
++  worker_->FinishJoining(
++      mojo_base::BigBuffer(answer_), mojo_base::BigBuffer(reply->body),
++      base::BindOnce(&SyncSetup::OnJoined, base::Unretained(this)));
++}
++
++void SyncSetup::OnJoined(
++    base::expected<mojom::NewEntriesPtr, mojom::SyncError> joined) {
++  if (!joined.has_value()) {
++    LOG(ERROR) << "Sync: cannot use the list of members, error "
++               << joined.error();
++    FailJoining({Reason::kWorker});
++    return;
++  }
++  worker_.reset();
++  signer_.reset();
++  entries_ = std::move((*joined)->entries);
++  Finish(std::move(join_callback_));
++}
++
++void SyncSetup::FailJoining(SetupFailure failure) {
++  worker_.reset();
++  std::move(join_callback_).Run(base::unexpected(failure));
++}
++
+ }  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_setup.h b/chrome/browser/stainless_sync/sync_setup.h
+index 0c1cc4f704fb6dce8e03e46c578879a2edfdd8a3..b5b8552b616ad8059458034190b6c86aa8033a06 100644
+--- a/chrome/browser/stainless_sync/sync_setup.h
++++ b/chrome/browser/stainless_sync/sync_setup.h
+@@ -12,8 +12,10 @@
+ 
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ref.h"
++#include "base/timer/timer.h"
+ #include "base/types/expected.h"
+ #include "chrome/browser/stainless_sync/sync_file.h"
++#include "chrome/browser/stainless_sync/sync_mailbox.h"
+ #include "chrome/browser/stainless_sync/sync_server.h"
+ #include "components/stainless_sync/enclave/device_signer.h"
+ #include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
+@@ -41,6 +43,12 @@ struct SetupFailure {
+     kWorker,
+     // The typed groups are not those of the recovery key.
+     kWrongGroups,
++    // The code for joining has a typing mistake.
++    kWrongCode,
++    // The server does not know the code: it is too old, or from another server.
++    kUnknownCode,
++    // Another device used the code.
++    kUsedCode,
+     // `server_error` says more. kNotAllowed is a wrong invitation.
+     kServer,
+     kCannotSave,
+@@ -52,7 +60,8 @@ struct SetupFailure {
+   std::optional<ServerError> server_error;
+ };
+ 
+-// Makes a new group with this device. Destroying it stops, without a callback.
++// Makes a new group with this device, or joins one. Destroying it stops,
++// without a callback.
+ class SyncSetup {
+  public:
+   struct NewRecoveryKey {
+@@ -89,8 +98,16 @@ class SyncSetup {
+                  std::string_view invitation,
+                  DoneCallback callback);
+ 
++  // `code` is from a device of the group, and `name` is how that one calls this
++  // Mac. Waits until its user says yes, at most as long as the code works.
++  void Join(std::string_view address,
++            std::string code,
++            std::string name,
++            DoneCallback callback);
++
+  private:
+   bool SetServer(std::string_view address);
++  void StartWorker();
+   void OnHealth(base::expected<ServerReply, ServerError> reply);
+   void OnCreated(
+       base::expected<mojom::EntryWithRecoveryKeyPtr, mojom::SyncError> created);
+@@ -103,6 +120,17 @@ class SyncSetup {
+                    base::expected<ServerReply, ServerError> reply);
+   void Finish(DoneCallback callback);
+ 
++  void OnHealthForJoining(std::string code,
++                          std::string name,
++                          base::expected<ServerReply, ServerError> reply);
++  void OnJoining(base::expected<mojom::JoinStartPtr, mojom::SyncError> start);
++  void OnRequestSent(base::expected<void, ServerError> result);
++  void OnAnswer(base::expected<std::vector<uint8_t>, ServerError> answer);
++  void ReadEntries();
++  void OnEntries(base::expected<ServerReply, ServerError> reply);
++  void OnJoined(base::expected<mojom::NewEntriesPtr, mojom::SyncError> joined);
++  void FailJoining(SetupFailure failure);
++
+   const raw_ref<SyncPlatform> platform_;
+   std::unique_ptr<DeviceKeys> keys_;
+   // These use the keys.
+@@ -112,8 +140,14 @@ class SyncSetup {
+ 
+   mojo::Remote<mojom::SyncWorker> worker_;
+   KeyCallback key_callback_;
+-  std::vector<uint8_t> entry_;
++  // The list of members.
++  std::vector<std::vector<uint8_t>> entries_;
+   std::unique_ptr<stainless_vault::RecoveryKeyCheck> check_;
++
++  DoneCallback join_callback_;
++  std::unique_ptr<SyncMailbox> mailbox_;
++  std::vector<uint8_t> answer_;
++  base::OneShotTimer retry_timer_;
+ };
+ 
+ }  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+index 9d677197a2d6dc66fa821f6f4952072baaa55255..a3c55e39a11cf70c69492454743b0bef41f6e5d5 100644
+--- a/chrome/browser/stainless_sync/sync_ui.cc
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -105,6 +105,12 @@ const char* Name(SetupFailure::Reason reason) {
+       return "worker";
+     case SetupFailure::Reason::kWrongGroups:
+       return "wrong_groups";
++    case SetupFailure::Reason::kWrongCode:
++      return "wrong_code";
++    case SetupFailure::Reason::kUnknownCode:
++      return "unknown_code";
++    case SetupFailure::Reason::kUsedCode:
++      return "used_code";
+     case SetupFailure::Reason::kServer:
+       return "server";
+     case SetupFailure::Reason::kCannotSave:
+diff --git a/chrome/browser/stainless_sync/test_platform.cc b/chrome/browser/stainless_sync/test_platform.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc603671257a4101123b0247744cae689692da35
+--- /dev/null
++++ b/chrome/browser/stainless_sync/test_platform.cc
+@@ -0,0 +1,79 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/test_platform.h"
++
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++#include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using Bytes = std::vector<uint8_t>;
++
++class FakeDeviceKeys : public DeviceKeys {
++ public:
++  FakeDeviceKeys(Saved saved, const SecretKeys& keys)
++      : DeviceKeys(std::move(saved), keys.member()), keys_(keys) {}
++
++  void Sign(base::span<const uint8_t> message, SignCallback callback) override {
++    std::move(callback).Run(keys_->Sign(message));
++  }
++  void Agree(base::span<const uint8_t> peer_key,
++             AgreeCallback callback) override {
++    std::move(callback).Run(*keys_->Agree(peer_key));
++  }
++
++ private:
++  const raw_ref<const SecretKeys> keys_;
++};
++
++}  // namespace
++
++FakeMac::FakeMac()
++    : keys(SecretKeys::Derive(Role::kDevice,
++                              SecretKey::Random(),
++                              SecretKey::Random())) {}
++FakeMac::~FakeMac() = default;
++
++FakePlatform::FakePlatform(FakeMac& mac) : mac_(mac) {}
++FakePlatform::~FakePlatform() = default;
++
++mojo::PendingRemote<mojom::SyncWorker> FakePlatform::StartWorker() {
++  ++mac_->workers;
++  mojo::PendingRemote<mojom::SyncWorker> remote;
++  auto receiver = remote.InitWithNewPipeAndPassReceiver();
++  mac_->worker = mac_->workers_end
++                     ? nullptr
++                     : std::make_unique<SyncWorker>(std::move(receiver));
++  return remote;
++}
++
++std::unique_ptr<DeviceKeys> FakePlatform::CreateKeys() {
++  if (!mac_->has_enclave) {
++    return nullptr;
++  }
++  DeviceKeys::Saved saved;
++  saved.sign.saved_key = {1};
++  saved.agree.saved_key = {2};
++  return std::make_unique<FakeDeviceKeys>(std::move(saved), mac_->keys);
++}
++
++std::unique_ptr<DeviceKeys> FakePlatform::LoadKeys(DeviceKeys::Saved saved) {
++  EXPECT_EQ(saved.sign.saved_key, Bytes({1}));
++  EXPECT_EQ(saved.agree.saved_key, Bytes({2}));
++  return mac_->has_damaged_keys
++             ? nullptr
++             : std::make_unique<FakeDeviceKeys>(std::move(saved), mac_->keys);
++}
++
++scoped_refptr<network::SharedURLLoaderFactory>
++FakePlatform::GetLoaderFactory() {
++  return base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
++      &mac_->factory);
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/test_platform.h b/chrome/browser/stainless_sync/test_platform.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c98ac06463b3ce677e84c464b085eedbfe010a24
+--- /dev/null
++++ b/chrome/browser/stainless_sync/test_platform.h
+@@ -0,0 +1,47 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_TEST_PLATFORM_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_TEST_PLATFORM_H_
++
++#include <memory>
++
++#include "base/memory/raw_ref.h"
++#include "chrome/browser/stainless_sync/sync_platform.h"
++#include "components/stainless_sync/keys.h"
++#include "components/stainless_sync/worker/sync_worker.h"
++#include "services/network/test/test_url_loader_factory.h"
++
++namespace stainless_sync {
++
++// What a test can see and change of a Mac.
++struct FakeMac {
++  FakeMac();
++  ~FakeMac();
++
++  // The Secure Enclave always makes these.
++  const SecretKeys keys;
++  bool has_enclave = true;
++  bool has_damaged_keys = false;
++  network::TestURLLoaderFactory factory;
++  std::unique_ptr<SyncWorker> worker;
++  int workers = 0;
++  bool workers_end = false;
++};
++
++class FakePlatform : public SyncPlatform {
++ public:
++  explicit FakePlatform(FakeMac& mac);
++  ~FakePlatform() override;
++
++  mojo::PendingRemote<mojom::SyncWorker> StartWorker() override;
++  std::unique_ptr<DeviceKeys> CreateKeys() override;
++  std::unique_ptr<DeviceKeys> LoadKeys(DeviceKeys::Saved saved) override;
++  scoped_refptr<network::SharedURLLoaderFactory> GetLoaderFactory() override;
++
++ private:
++  const raw_ref<FakeMac> mac_;
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_TEST_PLATFORM_H_
