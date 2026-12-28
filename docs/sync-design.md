@@ -77,6 +77,8 @@ flowchart LR
   changes of its own, the device reads everything again and then adds what differs.
 - **What the browser gets** from the worker is a list of bookmarks, never the content of a batch. With each batch to send
   it gets the state to store first.
+- **Requests to the server** go through the network context of the profile, so its proxy and its firewall count. They
+  have no cookies, need https unless the server is on this Mac, and never follow a redirect to another address.
 - **The browser process** applies changes to bookmarks and settings, which it holds in plaintext anyway. It checks each
   change once more: known kind, known field, valid address, within limits.
 - **Chromium's own sync** is not used for the protocol, keys or server. Its conflict handling picks the local or the remote value
@@ -302,8 +304,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
    and the worker itself (all *in the source*). The app starts it from step 5 on
 4. Merging, with random tests on many devices: records, conflicts, deletions, the time limits, when to
    ask before large deletions, and folders (*in the source*)
-5. Setup, pairing, **Devices** and bookmarks. The state of a device, and bookmarks in the
-   worker, are *in the source*
+5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
+   worker, and the browser's requests to the server are *in the source*
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault
