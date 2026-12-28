@@ -1,0 +1,716 @@
+diff --git a/components/stainless_sync/BUILD.gn b/components/stainless_sync/BUILD.gn
+index 4ff3f37254fa0d606a89d34fa7c4daaaf45530be..f8e0ff3d8f7cc01946883fac316abbe31283c781 100644
+--- a/components/stainless_sync/BUILD.gn
++++ b/components/stainless_sync/BUILD.gn
+@@ -8,6 +8,8 @@ assert(is_mac)
+ # a sandboxed process.
+ source_set("stainless_sync") {
+   sources = [
++    "bookmarks.cc",
++    "bookmarks.h",
+     "cbor.cc",
+     "cbor.h",
+     "data.cc",
+@@ -53,6 +55,7 @@ source_set("worker") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "bookmarks_unittest.cc",
+     "records_unittest.cc",
+     "stainless_sync_fuzz_unittest.cc",
+     "stainless_sync_unittest.cc",
+diff --git a/components/stainless_sync/bookmarks.cc b/components/stainless_sync/bookmarks.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..560550d88f059115a29c750114fcf80262163aa7
+--- /dev/null
++++ b/components/stainless_sync/bookmarks.cc
+@@ -0,0 +1,218 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/bookmarks.h"
++
++#include <algorithm>
++#include <set>
++#include <tuple>
++#include <utility>
++
++#include "base/containers/extend.h"
++#include "base/containers/to_vector.h"
++#include "base/rand_util.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr size_t kIdSize = std::tuple_size_v<Id>;
++
++bool IsPermanent(const Id& id) {
++  return id == kBookmarkBar || id == kOtherBookmarks || id == kMobileBookmarks;
++}
++
++const Records::Value* GetField(const Records& records,
++                               const Id& id,
++                               BookmarkField field) {
++  return records.Get(id, std::to_underlying(field));
++}
++
++bool IsFolder(const Records& records, const Id& id) {
++  const auto* kind = GetField(records, id, BookmarkField::kKind);
++  return kind && kind->size() == 1 &&
++         kind->front() == std::to_underlying(BookmarkKind::kFolder);
++}
++
++std::optional<BookmarkPlace> GetPlace(const Records& records, const Id& id) {
++  const auto* place = GetField(records, id, BookmarkField::kPlace);
++  return place ? ReadPlace(*place) : std::nullopt;
++}
++
++struct Item {
++  Id folder;
++  Id previous;
++  std::vector<uint8_t> position;
++  Stamp moved;
++  bool is_undone = false;
++};
++
++// The items of all circles. Each item has one folder, so they never overlap.
++std::vector<std::vector<Id>> FindCircles(const std::map<Id, Item>& items) {
++  std::vector<std::vector<Id>> circles;
++  std::set<Id> done;
++  for (const auto& [start, item] : items) {
++    std::vector<Id> path;
++    std::set<Id> on_path;
++    Id id = start;
++    while (!IsPermanent(id) && !done.contains(id)) {
++      if (!on_path.insert(id).second) {
++        circles.emplace_back(std::ranges::find(path, id), path.end());
++        break;
++      }
++      path.push_back(id);
++      id = items.at(id).folder;
++    }
++    done.insert(path.begin(), path.end());
++  }
++  return circles;
++}
++
++}  // namespace
++
++BookmarkPlace::BookmarkPlace() = default;
++BookmarkPlace::BookmarkPlace(const BookmarkPlace&) = default;
++BookmarkPlace::BookmarkPlace(BookmarkPlace&&) = default;
++BookmarkPlace& BookmarkPlace::operator=(const BookmarkPlace&) = default;
++BookmarkPlace& BookmarkPlace::operator=(BookmarkPlace&&) = default;
++BookmarkPlace::~BookmarkPlace() = default;
++
++BookmarkTree::BookmarkTree() = default;
++BookmarkTree::BookmarkTree(const BookmarkTree&) = default;
++BookmarkTree::BookmarkTree(BookmarkTree&&) = default;
++BookmarkTree& BookmarkTree::operator=(const BookmarkTree&) = default;
++BookmarkTree& BookmarkTree::operator=(BookmarkTree&&) = default;
++BookmarkTree::~BookmarkTree() = default;
++
++std::vector<uint8_t> WritePlace(const BookmarkPlace& place) {
++  std::vector<uint8_t> bytes;
++  base::Extend(bytes, place.folder);
++  base::Extend(bytes, place.previous);
++  base::Extend(bytes, place.position);
++  return bytes;
++}
++
++std::optional<BookmarkPlace> ReadPlace(base::span<const uint8_t> bytes) {
++  // Nothing fits before a position that ends with 0.
++  if (bytes.size() <= 2 * kIdSize || bytes.back() == 0) {
++    return std::nullopt;
++  }
++  BookmarkPlace place;
++  base::span(place.folder).copy_from(bytes.first<kIdSize>());
++  base::span(place.previous).copy_from(bytes.subspan<kIdSize, kIdSize>());
++  place.position = base::ToVector(bytes.subspan<2 * kIdSize>());
++  return place;
++}
++
++std::vector<uint8_t> PositionBetween(base::span<const uint8_t> before,
++                                     base::span<const uint8_t> after) {
++  // Two devices can have chosen the same position. Then it goes after both.
++  bool has_end =
++      !after.empty() && std::ranges::lexicographical_compare(before, after);
++  std::vector<uint8_t> position;
++  for (size_t i = 0;; ++i) {
++    const int low = i < before.size() ? before[i] : 0;
++    const int high = has_end && i < after.size() ? after[i] : 256;
++    if (high - low > 1) {
++      // Most new items are at the end. Small steps keep the positions short.
++      int next = low + (high - low) / 2;
++      if (high == 256 && low > 0) {
++        next = low + 1;
++      } else if (low == 0 && high < 256) {
++        next = high - 1;
++      }
++      position.push_back(static_cast<uint8_t>(next));
++      break;
++    }
++    position.push_back(static_cast<uint8_t>(low));
++    if (high > low) {
++      has_end = false;
++    }
++  }
++  position.push_back(static_cast<uint8_t>(base::RandIntInclusive(1, 255)));
++  position.push_back(static_cast<uint8_t>(base::RandIntInclusive(1, 255)));
++  return position;
++}
++
++BookmarkTree ReadBookmarks(const Records& records) {
++  std::map<Id, Item> items;
++  for (const Id& id : records.List()) {
++    if (IsPermanent(id)) {
++      continue;
++    }
++    Item& item = items[id];
++    if (auto place = GetPlace(records, id)) {
++      item = {place->folder, place->previous, std::move(place->position),
++              *records.GetStamp(id, std::to_underlying(BookmarkField::kPlace))};
++    }
++  }
++  const auto existing = [&](const Id& folder) {
++    return IsPermanent(folder) ||
++                   (items.contains(folder) && IsFolder(records, folder))
++               ? folder
++               : kOtherBookmarks;
++  };
++  for (auto& [id, item] : items) {
++    item.folder = existing(item.folder);
++    item.previous = existing(item.previous);
++  }
++
++  // The last move of each circle does not count. All circles of a round at
++  // once, so that the order does not matter. Each round moves an item that no
++  // round moves again more than once, so this ends.
++  for (auto circles = FindCircles(items); !circles.empty();
++       circles = FindCircles(items)) {
++    for (const auto& circle : circles) {
++      Item& last = items.at(*std::ranges::max_element(
++          circle, {}, [&](const Id& id) { return items.at(id).moved; }));
++      last.folder = last.is_undone ? kOtherBookmarks : last.previous;
++      last.is_undone = true;
++    }
++  }
++
++  BookmarkTree tree;
++  for (const auto& [id, item] : items) {
++    tree.folders[item.folder].push_back(id);
++    if (item.is_undone) {
++      tree.undone_moves.push_back(id);
++    }
++  }
++  for (auto& [folder, ids] : tree.folders) {
++    std::ranges::sort(ids, {}, [&](const Id& id) {
++      return std::tie(items.at(id).position, id);
++    });
++  }
++  return tree;
++}
++
++void DeleteBookmark(Records& records,
++                    const Id& id,
++                    uint64_t unix_milliseconds) {
++  const BookmarkTree tree = ReadBookmarks(records);
++  std::vector<Id> left = {id};
++  while (!left.empty()) {
++    const Id next = left.back();
++    left.pop_back();
++    if (const auto found = tree.folders.find(next);
++        found != tree.folders.end()) {
++      base::Extend(left, found->second);
++    }
++    records.Delete(next, unix_milliseconds);
++  }
++}
++
++void KeepUsedFolders(Records& records, uint64_t unix_milliseconds) {
++  // A folder that comes back can need the one that it is in.
++  std::vector<Id> left = records.List();
++  while (!left.empty()) {
++    const auto place = GetPlace(records, left.back());
++    left.pop_back();
++    if (place && !records.Has(place->folder)) {
++      records.Restore(place->folder, unix_milliseconds);
++      if (records.Has(place->folder)) {
++        left.push_back(place->folder);
++      }
++    }
++  }
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/bookmarks.h b/components/stainless_sync/bookmarks.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bddcb3d3b4c831c5988070646df6a4dd88e8afe6
+--- /dev/null
++++ b/components/stainless_sync/bookmarks.h
+@@ -0,0 +1,94 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_BOOKMARKS_H_
++#define COMPONENTS_STAINLESS_SYNC_BOOKMARKS_H_
++
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_sync/records.h"
++#include "components/stainless_sync/types.h"
++
++namespace stainless_sync {
++
++// The fields of a bookmark or a folder.
++enum class BookmarkField : uint64_t {
++  // One byte, a BookmarkKind.
++  kKind = 1,
++  // A BookmarkPlace.
++  kPlace = 2,
++  kTitle = 3,
++  kAddress = 4,
++};
++
++enum class BookmarkKind : uint8_t {
++  kBookmark = 1,
++  kFolder = 2,
++};
++
++// The folders that every device has. They have no records.
++inline constexpr Id kBookmarkBar = {1};
++inline constexpr Id kOtherBookmarks = {2};
++inline constexpr Id kMobileBookmarks = {3};
++
++// The folder and the order in it are one field, so that they never come from
++// different devices.
++struct BookmarkPlace {
++  BookmarkPlace();
++  BookmarkPlace(const BookmarkPlace&);
++  BookmarkPlace(BookmarkPlace&&);
++  BookmarkPlace& operator=(const BookmarkPlace&);
++  BookmarkPlace& operator=(BookmarkPlace&&);
++  ~BookmarkPlace();
++
++  Id folder = {};
++  // The folder before the move, or the same one. It counts if the move would
++  // put folders inside each other.
++  Id previous = {};
++  // Items are sorted by this, then by ID.
++  std::vector<uint8_t> position;
++};
++
++std::vector<uint8_t> WritePlace(const BookmarkPlace& place);
++std::optional<BookmarkPlace> ReadPlace(base::span<const uint8_t> bytes);
++
++// A position between two others. Empty ones stand for the start and the end.
++// Some of it is random, so that two devices do not choose the same one.
++std::vector<uint8_t> PositionBetween(base::span<const uint8_t> before,
++                                     base::span<const uint8_t> after);
++
++// What all devices with the same records show.
++struct BookmarkTree {
++  BookmarkTree();
++  BookmarkTree(const BookmarkTree&);
++  BookmarkTree(BookmarkTree&&);
++  BookmarkTree& operator=(const BookmarkTree&);
++  BookmarkTree& operator=(BookmarkTree&&);
++  ~BookmarkTree();
++
++  bool operator==(const BookmarkTree&) const = default;
++
++  // By folder, in order. Each item is in it once, and can be reached from one
++  // of the folders that every device has.
++  std::map<Id, std::vector<Id>> folders;
++  // Folders whose last move does not count, because another device put the new
++  // folder inside this one before.
++  std::vector<Id> undone_moves;
++};
++
++// Items whose folder is gone are in the other bookmarks.
++BookmarkTree ReadBookmarks(const Records& records);
++
++// Deletes an item, and for a folder all that is in it on this device.
++void DeleteBookmark(Records& records, const Id& id, uint64_t unix_milliseconds);
++
++// Brings back deleted folders in which there is something that the device that
++// deleted them did not know. To be called after changes of others.
++void KeepUsedFolders(Records& records, uint64_t unix_milliseconds);
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_BOOKMARKS_H_
+diff --git a/components/stainless_sync/bookmarks_unittest.cc b/components/stainless_sync/bookmarks_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0e070372eacc1139292c9ba606b271084f95254
+--- /dev/null
++++ b/components/stainless_sync/bookmarks_unittest.cc
+@@ -0,0 +1,334 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/bookmarks.h"
++
++#include <algorithm>
++#include <map>
++#include <random>
++#include <set>
++#include <utility>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++constexpr uint64_t kNow = 1800000000000;
++constexpr uint64_t kDay = uint64_t{24} * 60 * 60 * 1000;
++constexpr Id kA = {0xa};
++constexpr Id kB = {0xb};
++constexpr Id kX = {0x10};
++constexpr Id kY = {0x11};
++constexpr Id kZ = {0x12};
++constexpr Id kItem = {0x20};
++constexpr Id kNew = {0x21};
++
++using Ids = std::vector<Id>;
++
++std::vector<uint8_t> PositionOf(const Records& records, const Id& id) {
++  return ReadPlace(*records.Get(id, std::to_underlying(BookmarkField::kPlace)))
++      ->position;
++}
++
++// To the end of the folder.
++void Move(Records& records,
++          const Id& id,
++          const Id& folder,
++          uint64_t now = kNow) {
++  const BookmarkTree tree = ReadBookmarks(records);
++  BookmarkPlace place;
++  place.folder = folder;
++  place.previous = folder;
++  for (const auto& [parent, ids] : tree.folders) {
++    if (std::ranges::contains(ids, id)) {
++      place.previous = parent;
++    }
++  }
++  std::vector<uint8_t> last;
++  if (const auto found = tree.folders.find(folder);
++      found != tree.folders.end()) {
++    last = PositionOf(records, found->second.back());
++  }
++  place.position = PositionBetween(last, {});
++  records.Set(id, std::to_underlying(BookmarkField::kPlace), WritePlace(place),
++              now);
++}
++
++void Add(Records& records,
++         const Id& id,
++         const Id& folder,
++         BookmarkKind kind,
++         uint64_t now = kNow) {
++  records.Set(id, std::to_underlying(BookmarkField::kKind),
++              {std::to_underlying(kind)}, now);
++  Move(records, id, folder, now);
++}
++
++Ids In(const Records& records, const Id& folder) {
++  const BookmarkTree tree = ReadBookmarks(records);
++  const auto found = tree.folders.find(folder);
++  return found == tree.folders.end() ? Ids() : found->second;
++}
++
++class StainlessSyncBookmarksTest : public testing::Test {
++ protected:
++  void Exchange() {
++    // Bringing back folders is a change too.
++    for (int round = 0; round < 3; ++round) {
++      std::vector<std::vector<uint8_t>> from_a = Take(a_);
++      std::vector<std::vector<uint8_t>> from_b = Take(b_);
++      for (const auto& content : from_a) {
++        ASSERT_TRUE(b_.ApplyBatch(kA, content).has_value());
++      }
++      for (const auto& content : from_b) {
++        ASSERT_TRUE(a_.ApplyBatch(kB, content).has_value());
++      }
++      KeepUsedFolders(a_, kNow);
++      KeepUsedFolders(b_, kNow);
++    }
++    ASSERT_FALSE(a_.NextBatch());
++    ASSERT_FALSE(b_.NextBatch());
++    EXPECT_EQ(ReadBookmarks(a_), ReadBookmarks(b_));
++  }
++
++  static std::vector<std::vector<uint8_t>> Take(Records& records) {
++    std::vector<std::vector<uint8_t>> batches;
++    while (auto batch = records.NextBatch()) {
++      records.MarkSent(*batch);
++      batches.push_back(std::move(batch->content));
++    }
++    return batches;
++  }
++
++  Records a_{kA};
++  Records b_{kB};
++};
++
++TEST_F(StainlessSyncBookmarksTest, HasFoldersInOrder) {
++  Add(a_, kX, kBookmarkBar, BookmarkKind::kFolder);
++  Add(a_, kItem, kX, BookmarkKind::kBookmark);
++  Add(a_, kNew, kX, BookmarkKind::kBookmark);
++  Exchange();
++  EXPECT_EQ(In(b_, kBookmarkBar), Ids({kX}));
++  EXPECT_EQ(In(b_, kX), Ids({kItem, kNew}));
++  Move(b_, kItem, kX);
++  Exchange();
++  EXPECT_EQ(In(a_, kX), Ids({kNew, kItem}));
++}
++
++TEST_F(StainlessSyncBookmarksTest, TheEarlierOfTwoMovesInEachOtherCounts) {
++  Add(a_, kX, kBookmarkBar, BookmarkKind::kFolder);
++  Add(a_, kY, kMobileBookmarks, BookmarkKind::kFolder);
++  Exchange();
++  Move(a_, kX, kY, kNow + 1);
++  Move(b_, kY, kX, kNow + 2);
++  Exchange();
++  EXPECT_EQ(In(a_, kMobileBookmarks), Ids({kY}));
++  EXPECT_EQ(In(a_, kY), Ids({kX}));
++  EXPECT_EQ(ReadBookmarks(a_).undone_moves, Ids({kY}));
++
++  // The next move settles it.
++  Move(a_, kY, kBookmarkBar, kNow + 3);
++  Exchange();
++  EXPECT_EQ(In(b_, kBookmarkBar), Ids({kY}));
++  EXPECT_TRUE(ReadBookmarks(b_).undone_moves.empty());
++}
++
++TEST_F(StainlessSyncBookmarksTest, FindsLongerCircles) {
++  for (const Id& id : {kX, kY, kZ}) {
++    Add(a_, id, kBookmarkBar, BookmarkKind::kFolder);
++  }
++  Add(a_, kItem, kZ, BookmarkKind::kBookmark);
++  Exchange();
++  Move(a_, kX, kY, kNow + 1);
++  Move(b_, kY, kZ, kNow + 2);
++  Move(b_, kZ, kX, kNow + 3);
++  Exchange();
++  EXPECT_EQ(In(a_, kBookmarkBar), Ids({kZ}));
++  EXPECT_EQ(In(a_, kZ).size(), 2u);
++  EXPECT_EQ(In(a_, kY), Ids({kX}));
++}
++
++TEST_F(StainlessSyncBookmarksTest, ADeletedFolderComesBackWithWhatIsNew) {
++  Add(a_, kX, kBookmarkBar, BookmarkKind::kFolder);
++  Add(a_, kY, kX, BookmarkKind::kFolder);
++  Add(a_, kItem, kY, BookmarkKind::kBookmark);
++  Exchange();
++  DeleteBookmark(a_, kX, kNow);
++  EXPECT_TRUE(a_.List().empty());
++  Add(b_, kNew, kY, BookmarkKind::kBookmark);
++  Exchange();
++  EXPECT_EQ(In(a_, kBookmarkBar), Ids({kX}));
++  EXPECT_EQ(In(a_, kX), Ids({kY}));
++  EXPECT_EQ(In(a_, kY), Ids({kNew}));
++}
++
++TEST_F(StainlessSyncBookmarksTest, BringsBackFoldersInFoldersAtOnce) {
++  Add(a_, kX, kBookmarkBar, BookmarkKind::kFolder);
++  Add(a_, kY, kX, BookmarkKind::kFolder);
++  Exchange();
++  DeleteBookmark(a_, kX, kNow);
++  Add(b_, kNew, kY, BookmarkKind::kBookmark);
++  for (const auto& content : Take(a_)) {
++    ASSERT_TRUE(b_.ApplyBatch(kA, content).has_value());
++  }
++  EXPECT_EQ(b_.List(), Ids({kNew}));
++  KeepUsedFolders(b_, kNow);
++  EXPECT_EQ(b_.List(), Ids({kX, kY, kNew}));
++}
++
++TEST_F(StainlessSyncBookmarksTest, NothingIsLostWithoutItsFolder) {
++  Add(a_, kX, kBookmarkBar, BookmarkKind::kFolder);
++  Exchange();
++  a_.Delete(kX, kNow);
++  a_.MarkSent(*a_.NextBatch());
++  a_.Expire(kNow);
++  a_.Expire(kNow + 200 * kDay);
++  a_.MarkSent(*a_.NextBatch());
++  Add(b_, kNew, kX, BookmarkKind::kBookmark);
++  b_.MarkSent(*b_.NextBatch());
++  ASSERT_TRUE(a_.MergeSnapshot(*b_.WriteSnapshot()).has_value());
++  KeepUsedFolders(a_, kNow);
++  EXPECT_EQ(In(a_, kOtherBookmarks), Ids({kNew}));
++
++  // A bookmark is no folder, and nonsense is no place.
++  Add(a_, kItem, kNew, BookmarkKind::kBookmark);
++  a_.Set(kZ, std::to_underlying(BookmarkField::kPlace), {1, 2, 3}, kNow);
++  EXPECT_EQ(In(a_, kOtherBookmarks).size(), 3u);
++}
++
++TEST(StainlessSyncPositionTest, FitsBetweenAnyTwo) {
++  std::mt19937 random(1);
++  std::vector<std::vector<uint8_t>> positions;
++  for (int i = 0; i < 3000; ++i) {
++    // At the start, at the end, always at one place, and anywhere.
++    const size_t at = i < 500    ? 0
++                      : i < 1500 ? positions.size()
++                      : i < 2000 ? 700
++                                 : random() % (positions.size() + 1);
++    const std::vector<uint8_t> none;
++    const auto& before = at == 0 ? none : positions[at - 1];
++    const auto& after = at == positions.size() ? none : positions[at];
++    auto position = PositionBetween(before, after);
++    ASSERT_NE(position.back(), 0);
++    ASSERT_LT(before, position);
++    ASSERT_TRUE(after.empty() || position < after);
++    ASSERT_LT(position.size(), 400u);
++    positions.insert(positions.begin() + static_cast<ptrdiff_t>(at),
++                     std::move(position));
++    // 500 at the start and 1000 at the end need few bytes.
++    ASSERT_TRUE(i >= 1500 || positions[at].size() < 25);
++  }
++  // Two equal ones, and a damaged one, still give one after the first.
++  EXPECT_LT(positions[5], PositionBetween(positions[5], positions[5]));
++  EXPECT_FALSE(PositionBetween({}, std::vector<uint8_t>{0, 0}).empty());
++}
++
++// Devices move, add and delete while they do not know of each other.
++void TreesWithSeed(uint32_t seed) {
++  SCOPED_TRACE(seed);
++  std::mt19937 random(seed);
++  const auto pick = [&](int count) {
++    return static_cast<int>(random() % static_cast<uint32_t>(count));
++  };
++  struct Device {
++    Id id;
++    Records records;
++    size_t position = 0;
++  };
++  std::vector<std::pair<Id, std::vector<uint8_t>>> log;
++  std::vector<Device> devices;
++  const int count = 2 + pick(3);
++  for (int i = 0; i < count; ++i) {
++    const Id id = {static_cast<uint8_t>(i + 1), 5};
++    devices.push_back({id, Records(id)});
++  }
++  const auto check = [&](const Records& records) {
++    const BookmarkTree tree = ReadBookmarks(records);
++    std::set<Id> found;
++    Ids left = {kBookmarkBar, kOtherBookmarks, kMobileBookmarks};
++    while (!left.empty()) {
++      const Id folder = left.back();
++      left.pop_back();
++      if (const auto ids = tree.folders.find(folder);
++          ids != tree.folders.end()) {
++        for (const Id& id : ids->second) {
++          ASSERT_TRUE(found.insert(id).second);
++          left.push_back(id);
++        }
++      }
++    }
++    ASSERT_EQ(Ids(found.begin(), found.end()), records.List());
++  };
++  const auto exchange = [&](Device& device) {
++    for (; device.position < log.size(); ++device.position) {
++      const auto& [author, content] = log[device.position];
++      if (author != device.id) {
++        ASSERT_TRUE(device.records.ApplyBatch(author, content).has_value());
++      }
++    }
++    KeepUsedFolders(device.records, kNow);
++    while (auto batch = device.records.NextBatch()) {
++      device.records.MarkSent(*batch);
++      log.emplace_back(device.id, batch->content);
++    }
++  };
++
++  for (int step = 0; step < 100; ++step) {
++    Device& device = devices[static_cast<size_t>(pick(count))];
++    const uint64_t now = kNow + static_cast<uint64_t>(pick(1000));
++    const Id id = {static_cast<uint8_t>(pick(6)), 9};
++    const Id folder =
++        pick(4) ? Id{static_cast<uint8_t>(pick(6)), 9} : kBookmarkBar;
++    switch (pick(6)) {
++      case 0:
++        DeleteBookmark(device.records, id, now);
++        break;
++      case 1:
++        exchange(device);
++        break;
++      default:
++        if (!device.records.Has(id)) {
++          Add(device.records, id, folder,
++              pick(5) ? BookmarkKind::kFolder : BookmarkKind::kBookmark, now);
++        } else {
++          Move(device.records, id, folder, now);
++        }
++    }
++    check(device.records);
++    if (testing::Test::HasFatalFailure()) {
++      return;
++    }
++  }
++  for (int round = 0; round < 6; ++round) {
++    for (Device& device : devices) {
++      exchange(device);
++    }
++  }
++  for (Device& device : devices) {
++    ASSERT_EQ(device.position, log.size());
++    ASSERT_EQ(ReadBookmarks(device.records), ReadBookmarks(devices[0].records));
++    check(device.records);
++    // Whatever is in a deleted folder brought it back.
++    for (const Id& id : device.records.List()) {
++      const auto place = ReadPlace(
++          *device.records.Get(id, std::to_underlying(BookmarkField::kPlace)));
++      ASSERT_TRUE(
++          place->folder == kBookmarkBar || device.records.Has(place->folder) ||
++          !device.records.Get(place->folder,
++                              std::to_underlying(BookmarkField::kPlace)));
++    }
++  }
++}
++
++TEST(StainlessSyncConvergenceTest, AllDevicesHaveTheSameFolders) {
++  for (uint32_t seed = 0; seed < 3000; ++seed) {
++    TreesWithSeed(seed);
++    if (testing::Test::HasFatalFailure()) {
++      return;
++    }
++  }
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index 8790532a72e208fc10566b8142be608b45d0884d..c8803cf4c77b5e64a30a5aaed396500c1994b911 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -84,6 +84,13 @@ const Records::Value* Records::Get(const Id& record, uint64_t field) const {
+                                        : &writes->second.rbegin()->second.value;
+ }
+ 
++std::optional<Stamp> Records::GetStamp(const Id& record, uint64_t field) const {
++  if (!Get(record, field)) {
++    return std::nullopt;
++  }
++  return records_.at(record).at(field).rbegin()->first;
++}
++
+ std::vector<Records::Conflict> Records::Conflicts() const {
+   std::vector<Conflict> result;
+   for (const auto& [id, fields] : records_) {
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index fa5d972bbb6de201d0385222110ff60e7e717a1b..7b6a6fc705c3f2ab4427405d9f3c79230f83688d 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -75,6 +75,8 @@ class Records {
+   bool Has(const Id& record) const;
+   // Also of a deleted record. Null if the field was never written.
+   const Value* Get(const Id& record, uint64_t field) const;
++  // When that value was written.
++  std::optional<Stamp> GetStamp(const Id& record, uint64_t field) const;
+   // Only of records that are not deleted, and only for other values.
+   std::vector<Conflict> Conflicts() const;
+ 

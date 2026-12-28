@@ -162,6 +162,29 @@ time, then device. Records and fields are never empty.
 - **Keeping:** if a drop, or merging with a snapshot, leaves a field empty in a record that is still in use on this
   device, it writes the values that it had again. This happens if it changed the record without knowing of the deletion.
 
+### Bookmarks
+
+Each bookmark and folder is a record with these fields:
+
+| Field | Content |
+| --- | --- |
+| 1 | Kind, one byte: 1 for a bookmark, 2 for a folder |
+| 2 | Place: the ID of its folder, the ID of the folder it was in before, 16 bytes each, and the position |
+| 3 | Title |
+| 4 | Address |
+
+The bookmark bar, the other bookmarks and the mobile bookmarks have the IDs 1, 2 and 3 (the first byte, the others are 0)
+and no records.
+
+- **Order:** items of a folder are sorted by position, byte by byte, then by ID. A position is never empty and never ends
+  with 0, so there is always room between two. New ones end with two random bytes.
+- **No folder:** an item without a valid place, or whose folder is not there or is a bookmark, is in the other bookmarks.
+- **Folders inside each other:** in each circle, the last move does not count, and its item goes to the folder it was in
+  before. If it is in a circle again, it goes to the other bookmarks. This repeats, for all circles at once, until there
+  are none. Nothing is written for it, as all devices get the same result.
+- **Used folders:** if an item's folder is deleted but its content is still there, the device that notices restores the
+  folder, and the one that this is in.
+
 ## Requests
 
 Over HTTPS. Bodies are CBOR in the same form, and errors are plain text.

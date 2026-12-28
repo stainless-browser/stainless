@@ -294,8 +294,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
    syncs test data
 3. The same format in C++ for the sandboxed worker, checked against the vectors (*in the source*), the device keys
    and the worker itself (all *in the source*). The app starts it from step 5 on
-4. Merging, with random tests on many devices: records, conflicts, deletions, the time limits and when to
-   ask before large deletions (*in the source*), then folders
+4. Merging, with random tests on many devices: records, conflicts, deletions, the time limits, when to
+   ask before large deletions, and folders (*in the source*)
 5. Setup, pairing, **Devices** and bookmarks
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
