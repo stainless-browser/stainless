@@ -121,6 +121,22 @@ impl Server {
             .with_store(move |store, _| store.group_of(&member))
             .await?;
         self.count_request(&group)?;
+        let body = self
+            .authorize(request, payload, limit, authorization, group, false)
+            .await?;
+        Ok((group, member, body))
+    }
+
+    /// Checks the signature, and returns the body.
+    async fn authorize(
+        self: &Arc<Self>,
+        request: &HttpRequest,
+        payload: Payload,
+        limit: usize,
+        authorization: Authorization,
+        group: Id,
+        even_removed: bool,
+    ) -> Answer<Bytes> {
         let body = read(payload, limit).await?;
         let method = request.method().to_string();
         let path = request.uri().to_string();
@@ -132,10 +148,16 @@ impl Server {
                 path: &path,
                 body: &received,
             };
-            store.authorize(&group, &authorization, &request, unix_seconds())
+            store.authorize(
+                &group,
+                &authorization,
+                &request,
+                unix_seconds(),
+                even_removed,
+            )
         })
         .await?;
-        Ok((group, member, body))
+        Ok(body)
     }
 
     fn waiting(&self, group: &Id) -> Arc<Notify> {
@@ -252,10 +274,25 @@ async fn read_entries(
     query: Query<EntriesQuery>,
     payload: Payload,
 ) -> Answer<HttpResponse> {
-    let (group, ..) = server.receive(&request, payload, 0).await?;
-    let entries = server
-        .with_store(move |store, _| store.entries(&group, query.from))
+    let from = query.from;
+    let authorization = Authorization::from_header(header(&request)?)?;
+    let member = *authorization.member();
+    let (group, removed) = server
+        .with_store(move |store, _| store.group_ever_of(&member))
         .await?;
+    // One that was removed cannot use up the requests of the others.
+    server.count_request(if removed.is_some() { &member } else { &group })?;
+    server
+        .authorize(&request, payload, 0, authorization, group, true)
+        .await?;
+    let mut entries = server
+        .with_store(move |store, _| store.entries(&group, from))
+        .await?;
+    if let Some(removed) = removed {
+        // It learns that it was removed, but nothing after that.
+        let known = (removed + 1).saturating_sub(from);
+        entries.truncate(usize::try_from(known).unwrap_or(usize::MAX));
+    }
     Ok(bytes(encode_list(entries)))
 }
 

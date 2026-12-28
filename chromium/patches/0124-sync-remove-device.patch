@@ -1,0 +1,1175 @@
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index d78f74ffba43f15867ebb2e1717e3c0eeb8f98ab..49166a0988598126a92401aee4639e43a8e6149b 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -33,6 +33,12 @@ uint64_t UnixMilliseconds() {
+       std::max<int64_t>(0, base::Time::Now().InMillisecondsSinceUnixEpoch()));
+ }
+ 
++// Whether it makes no sense to send the same entry again.
++bool IsFinal(ServerError error) {
++  return error == ServerError::kNotAllowed || error == ServerError::kTooLarge ||
++         error == ServerError::kFull;
++}
++
+ }  // namespace
+ 
+ SyncEngine::SyncEngine(mojo::PendingRemote<mojom::SyncWorker> worker,
+@@ -133,6 +139,16 @@ bool SyncEngine::IsAddingDevice() const {
+   return pairing_ && pairing_->state() == SyncPairing::State::kAdding;
+ }
+ 
++void SyncEngine::RemoveDevice(const Id& device, Removed callback) {
++  if (!worker_ || removal_) {
++    std::move(callback).Run(false);
++    return;
++  }
++  removal_.emplace(device, std::move(callback));
++  RetryNow();
++  Next();
++}
++
+ void SyncEngine::RetryNow() {
+   if (retry_timer_.IsRunning()) {
+     retry_timer_.FireNow();
+@@ -172,6 +188,10 @@ void SyncEngine::Next() {
+   if (retry_timer_.IsRunning()) {
+     return;
+   }
++  if (must_check_membership_) {
++    CheckMembership();
++    return;
++  }
+   if (page_) {
+     ReadPage();
+     return;
+@@ -181,6 +201,10 @@ void SyncEngine::Next() {
+     DropOld();
+     return;
+   }
++  if (removal_ && !must_read_) {
++    RemoveNext();
++    return;
++  }
+   if (new_name_ && !must_read_) {
+     busy_ = true;
+     may_have_to_send_ = true;
+@@ -202,6 +226,14 @@ void SyncEngine::Next() {
+   }
+ }
+ 
++void SyncEngine::SetGroup(const mojom::GroupState& group) {
++  members_.clear();
++  for (const auto& member : group.members) {
++    members_.insert(member->id);
++  }
++  client_->OnGroupChanged(group);
++}
++
+ void SyncEngine::OnEntriesLoaded(
+     base::expected<mojom::GroupStatePtr, SyncError> group) {
+   if (!group.has_value()) {
+@@ -209,7 +241,7 @@ void SyncEngine::OnEntriesLoaded(
+     Stop(Status::kStopped);
+     return;
+   }
+-  client_->OnGroupChanged(**group);
++  SetGroup(**group);
+   if (!(*group)->is_member) {
+     Stop(Status::kRemoved);
+     return;
+@@ -243,6 +275,11 @@ void SyncEngine::OnPolled(base::TimeTicks start,
+                           bool waited,
+                           ServerResult reply) {
+   polling_ = false;
++  if (!reply.has_value() && reply.error() == ServerError::kNotAMember) {
++    must_check_membership_ = true;
++    Next();
++    return;
++  }
+   if (!reply.has_value()) {
+     // A step that is running goes on. If it fails too, that is one failure.
+     if (!retry_timer_.IsRunning()) {
+@@ -296,7 +333,7 @@ void SyncEngine::OnEntriesAdded(
+   }
+   entry_count_ += (*added)->entries.size();
+   const bool is_member = (*added)->group->is_member;
+-  client_->OnGroupChanged(*(*added)->group);
++  SetGroup(*(*added)->group);
+   client_->SaveEntries(
+       (*added)->entries,
+       base::BindOnce(
+@@ -515,17 +552,13 @@ void SyncEngine::OnEntrySent(ServerResult reply) {
+     AddDevice();
+     return;
+   }
+-  switch (reply.error()) {
+-    case ServerError::kNotAllowed:
+-    case ServerError::kTooLarge:
+-    case ServerError::kFull:
+-      FailAddingDevice(SyncPairing::Failure::kServer, reply.error());
+-      return;
+-    default:
+-      // The server may have it.
+-      busy_ = false;
+-      Retry(reply.error(), std::nullopt);
++  if (IsFinal(reply.error())) {
++    FailAddingDevice(SyncPairing::Failure::kServer, reply.error());
++    return;
+   }
++  // The server may have it.
++  busy_ = false;
++  Retry(reply.error(), std::nullopt);
+ }
+ 
+ void SyncEngine::FailAddingDevice(SyncPairing::Failure failure,
+@@ -535,6 +568,77 @@ void SyncEngine::FailAddingDevice(SyncPairing::Failure failure,
+   Done();
+ }
+ 
++void SyncEngine::CheckMembership() {
++  busy_ = true;
++  must_check_membership_ = false;
++  // Stops if this device was removed.
++  ReadEntries(base::BindOnce(
++      [](SyncEngine* engine) {
++        engine->busy_ = false;
++        engine->Retry(ServerError::kNotAMember, std::nullopt);
++      },
++      base::Unretained(this)));
++}
++
++void SyncEngine::RemoveNext() {
++  busy_ = true;
++  ReadEntries(base::BindOnce(
++      [](SyncEngine* engine) {
++        Removal& removal = *engine->removal_;
++        if (!engine->members_.contains(removal.device)) {
++          engine->FinishRemoval(true);
++          return;
++        }
++        if (removal.entries_made >= kMaxEntriesMade) {
++          engine->FinishRemoval(false);
++          return;
++        }
++        ++removal.entries_made;
++        engine->client_->AllowOneEntry();
++        engine->worker_->RemoveDevice(removal.device, UnixMilliseconds() / 1000,
++                                      base::BindOnce(&SyncEngine::OnRemovalMade,
++                                                     base::Unretained(engine)));
++      },
++      base::Unretained(this)));
++}
++
++void SyncEngine::OnRemovalMade(
++    base::expected<std::vector<uint8_t>, SyncError> entry) {
++  if (!entry.has_value()) {
++    FinishRemoval(false);
++    return;
++  }
++  server_->SendEntry(
++      *std::move(entry),
++      base::BindOnce(&SyncEngine::OnRemovalSent, base::Unretained(this)));
++}
++
++void SyncEngine::OnRemovalSent(ServerResult reply) {
++  if (reply.has_value() || reply.error() == ServerError::kOutdated) {
++    RemoveNext();
++  } else if (IsFinal(reply.error())) {
++    FinishRemoval(false);
++  } else {
++    // The server may have it.
++    busy_ = false;
++    Retry(reply.error(), std::nullopt);
++  }
++}
++
++void SyncEngine::FinishRemoval(bool removed) {
++  std::move(std::exchange(removal_, std::nullopt)->callback).Run(removed);
++  if (!removed) {
++    Done();
++    return;
++  }
++  // The device can still read what the server has, if it ever gets it. So
++  // replace it with a snapshot, which has the new key.
++  may_have_to_send_ = true;
++  has_sent_ = true;
++  worker_->RequestSnapshots(
++      base::BindOnce(&SyncEngine::SaveThenDone, base::Unretained(this)));
++}
++
+ void SyncEngine::SendNext() {
+   busy_ = true;
+   worker_->GetNextBatch(
+@@ -600,10 +704,15 @@ void SyncEngine::OnSnapshotMade(
+     return;
+   }
+   const base::span<const uint8_t> sealed = *snapshot;
+-  server_->SendSnapshot(
+-      {sealed.begin(), sealed.end()},
+-      base::BindOnce([](SyncEngine* engine, ServerResult) { engine->Done(); },
+-                     base::Unretained(this)));
++  server_->SendSnapshot({sealed.begin(), sealed.end()},
++                        base::BindOnce(
++                            [](SyncEngine* engine, ServerResult) {
++                              // Another kind may need one too.
++                              engine->may_have_to_send_ = true;
++                              engine->has_sent_ = true;
++                              engine->Done();
++                            },
++                            base::Unretained(this)));
+ }
+ 
+ void SyncEngine::Save(mojom::SyncStatePtr state, base::OnceClosure next) {
+@@ -679,6 +788,9 @@ void SyncEngine::Stop(Status status) {
+   send_timer_.Stop();
+   weak_factory_.InvalidateWeakPtrs();
+   must_add_device_ = false;
++  if (removal_) {
++    std::move(std::exchange(removal_, std::nullopt)->callback).Run(false);
++  }
+   pairing_.reset();
+   worker_.reset();
+   server_.reset();
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index 5be11d0fbd26efafc8e2f8d2613d9befbd73e0ab..b551a41f3d554ddd2ed6c5defebbbbf2010bf9a2 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <vector>
+ 
+ #include "base/functional/callback.h"
+@@ -73,8 +74,8 @@ class SyncEngine {
+     virtual void OnStatusChanged() = 0;
+     virtual void OnPairingChanged() = 0;
+ 
+-    // The user agreed to another device. Lets the worker sign one entry of the
+-    // list.
++    // The user agreed to another list of devices. Lets the worker sign one
++    // entry of the list.
+     virtual void AllowOneEntry() = 0;
+ 
+    protected:
+@@ -121,6 +122,12 @@ class SyncEngine {
+   // Null if there is none.
+   const SyncPairing* pairing() const { return pairing_.get(); }
+ 
++  // The user agreed to remove a device. Waits for the server if necessary, and
++  // for the answer about deletions. False if that is not possible, also because
++  // another removal is not done. After the end, the callback may not run.
++  using Removed = base::OnceCallback<void(bool)>;
++  void RemoveDevice(const Id& device, Removed callback);
++
+   // Does not wait any longer after an error, for example when the network is
+   // back.
+   void RetryNow();
+@@ -149,6 +156,7 @@ class SyncEngine {
+   void Done();
+   void Next();
+ 
++  void SetGroup(const mojom::GroupState& group);
+   void OnEntriesLoaded(
+       base::expected<mojom::GroupStatePtr, mojom::SyncError> group);
+   void OnStateLoaded(base::expected<uint64_t, mojom::SyncError> position);
+@@ -198,6 +206,17 @@ class SyncEngine {
+   void FailAddingDevice(SyncPairing::Failure failure,
+                         std::optional<ServerError> error);
+ 
++  // The server does not answer this device. If it was removed, the end of the
++  // list proves it.
++  void CheckMembership();
++
++  // Like AddDevice().
++  void RemoveNext();
++  void OnRemovalMade(
++      base::expected<std::vector<uint8_t>, mojom::SyncError> entry);
++  void OnRemovalSent(ServerResult reply);
++  void FinishRemoval(bool removed);
++
+   void SendNext();
+   void OnNextBatch(base::expected<mojom::NextBatchPtr, mojom::SyncError> next);
+   void SendBatch(mojom::SealedBatchPtr batch);
+@@ -229,6 +248,14 @@ class SyncEngine {
+   // The device is not in the list yet, as far as this one knows.
+   bool must_add_device_ = false;
+   int entries_made_ = 0;
++  struct Removal {
++    Id device;
++    Removed callback;
++    int entries_made = 0;
++  };
++  std::optional<Removal> removal_;
++  // Those who belong to the group now.
++  std::set<Id> members_;
+   std::optional<mojo_base::BigBuffer> first_state_;
+ 
+   Status status_ = Status::kStarting;
+@@ -260,6 +287,7 @@ class SyncEngine {
+   // or when the server refused a batch because there is something new.
+   bool must_read_ = true;
+   bool may_have_to_send_ = true;
++  bool must_check_membership_ = false;
+   // Since the last look at the space on the server. The device that fills it
+   // also makes the snapshot, and not all of them at once.
+   bool has_sent_ = false;
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+index 4ddb0029b16607ce678836333f03d20cfd05d6f0..f4dd2d466c4b36de794d276376803bffa8242c34 100644
+--- a/chrome/browser/stainless_sync/sync_engine_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -55,10 +55,25 @@ struct FakeServer {
+   // For the next batches.
+   int refuse_batches = 0;
+   int lose_answers = 0;
++  // Someone else adds this entry just before the next one.
++  std::optional<Bytes> faster_entry;
++  std::optional<net::HttpStatusCode> refuses_entries;
++  // Reads what the server cannot, to know what a snapshot replaces.
++  base::RepeatingCallback<OpenedData(const Bytes&)> open;
+   bool refuses_snapshots = false;
+   int sent_snapshots = 0;
+   bool never_waits = false;
+   base::TimeDelta clock_error;
++  // As if something is wrong with it.
++  bool knows_nobody = false;
++
++  Group ReplayGroup() const {
++    std::vector<Entry> list;
++    for (const Bytes& entry : entries) {
++      list.push_back(*Entry::Parse(entry));
++    }
++    return *Group::Replay(list);
++  }
+ };
+ 
+ class CountingWorker : public SyncWorker {
+@@ -155,7 +170,33 @@ class Device : public SyncEngine::Client {
+         EXPECT_TRUE(base::StringToUint64(text, &value));
+         return value;
+       };
+-      if (path == "/v1/entries") {
++      if ((server_->knows_nobody || IsRemoved()) &&
++          !(path == "/v1/entries" && request.method == "GET")) {
++        waiting_since.reset();
++        Reply(request.url, {}, net::HTTP_UNAUTHORIZED);
++      } else if (path == "/v1/entries" && request.method == "POST") {
++        if (server_->faster_entry) {
++          server_->entries.push_back(
++              *std::exchange(server_->faster_entry, std::nullopt));
++        }
++        const Bytes sent =
++            ToVector(base::as_byte_span(network::GetUploadData(request)));
++        const bool is_next =
++            server_->ReplayGroup().Apply(*Entry::Parse(sent)).has_value();
++        if (server_->refuses_entries) {
++          Reply(request.url, {}, *server_->refuses_entries);
++        } else if (!is_next) {
++          Reply(request.url, {}, net::HTTP_CONFLICT);
++        } else {
++          server_->entries.push_back(sent);
++          if (server_->lose_answers > 0) {
++            --server_->lose_answers;
++            Fail(request.url);
++          } else {
++            Reply(request.url, {}, net::HTTP_NO_CONTENT);
++          }
++        }
++      } else if (path == "/v1/entries") {
+         std::vector<Bytes> found(
+             server_->entries.begin() + static_cast<ptrdiff_t>(number("from")),
+             server_->entries.end());
+@@ -200,11 +241,27 @@ class Device : public SyncEngine::Client {
+         if (server_->refuses_snapshots) {
+           Reply(request.url, {}, net::HTTP_CONFLICT);
+         } else {
+-          // It has all of them, because only one device sends in these tests.
+-          server_->batches.clear();
+-          server_->snapshots.clear();
+-          server_->snapshots[server_->last_position] =
++          const Bytes sent =
+               ToVector(base::as_byte_span(network::GetUploadData(request)));
++          const OpenedData snapshot = server_->open.Run(sent);
++          std::erase_if(server_->snapshots, [&](const auto& old) {
++            return server_->open.Run(old.second).kind == snapshot.kind;
++          });
++          uint64_t replaces_to = 0;
++          for (auto it = server_->batches.begin();
++               it != server_->batches.end();) {
++            const OpenedData batch = server_->open.Run(it->second);
++            const auto covered = snapshot.position.covers.find(batch.author);
++            if (batch.kind == snapshot.kind &&
++                covered != snapshot.position.covers.end() &&
++                batch.position.number <= covered->second) {
++              replaces_to = it->first;
++              it = server_->batches.erase(it);
++            } else {
++              ++it;
++            }
++          }
++          server_->snapshots[replaces_to] = sent;
+           Reply(request.url, {}, net::HTTP_NO_CONTENT);
+         }
+       } else {
+@@ -257,7 +314,7 @@ class Device : public SyncEngine::Client {
+   }
+ 
+   void OnPairingChanged() override {}
+-  void AllowOneEntry() override { ADD_FAILURE(); }
++  void AllowOneEntry() override { ++allowed_entries; }
+ 
+   // "Name", or "(none)", in the order in which they were added.
+   Titles Names() {
+@@ -291,6 +348,7 @@ class Device : public SyncEngine::Client {
+   int lists = 0;
+   size_t members = 0;
+   size_t refused = 0;
++  int allowed_entries = 0;
+   bool was_up_to_date = false;
+ 
+   std::unique_ptr<FakeSigner> signer;
+@@ -298,6 +356,8 @@ class Device : public SyncEngine::Client {
+   std::unique_ptr<SyncEngine> engine;
+ 
+  private:
++  bool IsRemoved() const { return !server_->ReplayGroup().IsMember(keys.id()); }
++
+   void Fail(const GURL& url) {
+     factory->SimulateResponseForPendingRequest(
+         url, network::URLLoaderCompletionStatus(net::ERR_CONNECTION_REFUSED),
+@@ -358,6 +418,39 @@ class StainlessSyncEngineTest : public testing::Test {
+     server_.entries.push_back(
+         NextEntry(server_.entries, a_.keys, change, kNow));
+     a_.entries = b_.entries = server_.entries;
++    server_.open = base::BindRepeating(&StainlessSyncEngineTest::Open,
++                                       base::Unretained(this));
++  }
++
++  // As the first device.
++  OpenedData Open(const Bytes& sealed) {
++    const Group group = server_.ReplayGroup();
++    const Id id = a_.keys.id();
++    const auto keys = GroupKeys::Unlock(
++        group, id, *a_.keys.Agree(*GroupKeys::PeerKey(group, id)));
++    auto data = OpenData(group, *keys, sealed);
++    CHECK(data.has_value());
++    return *std::move(data);
++  }
++
++  // Both have a name and a bookmark.
++  void StartWithData() {
++    Start();
++    a_.engine->SetDeviceName("First", /*replace=*/false);
++    b_.engine->SetDeviceName("Second", /*replace=*/false);
++    a_.Change(Put({7}, "One"));
++    Run(base::Seconds(3));
++    b_.Change(Put({8}, "Two"));
++    Run(base::Seconds(3));
++    ASSERT_EQ(a_.titles, Titles({"One", "Two"}));
++  }
++
++  void RemoveSecond() {
++    removed_.reset();
++    a_.engine->RemoveDevice(
++        b_.keys.id(), base::BindOnce([](std::optional<bool>* result,
++                                        bool removed) { *result = removed; },
++                                     &removed_));
+   }
+ 
+   // Lets the time pass for all devices.
+@@ -387,6 +480,7 @@ class StainlessSyncEngineTest : public testing::Test {
+   base::test::TaskEnvironment environment_{
+       base::test::TaskEnvironment::TimeSource::MOCK_TIME};
+   mojo::core::test::ScopedMojoSupport mojo_support_;
++  std::optional<bool> removed_;
+   FakeServer server_;
+   Device a_{server_};
+   Device b_{server_};
+@@ -681,6 +775,137 @@ TEST_F(StainlessSyncEngineTest, EndsWhenItIsRemoved) {
+   EXPECT_EQ(server_.batches.size(), 2u);
+ }
+ 
++TEST_F(StainlessSyncEngineTest, RemovesADevice) {
++  StartWithData();
++  RemoveSecond();
++  EXPECT_FALSE(removed_);
++  Run(base::Seconds(1));
++  EXPECT_EQ(removed_, true);
++  EXPECT_EQ(a_.allowed_entries, 1);
++  EXPECT_EQ(a_.members, 2u);
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_EQ(b_.status(), Status::kRemoved);
++  // All that it sent counts.
++  EXPECT_EQ(server_.ReplayGroup().records().at(b_.keys.id()).last_batch, 2u);
++  // Nothing is left with the old key.
++  EXPECT_EQ(server_.batches.size(), 0u);
++  EXPECT_EQ(server_.snapshots.size(), 2u);
++  EXPECT_EQ(server_.sent_snapshots, 2);
++  EXPECT_EQ(a_.Names(), Titles({"First"}));
++
++  // And nothing is lost.
++  a_.End();
++  a_.state.reset();
++  a_.titles.clear();
++  a_.Start();
++  Run(base::Seconds(1));
++  EXPECT_EQ(a_.titles, Titles({"One", "Two"}));
++  EXPECT_EQ(a_.Names(), Titles({"First"}));
++  EXPECT_EQ(server_.sent_snapshots, 2);
++}
++
++TEST_F(StainlessSyncEngineTest, RemovesADeviceOnlyOnce) {
++  StartWithData();
++  // The answer gets lost.
++  server_.lose_answers = 1;
++  RemoveSecond();
++  Run(base::Seconds(1));
++  EXPECT_FALSE(removed_);
++  EXPECT_EQ(a_.status(), Status::kRetrying);
++  Run(base::Seconds(10));
++  EXPECT_EQ(removed_, true);
++  EXPECT_EQ(server_.entries.size(), 3u);
++  EXPECT_EQ(a_.allowed_entries, 1);
++  // It is not there any more.
++  RemoveSecond();
++  Run(base::Seconds(1));
++  EXPECT_EQ(removed_, true);
++  EXPECT_EQ(server_.entries.size(), 3u);
++}
++
++TEST_F(StainlessSyncEngineTest, RemovesADeviceWhileTheListChanges) {
++  StartWithData();
++  stainless_sync::Change change;
++  change.add_devices = {SecretKeys::Derive(Role::kDevice, SecretKey::Random(),
++                                           SecretKey::Random())
++                            .member()};
++  server_.faster_entry = NextEntry(server_.entries, b_.keys, change, kNow);
++  RemoveSecond();
++  Run(base::Seconds(1));
++  EXPECT_EQ(removed_, true);
++  EXPECT_EQ(server_.entries.size(), 4u);
++  EXPECT_EQ(a_.allowed_entries, 2);
++  EXPECT_EQ(a_.members, 3u);
++}
++
++TEST_F(StainlessSyncEngineTest, WaitsForTheServerToRemoveADevice) {
++  StartWithData();
++  a_.is_online = false;
++  // The next try would be much later.
++  Run(base::Hours(1));
++  RemoveSecond();
++  Run(base::Seconds(1));
++  EXPECT_FALSE(removed_);
++  // Only one at a time.
++  bool second = true;
++  a_.engine->RemoveDevice(
++      b_.keys.id(),
++      base::BindOnce([](bool* result, bool removed) { *result = removed; },
++                     &second));
++  EXPECT_FALSE(second);
++  // What it sends until then still counts.
++  b_.Change(Put({9}, "Three"));
++  Run(base::Seconds(3));
++  a_.is_online = true;
++  a_.engine->RetryNow();
++  Run(base::Seconds(1));
++  EXPECT_EQ(removed_, true);
++  EXPECT_EQ(a_.titles, Titles({"One", "Two", "Three"}));
++  EXPECT_EQ(server_.ReplayGroup().records().at(b_.keys.id()).last_batch, 3u);
++}
++
++TEST_F(StainlessSyncEngineTest, SaysWhenItCannotRemoveADevice) {
++  StartWithData();
++  server_.refuses_entries = net::HTTP_FORBIDDEN;
++  RemoveSecond();
++  Run(base::Seconds(1));
++  EXPECT_EQ(removed_, false);
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_EQ(server_.sent_snapshots, 0);
++  // One that always has something newer.
++  server_.refuses_entries = net::HTTP_CONFLICT;
++  a_.allowed_entries = 0;
++  RemoveSecond();
++  Run(base::Seconds(1));
++  EXPECT_EQ(removed_, false);
++  EXPECT_EQ(a_.allowed_entries, 5);
++  // The worker ends.
++  a_.is_online = false;
++  RemoveSecond();
++  a_.worker.reset();
++  Run(base::Seconds(1));
++  EXPECT_EQ(removed_, false);
++  RemoveSecond();
++  EXPECT_EQ(removed_, false);
++}
++
++TEST_F(StainlessSyncEngineTest, DoesNotBelieveThatItWasRemoved) {
++  Start();
++  server_.knows_nobody = true;
++  a_.Change(Put({7}, "One"));
++  Run(base::Minutes(1));
++  EXPECT_EQ(a_.status(), Status::kRetrying);
++  EXPECT_EQ(a_.engine->server_error(), ServerError::kNotAMember);
++  a_.requests = 0;
++  Run(base::Hours(3));
++  EXPECT_LE(a_.requests, 50);
++  server_.knows_nobody = false;
++  a_.engine->RetryNow();
++  Run(base::Seconds(1));
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++  EXPECT_EQ(server_.batches.size(), 1u);
++}
++
+ TEST_F(StainlessSyncEngineTest, StopsWithDamagedData) {
+   Start();
+   b_.End();
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+index e24cb2df7abddfedba2faf7543d127a1df4f8e24..08a3943e4ae36a9aca81dda0eb8a77154d264359 100644
+--- a/chrome/browser/stainless_sync/sync_page.cc
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -93,6 +93,15 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ 
+   <h2>Devices</h2>
+   <ul id="device-list"></ul>
++  <div id="removal" hidden>
++    <p id="removal-question"></p>
++    <p>It keeps what it already received, and gets nothing new. If someone else
++    has it, change what they could read there. Turn sync off on it too, if you
++    can.</p>
++    <button id="remove-now" type="button">Remove this device</button>
++    <button id="keep-device" type="button">Cancel</button>
++  </div>
++  <p id="removal-status" role="status" aria-live="polite"></p>
+   <form id="rename">
+     <label for="new-name">Name of this Mac</label>
+     <input id="new-name" type="text" autocomplete="off" spellcheck="false"
+@@ -221,6 +230,11 @@ const pairingStates = {
+   adding: 'Adding the device.',
+   done: 'The device was added.',
+ };
++const removals = {
++  ok: 'The device was removed.',
++  cancelled: 'The device was not removed.',
++  failed: 'Stainless could not remove the device. Try again.',
++};
+ const pairingFailures = {
+   expired: 'Nobody was added in time. Ask for a new code.',
+   not_told: 'The device was added, but it did not hear of that in time. It ' +
+@@ -232,6 +246,8 @@ const pairingFailures = {
+ 
+ let confirming = false;
+ let joining = false;
++let toRemove = '';
++let isRemoving = false;
+ 
+ function say(text) {
+   $('status').textContent = text;
+@@ -313,6 +329,15 @@ function renderDevices(devices) {
+             'Last change ' + formatDate(device.lastChange) + '.' :
+             'It has not changed anything.');
+     item.append(name, device.isThis ? ' (this Mac)' : '', details);
++    if (!device.isThis) {
++      const remove = document.createElement('button');
++      remove.type = 'button';
++      remove.textContent = 'Remove';
++      remove.ariaLabel = 'Remove ' + name.textContent;
++      remove.disabled = isRemoving;
++      remove.addEventListener('click', () => askToRemove(device.id, name));
++      item.append(remove);
++    }
+     return item;
+   }));
+   const own = devices.find(device => device.isThis);
+@@ -321,6 +346,15 @@ function renderDevices(devices) {
+   }
+ }
+ 
++function askToRemove(id, name) {
++  toRemove = id;
++  $('removal-question').textContent =
++      'Remove \u201c' + name.textContent + '\u201d from sync?';
++  $('removal-status').textContent = '';
++  $('removal').hidden = false;
++  $('keep-device').focus();
++}
++
+ async function update() {
+   const reply = await sendWithPromise('getState');
+   render(reply);
+@@ -409,6 +443,20 @@ $('add').addEventListener('click', async () => {
+   $('add').disabled = false;
+   await update();
+ });
++$('keep-device').addEventListener('click', () => {
++  $('removal').hidden = true;
++});
++$('remove-now').addEventListener('click', async () => {
++  $('removal').hidden = true;
++  isRemoving = true;
++  $('removal-status').textContent =
++      'Removing the device. This needs the server.';
++  await update();
++  const result = await sendWithPromise('removeDevice', toRemove);
++  isRemoving = false;
++  $('removal-status').textContent = removals[result];
++  await update();
++});
+ for (const button of document.querySelectorAll('[data-cancel]')) {
+   button.addEventListener('click', async () => {
+     await sendWithPromise('cancelPairing');
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index b9ec555faad2724a0ce1cc815dd5a1a2dc1dad31..ed547a98455118123ff8f1b6296aa8a01abddbdb 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -116,6 +116,14 @@ void SyncService::GetDevices(
+   }
+ }
+ 
++void SyncService::RemoveDevice(const Id& device, SyncEngine::Removed callback) {
++  if (engine_ && device != keys_->member().id()) {
++    engine_->RemoveDevice(device, std::move(callback));
++  } else {
++    std::move(callback).Run(false);
++  }
++}
++
+ void SyncService::RenameDevice(std::string name) {
+   if (engine_ && IsDeviceName(name)) {
+     engine_->SetDeviceName(std::move(name), /*replace=*/true);
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index de86f580c8bb7f21a1c05d1ba36eb4f7335d0c2f..63a88fc4c343a91bc87c79ed56a0ac3d9ca10293 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -75,6 +75,8 @@ class SyncService
+   // Runs the callback with an empty list if it does not work now.
+   void GetDevices(
+       base::OnceCallback<void(std::vector<mojom::DeviceInfoPtr>)> callback);
++  // The user agreed to it. See SyncEngine. Never this one: use TurnOff().
++  void RemoveDevice(const Id& device, SyncEngine::Removed callback);
+   // Of this Mac in the group. Ignores one that is not possible.
+   void RenameDevice(std::string name);
+   // What the user calls this Mac outside of sync. May be empty.
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+index 92fe2948a11fefc016c1d9278fb01113db160a16..8469d077dfce8eeba499f9f9b8faa2979d022a75 100644
+--- a/chrome/browser/stainless_sync/sync_ui.cc
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -13,6 +13,7 @@
+ #include "base/memory/ref_counted_memory.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "chrome/browser/device_reauth/chrome_device_authenticator_factory.h"
+@@ -196,6 +197,7 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     Register("cancelSetup", 1, &SyncHandler::CancelSetup);
+     Register("getDeviceName", 1, &SyncHandler::GetDeviceName);
+     Register("getDevices", 1, &SyncHandler::GetDevices);
++    Register("removeDevice", 2, &SyncHandler::RemoveDevice);
+     Register("renameDevice", 2, &SyncHandler::RenameDevice);
+     Register("joinGroup", 4, &SyncHandler::JoinGroup);
+     Register("startPairing", 1, &SyncHandler::StartPairing);
+@@ -382,6 +384,7 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     for (const auto& device : devices) {
+       list.Append(
+           base::DictValue()
++              .Set("id", base::HexEncode(device->id))
+               .Set("isThis", device->is_this)
+               .Set("name", device->name.value_or(""))
+               .Set("added",
+@@ -392,6 +395,35 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     ResolveJavascriptCallback(callback, list);
+   }
+ 
++  void RemoveDevice(SyncService&,
++                    const base::Value& callback,
++                    const base::ListValue& args) {
++    Id device;
++    if (!base::HexStringToSpan(args[1].GetString(), device)) {
++      ResolveJavascriptCallback(callback, "failed");
++      return;
++    }
++    Authenticate(
++        u"remove a device from sync",
++        base::BindOnce(&SyncHandler::OnRemovalAllowed, base::Unretained(this),
++                       callback.Clone(), device));
++  }
++
++  void OnRemovalAllowed(base::Value callback, Id device, bool success) {
++    SyncService* sync = service();
++    if (!success || !sync) {
++      ResolveJavascriptCallback(callback, "cancelled");
++      return;
++    }
++    sync->RemoveDevice(
++        device, base::BindOnce(&SyncHandler::OnRemoved, weak_.GetWeakPtr(),
++                               std::move(callback)));
++  }
++
++  void OnRemoved(base::Value callback, bool removed) {
++    ResolveJavascriptCallback(callback, removed ? "ok" : "failed");
++  }
++
+   void RenameDevice(SyncService& sync,
+                     const base::Value& callback,
+                     const base::ListValue& args) {
+@@ -416,14 +448,15 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     OnConfirmed(std::move(callback), std::move(result));
+   }
+ 
+-  void StartPairing(SyncService&,
+-                    const base::Value& callback,
+-                    const base::ListValue&) {
++  // Asks for Touch ID or the login password. Whoever sits here could otherwise
++  // get all synced data, or lock out the user's other devices. One question at
++  // a time.
++  void Authenticate(const std::u16string& reason,
++                    base::OnceCallback<void(bool)> callback) {
+     if (authenticator_) {
+-      ResolveJavascriptCallback(callback, false);
++      std::move(callback).Run(false);
+       return;
+     }
+-    // Whoever has the code and this page can read all synced data.
+     authenticator_ = ChromeDeviceAuthenticatorFactory::GetForProfile(
+         Profile::FromWebUI(web_ui()),
+         web_ui()->GetWebContents()->GetTopLevelNativeWindow(),
+@@ -432,17 +465,28 @@ class SyncHandler final : public content::WebUIMessageHandler,
+             device_reauth::DeviceAuthSource::kPasswordManager));
+     if (!authenticator_->CanAuthenticateWithBiometricOrScreenLock()) {
+       // This Mac account has no password.
+-      OnAuthenticated(callback.Clone(), true);
++      OnAuthenticated(std::move(callback), true);
+       return;
+     }
+     authenticator_->AuthenticateWithMessage(
+-        u"add a device to sync",
+-        base::BindOnce(&SyncHandler::OnAuthenticated, weak_.GetWeakPtr(),
+-                       callback.Clone()));
++        reason, base::BindOnce(&SyncHandler::OnAuthenticated,
++                               weak_.GetWeakPtr(), std::move(callback)));
+   }
+ 
+-  void OnAuthenticated(base::Value callback, bool success) {
++  void OnAuthenticated(base::OnceCallback<void(bool)> callback, bool success) {
+     authenticator_.reset();
++    std::move(callback).Run(success);
++  }
++
++  void StartPairing(SyncService&,
++                    const base::Value& callback,
++                    const base::ListValue&) {
++    Authenticate(u"add a device to sync",
++                 base::BindOnce(&SyncHandler::OnPairingAllowed,
++                                base::Unretained(this), callback.Clone()));
++  }
++
++  void OnPairingAllowed(base::Value callback, bool success) {
+     SyncService* sync = service();
+     // Sync may have ended in between.
+     const bool can_pair = success && sync && sync->engine();
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index 613da5001fdf41906aeccac4f08a90dd40c46538..20d9b7399e6a5a6f085116bc83a84d7a70969b19 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -269,8 +269,9 @@ interface SyncWorker {
+                 mojo_base.mojom.BigBuffer entries)
+       => result<NewEntries, SyncError>;
+ 
+-  // Makes the next entry of the list. `last_batch` is the last one that counts.
+-  RemoveDevice(CoveredBatch last_batch, uint64 unix_seconds)
++  // Makes the next entry of the list. What this device read so far of the other
++  // one counts, and nothing after it. So read everything first.
++  RemoveDevice(Id device, uint64 unix_seconds)
+       => result<array<uint8>, SyncError>;
+   ReplaceRecoveryKey(uint64 unix_seconds)
+       => result<EntryWithRecoveryKey, SyncError>;
+@@ -323,6 +324,9 @@ interface SyncWorker {
+   // is new and ask again.
+   GetNextBatch() => result<NextBatch, SyncError>;
+   MarkSent(uint64 number) => result<SyncState, SyncError>;
++  // SyncState asks for a snapshot of everything, so that the server can delete
++  // what a device that was removed can read.
++  RequestSnapshots() => result<SyncState, SyncError>;
+   // Everything of a kind. Only once all was sent. SyncState does not ask for it
+   // again soon, whether or not the server takes it.
+   MakeSnapshot(Kind kind) => result<mojo_base.mojom.BigBuffer, SyncError>;
+diff --git a/components/stainless_sync/store.cc b/components/stainless_sync/store.cc
+index 1f66891355123ab73e6903446033c85adb09382d..41197f8d83aae64fe53bca798e42190b9e648f66 100644
+--- a/components/stainless_sync/store.cc
++++ b/components/stainless_sync/store.cc
+@@ -64,7 +64,28 @@ uint64_t Store::LastWrite(const Id& device) const {
+   return last;
+ }
+ 
++uint64_t Store::LastBatch(const Id& device) const {
++  const auto found = last_batches_.find(device);
++  return found == last_batches_.end() ? 0 : found->second;
++}
++
+ Result<void> Store::Apply(const OpenedData& data) {
++  const auto applied = ApplyRecords(data);
++  if (applied.has_value()) {
++    if (data.position.is_snapshot()) {
++      for (const auto& [device, number] : data.position.covers) {
++        uint64_t& last = last_batches_[device];
++        last = std::max(last, number);
++      }
++    } else {
++      uint64_t& last = last_batches_[data.author];
++      last = std::max(last, data.position.number);
++    }
++  }
++  return applied;
++}
++
++Result<void> Store::ApplyRecords(const OpenedData& data) {
+   if (!data.kind || !HasRecords(*data.kind)) {
+     return base::ok();
+   }
+@@ -169,6 +190,14 @@ std::optional<Kind> Store::NeedsSnapshot() const {
+   return std::nullopt;
+ }
+ 
++void Store::RequestSnapshots() {
++  for (auto& [kind, sizes] : sizes_) {
++    if (!progress_.AppliedBy(kind).empty()) {
++      sizes = {.batches = kSmallestSnapshotSize + 1};
++    }
++  }
++}
++
+ void Store::Expire(uint64_t unix_milliseconds) {
+   for (auto& [kind, records] : records_) {
+     records.Expire(unix_milliseconds);
+@@ -183,7 +212,7 @@ bool Store::HasChanges() const {
+ 
+ std::vector<uint8_t> Store::Save() const {
+   CborWriter writer;
+-  writer.Array(6);
++  writer.Array(7);
+   writer.Number(kVersion);
+   writer.Bytes(device_);
+   writer.Number(server_position_);
+@@ -203,6 +232,12 @@ std::vector<uint8_t> Store::Save() const {
+       writer.Number(number);
+     }
+   }
++  writer.Array(last_batches_.size());
++  for (const auto& [device, number] : last_batches_) {
++    writer.Array(2);
++    writer.Bytes(device);
++    writer.Number(number);
++  }
+   if (!pending_) {
+     writer.Array(0);
+     return writer.Take();
+@@ -229,7 +264,7 @@ Result<Store> Store::Load(const Id& device, base::span<const uint8_t> bytes) {
+     return base::unexpected(Error::kNewerVersion);
+   }
+   Store store(device);
+-  bool ok = parts == 6 && version == kVersion && reader.Fixed<16>() == device;
++  bool ok = parts == 7 && version == kVersion && reader.Fixed<16>() == device;
+   store.server_position_ = reader.Number();
+   store.last_number_ = reader.Number();
+   const auto read_kind = [&] {
+@@ -265,6 +300,11 @@ Result<Store> Store::Load(const Id& device, base::span<const uint8_t> bytes) {
+   if (kinds != kRecordKinds.size()) {
+     store.server_position_ = 0;
+   }
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    reader.ArrayOf(2);
++    const Id id = reader.Fixed<16>();
++    store.last_batches_[id] = reader.Number();
++  }
+   if (const uint64_t pending = reader.Array(); pending > 0) {
+     ok &= pending == 4;
+     store.pending_.emplace();
+diff --git a/components/stainless_sync/store.h b/components/stainless_sync/store.h
+index e66eb48964a6d226349d09cec1e67ec87c29fedc..461e2a5f00e8fc99e908f42b2793d427f58e78cd 100644
+--- a/components/stainless_sync/store.h
++++ b/components/stainless_sync/store.h
+@@ -43,6 +43,9 @@ class Store {
+   Records& records(Kind kind);
+   const Records& records(Kind kind) const;
+ 
++  // The number of the last batch that this device read from it, of any kind, or
++  // 0. Also counts batches that only a newer version of Stainless knows.
++  uint64_t LastBatch(const Id& device) const;
+   // Of any kind. See Records::LastWrite().
+   uint64_t LastWrite(const Id& device) const;
+ 
+@@ -68,6 +71,9 @@ class Store {
+   // Snapshot() starts to count again, so a server that does not take the
+   // snapshot is not asked with each batch.
+   std::optional<Kind> NeedsSnapshot() const;
++  // Makes all kinds that have something need one, for example because the group
++  // has a new key.
++  void RequestSnapshots();
+ 
+   // See Records::Expire().
+   void Expire(uint64_t unix_milliseconds);
+@@ -92,6 +98,7 @@ class Store {
+     uint64_t batches = 0;
+   };
+ 
++  Result<void> ApplyRecords(const OpenedData& data);
+   bool HasChanges() const;
+ 
+   Id device_;
+@@ -101,6 +108,7 @@ class Store {
+   std::map<Kind, Records> records_;
+   std::map<Kind, Sizes> sizes_;
+   Progress progress_;
++  std::map<Id, uint64_t> last_batches_;
+   // Its number is the next one.
+   std::optional<Pending> pending_;
+ };
+diff --git a/components/stainless_sync/store_unittest.cc b/components/stainless_sync/store_unittest.cc
+index 8f97fc261ae28f368cfe5eac4dbc1e31ac4f28f2..e54ae032f704b7ba26901afc1e528183b330366a 100644
+--- a/components/stainless_sync/store_unittest.cc
++++ b/components/stainless_sync/store_unittest.cc
+@@ -202,6 +202,48 @@ TEST_F(StainlessSyncStoreTest, KnowsWhenASnapshotSavesSpace) {
+   EXPECT_EQ(fill(large), 40);
+ }
+ 
++TEST_F(StainlessSyncStoreTest, MakesSnapshotsOnRequest) {
++  a_.RequestSnapshots();
++  EXPECT_FALSE(a_.NeedsSnapshot());
++  Set(a_, "one");
++  a_.records(Kind::kDevices).Set(kRecord, 1, V("name"), kNow);
++  Send(kA, a_);
++  EXPECT_FALSE(a_.NeedsSnapshot());
++  a_.RequestSnapshots();
++  Store restored = Restart(kA, a_);
++  std::vector<Kind> kinds;
++  while (const auto kind = restored.NeedsSnapshot()) {
++    kinds.push_back(*kind);
++    ASSERT_TRUE(restored.Snapshot(*kind));
++  }
++  EXPECT_EQ(kinds, std::vector({Kind::kDevices, Kind::kBookmarks}));
++}
++
++TEST_F(StainlessSyncStoreTest, KnowsTheLastBatchOfOthers) {
++  Set(a_, "one");
++  a_.records(Kind::kDevices).Set(kRecord, 1, V("name"), kNow);
++  Send(kA, a_);
++  EXPECT_EQ(b_.LastBatch(kA), 0u);
++  Store late = Restart(kB, b_);
++  ASSERT_TRUE(server_.Read(b_).has_value());
++  EXPECT_EQ(b_.LastBatch(kA), 2u);
++  server_.TakeSnapshot(kA, *a_.Snapshot(Kind::kDevices));
++  server_.TakeSnapshot(kA, *a_.Snapshot(Kind::kBookmarks));
++  ASSERT_TRUE(server_.Read(late).has_value());
++  EXPECT_EQ(late.LastBatch(kA), 2u);
++  // One that this version does not know, and one that is not applied.
++  OpenedData data;
++  data.author = kA;
++  data.position = Position::Batch(3, 0);
++  ASSERT_TRUE(late.Apply(data).has_value());
++  EXPECT_EQ(Restart(kB, late).LastBatch(kA), 3u);
++  data.kind = Kind::kBookmarks;
++  data.content.emplace();
++  data.position = Position::Batch(5, 4);
++  EXPECT_FALSE(late.Apply(data).has_value());
++  EXPECT_EQ(late.LastBatch(kA), 3u);
++}
++
+ TEST_F(StainlessSyncStoreTest, NoticesThatTheServerTookIt) {
+   // The answer of the server is lost, and it has the batch or a snapshot.
+   for (const bool snapshot : {false, true}) {
+@@ -277,13 +319,14 @@ TEST_F(StainlessSyncStoreTest, ReadsAgainWhatAnOlderVersionSkipped) {
+   EXPECT_EQ(Restart(kA, a_).server_position(), 5u);
+   // This one knew no kinds at all.
+   CborWriter writer;
+-  writer.Array(6);
++  writer.Array(7);
+   writer.Number(kVersion);
+   writer.Bytes(kA);
+   writer.Number(5);
+   writer.Number(0);
+   writer.Array(0);
+   writer.Array(0);
++  writer.Array(0);
+   const auto store = Store::Load(kA, writer.Take());
+   ASSERT_TRUE(store.has_value());
+   EXPECT_EQ(store->server_position(), 0u);
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 4bdd5bf350b61aa10e2c7c86e151aafe5dca6b50..53eb116cd890c749ab6cc23921656c1c662bc0d6 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -307,11 +307,15 @@ void SyncWorker::FinishJoining(mojo_base::BigBuffer message,
+   AdoptGroup(*std::move(group), *parsed, std::move(callback));
+ }
+ 
+-void SyncWorker::RemoveDevice(mojom::CoveredBatchPtr last_batch,
++void SyncWorker::RemoveDevice(const Id& device,
+                               uint64_t unix_seconds,
+                               RemoveDeviceCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
+   Change change;
+-  change.remove_devices = {{last_batch->device, last_batch->number}};
++  change.remove_devices = {{device, store_->LastBatch(device)}};
+   MakeEntry(change, unix_seconds, std::move(callback));
+ }
+ 
+@@ -772,6 +776,15 @@ void SyncWorker::MarkSent(uint64_t number, MarkSentCallback callback) {
+   std::move(callback).Run(SaveState());
+ }
+ 
++void SyncWorker::RequestSnapshots(RequestSnapshotsCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  store_->RequestSnapshots();
++  std::move(callback).Run(SaveState());
++}
++
+ void SyncWorker::MakeSnapshot(mojom::Kind kind, MakeSnapshotCallback callback) {
+   const Kind wanted = static_cast<Kind>(kind);
+   if (!IsReady() || !Store::HasRecords(wanted)) {
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index 8091208c2d426aa901f2afe85917adea4eff86eb..4d0a4243011a9b7cf1e1916cae0fd4ebf88bab2f 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -53,7 +53,7 @@ class SyncWorker : public mojom::SyncWorker {
+   void FinishJoining(mojo_base::BigBuffer message,
+                      mojo_base::BigBuffer entries,
+                      FinishJoiningCallback callback) override;
+-  void RemoveDevice(mojom::CoveredBatchPtr last_batch,
++  void RemoveDevice(const Id& device,
+                     uint64_t unix_seconds,
+                     RemoveDeviceCallback callback) override;
+   void ReplaceRecoveryKey(uint64_t unix_seconds,
+@@ -100,6 +100,7 @@ class SyncWorker : public mojom::SyncWorker {
+                        ChangeBookmarksCallback callback) override;
+   void GetNextBatch(GetNextBatchCallback callback) override;
+   void MarkSent(uint64_t number, MarkSentCallback callback) override;
++  void RequestSnapshots(RequestSnapshotsCallback callback) override;
+   void MakeSnapshot(mojom::Kind kind, MakeSnapshotCallback callback) override;
+   void DropOld(uint64_t unix_milliseconds, DropOldCallback callback) override;
+ 
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index 491a47c6dacc663a40443885ce99217f4d715558..8dc4988df55947302bf90a34bd09d729078fecf7 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -378,10 +378,11 @@ TEST_F(StainlessSyncWorkerTest, RemovesDevicesAndReplacesTheRecoveryKey) {
+   AddSecond();
+   const auto remove = [&](const Id& id) {
+     return Get<Bytes>([&](auto callback) {
+-      first_.remote->RemoveDevice(mojom::CoveredBatch::New(id, 0), kNow,
+-                                  std::move(callback));
++      first_.remote->RemoveDevice(id, kNow, std::move(callback));
+     });
+   };
++  EXPECT_EQ(remove(second_.keys.id()).error(), SyncError::kNotReady);
++  first_.remote->LoadState(std::nullopt, base::DoNothing());
+   EXPECT_EQ(remove(first_.keys.id()).error(), SyncError::kNotAllowed);
+   const auto removal = remove(second_.keys.id());
+   ASSERT_TRUE(removal.has_value());

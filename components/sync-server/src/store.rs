@@ -159,14 +159,35 @@ impl Store {
         id.ok_or(Refusal::Invalid(Error::NotAMember))
     }
 
+    /// The group of a member, or of one that was removed, with the entry that did it.
+    pub fn group_ever_of(&mut self, member: &Id) -> Answer<(Id, Option<u64>)> {
+        let id: Option<Id> = self
+            .database
+            .query_row(
+                "SELECT group_id FROM members WHERE id = ?1",
+                params![member],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = id.ok_or(Refusal::Invalid(Error::NotAMember))?;
+        let removed = self.group(&id)?.removed_at(member);
+        Ok((id, removed))
+    }
+
     pub fn authorize(
         &mut self,
         group: &Id,
         authorization: &Authorization,
         request: &Request,
         now: u64,
+        even_removed: bool,
     ) -> Answer<()> {
-        Ok(authorization.check(self.group(group)?, request, now)?)
+        let group = self.group(group)?;
+        Ok(if even_removed {
+            authorization.check_even_removed(group, request, now)
+        } else {
+            authorization.check(group, request, now)
+        }?)
     }
 
     fn group(&mut self, id: &Id) -> Answer<&Group> {

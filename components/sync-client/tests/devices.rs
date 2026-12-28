@@ -103,7 +103,8 @@ fn devices_sync_through_changes_of_the_group() {
     // The second one made the snapshot, so a new one takes its place.
     let id = second.id();
     first.remove(&id).unwrap();
-    assert!(second.receive(0).is_err());
+    let error = second.receive(0).unwrap_err();
+    assert_eq!(error.to_string(), "Another device removed this one");
     assert!(first.remove(&id).is_err());
     first.send(Kind::Bookmarks, "four").unwrap();
     let mut fourth = fixture.join(&mut third, "fourth");

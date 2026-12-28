@@ -309,7 +309,7 @@ fn a_snapshot_replaces_batches() {
 }
 
 #[test]
-fn a_removed_device_gets_no_answer() {
+fn a_removed_device_learns_only_that() {
     let server = Server::start(Limits::default());
     let mut first = server.device();
     let mut second = first.add();
@@ -326,9 +326,29 @@ fn a_removed_device_gets_no_answer() {
         ..Change::default()
     });
 
-    for path in ["/v1/entries", "/v1/batches", "/v1/snapshots/1"] {
+    for path in ["/v1/batches", "/v1/snapshots/1"] {
         assert_eq!(second.get(path).status(), StatusCode::UNAUTHORIZED);
     }
+    // The list ends with the entry that removed it.
+    first.add();
+    let read = |device: &Device, from: u64| {
+        let answer = device.get(&format!("/v1/entries?from={from}"));
+        assert_eq!(answer.status(), StatusCode::OK);
+        let list = decode_list(&answer.bytes().unwrap()).unwrap();
+        list.iter()
+            .map(|entry| Entry::from_bytes(entry).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read(&first, 0).len(), 4);
+    let list = read(&second, 0);
+    assert_eq!(list.len(), 3);
+    assert!(!Group::replay(&list).unwrap().is_member(&second.keys.id()));
+    assert_eq!(read(&second, 2).len(), 1);
+    assert_eq!(read(&second, 3).len(), 0);
+    assert_eq!(
+        second.post("/v1/entries", Vec::new()),
+        StatusCode::UNAUTHORIZED
+    );
     let batch = second.next_batch(Kind::Bookmarks, b"");
     assert_eq!(second.post("/v1/batches", batch), StatusCode::UNAUTHORIZED);
 

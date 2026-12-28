@@ -164,13 +164,14 @@ it was made from. Going back after a failed update keeps it.
 
 ## Removing a device
 
-Any device can remove any other, after Touch ID or the password.
+Any device can remove any other, after Touch ID or the password. If the server does not answer, it waits.
 
 1. The entry in the list names the last batch of the removed device that counts. Later ones are ignored, even if the
    server delivers them.
 2. A new group key is made and wrapped for the others only. New data uses it.
-3. The server stops answering the device. That is a convenience: the protection is step 2.
-4. The remaining devices write a new snapshot with the new key, so old ciphertext can be deleted.
+3. The server tells the device only that it was removed, and answers nothing else. That is a convenience: the protection
+   is step 2.
+4. The device that removed it writes new snapshots with the new key, so the server deletes the old ciphertext.
 
 **A removed device keeps what it already received.** The app says this and suggests changing passwords if the vault was
 synced. Nothing is wiped remotely, because a stolen Mac that is offline would not obey.
@@ -328,8 +329,9 @@ Each step is one or a few pull requests that are useful or harmless on their own
 5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
    worker, the browser's requests to the server, the engine that decides when to send and read, and the file and
    service of a profile, which can also make a new group, are *in the source*. `chrome://sync` makes a group and turns
-   sync off, adds and joins devices, and asks before large deletions. The browser's bookmarks sync. Snapshots keep the server small, and **Devices**
-   lists the devices. Removing one is still missing, so no menu links to the page
+   sync off, adds and joins devices, and asks before large deletions. The browser's bookmarks sync. Snapshots keep the
+   server small, and **Devices** lists, renames and removes devices. No menu links to the page before someone else has
+   reviewed the keys and the list of members
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault
