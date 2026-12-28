@@ -1,0 +1,777 @@
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index a0731ed5c4990bf3e93ba4a4b15d74451d1c02b2..a147795a5bef61b3cbcaa0116a966a3fbbf4495f 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -2,6 +2,10 @@
+ 
+ assert(is_mac)
+ 
++source_set("url") {
++  sources = [ "sync_url.h" ]
++}
++
+ source_set("server") {
+   sources = [
+     "sync_server.cc",
+@@ -79,6 +83,24 @@ source_set("stainless_sync") {
+   ]
+ }
+ 
++source_set("ui") {
++  sources = [
++    "sync_page.cc",
++    "sync_page.h",
++    "sync_ui.cc",
++    "sync_ui.h",
++  ]
++  public_deps = [ "//content/public/browser" ]
++  deps = [
++    ":core",
++    ":stainless_sync",
++    ":url",
++    "//base",
++    "//chrome/browser/profiles:profile",
++    "//content/public/common",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..23a1ba8550180e5baf28a61fd4c43a8245aa318f
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -0,0 +1,275 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_page.h"
++
++namespace stainless_sync {
++namespace {
++
++constexpr char kDocument[] = R"HTML(<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="referrer" content="no-referrer">
++<meta name="color-scheme" content="light dark">
++<title>Sync</title>
++<link rel="stylesheet" href="sync.css">
++</head>
++<body>
++<main>
++<h1>Sync</h1>
++<p id="status" role="status" aria-live="polite"></p>
++
++<section data-state="elsewhere" hidden>
++  <p>Incognito and Guest windows never sync. Open this page in a normal
++  window.</p>
++</section>
++
++<section data-state="off" hidden>
++  <p>Sync will keep your own devices the same, through a server that you or
++  someone you trust runs. The server cannot read your data.</p>
++  <p><strong>This version only connects this Mac to a server. It does not sync
++  bookmarks or anything else yet.</strong></p>
++  <form id="create">
++    <label for="server">Address of the server</label>
++    <input id="server" type="url" autocomplete="off" spellcheck="false" required
++        placeholder="https://sync.example.com">
++    <button>Continue</button>
++  </form>
++</section>
++
++<section data-state="confirming" hidden>
++  <h2>Write down your recovery key</h2>
++  <p>It brings your synced data back if all your devices are gone. Whoever has it
++  can read that data. It is shown only now, and nobody can reset it. Keep it on
++  paper or somewhere else that is not this Mac.</p>
++  <div id="recovery-key"></div>
++  <form id="confirm">
++    <p>Type these groups of 4 characters.</p>
++    <div id="groups"></div>
++    <label for="confirm-server">Address of the server</label>
++    <input id="confirm-server" type="url" autocomplete="off" spellcheck="false"
++        required>
++    <label for="invitation">Invitation from whoever runs the server</label>
++    <input id="invitation" type="text" autocomplete="off" spellcheck="false"
++        required>
++    <button>Turn on sync</button>
++    <button id="cancel" type="button">Cancel</button>
++  </form>
++</section>
++
++<section data-state="on" hidden>
++  <p id="engine"></p>
++  <p id="devices"></p>
++  <p>This version does not sync bookmarks or anything else yet.</p>
++</section>
++
++<section data-state="damaged" hidden>
++  <p>The sync file of this profile is damaged, so it does not sync. Your
++  bookmarks are not affected.</p>
++</section>
++
++<section data-state="newer" hidden>
++  <p>A newer version of Stainless wrote the sync file of this profile. Update
++  Stainless to sync.</p>
++</section>
++
++<section data-state="unavailable" hidden>
++  <p>Stainless cannot read or write the sync file of this profile, or its keys.
++  Check that the disk is not full, then restart Stainless.</p>
++</section>
++
++<details id="turn-off" hidden>
++  <summary>Turn off sync</summary>
++  <p>This Mac forgets the server and its keys. What is in the browser stays. The
++  data on the server stays too, and the recovery key still opens it.</p>
++  <button id="turn-off-now" type="button">Turn off</button>
++</details>
++</main>
++<script type="module" src="sync.js"></script>
++</body>
++</html>
++)HTML";
++
++constexpr char kStyle[] = R"CSS(
++:root { font: 15px/1.5 system-ui, sans-serif; }
++body { margin: 0; }
++main { max-width: 42rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
++h1 { font-size: 1.5rem; }
++h2 { font-size: 1.1rem; margin-top: 1.5rem; }
++label { display: block; margin-top: .75rem; }
++input, button { font: inherit; padding: .4rem .6rem; }
++input { width: 100%; box-sizing: border-box; }
++button { margin-top: .75rem; }
++#status { min-height: 1.5rem; font-weight: 600; }
++#recovery-key { font: 1.2rem/1.8 ui-monospace, monospace; border: 1px solid;
++  border-radius: .5rem; padding: .75rem 1rem; }
++#groups { display: flex; flex-wrap: wrap; gap: 1rem; }
++#groups input { font-family: ui-monospace, monospace; }
++details { margin-top: 2rem; }
++)CSS";
++
++constexpr char kScript[] = R"JS(
++import {addWebUiListener, sendWithPromise} from
++    'chrome://resources/js/cr.js';
++
++const $ = id => document.getElementById(id);
++const failures = {
++  not_now: 'Sync is being set up in another tab, or its state changed.',
++  wrong_address: 'That is not the address of a server. It starts with ' +
++      'https:// and has no path.',
++  no_enclave: 'This Mac has no Secure Enclave that Stainless can use, and ' +
++      'sync needs one.',
++  worker: 'Stainless could not make the keys. Try again.',
++  wrong_groups: 'That does not match the recovery key.',
++  cannot_save: 'Stainless could not write to the disk. Make room and try ' +
++      'again. The invitation still works for this.',
++};
++const serverErrors = {
++  unreachable: 'The server does not answer. Check the address and the ' +
++      'connection.',
++  bad_answer: 'This server sent an answer that Stainless does not accept.',
++  no_signature: 'The Secure Enclave did not sign the request.',
++  not_a_member: 'The server does not know this Mac, or the clock of this Mac ' +
++      'is wrong.',
++  not_allowed: 'The server refused. The invitation is wrong, used or too old.',
++  not_found: 'There is no sync server at this address.',
++  outdated: 'The server has something newer.',
++  too_large: 'That is too large for the server.',
++  too_many_requests: 'Too many requests. Wait a minute.',
++  full: 'Your storage on the server is full.',
++  failed: 'The server has a problem.',
++};
++const statuses = {
++  starting: 'Starting.',
++  syncing: 'Connecting to the server.',
++  up_to_date: 'This Mac is connected to the server.',
++  retrying: 'Something went wrong. Stainless tries again by itself.',
++  asking: 'Many bookmarks were deleted on another device.',
++  removed: 'Another device removed this Mac.',
++  stopped: 'Sync stopped because of an error. Restart Stainless to try again.',
++  cannot_save: 'Sync stopped, because Stainless could not write to the disk.',
++};
++
++let confirming = false;
++
++function say(text) {
++  $('status').textContent = text;
++}
++
++function explain(reply) {
++  say(reply.result === 'server' ? serverErrors[reply.serverError] :
++      failures[reply.result]);
++}
++
++function forgetKey() {
++  confirming = false;
++  $('recovery-key').textContent = '';
++  $('groups').replaceChildren();
++  $('invitation').value = '';
++}
++
++function render(reply) {
++  if (reply.state !== 'off') forgetKey();
++  const state = confirming ? 'confirming' : reply.state;
++  document.body.dataset.state = state;
++  for (const section of document.querySelectorAll('section')) {
++    section.hidden = section.dataset.state !== state;
++  }
++  $('turn-off').hidden =
++      !['on', 'damaged', 'newer', 'unavailable'].includes(state);
++  if (state !== 'on') return;
++  document.body.dataset.engine = reply.status;
++  $('engine').textContent = statuses[reply.status] +
++      (reply.serverError ? ' ' + serverErrors[reply.serverError] : '');
++  $('devices').textContent = reply.devices === 1 ?
++      'It is the only device.' :
++      reply.devices ? reply.devices + ' devices sync with each other.' : '';
++}
++
++async function update() {
++  render(await sendWithPromise('getState'));
++}
++
++// Runs `action` with the buttons of the form disabled.
++function onSubmit(form, action) {
++  $(form).addEventListener('submit', async event => {
++    event.preventDefault();
++    const button = $(form).querySelector('button');
++    if (button.disabled) return;
++    button.disabled = true;
++    say('');
++    try {
++      await action();
++    } finally {
++      button.disabled = false;
++    }
++  });
++}
++
++onSubmit('create', async () => {
++  const reply = await sendWithPromise('createGroup', $('server').value);
++  if (reply.result !== 'ok') {
++    explain(reply);
++    return;
++  }
++  confirming = true;
++  $('confirm-server').value = $('server').value;
++  $('recovery-key').textContent = reply.recoveryKey;
++  $('groups').replaceChildren(...reply.groups.map(group => {
++    const label = document.createElement('label');
++    const input = document.createElement('input');
++    input.type = 'text';
++    input.maxLength = 8;
++    input.autocomplete = 'off';
++    input.spellcheck = false;
++    label.append('Group ' + (group + 1), input);
++    return label;
++  }));
++  await update();
++});
++
++onSubmit('confirm', async () => {
++  const groups =
++      [...$('groups').querySelectorAll('input')].map(input => input.value);
++  const reply = await sendWithPromise(
++      'confirmGroup', groups, $('confirm-server').value,
++      $('invitation').value);
++  if (reply.result !== 'ok') {
++    explain(reply);
++    return;
++  }
++  forgetKey();
++  await update();
++});
++
++$('cancel').addEventListener('click', async () => {
++  await sendWithPromise('cancelSetup');
++  // The answer to a request that was cancelled never comes.
++  location.reload();
++});
++$('turn-off-now').addEventListener('click', async () => {
++  $('turn-off').open = false;
++  const {result} = await sendWithPromise('turnOff');
++  say(result === 'ok' ? 'Sync is off.' :
++      'Stainless could not delete the sync file.');
++});
++addWebUiListener('sync-changed', update);
++update();
++)JS";
++
++}  // namespace
++
++std::string_view SyncPageResource(std::string_view path) {
++  if (path.empty()) {
++    return kDocument;
++  }
++  if (path == "sync.css") {
++    return kStyle;
++  }
++  if (path == "sync.js") {
++    return kScript;
++  }
++  return {};
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_page.h b/chrome/browser/stainless_sync/sync_page.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c056c3bf87d521ed5fc3db5a01dfe54fdfefcf73
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_page.h
+@@ -0,0 +1,15 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_PAGE_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_PAGE_H_
++
++#include <string_view>
++
++namespace stainless_sync {
++
++// The files of chrome://sync, or empty.
++std::string_view SyncPageResource(std::string_view path);
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_PAGE_H_
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d677197a2d6dc66fa821f6f4952072baaa55255
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -0,0 +1,313 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_ui.h"
++
++#include <algorithm>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/memory/ref_counted_memory.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_sync/sync_page.h"
++#include "chrome/browser/stainless_sync/sync_service.h"
++#include "chrome/browser/stainless_sync/sync_service_factory.h"
++#include "chrome/browser/stainless_sync/sync_url.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_ui.h"
++#include "content/public/browser/web_ui_data_source.h"
++#include "content/public/browser/web_ui_message_handler.h"
++#include "content/public/common/url_constants.h"
++
++namespace stainless_sync {
++namespace {
++
++const char* Name(SyncState state) {
++  switch (state) {
++    case SyncState::kLoading:
++      return "loading";
++    case SyncState::kOff:
++      return "off";
++    case SyncState::kOn:
++      return "on";
++    case SyncState::kDamaged:
++      return "damaged";
++    case SyncState::kNewerVersion:
++      return "newer";
++    case SyncState::kUnavailable:
++      return "unavailable";
++  }
++}
++
++const char* Name(SyncEngine::Status status) {
++  switch (status) {
++    case SyncEngine::Status::kStarting:
++      return "starting";
++    case SyncEngine::Status::kSyncing:
++      return "syncing";
++    case SyncEngine::Status::kUpToDate:
++      return "up_to_date";
++    case SyncEngine::Status::kRetrying:
++      return "retrying";
++    case SyncEngine::Status::kAsking:
++      return "asking";
++    case SyncEngine::Status::kRemoved:
++      return "removed";
++    case SyncEngine::Status::kStopped:
++      return "stopped";
++    case SyncEngine::Status::kCannotSave:
++      return "cannot_save";
++  }
++}
++
++const char* Name(ServerError error) {
++  switch (error) {
++    case ServerError::kUnreachable:
++      return "unreachable";
++    case ServerError::kBadAnswer:
++      return "bad_answer";
++    case ServerError::kNoSignature:
++      return "no_signature";
++    case ServerError::kNotAMember:
++      return "not_a_member";
++    case ServerError::kNotAllowed:
++      return "not_allowed";
++    case ServerError::kNotFound:
++      return "not_found";
++    case ServerError::kOutdated:
++      return "outdated";
++    case ServerError::kTooLarge:
++      return "too_large";
++    case ServerError::kTooManyRequests:
++      return "too_many_requests";
++    case ServerError::kFull:
++      return "full";
++    case ServerError::kFailed:
++      return "failed";
++  }
++}
++
++const char* Name(SetupFailure::Reason reason) {
++  switch (reason) {
++    case SetupFailure::Reason::kNotNow:
++      return "not_now";
++    case SetupFailure::Reason::kWrongAddress:
++      return "wrong_address";
++    case SetupFailure::Reason::kNoEnclave:
++      return "no_enclave";
++    case SetupFailure::Reason::kWorker:
++      return "worker";
++    case SetupFailure::Reason::kWrongGroups:
++      return "wrong_groups";
++    case SetupFailure::Reason::kServer:
++      return "server";
++    case SetupFailure::Reason::kCannotSave:
++      return "cannot_save";
++  }
++}
++
++base::DictValue ToValue(const SetupFailure& failure) {
++  auto value = base::DictValue().Set("result", Name(failure.reason));
++  if (failure.server_error) {
++    value.Set("serverError", Name(*failure.server_error));
++  }
++  return value;
++}
++
++class SyncHandler final : public content::WebUIMessageHandler,
++                          public SyncService::Observer {
++ public:
++  SyncHandler() = default;
++  ~SyncHandler() override { AbandonSetup(); }
++
++  void RegisterMessages() override {
++    Register("getState", 1, &SyncHandler::GetState);
++    Register("createGroup", 2, &SyncHandler::CreateGroup);
++    Register("confirmGroup", 4, &SyncHandler::ConfirmGroup);
++    Register("cancelSetup", 1, &SyncHandler::CancelSetup);
++    Register("turnOff", 1, &SyncHandler::TurnOff);
++  }
++
++  void OnJavascriptAllowed() override {
++    if (SyncService* sync = service()) {
++      observation_.Observe(sync);
++    }
++  }
++
++  void OnJavascriptDisallowed() override {
++    AbandonSetup();
++    observation_.Reset();
++    weak_.InvalidateWeakPtrs();
++  }
++
++  // SyncService::Observer:
++  void OnSyncChanged() override { FireWebUIListener("sync-changed"); }
++
++ private:
++  using Method = void (SyncHandler::*)(SyncService&,
++                                       const base::Value& callback,
++                                       const base::ListValue&);
++
++  // Messages with the wrong number of arguments are dropped: only the page's
++  // own script sends them.
++  void Register(std::string_view message, size_t arguments, Method method) {
++    web_ui()->RegisterMessageCallback(
++        message,
++        base::BindRepeating(&SyncHandler::Receive, base::Unretained(this),
++                            arguments, method));
++  }
++
++  void Receive(size_t arguments, Method method, const base::ListValue& args) {
++    if (args.size() != arguments) {
++      return;
++    }
++    AllowJavascript();
++    SyncService* sync = service();
++    if (!sync) {
++      ResolveJavascriptCallback(args[0],
++                                base::DictValue().Set("state", "elsewhere"));
++      return;
++    }
++    (this->*method)(*sync, args[0], args);
++  }
++
++  SyncService* service() {
++    return SyncServiceFactory::GetForProfile(Profile::FromWebUI(web_ui()));
++  }
++
++  // The recovery key was only on this page, so nobody else can finish.
++  void AbandonSetup() {
++    if (std::exchange(setting_up_, false)) {
++      if (SyncService* sync = service()) {
++        sync->CancelSetup();
++      }
++    }
++  }
++
++  void GetState(SyncService& sync,
++                const base::Value& callback,
++                const base::ListValue&) {
++    auto value = base::DictValue().Set("state", Name(sync.state()));
++    if (const SyncEngine* engine = sync.engine()) {
++      value.Set("status", Name(engine->status()));
++      if (engine->server_error()) {
++        value.Set("serverError", Name(*engine->server_error()));
++      }
++    }
++    if (const mojom::GroupState* group = sync.group()) {
++      value.Set("devices", static_cast<int>(std::ranges::count(
++                               group->members, false, [](const auto& member) {
++                                 return member->is_recovery_key;
++                               })));
++    }
++    ResolveJavascriptCallback(callback, value);
++  }
++
++  void CreateGroup(SyncService& sync,
++                   const base::Value& callback,
++                   const base::ListValue& args) {
++    AbandonSetup();
++    setting_up_ = true;
++    sync.CreateGroup(args[1].GetString(),
++                     base::BindOnce(&SyncHandler::SendKey, weak_.GetWeakPtr(),
++                                    callback.Clone()));
++  }
++
++  void SendKey(base::Value callback,
++               base::expected<SyncSetup::NewRecoveryKey, SetupFailure> key) {
++    if (!key.has_value()) {
++      // Another page may be setting up, which has to go on.
++      setting_up_ = false;
++      ResolveJavascriptCallback(callback, ToValue(key.error()));
++      return;
++    }
++    base::ListValue groups;
++    for (size_t group : key->groups) {
++      groups.Append(static_cast<int>(group));
++    }
++    ResolveJavascriptCallback(callback, base::DictValue()
++                                            .Set("result", "ok")
++                                            .Set("recoveryKey", key->text)
++                                            .Set("groups", std::move(groups)));
++  }
++
++  void ConfirmGroup(SyncService& sync,
++                    const base::Value& callback,
++                    const base::ListValue& args) {
++    std::vector<std::string> groups;
++    for (const base::Value& group : args[1].GetList()) {
++      groups.push_back(group.GetString());
++    }
++    sync.ConfirmGroup(groups, args[2].GetString(), args[3].GetString(),
++                      base::BindOnce(&SyncHandler::OnConfirmed,
++                                     weak_.GetWeakPtr(), callback.Clone()));
++  }
++
++  void OnConfirmed(base::Value callback,
++                   base::expected<void, SetupFailure> result) {
++    if (!result.has_value()) {
++      ResolveJavascriptCallback(callback, ToValue(result.error()));
++      return;
++    }
++    setting_up_ = false;
++    ResolveJavascriptCallback(callback, base::DictValue().Set("result", "ok"));
++  }
++
++  void CancelSetup(SyncService&,
++                   const base::Value& callback,
++                   const base::ListValue&) {
++    AbandonSetup();
++    ResolveJavascriptCallback(callback, base::DictValue());
++  }
++
++  void TurnOff(SyncService& sync,
++               const base::Value& callback,
++               const base::ListValue&) {
++    sync.TurnOff(base::BindOnce(&SyncHandler::OnTurnedOff, weak_.GetWeakPtr(),
++                                callback.Clone()));
++  }
++
++  void OnTurnedOff(base::Value callback, bool deleted) {
++    ResolveJavascriptCallback(
++        callback, base::DictValue().Set("result", deleted ? "ok" : "failed"));
++  }
++
++  // This page has the recovery key of a group that is not sent yet.
++  bool setting_up_ = false;
++  base::ScopedObservation<SyncService, SyncService::Observer> observation_{
++      this};
++  base::WeakPtrFactory<SyncHandler> weak_{this};
++};
++
++void ServeResource(const std::string& path,
++                   content::WebUIDataSource::GotDataCallback callback) {
++  std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
++      std::string(SyncPageResource(path))));
++}
++
++bool HasResource(const std::string& path) {
++  return !SyncPageResource(path).empty();
++}
++
++}  // namespace
++
++SyncUI::SyncUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
++  auto* source = content::WebUIDataSource::CreateAndAdd(
++      web_ui->GetWebContents()->GetBrowserContext(), kSyncHost);
++  source->SetRequestFilter(base::BindRepeating(&HasResource),
++                           base::BindRepeating(&ServeResource));
++  web_ui->AddMessageHandler(std::make_unique<SyncHandler>());
++}
++
++SyncUI::~SyncUI() = default;
++
++SyncUIConfig::SyncUIConfig()
++    : DefaultWebUIConfig(content::kChromeUIScheme, kSyncHost) {}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_ui.h b/chrome/browser/stainless_sync/sync_ui.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd5682efc0bd16da2989fe067f78ee3db8611c87
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_ui.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_UI_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_UI_H_
++
++#include "content/public/browser/web_ui_controller.h"
++#include "content/public/browser/webui_config.h"
++
++namespace stainless_sync {
++
++// The page that turns the profile's sync on and off.
++class SyncUI final : public content::WebUIController {
++ public:
++  explicit SyncUI(content::WebUI* web_ui);
++  ~SyncUI() override;
++};
++
++class SyncUIConfig final : public content::DefaultWebUIConfig<SyncUI> {
++ public:
++  SyncUIConfig();
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_UI_H_
+diff --git a/chrome/browser/stainless_sync/sync_url.h b/chrome/browser/stainless_sync/sync_url.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a603d898a773643e53c80c9b9b2afce9d8072fc
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_url.h
+@@ -0,0 +1,12 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_URL_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_URL_H_
++
++namespace stainless_sync {
++
++inline constexpr char kSyncHost[] = "sync";
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_URL_H_
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index f40f612f5cc1bf264e8dccad4aed3d36c596c430..bcbbc6e7860797a33e8f19fe8a2b7408187a7980 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -991,7 +991,10 @@ source_set("incognito_allowed_url") {
+     deps += [ "//ash/constants" ]
+   }
+   if (is_mac) {
+-    deps += [ "//chrome/browser/stainless_vault:core" ]
++    deps += [
++      "//chrome/browser/stainless_sync:url",
++      "//chrome/browser/stainless_vault:core",
++    ]
+   }
+ }
+ 
+diff --git a/chrome/browser/ui/incognito_allowed_url.cc b/chrome/browser/ui/incognito_allowed_url.cc
+index 89d4afa788e5c2cd3bccc425acf765965b8e21fb..8af730f4493c348c81039b4b56ca2cb38b0cecec 100644
+--- a/chrome/browser/ui/incognito_allowed_url.cc
++++ b/chrome/browser/ui/incognito_allowed_url.cc
+@@ -15,6 +15,7 @@
+ #include "url/gurl.h"
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_sync/sync_url.h"
+ #include "chrome/browser/stainless_vault/vault_url.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+@@ -53,6 +54,7 @@ bool IsHostAllowedInIncognito(const GURL& url) {
+          host != ash::kChromeUIOSSettingsHost &&
+ #endif
+ #if BUILDFLAG(IS_MAC)
++         host != stainless_sync::kSyncHost &&
+          host != stainless_vault::kVaultHost &&
+ #endif
+          host != chrome::kChromeUIHelpHost &&
+diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
+index ed7651f689cb33a215f15c8eb2e8407309a001b8..ad9989c7e5b90731293d1ad5f4c91edf439629b6 100644
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -52,6 +52,7 @@ source_set("configs") {
+     "//chrome/browser/actor/ui:actor_overlay",
+     "//chrome/browser/stainless_search",
+     "//chrome/browser/stainless_updates",
++    "//chrome/browser/stainless_sync:ui",
+     "//chrome/browser/stainless_vault",
+     "//chrome/browser/browser_actuator/internals",
+     "//chrome/browser/contextual_tasks:ui",
+diff --git a/chrome/browser/ui/webui/chrome_web_ui_configs.cc b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+index 4da6d854118fb3086b8cdce34d319e538af13e35..2a434fd7d3a672a456958b266d970c9117537dba 100644
+--- a/chrome/browser/ui/webui/chrome_web_ui_configs.cc
++++ b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/optimization_guide/optimization_guide_internals_ui.h"
+ #include "chrome/browser/stainless_search/search_ui.h"
+ #include "chrome/browser/stainless_updates/whats_new_ui.h"
++#include "chrome/browser/stainless_sync/sync_ui.h"
+ #include "chrome/browser/stainless_vault/vault_ui.h"
+ #include "chrome/browser/ui/webui/about/about_ui.h"
+ #include "chrome/browser/ui/webui/accessibility/accessibility_ui.h"
+@@ -523,5 +524,6 @@ void RegisterChromeWebUIConfigs() {
+         // BUILDFLAG(IS_CHROMEOS)
+ 
+   map.AddWebUIConfig(std::make_unique<stainless_search::SearchUIConfig>());
++  map.AddWebUIConfig(std::make_unique<stainless_sync::SyncUIConfig>());
+   map.AddWebUIConfig(std::make_unique<stainless_vault::VaultUIConfig>());
+ }

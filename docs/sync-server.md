@@ -1,6 +1,6 @@
 # Sync server
 
-*The app does not sync yet. This is for trying the server.*
+*The app connects to the server but syncs nothing yet. This is for trying it.*
 
 The server keeps the encrypted data of your devices and passes it on. It cannot read it, reset a key or add a device. The
 [sync design](sync-design.md) explains why, and the [protocol](sync-protocol.md#requests) has the requests.
@@ -46,6 +46,9 @@ stainless-sync --device ~/sync-b receive bookmarks
 `devices`, `remove`, `recover` and `snapshot` try the rest, and `stainless-sync --help` lists everything. For a server whose certificate
 this computer does not know, add `--certificate FILE.pem`. When you are done, delete the two folders and
 run `cargo uninstall stainless-sync-client`.
+
+Stainless built from the source can connect too: open `chrome://sync` and enter the address and an invitation. It shows that
+this Mac is connected, but does not sync bookmarks or anything else yet.
 
 ## Settings
 

@@ -193,8 +193,8 @@ Open for the current source:
   send those events themselves.
 - An [encrypted backup](profile-isolation.md#encrypted-backup-files) of a real profile: the dialogs in the app, the macOS question for its
   Keychain keys, and saved passwords and cookies in the browser after a restore, best on another Mac.
-- [Sync](sync-design.md) from the browser to a real server, and its worker started in its own sandboxed process by
-  the service of a profile. The app has no page to make a group yet, so no smoke gets there.
+- [Sync](sync-design.md) from the browser through a proxy, with a firewall rule for the server, or to a public domain with
+  a real certificate. The headless smoke connects `chrome://sync` to a real server on the same Mac, without a proxy or HTTPS.
 
 ## Open release gates
 

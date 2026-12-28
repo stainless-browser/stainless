@@ -315,7 +315,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
    ask before large deletions, and folders (*in the source*)
 5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
    worker, the browser's requests to the server, the engine that decides when to send and read, and the file and
-   service of a profile, which can also make a new group, are *in the source*. The app has no page for it yet
+   service of a profile, which can also make a new group, are *in the source*. `chrome://sync` makes a group and turns
+   sync off. No menu links to it, because it syncs nothing yet
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault

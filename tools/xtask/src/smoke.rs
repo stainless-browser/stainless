@@ -2,6 +2,7 @@ use crate::{Workspace, output, run};
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
+use stainless_sync_server::Store;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1494,6 +1495,139 @@ fn synthetic_client_certificate(directory: &Path) -> Result<String> {
     Ok(encoded.trim().to_owned())
 }
 
+/// How many sandboxed processes of the browser with this profile run the service.
+fn worker_processes(service: &str, profile: &Path) -> Result<usize> {
+    let profile = profile.to_str().context("The profile path is not UTF-8")?;
+    Ok(
+        output(Command::new("ps").args(["-axww", "-o", "command="]))?
+            .lines()
+            .filter(|line| line.contains(service) && line.contains(profile))
+            .count(),
+    )
+}
+
+/// Makes a group on a real sync server on this Mac and turns sync off again.
+fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let database = folder.path().join("sync.db");
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = format!("http://{}", listener.local_addr()?);
+    let settings = stainless_sync_server::Settings {
+        url: address.clone(),
+        limits: Default::default(),
+    };
+    let store = Store::open(&database)?;
+    // It ends with the smoke.
+    std::thread::spawn(move || {
+        if let Err(error) = stainless_sync_server::serve(store, settings, listener) {
+            eprintln!("The sync server ended: {error:#}");
+        }
+    });
+    let invitation = Store::open(&database)?.invite(stainless_sync_server::unix_seconds())?;
+
+    let run = |what: &str, script: &str| -> Result<Value> {
+        let page = driver.post(
+            session,
+            "/execute/async",
+            json!({
+                "script": format!(r#"
+                    const [address, invitation, done] = arguments;
+                    const $ = id => document.getElementById(id);
+                    const deadline = Date.now() + 20000;
+                    const state = () => document.body.dataset.state;
+                    const status = () => $('status').textContent;
+                    const until = ready => new Promise((resolve, reject) => (function check() {{
+                        if (ready()) resolve();
+                        else if (Date.now() > deadline) reject(new Error('Waited for ' + ready + ' in state ' + state() + ': ' + status() + ' ' + $('engine').textContent));
+                        else setTimeout(check, 50);
+                    }})());
+                    const submit = form => $(form).requestSubmit();
+                    (async () => {{ {script} }})().then(done, error => done({{error: String(error)}}));
+                "#),
+                "args": [address, invitation]
+            }),
+        )?;
+        ensure!(page["error"].is_null(), "Sync, {what}: {page}");
+        Ok(page)
+    };
+    let workers = || worker_processes("stainless_sync.mojom.SyncWorker", profile);
+    let file = profile.join("Default/Stainless Sync");
+
+    driver.post(session, "/url", json!({"url": "chrome://sync/"}))?;
+    run(
+        "opening the page",
+        "await until(() => state() === 'off'); return {};",
+    )?;
+    ensure!(
+        workers()? == 0 && !file.exists(),
+        "A profile that does not sync has a sync process or file"
+    );
+    run(
+        "making a group",
+        r#"
+        $('server').value = 'http://sync.example.test';
+        submit('create');
+        await until(() => status().includes('not the address of a server'));
+        $('server').value = address;
+        submit('create');
+        await until(() => state() === 'confirming' && $('groups').querySelector('input'));
+        return {};
+    "#,
+    )?;
+    ensure!(
+        !file.exists(),
+        "The group was saved before its recovery key was confirmed"
+    );
+    run(
+        "confirming the recovery key",
+        r#"
+        $('invitation').value = '0'.repeat(32);
+        for (const input of $('groups').querySelectorAll('input')) input.value = 'UUUU';
+        submit('confirm');
+        await until(() => status().includes('does not match'));
+        const key = $('recovery-key').textContent.split('-');
+        for (const field of $('groups').querySelectorAll('label')) {
+            const [group] = field.textContent.match(/\d+/);
+            field.querySelector('input').value = key[group - 1].toLowerCase();
+        }
+        submit('confirm');
+        await until(() => status().includes('The server refused'));
+        $('invitation').value = invitation;
+        submit('confirm');
+        await until(() => document.body.dataset.engine === 'up_to_date');
+        if ($('recovery-key').textContent || $('invitation').value) {
+            throw new Error('The page kept the recovery key or the invitation');
+        }
+        return {};
+    "#,
+    )?;
+    ensure!(
+        workers()? == 1 && file.is_file(),
+        "Sync has no process of its own, or no file"
+    );
+    driver.post(session, "/refresh", json!({}))?;
+    run(
+        "turning it off",
+        r#"
+        await until(() => document.body.dataset.engine === 'up_to_date');
+        await until(() => $('devices').textContent === 'It is the only device.');
+        $('turn-off-now').click();
+        await until(() => state() === 'off' && status() === 'Sync is off.');
+        return {};
+    "#,
+    )?;
+    ensure!(!file.exists(), "Turning sync off left its file");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while workers()? != 0 {
+        ensure!(
+            Instant::now() < deadline,
+            "Turning sync off left its process"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// Creates a vault and uses it on its own page. macOS cannot ask for the user here, so everything that
 /// needs a prompt must be refused.
 fn check_vault(
@@ -1529,18 +1663,7 @@ fn check_vault(
         ensure!(page["error"].is_null(), "Vault, {what}: {page}");
         Ok(page)
     };
-    // The vault's own process of this browser.
-    let workers = || -> Result<usize> {
-        let profile = profile.to_str().context("The profile path is not UTF-8")?;
-        Ok(
-            output(Command::new("ps").args(["-axww", "-o", "command="]))?
-                .lines()
-                .filter(|line| {
-                    line.contains("stainless_vault.mojom.VaultWorker") && line.contains(profile)
-                })
-                .count(),
-        )
-    };
+    let workers = || worker_processes("stainless_vault.mojom.VaultWorker", profile);
     let file = profile.join("Default/Stainless Vault");
 
     driver.post(session, "/url", json!({"url": "chrome://vault/"}))?;
@@ -3234,6 +3357,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &downloads,
         &format!("http://{}", fixture.address),
     )?;
+    check_sync(&driver, &session, &profile)?;
     driver.post(&session, "/url", json!({"url": "chrome://settings/help"}))?;
     let about = driver.post(&session, "/execute/async", json!({
         "script": r#"
