@@ -662,6 +662,8 @@ check the files; `import` does. `import` always makes a new profile and never ch
   Anyone who can open the file can read the saved passwords in it.
 - **The vault** moves with the profile. On another Mac it opens with its recovery key or passphrase, not with
   Touch ID.
+- **Sync** does not move with the profile: each profile is a [device of its own](sync-design.md#adding-a-device), so the
+  new one has to join the group again. The app does not sync yet.
 - **Format:** an [age](https://age-encryption.org/v1) file with a passphrase (scrypt, N = 2^18), so
   `age --decrypt` opens it too. Inside is a tar file: `stainless-backup.json`, format 1, lists every
   file with its SHA-256, and the files follow under `data/`.

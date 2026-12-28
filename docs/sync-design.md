@@ -144,7 +144,11 @@ part of it back.
 **All devices lost:** enter the server's address and the recovery key. The new Mac joins with it, removes the devices
 you name and makes a new epoch.
 
-A profile that was copied or restored from a backup has to join again. An import removes the sync state on purpose.
+All of this is in the file `Stainless Sync` in the profile's folder: the server's address, what the Secure Enclave needs to
+use its keys, the list of members and the encrypted state. A profile without it starts no process and sends no request.
+
+A profile that was copied or restored from a backup has to join again, so a new profile never gets the file of the one
+it was made from. Going back after a failed update keeps it.
 
 ## Removing a device
 
@@ -309,8 +313,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
 4. Merging, with random tests on many devices: records, conflicts, deletions, the time limits, when to
    ask before large deletions, and folders (*in the source*)
 5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
-   worker, the browser's requests to the server, and the engine that decides when to send and read are *in the
-   source*
+   worker, the browser's requests to the server, the engine that decides when to send and read, and the file and
+   service of a profile that belongs to a group are *in the source*. Nothing makes a group in the app yet
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault
