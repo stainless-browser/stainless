@@ -1,0 +1,2594 @@
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index 0d4ed842b0ff841a6469d7132d6427da0537dd55..badb52d177a0464fbd88349ba17baa6582ce286d 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -218,6 +218,7 @@
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_local/local_models.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
++#include "chrome/browser/stainless_sync/bookmark_bridge_factory.h"
+ #include "chrome/browser/stainless_sync/sync_service_factory.h"
+ #include "chrome/browser/stainless_vault/ssh_agent_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+@@ -1389,6 +1390,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+   stainless::EnsurePushMessagingServiceFactory();
+   stainless_blocker::GetCustomRulesFactory();
+   stainless_audit::EnsureProfilePrivacyAuditFactory();
++  stainless_sync::BookmarkBridgeFactory::GetInstance();
+   stainless_sync::SyncServiceFactory::GetInstance();
+   stainless_vault::SshAgentServiceFactory::GetInstance();
+   stainless_vault::VaultServiceFactory::GetInstance();
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index a147795a5bef61b3cbcaa0116a966a3fbbf4495f..333b0c2ff7814d1006af80baf1ebe99630f230a3 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -40,6 +40,7 @@ source_set("engine") {
+ # Tests replace the Mac's part of it.
+ source_set("core") {
+   sources = [
++    "state_mark.h",
+     "sync_file.cc",
+     "sync_file.h",
+     "sync_platform.h",
+@@ -47,11 +48,13 @@ source_set("core") {
+     "sync_service.h",
+     "sync_setup.cc",
+     "sync_setup.h",
++    "synced_bookmarks.h",
+   ]
+   public_deps = [
+     ":engine",
+     "//base",
+     "//components/keyed_service/core",
++    "//components/stainless_sync",
+     "//components/stainless_sync/enclave",
+     "//components/stainless_sync/public/mojom",
+     "//mojo/public/cpp/bindings",
+@@ -66,8 +69,32 @@ source_set("core") {
+   ]
+ }
+ 
++source_set("bookmarks") {
++  sources = [
++    "bookmark_bridge.cc",
++    "bookmark_bridge.h",
++    "bookmark_changes.cc",
++    "bookmark_changes.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//components/bookmarks/browser",
++    "//components/keyed_service/core",
++    "//components/stainless_sync",
++    "//components/stainless_sync/public/mojom",
++  ]
++  deps = [
++    "//components/bookmarks/common",
++    "//crypto",
++    "//url",
++  ]
++}
++
+ source_set("stainless_sync") {
+   sources = [
++    "bookmark_bridge_factory.cc",
++    "bookmark_bridge_factory.h",
+     "sync_platform.cc",
+     "sync_service_factory.cc",
+     "sync_service_factory.h",
+@@ -78,6 +105,8 @@ source_set("stainless_sync") {
+     "//chrome/browser/profiles:profile",
+   ]
+   deps = [
++    ":bookmarks",
++    "//chrome/browser/bookmarks",
+     "//content/public/browser",
+     "//services/network/public/cpp",
+   ]
+@@ -104,16 +133,21 @@ source_set("ui") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "bookmark_bridge_unittest.cc",
+     "sync_engine_unittest.cc",
+     "sync_file_unittest.cc",
+     "sync_server_unittest.cc",
+     "sync_service_unittest.cc",
+   ]
+   deps = [
++    ":bookmarks",
+     ":core",
+     ":engine",
+     ":server",
+     "//base/test:test_support",
++    "//components/bookmarks/browser",
++    "//components/bookmarks/common",
++    "//components/bookmarks/test",
+     "//components/stainless_sync",
+     "//components/stainless_sync:test_support",
+     "//components/stainless_sync:worker",
+@@ -125,6 +159,9 @@ source_set("unit_tests") {
+     "//services/network/public/mojom",
+     "//sql",
+     "//sql:test_support",
++    "//testing/gmock",
+     "//testing/gtest",
++    "//ui/base",
++    "//ui/base:test_support",
+   ]
+ }
+diff --git a/chrome/browser/stainless_sync/DEPS b/chrome/browser/stainless_sync/DEPS
+index d5cf1bececa71d421131130bf3bf189d8640929c..9cd49e38846b8e88b11c4b5a1770712bd7217c0b 100644
+--- a/chrome/browser/stainless_sync/DEPS
++++ b/chrome/browser/stainless_sync/DEPS
+@@ -1,4 +1,5 @@
+ include_rules = [
++  "+components/bookmarks",
+   "+components/stainless_sync",
+   "+components/stainless_vault/enclave",
+   "+components/stainless_vault/recovery_key_check.h",
+diff --git a/chrome/browser/stainless_sync/bookmark_bridge.cc b/chrome/browser/stainless_sync/bookmark_bridge.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4493d29f73f089abe987937a222e406c1c711e2e
+--- /dev/null
++++ b/chrome/browser/stainless_sync/bookmark_bridge.cc
+@@ -0,0 +1,363 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/bookmark_bridge.h"
++
++#include <algorithm>
++#include <map>
++#include <string>
++#include <utility>
++
++#include "base/auto_reset.h"
++#include "base/containers/adapters.h"
++#include "base/location.h"
++#include "base/logging.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/uuid.h"
++#include "components/bookmarks/browser/bookmark_node.h"
++#include "components/bookmarks/common/bookmark_metrics.h"
++#include "components/stainless_sync/records.h"
++#include "url/gurl.h"
++
++namespace stainless_sync {
++
++namespace {
++
++using bookmarks::BookmarkNode;
++
++// Of the bookmark bar. Chromium stores it with the bookmarks.
++constexpr char kAgreedKey[] = "stainless_sync";
++// The file of the bookmarks could not be read with many more.
++constexpr size_t kMaxDepth = 50;
++// The worker refused changes because it had read others in between.
++constexpr base::TimeDelta kRetryDelay = base::Seconds(5);
++constexpr auto kSource = bookmarks::metrics::BookmarkEditSource::kOther;
++
++Id ToId(const base::Uuid& uuid) {
++  std::string digits;
++  base::RemoveChars(uuid.AsLowercaseString(), "-", &digits);
++  Id id = {};
++  CHECK(base::HexStringToSpan(digits, id));
++  return id;
++}
++
++base::Uuid ToUuid(const Id& id) {
++  const std::string digits = base::HexEncodeLower(id);
++  const std::string_view view = digits;
++  return base::Uuid::ParseLowercase(base::StrCat(
++      {view.substr(0, 8), "-", view.substr(8, 4), "-", view.substr(12, 4), "-",
++       view.substr(16, 4), "-", view.substr(20)}));
++}
++
++void LeaveOut(const BookmarkNode& node, LocalBookmarks& local) {
++  std::vector<const BookmarkNode*> left = {&node};
++  while (!left.empty()) {
++    const BookmarkNode* next = left.back();
++    left.pop_back();
++    local.left_out.insert(ToId(next->uuid()));
++    for (const auto& child : next->children()) {
++      left.push_back(child.get());
++    }
++  }
++}
++
++}  // namespace
++
++BookmarkBridge::BookmarkBridge(SyncedBookmarks& synced,
++                               bookmarks::BookmarkModel& model)
++    : synced_(synced), model_(model) {
++  synced_observation_.Observe(&synced);
++  model_observation_.Observe(&model);
++}
++
++BookmarkBridge::~BookmarkBridge() = default;
++
++void BookmarkBridge::Shutdown() {
++  timer_.Stop();
++  synced_observation_.Reset();
++  model_observation_.Reset();
++}
++
++void BookmarkBridge::OnSyncChanged() {
++  if (!synced_->TakesChanges()) {
++    // Changes on their way may be lost. The next worker sends a new list.
++    list_.reset();
++    sent_.reset();
++  }
++  ForgetAgreed();
++}
++
++void BookmarkBridge::OnSyncedBookmarks(
++    const std::vector<mojom::BookmarkPtr>& bookmarks) {
++  list_.emplace();
++  list_->reserve(bookmarks.size());
++  for (const auto& bookmark : bookmarks) {
++    list_->push_back({bookmark->id, bookmark->folder, bookmark->is_folder,
++                      bookmark->title, bookmark->address});
++  }
++  if (!timer_.IsRunning()) {
++    Compare();
++  }
++}
++
++void BookmarkBridge::OnBookmarkChangesRefused(
++    const std::vector<mojom::BookmarkChangePtr>& changes) {
++  LOG(WARNING) << "Sync: the worker refused " << changes.size()
++               << " changes of bookmarks. They are compared again.";
++  sent_.reset();
++  CompareAfter(kRetryDelay);
++}
++
++void BookmarkBridge::BookmarkModelChanged() {
++  if (!is_applying_) {
++    CompareAfter(kDelay);
++  }
++}
++
++void BookmarkBridge::BookmarkModelLoaded(bool ids_reassigned) {
++  ForgetAgreed();
++  Compare();
++}
++
++void BookmarkBridge::BookmarkModelBeingDeleted() {
++  Shutdown();
++}
++
++void BookmarkBridge::BookmarkNodeRemoved(const BookmarkNode* parent,
++                                         size_t old_index,
++                                         const BookmarkNode* node,
++                                         const std::set<GURL>& removed_urls,
++                                         const base::Location& location) {
++  if (!is_applying_) {
++    CompareAfter(kDeletionDelay);
++  }
++}
++
++void BookmarkBridge::BookmarkAllUserNodesRemoved(
++    const std::set<GURL>& removed_urls,
++    const base::Location& location) {
++  CompareAfter(kDeletionDelay);
++}
++
++void BookmarkBridge::ExtensiveBookmarkChangesEnded() {
++  BookmarkModelChanged();
++}
++
++void BookmarkBridge::CompareAfter(base::TimeDelta delay) {
++  if (!synced_->IsOff() &&
++      (!timer_.IsRunning() ||
++       timer_.desired_run_time() < base::TimeTicks::Now() + delay)) {
++    timer_.Start(FROM_HERE, delay, this, &BookmarkBridge::Compare);
++  }
++}
++
++void BookmarkBridge::Compare() {
++  // It goes on with the next list. After changes were sent, that one comes when
++  // they are saved.
++  if (!list_ || !model_->loaded() || model_->IsDoingExtensiveChanges()) {
++    return;
++  }
++  const LocalBookmarks local = ReadModel();
++  auto changes = FindChanges(sent_ ? *sent_ : LoadAgreed(), local, *list_);
++  if (!changes.empty()) {
++    sent_ = Summarize(local.bookmarks);
++    // It is too old now.
++    list_.reset();
++    synced_->ChangeBookmarks(std::move(changes));
++    return;
++  }
++  sent_.reset();
++  if (local.bookmarks == *list_) {
++    SaveAgreed(Summarize(local.bookmarks));
++    return;
++  }
++  Apply(local);
++  // Not the list: the browser may not have been able to take all of it.
++  SaveAgreed(Summarize(ReadModel().bookmarks));
++}
++
++void BookmarkBridge::Apply(const LocalBookmarks& local) {
++  const base::AutoReset<bool> applying(&is_applying_, true);
++  // The user cannot undo what other devices did, and the bookmark bar changes
++  // only once.
++  model_->BeginExtensiveChanges();
++  const std::set<Id> keep = AddAndChange(local);
++  Remove(local, keep);
++  Sort();
++  model_->EndExtensiveChanges();
++}
++
++std::set<Id> BookmarkBridge::AddAndChange(const LocalBookmarks& local) {
++  std::set<Id> keep;
++  std::map<Id, size_t> depths = {
++      {kBookmarkBar, 0}, {kOtherBookmarks, 0}, {kMobileBookmarks, 0}};
++  size_t refused = 0;
++  // Folders come before what is in them.
++  for (const Bookmark& bookmark : *list_) {
++    keep.insert(bookmark.id);
++    if (local.left_out.contains(bookmark.id)) {
++      continue;
++    }
++    const auto depth = depths.find(bookmark.folder);
++    const BookmarkNode* folder = GetNode(bookmark.folder);
++    const BookmarkNode* node = GetNode(bookmark.id);
++    const GURL url(bookmark.address);
++    // The sandboxed worker read this from another device, so it can be
++    // anything.
++    if (depth == depths.end() || depth->second >= kMaxDepth || !folder ||
++        IsPermanentFolder(bookmark.id) || model_->is_permanent_node(node) ||
++        (node && node->is_folder() != bookmark.is_folder) ||
++        (!bookmark.is_folder && !url.is_valid())) {
++      ++refused;
++      continue;
++    }
++    if (bookmark.is_folder) {
++      depths.emplace(bookmark.id, depth->second + 1);
++    }
++    const std::u16string title = base::UTF8ToUTF16(bookmark.title);
++    if (!node) {
++      const size_t end = folder->children().size();
++      if (bookmark.is_folder) {
++        model_->AddFolder(folder, end, title, nullptr, std::nullopt,
++                          ToUuid(bookmark.id));
++      } else {
++        model_->AddURL(folder, end, title, url, nullptr, std::nullopt,
++                       ToUuid(bookmark.id));
++      }
++      continue;
++    }
++    if (node->parent() != folder) {
++      model_->Move(node, folder, folder->children().size());
++    }
++    if (node->GetTitle() != title) {
++      model_->SetTitle(node, title, kSource);
++    }
++    if (!bookmark.is_folder && node->url() != url) {
++      model_->SetURL(node, url, kSource);
++    }
++  }
++  if (refused > 0) {
++    LOG(WARNING) << "Sync: left out " << refused
++                 << " bookmarks that this browser cannot have";
++  }
++  return keep;
++}
++
++void BookmarkBridge::Remove(const LocalBookmarks& local,
++                            const std::set<Id>& keep) {
++  // What is in a folder comes before the folder, which stays if it has
++  // something that is not synced.
++  for (const Bookmark& bookmark : base::Reversed(local.bookmarks)) {
++    const BookmarkNode* node = GetNode(bookmark.id);
++    if (node && node->children().empty() && !keep.contains(bookmark.id)) {
++      model_->Remove(node, kSource, FROM_HERE);
++    }
++  }
++}
++
++void BookmarkBridge::Sort() {
++  std::map<Id, std::vector<const BookmarkNode*>> folders;
++  for (const Bookmark& bookmark : *list_) {
++    const BookmarkNode* node = GetNode(bookmark.id);
++    if (node && node->parent() == GetNode(bookmark.folder)) {
++      folders[bookmark.folder].push_back(node);
++    }
++  }
++  for (auto& [id, nodes] : folders) {
++    const BookmarkNode* folder = GetNode(id);
++    if (nodes.size() != folder->children().size()) {
++      // The others stay behind the one that they are behind now.
++      const std::set<const BookmarkNode*> known(nodes.begin(), nodes.end());
++      const BookmarkNode* before = nullptr;
++      for (const auto& child : folder->children()) {
++        if (!known.contains(child.get())) {
++          nodes.insert(
++              before ? std::ranges::find(nodes, before) + 1 : nodes.begin(),
++              child.get());
++        }
++        before = child.get();
++      }
++    }
++    model_->ReorderChildren(folder, nodes);
++  }
++}
++
++LocalBookmarks BookmarkBridge::ReadModel() const {
++  LocalBookmarks local;
++  // The order of ListBookmarks().
++  std::vector<std::pair<Id, const BookmarkNode*>> left = {
++      {kMobileBookmarks, model_->mobile_node()},
++      {kOtherBookmarks, model_->other_node()},
++      {kBookmarkBar, model_->bookmark_bar_node()}};
++  while (!left.empty()) {
++    const auto [folder, node] = left.back();
++    left.pop_back();
++    for (const auto& child : node->children()) {
++      Bookmark bookmark;
++      bookmark.id = ToId(child->uuid());
++      bookmark.folder = folder;
++      bookmark.is_folder = child->is_folder();
++      bookmark.title = base::UTF16ToUTF8(child->GetTitle());
++      if (child->is_url()) {
++        bookmark.address = child->url().spec();
++      }
++      if (IsPermanentFolder(bookmark.id) ||
++          bookmark.title.size() > kMaxValueSize ||
++          bookmark.address.size() > kMaxValueSize) {
++        LeaveOut(*child, local);
++        continue;
++      }
++      if (child->is_folder()) {
++        left.emplace_back(bookmark.id, child.get());
++      }
++      local.bookmarks.push_back(std::move(bookmark));
++    }
++  }
++  return local;
++}
++
++const BookmarkNode* BookmarkBridge::GetNode(const Id& id) const {
++  if (id == kBookmarkBar) {
++    return model_->bookmark_bar_node();
++  }
++  if (id == kOtherBookmarks) {
++    return model_->other_node();
++  }
++  if (id == kMobileBookmarks) {
++    return model_->mobile_node();
++  }
++  return model_->GetNodeByUuid(
++      ToUuid(id),
++      bookmarks::BookmarkModel::NodeTypeForUuidLookup::kLocalOrSyncableNodes);
++}
++
++AgreedBookmarks BookmarkBridge::LoadAgreed() const {
++  std::string text;
++  if (!model_->bookmark_bar_node()->GetMetaInfo(kAgreedKey, &text)) {
++    return {};
++  }
++  auto agreed = ReadAgreed(text);
++  if (!agreed || !synced_->state_mark().Follows(agreed->mark)) {
++    // The worker's state is an older copy, or it read everything again. What it
++    // does not know may never have been sent, so it must not be deleted here.
++    LOG(WARNING) << "Sync: adds up the bookmarks of both sides";
++    return {};
++  }
++  return std::move(agreed->bookmarks);
++}
++
++void BookmarkBridge::SaveAgreed(const AgreedBookmarks& agreed) {
++  const base::AutoReset<bool> applying(&is_applying_, true);
++  model_->SetNodeMetaInfo(model_->bookmark_bar_node(), kAgreedKey,
++                          WriteAgreed(synced_->state_mark(), agreed));
++}
++
++void BookmarkBridge::ForgetAgreed() {
++  if (synced_->IsOff() && model_->loaded()) {
++    model_->DeleteNodeMetaInfo(model_->bookmark_bar_node(), kAgreedKey);
++  }
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/bookmark_bridge.h b/chrome/browser/stainless_sync/bookmark_bridge.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b64c9f1ac2c6715d6012e32224ddd532213b8b68
+--- /dev/null
++++ b/chrome/browser/stainless_sync/bookmark_bridge.h
+@@ -0,0 +1,101 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_BOOKMARK_BRIDGE_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_BOOKMARK_BRIDGE_H_
++
++#include <optional>
++#include <set>
++#include <vector>
++
++#include "base/memory/raw_ref.h"
++#include "base/scoped_observation.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/stainless_sync/bookmark_changes.h"
++#include "chrome/browser/stainless_sync/synced_bookmarks.h"
++#include "components/bookmarks/browser/base_bookmark_model_observer.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "components/keyed_service/core/keyed_service.h"
++
++namespace stainless_sync {
++
++// Keeps the bookmarks of a profile and those of its sync worker the same. It
++// does not follow single changes, but compares both sides with what they had
++// when they last agreed. So it does not matter what happened while the browser
++// was closed, or when it crashed. A bookmark's ID is its UUID in Chromium.
++class BookmarkBridge : public KeyedService,
++                       public SyncedBookmarks::Observer,
++                       public bookmarks::BaseBookmarkModelObserver {
++ public:
++  // To send changes that belong together at once.
++  static constexpr base::TimeDelta kDelay = base::Seconds(1);
++  // Long enough to undo a deletion.
++  static constexpr base::TimeDelta kDeletionDelay = base::Seconds(10);
++
++  BookmarkBridge(SyncedBookmarks& synced, bookmarks::BookmarkModel& model);
++  BookmarkBridge(const BookmarkBridge&) = delete;
++  BookmarkBridge& operator=(const BookmarkBridge&) = delete;
++  ~BookmarkBridge() override;
++
++  // KeyedService:
++  void Shutdown() override;
++
++  // SyncedBookmarks::Observer:
++  void OnSyncChanged() override;
++  void OnSyncedBookmarks(
++      const std::vector<mojom::BookmarkPtr>& bookmarks) override;
++  void OnBookmarkChangesRefused(
++      const std::vector<mojom::BookmarkChangePtr>& changes) override;
++
++  // bookmarks::BaseBookmarkModelObserver:
++  void BookmarkModelChanged() override;
++  void BookmarkModelLoaded(bool ids_reassigned) override;
++  void BookmarkModelBeingDeleted() override;
++  void BookmarkNodeRemoved(const bookmarks::BookmarkNode* parent,
++                           size_t old_index,
++                           const bookmarks::BookmarkNode* node,
++                           const std::set<GURL>& removed_urls,
++                           const base::Location& location) override;
++  void BookmarkAllUserNodesRemoved(const std::set<GURL>& removed_urls,
++                                   const base::Location& location) override;
++  void ExtensiveBookmarkChangesEnded() override;
++
++ private:
++  // Compares after `delay`, or later if it already waits for longer.
++  void CompareAfter(base::TimeDelta delay);
++  void Compare();
++  // Makes the bookmarks of the browser those of the worker.
++  void Apply(const LocalBookmarks& local);
++  // Returns those that the browser has now or that it cannot have.
++  std::set<Id> AddAndChange(const LocalBookmarks& local);
++  void Remove(const LocalBookmarks& local, const std::set<Id>& keep);
++  void Sort();
++
++  LocalBookmarks ReadModel() const;
++  const bookmarks::BookmarkNode* GetNode(const Id& id) const;
++  // What both sides had, if the worker still knows of it.
++  AgreedBookmarks LoadAgreed() const;
++  void SaveAgreed(const AgreedBookmarks& agreed);
++  void ForgetAgreed();
++
++  const raw_ref<SyncedBookmarks> synced_;
++  const raw_ref<bookmarks::BookmarkModel> model_;
++
++  // The last list of the worker, as long as it runs.
++  std::optional<std::vector<Bookmark>> list_;
++  // What the browser had when it sent changes that the worker has not saved
++  // yet.
++  std::optional<AgreedBookmarks> sent_;
++  bool is_applying_ = false;
++  base::OneShotTimer timer_;
++
++  base::ScopedObservation<SyncedBookmarks, SyncedBookmarks::Observer>
++      synced_observation_{this};
++  base::ScopedObservation<bookmarks::BookmarkModel,
++                          bookmarks::BookmarkModelObserver>
++      model_observation_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_BOOKMARK_BRIDGE_H_
+diff --git a/chrome/browser/stainless_sync/bookmark_bridge_factory.cc b/chrome/browser/stainless_sync/bookmark_bridge_factory.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf28331bd75cd201dc678c371ddb1e43a1e9f029
+--- /dev/null
++++ b/chrome/browser/stainless_sync/bookmark_bridge_factory.cc
+@@ -0,0 +1,51 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/bookmark_bridge_factory.h"
++
++#include <memory>
++
++#include "chrome/browser/bookmarks/bookmark_model_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_sync/bookmark_bridge.h"
++#include "chrome/browser/stainless_sync/sync_service.h"
++#include "chrome/browser/stainless_sync/sync_service_factory.h"
++
++namespace stainless_sync {
++
++// static
++BookmarkBridgeFactory* BookmarkBridgeFactory::GetInstance() {
++  static base::NoDestructor<BookmarkBridgeFactory> factory;
++  return factory.get();
++}
++
++BookmarkBridgeFactory::BookmarkBridgeFactory()
++    : ProfileKeyedServiceFactory("StainlessBookmarkBridge",
++                                 ProfileSelections::BuildForRegularProfile()) {
++  DependsOn(SyncServiceFactory::GetInstance());
++  DependsOn(BookmarkModelFactory::GetInstance());
++}
++
++BookmarkBridgeFactory::~BookmarkBridgeFactory() = default;
++
++std::unique_ptr<KeyedService>
++BookmarkBridgeFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  auto* synced =
++      SyncServiceFactory::GetForProfile(Profile::FromBrowserContext(context));
++  auto* model = BookmarkModelFactory::GetForBrowserContext(context);
++  if (!synced || !model) {
++    return nullptr;
++  }
++  return std::make_unique<BookmarkBridge>(*synced, *model);
++}
++
++bool BookmarkBridgeFactory::ServiceIsCreatedWithBrowserContext() const {
++  return true;
++}
++
++// Like the service.
++bool BookmarkBridgeFactory::ServiceIsNULLWhileTesting() const {
++  return true;
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/bookmark_bridge_factory.h b/chrome/browser/stainless_sync/bookmark_bridge_factory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a91bf23383f28de07d12f62a12b94815be04a1d
+--- /dev/null
++++ b/chrome/browser/stainless_sync/bookmark_bridge_factory.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_BOOKMARK_BRIDGE_FACTORY_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_BOOKMARK_BRIDGE_FACTORY_H_
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++namespace stainless_sync {
++
++// Starts with the profile. Incognito and Guest never sync.
++class BookmarkBridgeFactory final : public ProfileKeyedServiceFactory {
++ public:
++  static BookmarkBridgeFactory* GetInstance();
++
++ private:
++  friend base::NoDestructor<BookmarkBridgeFactory>;
++
++  BookmarkBridgeFactory();
++  ~BookmarkBridgeFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++  bool ServiceIsCreatedWithBrowserContext() const override;
++  bool ServiceIsNULLWhileTesting() const override;
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_BOOKMARK_BRIDGE_FACTORY_H_
+diff --git a/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b4582de38648f860f3d4d1210abe9d3f503f60f
+--- /dev/null
++++ b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+@@ -0,0 +1,749 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/bookmark_bridge.h"
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <random>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/location.h"
++#include "base/observer_list.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/test/task_environment.h"
++#include "base/uuid.h"
++#include "chrome/browser/stainless_sync/bookmark_changes.h"
++#include "components/bookmarks/browser/base_bookmark_model_observer.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "components/bookmarks/browser/bookmark_node.h"
++#include "components/bookmarks/browser/bookmark_uuids.h"
++#include "components/bookmarks/common/bookmark_metrics.h"
++#include "components/bookmarks/test/test_bookmark_client.h"
++#include "components/stainless_sync/bookmarks.h"
++#include "components/stainless_sync/records.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/resource/mock_resource_bundle_delegate.h"
++#include "ui/base/resource/resource_bundle.h"
++
++namespace stainless_sync {
++namespace {
++
++using bookmarks::BookmarkModel;
++using bookmarks::BookmarkNode;
++
++constexpr uint64_t kNow = 1800000000000;
++constexpr char kAgreedKey[] = "stainless_sync";
++constexpr auto kSource = bookmarks::metrics::BookmarkEditSource::kUser;
++
++struct SentBatch {
++  Id author;
++  std::vector<uint8_t> content;
++};
++
++// A browser with a worker that keeps its bookmarks in memory.
++class Device : public SyncedBookmarks {
++ public:
++  explicit Device(uint8_t id) : id_({id}), records_(id_) { StartBridge(); }
++  ~Device() override { StopBridge(); }
++
++  BookmarkModel& model() { return *model_; }
++  const BookmarkNode* bar() { return model_->bookmark_bar_node(); }
++  Records& records() { return records_; }
++
++  void StartBridge() {
++    bridge_ = std::make_unique<BookmarkBridge>(*this, *model_);
++  }
++  // As if the browser ended. Changes that the worker did not save are lost.
++  void StopBridge() {
++    changes_.clear();
++    bridge_->Shutdown();
++    bridge_.reset();
++  }
++  void Restart() {
++    StopBridge();
++    StartBridge();
++  }
++  void SetRunning(bool running) {
++    is_running_ = running;
++    changes_.clear();
++    observers_.Notify(&Observer::OnSyncChanged);
++  }
++  void TurnOff() {
++    is_off_ = true;
++    SetRunning(false);
++  }
++  void StartWithNothing(uint8_t origin) {
++    records_ = Records(id_);
++    read_ = 0;
++    mark_ = {{origin}, 0};
++  }
++
++  // What the engine does.
++  void Work() {
++    while (is_running_ && !changes_.empty()) {
++      const auto changes = std::exchange(changes_, {});
++      if (!has_unlisted_news_ && Change(changes)) {
++        ++mark_.count;
++      } else {
++        ++refused_;
++        observers_.Notify(&Observer::OnBookmarkChangesRefused, changes);
++      }
++      List();
++    }
++  }
++  void List() {
++    // Like the engine, which would undo them otherwise.
++    if (!changes_.empty()) {
++      Work();
++      return;
++    }
++    has_unlisted_news_ = false;
++    std::vector<mojom::BookmarkPtr> list;
++    for (const Bookmark& bookmark : ListBookmarks(records_)) {
++      list.push_back(mojom::Bookmark::New(bookmark.id, bookmark.folder,
++                                          bookmark.is_folder, bookmark.title,
++                                          bookmark.address));
++    }
++    observers_.Notify(&Observer::OnSyncedBookmarks, list);
++  }
++  void Read(const std::vector<SentBatch>& server) {
++    for (; read_ < server.size(); ++read_) {
++      if (server[read_].author != id_) {
++        ASSERT_TRUE(
++            records_.ApplyBatch(server[read_].author, server[read_].content)
++                .has_value());
++      }
++    }
++    KeepUsedFolders(records_, kNow);
++    has_unlisted_news_ = true;
++    ++mark_.count;
++  }
++  void Send(std::vector<SentBatch>& server) {
++    Read(server);
++    while (const auto batch = records_.NextBatch()) {
++      server.push_back({id_, batch->content});
++      records_.MarkSent(*batch);
++      ++read_;
++    }
++    ++mark_.count;
++  }
++
++  // For example "a(b c) d | e", with the folders of the bookmark bar and the
++  // other bookmarks.
++  std::string Text() {
++    return base::StrCat(
++        {Text(*model_->bookmark_bar_node()), "|", Text(*model_->other_node())});
++  }
++  const BookmarkNode* Find(std::string_view title) {
++    std::vector<const BookmarkNode*> left = {model_->root_node()};
++    while (!left.empty()) {
++      const BookmarkNode* node = left.back();
++      left.pop_back();
++      if (node->GetTitle() == base::UTF8ToUTF16(title) &&
++          !node->is_permanent_node()) {
++        return node;
++      }
++      for (const auto& child : node->children()) {
++        left.push_back(child.get());
++      }
++    }
++    return nullptr;
++  }
++  const BookmarkNode* Add(std::string_view title,
++                          const BookmarkNode* folder = nullptr) {
++    folder = folder ? folder : bar();
++    return model_->AddURL(folder, folder->children().size(),
++                          base::UTF8ToUTF16(title),
++                          GURL(base::StrCat({"https://", title, ".example/"})));
++  }
++  const BookmarkNode* AddFolder(std::string_view title,
++                                const BookmarkNode* folder = nullptr) {
++    folder = folder ? folder : bar();
++    return model_->AddFolder(folder, folder->children().size(),
++                             base::UTF8ToUTF16(title));
++  }
++  void Delete(std::string_view title) {
++    model_->Remove(Find(title), kSource, FROM_HERE);
++  }
++  void Rename(std::string_view title, std::string_view new_title) {
++    model_->SetTitle(Find(title), base::UTF8ToUTF16(new_title), kSource);
++  }
++
++  // SyncedBookmarks:
++  void AddObserver(Observer* observer) override {
++    observers_.AddObserver(observer);
++  }
++  void RemoveObserver(Observer* observer) override {
++    observers_.RemoveObserver(observer);
++  }
++  bool IsOff() const override { return is_off_; }
++  bool TakesChanges() const override { return is_running_; }
++  const StateMark& state_mark() const override { return mark_; }
++  void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes) override {
++    ASSERT_TRUE(is_running_);
++    ++sent_;
++    change_count_ += changes.size();
++    std::ranges::move(changes, std::back_inserter(changes_));
++  }
++
++  int sent_ = 0;
++  size_t change_count_ = 0;
++  int refused_ = 0;
++
++ private:
++  bool Change(const std::vector<mojom::BookmarkChangePtr>& changes) {
++    Records changed = records_;
++    BookmarkEditor editor(changed);
++    for (const auto& change : changes) {
++      if (change->is_put()) {
++        const auto& put = change->get_put();
++        if (!editor.Put({put->id, put->folder, put->is_folder, put->title,
++                         put->address},
++                        kNow)) {
++          return false;
++        }
++      } else if (change->is_move()) {
++        if (!editor.MoveAfter(change->get_move()->id, change->get_move()->after,
++                              kNow)) {
++          return false;
++        }
++      } else {
++        editor.Delete(change->get_deleted(), kNow);
++      }
++    }
++    records_ = std::move(changed);
++    return true;
++  }
++
++  static std::string Text(const BookmarkNode& folder) {
++    std::string text;
++    for (const auto& child : folder.children()) {
++      base::StrAppend(&text, {text.empty() ? "" : " ",
++                              base::UTF16ToUTF8(child->GetTitle())});
++      if (child->is_folder()) {
++        base::StrAppend(&text, {"(", Text(*child), ")"});
++      }
++    }
++    return text;
++  }
++
++  const Id id_;
++  std::unique_ptr<BookmarkModel> model_ =
++      bookmarks::TestBookmarkClient::CreateModel();
++  Records records_;
++  size_t read_ = 0;
++  StateMark mark_ = {{1}, 0};
++  bool is_off_ = false;
++  bool has_unlisted_news_ = false;
++  bool is_running_ = true;
++  std::vector<mojom::BookmarkChangePtr> changes_;
++  base::ObserverList<Observer> observers_;
++  std::unique_ptr<BookmarkBridge> bridge_;
++};
++
++// For the names of the permanent folders.
++class Resources {
++ public:
++  Resources() {
++    ON_CALL(delegate_, GetLocalizedString)
++        .WillByDefault([](int id, std::u16string* text) {
++          *text = u"Synthetic";
++          return true;
++        });
++  }
++
++ private:
++  testing::NiceMock<ui::MockResourceBundleDelegate> delegate_;
++  ui::ResourceBundle bundle_{&delegate_};
++  ui::ResourceBundle::SharedInstanceSwapperForTesting swapper_{&bundle_};
++};
++
++class StainlessSyncBridgeTest : public testing::Test {
++ protected:
++  // Until both have everything.
++  void Sync() {
++    for (int i = 0; i < 4; ++i) {
++      for (Device* device : {&a_, &b_}) {
++        Wait(*device);
++        device->Send(server_);
++        device->List();
++        Wait(*device);
++      }
++    }
++  }
++  void Wait(Device& device) {
++    for (int i = 0; i < 3; ++i) {
++      environment_.FastForwardBy(BookmarkBridge::kDeletionDelay);
++      device.Work();
++    }
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  Resources resources_;
++  std::vector<SentBatch> server_;
++  Device a_{0xa};
++  Device b_{0xb};
++  std::string text_;
++};
++
++TEST_F(StainlessSyncBridgeTest, SyncsAllKindsOfChanges) {
++  const BookmarkNode* work = a_.AddFolder("work");
++  a_.Add("one", work);
++  a_.Add("two", work);
++  a_.Add("three");
++  a_.Add("four", a_.model().other_node());
++  a_.Add("five", a_.model().mobile_node());
++  Sync();
++  EXPECT_EQ(b_.Text(), "work(one two) three|four");
++  EXPECT_EQ(b_.model().mobile_node()->children().size(), 1u);
++  EXPECT_EQ(b_.Find("one")->url(), GURL("https://one.example/"));
++  EXPECT_EQ(b_.Find("one")->uuid(), a_.Find("one")->uuid());
++
++  b_.Rename("one", "eins");
++  b_.model().SetURL(b_.Find("two"), GURL("https://zwei.example/"), kSource);
++  b_.model().Move(b_.Find("three"), b_.Find("work"), 1);
++  b_.model().Move(b_.Find("four"), b_.bar(), 0);
++  Sync();
++  EXPECT_EQ(a_.Text(), "four work(eins three two)|");
++  EXPECT_EQ(a_.Find("two")->url(), GURL("https://zwei.example/"));
++
++  a_.Delete("work");
++  a_.Add("last");
++  Sync();
++  EXPECT_EQ(b_.Text(), "four last|");
++  EXPECT_EQ(a_.Text(), b_.Text());
++  EXPECT_EQ(a_.refused_ + b_.refused_, 0);
++}
++
++TEST_F(StainlessSyncBridgeTest, SendsOnlyWhatChanged) {
++  for (int i = 0; i < 20; ++i) {
++    a_.Add(base::StrCat({"n", base::NumberToString(i)}));
++  }
++  Sync();
++  EXPECT_EQ(a_.sent_, 1);
++  EXPECT_EQ(a_.change_count_, 20u);
++  EXPECT_EQ(b_.sent_, 0);
++  a_.model().Move(a_.Find("n0"), a_.bar(), 20);
++  a_.model().Move(a_.Find("n9"), a_.bar(), 0);
++  Sync();
++  EXPECT_EQ(a_.change_count_, 22u);
++  EXPECT_EQ(a_.Text(), b_.Text());
++  a_.model().SortChildren(a_.bar());
++  Sync();
++  EXPECT_EQ(a_.Text(), b_.Text());
++  EXPECT_EQ(b_.sent_, 0);
++
++  // Nothing here has to do with sync.
++  const int sent = a_.sent_;
++  a_.model().SetNodeMetaInfo(a_.Find("n1"), "other", "value");
++  a_.Rename("n1", "m1");
++  a_.Rename("m1", "n1");
++  Sync();
++  EXPECT_EQ(a_.sent_, sent);
++}
++
++TEST_F(StainlessSyncBridgeTest, WaitsForUndoBeforeItDeletes) {
++  a_.Add("one");
++  a_.Add("two");
++  Sync();
++  const base::Uuid uuid = a_.Find("one")->uuid();
++  a_.sent_ = 0;
++  a_.Delete("one");
++  a_.Add("three");
++  environment_.FastForwardBy(base::Seconds(9));
++  EXPECT_EQ(a_.sent_, 0);
++  // News from others do not hurry it, and wait too.
++  b_.Rename("two", "zwei");
++  Wait(b_);
++  EXPECT_EQ(a_.sent_, 1);
++  a_.Work();
++  a_.sent_ = 0;
++
++  a_.Delete("three");
++  b_.Send(server_);
++  a_.Read(server_);
++  a_.List();
++  EXPECT_EQ(a_.Text(), "two|");
++  EXPECT_EQ(a_.sent_, 0);
++  // Undo gives it the same ID again.
++  a_.model().AddURL(a_.bar(), 0, u"one", GURL("https://one.example/"), nullptr,
++                    std::nullopt, uuid);
++  Sync();
++  EXPECT_EQ(a_.Text(), "one zwei|");
++  EXPECT_EQ(b_.Text(), "one zwei|");
++}
++
++TEST_F(StainlessSyncBridgeTest, MergesWhatBothChanged) {
++  const BookmarkNode* work = a_.AddFolder("work");
++  a_.Add("one", work);
++  a_.Add("two");
++  Sync();
++  // Different fields, while the other change waits here.
++  a_.Rename("one", "eins");
++  b_.model().SetURL(b_.Find("one"), GURL("https://new.example/"), kSource);
++  Wait(b_);
++  b_.Send(server_);
++  a_.Read(server_);
++  Sync();
++  for (Device* device : {&a_, &b_}) {
++    EXPECT_EQ(device->Text(), "work(eins) two|");
++    EXPECT_EQ(device->Find("eins")->url(), GURL("https://new.example/"));
++  }
++
++  // One deletes a folder and the other adds something to it. The worker of the
++  // first knows both before its browser says anything.
++  a_.Add("three", a_.Find("work"));
++  b_.Delete("work");
++  Wait(b_);
++  b_.Send(server_);
++  a_.Read(server_);
++  Sync();
++  EXPECT_EQ(a_.Text(), "work(three) two|");
++  EXPECT_EQ(b_.Text(), a_.Text());
++
++  a_.Delete("work");
++  b_.Add("four", b_.Find("work"));
++  Wait(b_);
++  b_.Send(server_);
++  a_.Read(server_);
++  Sync();
++  EXPECT_EQ(a_.Text(), "work(four) two|");
++  EXPECT_EQ(b_.Text(), a_.Text());
++
++  // One deletes what the other changes.
++  a_.Delete("two");
++  b_.Rename("two", "zwei");
++  Wait(b_);
++  b_.Send(server_);
++  a_.Read(server_);
++  Sync();
++  EXPECT_EQ(a_.Text(), "work(four) zwei|");
++  EXPECT_EQ(b_.Text(), a_.Text());
++
++  // Each puts one folder into the other.
++  a_.AddFolder("x");
++  a_.AddFolder("y");
++  Sync();
++  a_.model().Move(a_.Find("x"), a_.Find("y"), 0);
++  b_.model().Move(b_.Find("y"), b_.Find("x"), 0);
++  Wait(b_);
++  b_.Send(server_);
++  a_.Read(server_);
++  Sync();
++  EXPECT_EQ(a_.Text(), "work(four) zwei x(y())|");
++  EXPECT_EQ(b_.Text(), a_.Text());
++}
++
++TEST_F(StainlessSyncBridgeTest, SendsChangesAgain) {
++  a_.Add("one");
++  a_.Add("two");
++  Sync();
++  // Neither the worker nor the bridge knows of these.
++  a_.StopBridge();
++  a_.Delete("one");
++  a_.Add("three");
++  a_.StartBridge();
++  a_.List();
++  // The browser ends before the worker saves them.
++  a_.Restart();
++  a_.List();
++  // Only the worker ends.
++  a_.SetRunning(false);
++  a_.Add("four");
++  Wait(a_);
++  a_.SetRunning(true);
++  a_.List();
++  Sync();
++  EXPECT_EQ(b_.Text(), "two three four|");
++  EXPECT_EQ(a_.Text(), b_.Text());
++}
++
++TEST_F(StainlessSyncBridgeTest, GetsWhatTheBrowserDidNotStore) {
++  a_.Add("one");
++  a_.Add("two");
++  Sync();
++  a_.StopBridge();
++  b_.Delete("one");
++  b_.Add("three");
++  // The worker of the first has stored it, but its browser has not.
++  Wait(b_);
++  b_.Send(server_);
++  a_.Read(server_);
++  a_.Add("four");
++  a_.StartBridge();
++  a_.List();
++  Sync();
++  EXPECT_EQ(a_.Text(), "two four three|");
++  EXPECT_EQ(b_.Text(), a_.Text());
++}
++
++TEST_F(StainlessSyncBridgeTest, AddsUpWithoutAnAgreement) {
++  a_.Add("one");
++  b_.Add("two");
++  Sync();
++  EXPECT_EQ(a_.Text().size(), std::string("one two|").size());
++  EXPECT_EQ(b_.Text(), a_.Text());
++
++  // The worker lost its state, with a change that it had not sent.
++  a_.Add("three");
++  Wait(a_);
++  a_.List();
++  a_.StopBridge();
++  a_.StartWithNothing(2);
++  a_.Read(server_);
++  a_.StartBridge();
++  a_.List();
++  EXPECT_TRUE(a_.Find("three"));
++  Sync();
++  EXPECT_TRUE(b_.Find("three"));
++  EXPECT_EQ(b_.Text(), a_.Text());
++  // Now they agree again.
++  b_.Delete("three");
++  Sync();
++  EXPECT_FALSE(a_.Find("three"));
++}
++
++TEST_F(StainlessSyncBridgeTest, LeavesOutWhatOneSideCannotHave) {
++  a_.Add("one");
++  a_.AddFolder("work");
++  const std::string long_title(kMaxValueSize + 1, 'x');
++  a_.model().AddURL(a_.Find("work"), 0, base::UTF8ToUTF16(long_title),
++                    GURL("https://long.example/"));
++  const BookmarkNode* long_folder = a_.AddFolder(long_title);
++  a_.Add("inside", long_folder);
++  Sync();
++  EXPECT_EQ(b_.Text(), "one work()|");
++  // What was synced and gets too long stays on the other device.
++  a_.Rename("one", long_title);
++  Sync();
++  EXPECT_EQ(b_.Text(), "one work()|");
++  EXPECT_FALSE(a_.Find("one"));
++  // The folder stays here, because it has something that the other device never
++  // saw.
++  b_.Delete("work");
++  b_.Add("two");
++  Sync();
++  EXPECT_TRUE(a_.Find("work"));
++  EXPECT_TRUE(a_.Find("inside"));
++  EXPECT_TRUE(a_.Find("two"));
++
++  // A damaged device can send anything.
++  {
++    BookmarkEditor editor(b_.records());
++    EXPECT_TRUE(
++        editor.Put({{0x20}, kBookmarkBar, false, "bad", "no address"}, kNow));
++    Id root = {};
++    base::RemoveChars(bookmarks::kRootNodeUuid, "-", &text_);
++    ASSERT_TRUE(base::HexStringToSpan(text_, root));
++    EXPECT_TRUE(editor.Put({root, kBookmarkBar, true, "root", ""}, kNow));
++    EXPECT_TRUE(editor.Put(
++        {{0x21}, root, false, "in root", "https://root.example/"}, kNow));
++    Id folder = kBookmarkBar;
++    for (uint8_t i = 1; i < 100; ++i) {
++      EXPECT_TRUE(editor.Put({{0x30, i}, folder, true, "deep", ""}, kNow));
++      folder = {0x30, i};
++    }
++    EXPECT_TRUE(editor.Put(
++        {{0x22}, kBookmarkBar, false, "good", "https://good.example/"}, kNow));
++  }
++  Sync();
++  EXPECT_TRUE(a_.Find("good"));
++  int depth = 0;
++  for (const BookmarkNode* node = a_.Find("deep"); node;
++       node = node->children().empty() ? nullptr
++                                       : node->children().front().get()) {
++    ++depth;
++  }
++  EXPECT_EQ(depth, 50);
++  EXPECT_FALSE(a_.Find("bad"));
++  EXPECT_FALSE(a_.Find("in root"));
++  const int sent = a_.sent_;
++  a_.Rename("good", "better");
++  Sync();
++  EXPECT_EQ(a_.sent_, sent + 1);
++  // It did not delete them for the others.
++  EXPECT_TRUE(b_.records().Has({0x20}));
++  EXPECT_TRUE(b_.records().Has({0x21}));
++  EXPECT_TRUE(b_.records().Has({0x30, 99}));
++}
++
++TEST_F(StainlessSyncBridgeTest, LeavesTheUndoOfTheUserAlone) {
++  a_.Add("one");
++  Sync();
++  // The bookmark bar draws once, and what others did cannot be undone.
++  class Counter : public bookmarks::BaseBookmarkModelObserver {
++   public:
++    void BookmarkModelChanged() override { alone_ += !is_extensive_; }
++    void ExtensiveBookmarkChangesBeginning() override { is_extensive_ = true; }
++    void ExtensiveBookmarkChangesEnded() override {
++      is_extensive_ = false;
++      ++groups_;
++    }
++    bool is_extensive_ = false;
++    int alone_ = 0;
++    int groups_ = 0;
++  } counter;
++  b_.model().AddObserver(&counter);
++  a_.Rename("one", "eins");
++  a_.Add("two");
++  a_.model().Move(a_.Find("two"), a_.bar(), 0);
++  Sync();
++  EXPECT_EQ(b_.Text(), "two eins|");
++  EXPECT_EQ(counter.alone_, 0);
++  EXPECT_EQ(counter.groups_, 1);
++  b_.model().RemoveObserver(&counter);
++}
++
++TEST_F(StainlessSyncBridgeTest, ForgetsWhenSyncIsOff) {
++  a_.Add("one");
++  Sync();
++  std::string text;
++  EXPECT_TRUE(a_.bar()->GetMetaInfo(kAgreedKey, &text));
++  a_.TurnOff();
++  EXPECT_FALSE(a_.bar()->GetMetaInfo(kAgreedKey, &text));
++  const int sent = a_.sent_;
++  a_.Add("two");
++  Wait(a_);
++  EXPECT_EQ(a_.sent_, sent);
++  EXPECT_EQ(a_.Text(), "one two|");
++}
++
++TEST_F(StainlessSyncBridgeTest, ReadsWhatItWrote) {
++  const std::vector<Bookmark> bookmarks = {
++      {{0x10}, kBookmarkBar, true, "folder", ""},
++      {{0x11}, kOtherBookmarks, false, "a", "https://a.example/"},
++      {{0x12}, {0x10}, false, "b", "https://b.example/"}};
++  const AgreedBookmarks agreed = Summarize(bookmarks);
++  const std::string text = WriteAgreed({{7}, 8}, agreed);
++  const auto read = ReadAgreed(text);
++  ASSERT_TRUE(read);
++  EXPECT_EQ(read->bookmarks, agreed);
++  EXPECT_EQ(read->mark, (StateMark{{7}, 8}));
++  EXPECT_FALSE(ReadAgreed(""));
++  EXPECT_FALSE(ReadAgreed("synthetic"));
++  EXPECT_FALSE(ReadAgreed(text.substr(0, text.size() / 8 * 4)));
++
++  EXPECT_TRUE((StateMark{{7}, 8}).Follows({{7}, 8}));
++  EXPECT_TRUE((StateMark{{7}, 9}).Follows({{7}, 8}));
++  EXPECT_FALSE((StateMark{{7}, 7}).Follows({{7}, 8}));
++  EXPECT_FALSE((StateMark{{6}, 9}).Follows({{7}, 8}));
++}
++
++// Two people change everything at random, and the browser and the worker end
++// at any time. In the end both have the same, and nothing is lost.
++TEST_F(StainlessSyncBridgeTest, AlwaysEndsWithTheSame) {
++  int refused = 0;
++  for (uint32_t seed = 0; seed < 60; ++seed) {
++    SCOPED_TRACE(seed);
++    std::mt19937 random(seed);
++    const auto below = [&](size_t end) { return random() % end; };
++    server_.clear();
++    Device a(0xa), b(0xb);
++    std::set<std::string> deleted;
++    std::set<std::string> added;
++    for (int step = 0; step < 150; ++step) {
++      Device& device = below(2) ? a : b;
++      BookmarkModel& model = device.model();
++      std::vector<const BookmarkNode*> folders = {model.bookmark_bar_node(),
++                                                  model.other_node()};
++      std::vector<const BookmarkNode*> nodes;
++      for (size_t i = 0; i < folders.size(); ++i) {
++        for (const auto& child : folders[i]->children()) {
++          nodes.push_back(child.get());
++          if (child->is_folder()) {
++            folders.push_back(child.get());
++          }
++        }
++      }
++      const BookmarkNode* folder = folders[below(folders.size())];
++      const BookmarkNode* node =
++          nodes.empty() ? nullptr : nodes[below(nodes.size())];
++      const std::string name = base::NumberToString(step);
++      switch (below(12)) {
++        case 0:
++        case 1:
++        case 2:
++          device.Add(name, folder);
++          added.insert(name);
++          break;
++        case 3:
++          device.AddFolder("f" + name, folder);
++          break;
++        case 4:
++        case 5:
++          if (node && !folder->HasAncestor(node)) {
++            model.Move(node, folder, below(folder->children().size() + 1));
++          }
++          break;
++        case 6:
++          if (node) {
++            std::vector<const BookmarkNode*> left = {node};
++            while (!left.empty()) {
++              const BookmarkNode* next = left.back();
++              left.pop_back();
++              deleted.insert(base::UTF16ToUTF8(next->GetTitle()));
++              for (const auto& child : next->children()) {
++                left.push_back(child.get());
++              }
++            }
++            model.Remove(node, kSource, FROM_HERE);
++          }
++          break;
++        case 7:
++          environment_.FastForwardBy(base::Seconds(below(12)));
++          break;
++        case 8:
++          device.Work();
++          break;
++        case 9:
++          device.Send(server_);
++          device.List();
++          break;
++        case 10:
++          device.Restart();
++          if (below(2)) {
++            device.List();
++          }
++          break;
++        case 11:
++          device.SetRunning(false);
++          device.SetRunning(true);
++          device.List();
++          break;
++      }
++    }
++    for (int i = 0; i < 6; ++i) {
++      for (Device* device : {&a, &b}) {
++        Wait(*device);
++        device->Send(server_);
++        device->List();
++        Wait(*device);
++      }
++    }
++    EXPECT_EQ(a.Text(), b.Text());
++    for (const std::string& name : added) {
++      EXPECT_TRUE(a.Find(name) || deleted.contains(name)) << name;
++    }
++    const int sent = a.sent_ + b.sent_;
++    a.List();
++    b.List();
++    Wait(a);
++    Wait(b);
++    EXPECT_EQ(a.sent_ + b.sent_, sent);
++    refused += a.refused_ + b.refused_;
++  }
++  // Rare, but they have to happen here to be tested.
++  EXPECT_GT(refused, 0);
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/bookmark_changes.cc b/chrome/browser/stainless_sync/bookmark_changes.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..51ca4271ba8ed75e14f13fe9b6fefb8bb0b6cace
+--- /dev/null
++++ b/chrome/browser/stainless_sync/bookmark_changes.cc
+@@ -0,0 +1,334 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/bookmark_changes.h"
++
++#include <algorithm>
++#include <map>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/containers/adapters.h"
++#include "base/containers/span.h"
++#include "base/memory/raw_ref.h"
++#include "base/numerics/byte_conversions.h"
++#include "components/stainless_sync/cbor.h"
++#include "crypto/hash.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr uint64_t kAgreedVersion = 1;
++
++uint64_t HashOf(std::string_view text) {
++  const auto hash = crypto::hash::Sha256(base::as_byte_span(text));
++  return base::U64FromLittleEndian(base::span(hash).first<8>());
++}
++
++template <typename T>
++std::map<Id, const T*> ById(const std::vector<T>& items) {
++  std::map<Id, const T*> map;
++  for (const T& item : items) {
++    map.emplace(item.id, &item);
++  }
++  return map;
++}
++
++template <typename T>
++const T* Find(const std::map<Id, const T*>& map, const Id& id) {
++  const auto found = map.find(id);
++  return found == map.end() ? nullptr : found->second;
++}
++
++// The indices of a longest part of `numbers` that is in ascending order.
++std::vector<bool> LongestAscending(const std::vector<size_t>& numbers) {
++  // The index of the smallest last number for each length.
++  std::vector<size_t> last;
++  std::vector<std::optional<size_t>> before(numbers.size());
++  for (size_t i = 0; i < numbers.size(); ++i) {
++    const auto place = std::ranges::lower_bound(
++        last, numbers[i], {}, [&](size_t index) { return numbers[index]; });
++    if (place != last.begin()) {
++      before[i] = *(place - 1);
++    }
++    if (place == last.end()) {
++      last.push_back(i);
++    } else {
++      *place = i;
++    }
++  }
++  std::vector<bool> result(numbers.size());
++  for (std::optional<size_t> i = last.empty() ? std::nullopt
++                                              : std::optional(last.back());
++       i; i = before[*i]) {
++    result[*i] = true;
++  }
++  return result;
++}
++
++class ChangeFinder {
++ public:
++  ChangeFinder(const AgreedBookmarks& agreed,
++               const LocalBookmarks& local,
++               const std::vector<Bookmark>& synced)
++      : agreed_list_(agreed),
++        local_list_(local),
++        agreed_(ById(agreed)),
++        local_(ById(local.bookmarks)),
++        synced_(ById(synced)) {
++    for (const Bookmark& bookmark : synced) {
++      folder_of_[bookmark.id] = bookmark.folder;
++      contents_[bookmark.folder].push_back(bookmark.id);
++    }
++  }
++
++  std::vector<mojom::BookmarkChangePtr> Find() && {
++    for (const Bookmark& bookmark : local_list_->bookmarks) {
++      FindPut(bookmark);
++    }
++    FindMoves();
++    // What is in a folder comes before the folder.
++    for (const AgreedBookmark& bookmark : base::Reversed(*agreed_list_)) {
++      FindDeletion(bookmark);
++    }
++    return std::move(changes_);
++  }
++
++ private:
++  void FindPut(const Bookmark& local) {
++    const AgreedBookmark* agreed = stainless_sync::Find(agreed_, local.id);
++    const Bookmark* synced = stainless_sync::Find(synced_, local.id);
++    if (!agreed) {
++      if (!synced) {
++        Put(local);
++      }
++      return;
++    }
++    const bool has_new_title = HashOf(local.title) != agreed->title;
++    const bool has_new_address = HashOf(local.address) != agreed->address;
++    const bool has_new_folder = local.folder != agreed->folder;
++    if (!has_new_title && !has_new_address && !has_new_folder) {
++      return;
++    }
++    if (!synced) {
++      // Another device deleted it, but did not know of this.
++      Put(local);
++      return;
++    }
++    if (synced->is_folder != local.is_folder) {
++      return;
++    }
++    Bookmark merged = *synced;
++    if (has_new_title) {
++      merged.title = local.title;
++    }
++    if (has_new_address) {
++      merged.address = local.address;
++    }
++    if (has_new_folder) {
++      merged.folder = local.folder;
++    }
++    if (merged != *synced) {
++      Put(std::move(merged));
++    }
++  }
++
++  void Put(Bookmark bookmark) {
++    const auto current = folder_of_.find(bookmark.id);
++    if (!IsPermanentFolder(bookmark.folder) &&
++        !folder_of_.contains(bookmark.folder)) {
++      // Another device deleted the folder. It comes back with only this.
++      Put(*local_.at(bookmark.folder));
++    }
++    for (Id folder = bookmark.folder; !IsPermanentFolder(folder);
++         folder = folder_of_.at(folder)) {
++      if (folder == bookmark.id) {
++        // Another device moved that folder into this one.
++        bookmark.folder = current->second;
++        break;
++      }
++    }
++    if (current == folder_of_.end() || current->second != bookmark.folder) {
++      if (current != folder_of_.end()) {
++        std::erase(contents_[current->second], bookmark.id);
++      }
++      folder_of_[bookmark.id] = bookmark.folder;
++      contents_[bookmark.folder].push_back(bookmark.id);
++      placed_.insert(bookmark.id);
++    }
++    changes_.push_back(mojom::BookmarkChange::NewPut(mojom::Bookmark::New(
++        bookmark.id, bookmark.folder, bookmark.is_folder,
++        std::move(bookmark.title), std::move(bookmark.address))));
++  }
++
++  void FindMoves() {
++    std::map<Id, size_t> agreed_index;
++    for (size_t i = 0; i < agreed_list_->size(); ++i) {
++      agreed_index[(*agreed_list_)[i].id] = i;
++    }
++    std::map<Id, std::vector<Id>> folders;
++    for (const Bookmark& bookmark : local_list_->bookmarks) {
++      folders[bookmark.folder].push_back(bookmark.id);
++    }
++    for (const auto& [folder, ids] : folders) {
++      // Only those that the user moved within the folder, not all that have
++      // another place because of them.
++      std::vector<Id> stayed;
++      std::vector<size_t> indices;
++      for (const Id& id : ids) {
++        const AgreedBookmark* agreed = stainless_sync::Find(agreed_, id);
++        if (agreed && agreed->folder == folder) {
++          stayed.push_back(id);
++          indices.push_back(agreed_index.at(id));
++        }
++      }
++      std::set<Id> moved;
++      const std::vector<bool> in_order = LongestAscending(indices);
++      for (size_t i = 0; i < stayed.size(); ++i) {
++        if (!in_order[i]) {
++          moved.insert(stayed[i]);
++        }
++      }
++
++      std::optional<Id> before;
++      for (const Id& id : ids) {
++        const auto current = folder_of_.find(id);
++        if (current == folder_of_.end() || current->second != folder) {
++          continue;
++        }
++        if (moved.contains(id) || placed_.contains(id)) {
++          MoveAfter(id, before, contents_[folder]);
++        }
++        before = id;
++      }
++    }
++  }
++
++  void MoveAfter(const Id& id,
++                 const std::optional<Id>& before,
++                 std::vector<Id>& ids) {
++    // New ones are at the end, so this is fast for many of them.
++    const auto place_after = [&] {
++      return before ? std::find(ids.rbegin(), ids.rend(), *before).base()
++                    : ids.begin();
++    };
++    if (const auto place = place_after(); place != ids.end() && *place == id) {
++      return;
++    }
++    ids.erase(std::find(ids.rbegin(), ids.rend(), id).base() - 1);
++    ids.insert(place_after(), id);
++    changes_.push_back(
++        mojom::BookmarkChange::NewMove(mojom::BookmarkMove::New(id, before)));
++  }
++
++  void FindDeletion(const AgreedBookmark& agreed) {
++    const Bookmark* synced = stainless_sync::Find(synced_, agreed.id);
++    if (!synced || local_.contains(agreed.id) ||
++        local_list_->left_out.contains(agreed.id)) {
++      return;
++    }
++    // Another device changed it, or added something to the folder.
++    if (HashOf(synced->title) != agreed.title ||
++        HashOf(synced->address) != agreed.address ||
++        synced->folder != agreed.folder || !contents_[agreed.id].empty()) {
++      return;
++    }
++    std::erase(contents_[folder_of_.at(agreed.id)], agreed.id);
++    changes_.push_back(mojom::BookmarkChange::NewDeleted(agreed.id));
++  }
++
++  const raw_ref<const AgreedBookmarks> agreed_list_;
++  const raw_ref<const LocalBookmarks> local_list_;
++  const std::map<Id, const AgreedBookmark*> agreed_;
++  const std::map<Id, const Bookmark*> local_;
++  const std::map<Id, const Bookmark*> synced_;
++
++  // What the worker has after `changes_`.
++  std::map<Id, Id> folder_of_;
++  std::map<Id, std::vector<Id>> contents_;
++  // At the end of their folder.
++  std::set<Id> placed_;
++  std::vector<mojom::BookmarkChangePtr> changes_;
++};
++
++}  // namespace
++
++LocalBookmarks::LocalBookmarks() = default;
++LocalBookmarks::LocalBookmarks(LocalBookmarks&&) = default;
++LocalBookmarks& LocalBookmarks::operator=(LocalBookmarks&&) = default;
++LocalBookmarks::~LocalBookmarks() = default;
++
++AgreedBookmarks Summarize(const std::vector<Bookmark>& bookmarks) {
++  AgreedBookmarks agreed;
++  agreed.reserve(bookmarks.size());
++  for (const Bookmark& bookmark : bookmarks) {
++    agreed.push_back({bookmark.id, bookmark.folder, bookmark.is_folder,
++                      HashOf(bookmark.title), HashOf(bookmark.address)});
++  }
++  return agreed;
++}
++
++std::string WriteAgreed(const StateMark& mark,
++                        const AgreedBookmarks& bookmarks) {
++  std::map<Id, uint64_t> numbers = {
++      {kBookmarkBar, 0}, {kOtherBookmarks, 1}, {kMobileBookmarks, 2}};
++  CborWriter writer;
++  writer.Array(4);
++  writer.Number(kAgreedVersion);
++  writer.Bytes(mark.origin);
++  writer.Number(mark.count);
++  writer.Array(bookmarks.size());
++  for (const AgreedBookmark& bookmark : bookmarks) {
++    writer.Array(5);
++    writer.Bytes(bookmark.id);
++    writer.Number(numbers.at(bookmark.folder));
++    writer.Number(bookmark.is_folder ? 1 : 0);
++    writer.Number(bookmark.title);
++    writer.Number(bookmark.address);
++    numbers.emplace(bookmark.id, numbers.size());
++  }
++  return base::Base64Encode(writer.Take());
++}
++
++std::optional<Agreed> ReadAgreed(std::string_view text) {
++  const auto bytes = base::Base64Decode(text);
++  if (!bytes) {
++    return std::nullopt;
++  }
++  CborReader reader(*bytes);
++  reader.ArrayOf(4);
++  if (reader.Number() != kAgreedVersion) {
++    return std::nullopt;
++  }
++  std::vector<Id> folders = {kBookmarkBar, kOtherBookmarks, kMobileBookmarks};
++  Agreed agreed;
++  agreed.mark.origin = reader.Fixed<16>();
++  agreed.mark.count = reader.Number();
++  for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
++    reader.ArrayOf(5);
++    AgreedBookmark& bookmark = agreed.bookmarks.emplace_back();
++    bookmark.id = reader.Fixed<16>();
++    const uint64_t folder = reader.Number();
++    if (folder >= folders.size()) {
++      return std::nullopt;
++    }
++    bookmark.folder = folders[folder];
++    bookmark.is_folder = reader.Number() == 1;
++    bookmark.title = reader.Number();
++    bookmark.address = reader.Number();
++    folders.push_back(bookmark.id);
++  }
++  if (!reader.IsComplete()) {
++    return std::nullopt;
++  }
++  return agreed;
++}
++
++std::vector<mojom::BookmarkChangePtr> FindChanges(
++    const AgreedBookmarks& agreed,
++    const LocalBookmarks& local,
++    const std::vector<Bookmark>& synced) {
++  return ChangeFinder(agreed, local, synced).Find();
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/bookmark_changes.h b/chrome/browser/stainless_sync/bookmark_changes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..91881d27cd17558116f1e6917eed620388bf12a7
+--- /dev/null
++++ b/chrome/browser/stainless_sync/bookmark_changes.h
+@@ -0,0 +1,69 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_BOOKMARK_CHANGES_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_BOOKMARK_CHANGES_H_
++
++#include <cstdint>
++#include <optional>
++#include <set>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "chrome/browser/stainless_sync/state_mark.h"
++#include "components/stainless_sync/bookmarks.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++
++namespace stainless_sync {
++
++// A bookmark that the browser and the worker both had. Hashes are enough to see
++// what changed since.
++struct AgreedBookmark {
++  Id id = {};
++  Id folder = {};
++  bool is_folder = false;
++  uint64_t title = 0;
++  uint64_t address = 0;
++
++  bool operator==(const AgreedBookmark&) const = default;
++};
++// In the order of ListBookmarks().
++using AgreedBookmarks = std::vector<AgreedBookmark>;
++
++AgreedBookmarks Summarize(const std::vector<Bookmark>& bookmarks);
++
++// What the browser stores in the same file as its bookmarks, so that both are
++// always from the same time. In Base64.
++std::string WriteAgreed(const StateMark& mark,
++                        const AgreedBookmarks& bookmarks);
++struct Agreed {
++  StateMark mark;
++  AgreedBookmarks bookmarks;
++};
++std::optional<Agreed> ReadAgreed(std::string_view text);
++
++// The bookmarks of the browser.
++struct LocalBookmarks {
++  LocalBookmarks();
++  LocalBookmarks(LocalBookmarks&&);
++  LocalBookmarks& operator=(LocalBookmarks&&);
++  ~LocalBookmarks();
++
++  // In the order of ListBookmarks().
++  std::vector<Bookmark> bookmarks;
++  // Those that cannot be synced.
++  std::set<Id> left_out;
++};
++
++// What to change in `synced`, the worker's bookmarks, so that it has all that
++// the user changed here since `agreed`. Both sides may have changed. Without
++// `agreed` everything that only one side has stays, and the worker's version
++// counts if both have it.
++std::vector<mojom::BookmarkChangePtr> FindChanges(
++    const AgreedBookmarks& agreed,
++    const LocalBookmarks& local,
++    const std::vector<Bookmark>& synced);
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_BOOKMARK_CHANGES_H_
+diff --git a/chrome/browser/stainless_sync/state_mark.h b/chrome/browser/stainless_sync/state_mark.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6b8cc2f98afb13d11317ba91bbd2fea963772fe
+--- /dev/null
++++ b/chrome/browser/stainless_sync/state_mark.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_STATE_MARK_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_STATE_MARK_H_
++
++#include <cstdint>
++
++#include "components/stainless_sync/types.h"
++
++namespace stainless_sync {
++
++// Tells the saved states of the worker apart.
++struct StateMark {
++  // Random. Another one if the worker started with nothing.
++  Id origin = {};
++  // Counts the states since then.
++  uint64_t count = 0;
++
++  bool operator==(const StateMark&) const = default;
++
++  // Whether this state knows all that `other` knew.
++  bool Follows(const StateMark& other) const {
++    return origin == other.origin && count >= other.count;
++  }
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_STATE_MARK_H_
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index 85bb98d7b5351c1b195ba08535e14f433eeb6984..e0bd4ae2252057a416284f5a3f7dc0f8ff7fac0e 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -43,7 +43,8 @@ SyncEngine::SyncEngine(mojo::PendingRemote<mojom::SyncWorker> worker,
+       server_(std::move(server)),
+       worker_(std::move(worker)),
+       first_state_(std::move(state)),
+-      entry_count_(entries.size()) {
++      entry_count_(entries.size()),
++      has_more_(!first_state_) {
+   worker_.set_disconnect_handler(
+       base::BindOnce(&SyncEngine::OnWorkerGone, base::Unretained(this)));
+   worker_->Start(std::move(device), std::move(signer));
+@@ -70,6 +71,7 @@ void SyncEngine::AnswerDeletions(bool accept) {
+                                [](SyncEngine* engine, StateResult state) {
+                                  engine->deleted_bookmarks_ = 0;
+                                  engine->must_list_ = true;
++                                 engine->has_unlisted_news_ = true;
+                                  engine->may_have_to_send_ = true;
+                                  engine->must_read_ = true;
+                                  engine->SetStatus(Status::kSyncing);
+@@ -95,8 +97,13 @@ void SyncEngine::Next() {
+   }
+   // These work without the server.
+   if (!changes_.empty()) {
+-    ApplyChanges();
+-    return;
++    if (has_unlisted_news_) {
++      // They would undo changes that the client has not seen.
++      client_->OnChangesRefused(std::exchange(changes_, {}));
++    } else {
++      ApplyChanges();
++      return;
++    }
+   }
+   if (must_list_ && !has_more_) {
+     ListBookmarks();
+@@ -250,7 +257,7 @@ void SyncEngine::ReadNext() {
+   }
+   const uint64_t id = page_->snapshots.back();
+   page_->snapshots.pop_back();
+-  must_list_ = true;
++  must_list_ = has_unlisted_news_ = true;
+   server_->GetSnapshot(
+       id, base::BindOnce(&SyncEngine::OnSnapshot, base::Unretained(this)));
+ }
+@@ -289,7 +296,7 @@ void SyncEngine::OnReadSaved(bool is_last,
+                              std::optional<SyncError> error,
+                              bool has_more) {
+   if (error) {
+-    must_list_ = true;
++    must_list_ = has_unlisted_news_ = true;
+     OnWorkerError(*error);
+   } else if (is_last) {
+     FinishPage(has_more);
+@@ -303,7 +310,7 @@ void SyncEngine::FinishPage(bool has_more) {
+   const bool has_news =
+       position_ != page.start_position || entry_count_ != page.start_entries;
+   if (has_news) {
+-    must_list_ = true;
++    must_list_ = has_unlisted_news_ = true;
+     // Reading can undo moves and bring folders back.
+     may_have_to_send_ = true;
+     was_refused_ = false;
+@@ -341,11 +348,13 @@ void SyncEngine::ApplyChanges() {
+ void SyncEngine::OnChangesApplied(std::vector<mojom::BookmarkChangePtr> changes,
+                                   StateResult state) {
+   if (!state.has_value() && state.error() == SyncError::kNotAllowed) {
+-    must_list_ = true;
++    must_list_ = has_unlisted_news_ = true;
+     client_->OnChangesRefused(std::move(changes));
+     Done();
+     return;
+   }
++  // The client has to know when they are saved.
++  must_list_ = true;
+   may_have_to_send_ = true;
+   if (!send_timer_.IsRunning()) {
+     send_timer_.Start(
+@@ -369,7 +378,7 @@ void SyncEngine::OnBookmarksListed(
+   }
+   // Without the newest changes, the client would undo them.
+   if (changes_.empty()) {
+-    must_list_ = false;
++    must_list_ = has_unlisted_news_ = false;
+     client_->OnBookmarks(*std::move(list));
+   }
+   Done();
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index 705b94f5b7db58b7a7b6891117c7fffd1522be30..6cd5a1dcc878236214076cc927101b1611224385 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -65,8 +65,8 @@ class SyncEngine {
+     // come before what is in them, and items in their order. Addresses still
+     // have to be checked.
+     virtual void OnBookmarks(std::vector<mojom::BookmarkPtr> bookmarks) = 0;
+-    // These did not count, for example because another device deleted their
+-    // folder. OnBookmarks() follows.
++    // These did not count, because other devices changed something that
++    // OnBookmarks() has not told yet. It follows.
+     virtual void OnChangesRefused(
+         std::vector<mojom::BookmarkChangePtr> changes) = 0;
+     virtual void OnStatusChanged() = 0;
+@@ -94,7 +94,8 @@ class SyncEngine {
+   // For kAsking.
+   uint32_t deleted_bookmarks() const { return deleted_bookmarks_; }
+ 
+-  // Sends them after a moment, together with others.
++  // Sends them after a moment, together with others. They have to be based on
++  // the last OnBookmarks().
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes);
+   void AnswerDeletions(bool accept);
+   // Does not wait any longer after an error, for example when the network is
+@@ -193,8 +194,11 @@ class SyncEngine {
+   // Not in the worker yet.
+   std::vector<mojom::BookmarkChangePtr> changes_;
+   bool must_list_ = true;
+-  // The last page was not the end, so the bookmarks are not complete yet.
+-  bool has_more_ = false;
++  // Because of something that the client did not do.
++  bool has_unlisted_news_ = true;
++  // The last page was not the end, or there was none and nothing was stored. So
++  // the bookmarks are not complete yet.
++  bool has_more_;
+   // Before sending, and without waiting for news: at the start, after an error,
+   // or when the server refused a batch because there is something new.
+   bool must_read_ = true;
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+index bddc0e6e837a1cc8e32718f4ed76c6088aa7b82e..2bd945b74b2b6ace7269721a1696e953f49b5be2 100644
+--- a/chrome/browser/stainless_sync/sync_engine_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -475,7 +475,7 @@ TEST_F(StainlessSyncEngineTest, ReadsManyPages) {
+   Run(base::TimeDelta());
+   EXPECT_EQ(b_.titles, a_.titles);
+   // Nothing in between.
+-  EXPECT_LE(b_.lists, 2);
++  EXPECT_EQ(b_.lists, 1);
+ }
+ 
+ TEST_F(StainlessSyncEngineTest, ReadsSnapshots) {
+@@ -533,8 +533,13 @@ TEST_F(StainlessSyncEngineTest, AsksBeforeManyAreDeleted) {
+     b_.Change(Put({7}, "Mine"));
+     Run(base::Minutes(2));
+     EXPECT_EQ(b_.status(), Status::kAsking);
++    b_.refused = 0;
+     b_.engine->AnswerDeletions(accept);
+     Run(base::Seconds(10));
++    // The client did not know of the answer.
++    EXPECT_EQ(b_.refused, 1u);
++    b_.Change(Put({7}, "Mine"));
++    Run(base::Seconds(10));
+     EXPECT_EQ(b_.status(), Status::kUpToDate);
+     EXPECT_EQ(a_.titles.size(), accept ? 1u : 21u);
+     EXPECT_EQ(b_.titles, a_.titles);
+@@ -616,8 +621,8 @@ TEST_F(StainlessSyncEngineTest, ReturnsImpossibleChanges) {
+   EXPECT_TRUE(server_.batches.empty());
+ }
+ 
+-// Or the client would undo its newest change.
+-TEST_F(StainlessSyncEngineTest, ListsWithAllChangesSoFar) {
++// Or the client would undo what it has not seen.
++TEST_F(StainlessSyncEngineTest, RefusesChangesUntilItListedNews) {
+   Start();
+   a_.worker->on_list =
+       base::BindOnce(&Device::Change, base::Unretained(&a_), Put({8}, "Mine"));
+@@ -625,7 +630,12 @@ TEST_F(StainlessSyncEngineTest, ListsWithAllChangesSoFar) {
+   b_.Change(Put({7}, "One"));
+   Run(base::Seconds(3));
+   EXPECT_EQ(a_.lists, 1);
+-  EXPECT_EQ(a_.titles, Titles({"One", "Mine"}));
++  EXPECT_EQ(a_.refused, 1u);
++  EXPECT_EQ(a_.titles, Titles({"One"}));
++  a_.Change(Put({8}, "Mine"));
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.refused, 1u);
++  EXPECT_EQ(b_.titles, Titles({"One", "Mine"}));
+ }
+ 
+ TEST_F(StainlessSyncEngineTest, DropsOnlyWithTheRightTime) {
+diff --git a/chrome/browser/stainless_sync/sync_file.cc b/chrome/browser/stainless_sync/sync_file.cc
+index 1749a61cb431675ed0de46061b9738d4612a43e4..a76c4eec483a299d804f3e824bf711deddb6d19d 100644
+--- a/chrome/browser/stainless_sync/sync_file.cc
++++ b/chrome/browser/stainless_sync/sync_file.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "chrome/browser/stainless_sync/sync_file.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "base/files/file_util.h"
+@@ -26,7 +27,9 @@ constexpr char kDeviceSchema[] =
+     "sign_saved BLOB NOT NULL,"
+     "agree_public BLOB NOT NULL,"
+     "agree_saved BLOB NOT NULL,"
+-    "state BLOB)";
++    "state BLOB,"
++    "state_origin BLOB,"
++    "state_count INTEGER)";
+ // In the order of the list, from 0.
+ constexpr char kEntriesSchema[] =
+     "CREATE TABLE entries("
+@@ -87,8 +90,8 @@ base::expected<SyncFile::Contents, SyncFile::Error> SyncFile::Read() {
+   }
+   Contents contents;
+   sql::Statement device(db_->GetUniqueStatement(
+-      "SELECT server,sign_public,sign_saved,agree_public,agree_saved,state "
+-      "FROM device"));
++      "SELECT server,sign_public,sign_saved,agree_public,agree_saved,state,"
++      "state_origin,state_count FROM device"));
+   if (!device.Step()) {
+     return base::unexpected(Error::kDamaged);
+   }
+@@ -99,6 +102,12 @@ base::expected<SyncFile::Contents, SyncFile::Error> SyncFile::Read() {
+   contents.keys.agree.saved_key = device.ColumnBlobAsVector(4);
+   if (device.GetColumnType(5) != sql::ColumnType::kNull) {
+     contents.state = device.ColumnBlobAsVector(5);
++    const auto origin = device.ColumnBlobAsVector(6);
++    if (origin.size() != contents.mark.origin.size()) {
++      return base::unexpected(Error::kDamaged);
++    }
++    std::ranges::copy(origin, contents.mark.origin.begin());
++    contents.mark.count = static_cast<uint64_t>(device.ColumnInt64(7));
+   }
+   sql::Statement entries(db_->GetUniqueStatement(
+       "SELECT number,entry FROM entries ORDER BY number"));
+@@ -141,7 +150,8 @@ bool SyncFile::Write(const Contents& contents) {
+   }
+   sql::Statement device(db_->GetUniqueStatement(
+       "INSERT INTO device(id,server,sign_public,sign_saved,agree_public,"
+-      "agree_saved,state)VALUES(1,?,?,?,?,?,?)"));
++      "agree_saved,state,state_origin,state_count)"
++      "VALUES(1,?,?,?,?,?,?,?,?)"));
+   device.BindString(0, contents.server);
+   device.BindBlob(1, base::span(contents.keys.sign.public_key));
+   device.BindBlob(2, base::span(contents.keys.sign.saved_key));
+@@ -149,8 +159,12 @@ bool SyncFile::Write(const Contents& contents) {
+   device.BindBlob(4, base::span(contents.keys.agree.saved_key));
+   if (contents.state) {
+     device.BindBlob(5, base::span(*contents.state));
++    device.BindBlob(6, base::span(contents.mark.origin));
++    device.BindInt64(7, static_cast<int64_t>(contents.mark.count));
+   } else {
+     device.BindNull(5);
++    device.BindNull(6);
++    device.BindNull(7);
+   }
+   if (!device.Run() || !InsertEntries(contents.entries) ||
+       !transaction.Commit()) {
+@@ -189,13 +203,17 @@ bool SyncFile::InsertEntries(const std::vector<std::vector<uint8_t>>& entries) {
+   return true;
+ }
+ 
+-bool SyncFile::SaveState(const std::vector<uint8_t>& state) {
++bool SyncFile::SaveState(const std::vector<uint8_t>& state,
++                         const StateMark& mark) {
+   if (!db_) {
+     return false;
+   }
+   sql::Statement update(db_->GetCachedStatement(
+-      SQL_FROM_HERE, "UPDATE device SET state=? WHERE id=1"));
++      SQL_FROM_HERE,
++      "UPDATE device SET state=?,state_origin=?,state_count=? WHERE id=1"));
+   update.BindBlob(0, base::span(state));
++  update.BindBlob(1, base::span(mark.origin));
++  update.BindInt64(2, static_cast<int64_t>(mark.count));
+   if (!update.Run() || db_->GetLastChangeCount() != 1) {
+     LOG(ERROR) << "Sync: cannot save the state: " << db_->GetErrorMessage();
+     return false;
+diff --git a/chrome/browser/stainless_sync/sync_file.h b/chrome/browser/stainless_sync/sync_file.h
+index c8e1bd4c4d2cfa1ba6180c75fbcbd3146dddfad5..a19d7a78270c115e5ddfee0b9ed3e5202a3d3e58 100644
+--- a/chrome/browser/stainless_sync/sync_file.h
++++ b/chrome/browser/stainless_sync/sync_file.h
+@@ -11,6 +11,7 @@
+ 
+ #include "base/files/file_path.h"
+ #include "base/types/expected.h"
++#include "chrome/browser/stainless_sync/state_mark.h"
+ #include "components/stainless_sync/enclave/device_keys.h"
+ #include "sql/database.h"
+ 
+@@ -41,6 +42,7 @@ class SyncFile {
+     std::vector<std::vector<uint8_t>> entries;
+     // From the worker. Nothing before the first one was saved.
+     std::optional<std::vector<uint8_t>> state;
++    StateMark mark;
+   };
+ 
+   explicit SyncFile(base::FilePath path);
+@@ -53,7 +55,7 @@ class SyncFile {
+   bool Create(const Contents& contents);
+ 
+   bool AddEntries(const std::vector<std::vector<uint8_t>>& entries);
+-  bool SaveState(const std::vector<uint8_t>& state);
++  bool SaveState(const std::vector<uint8_t>& state, const StateMark& mark);
+   bool Delete();
+ 
+  private:
+diff --git a/chrome/browser/stainless_sync/sync_file_unittest.cc b/chrome/browser/stainless_sync/sync_file_unittest.cc
+index e0c06297a2727835f3bda774d2e67541fa717bd7..503c85a5e945ba253c76b051f5488ab4d25ffb31 100644
+--- a/chrome/browser/stainless_sync/sync_file_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_file_unittest.cc
+@@ -17,6 +17,8 @@ namespace {
+ using Error = SyncFile::Error;
+ using Bytes = std::vector<uint8_t>;
+ 
++constexpr StateMark kMark = {{1, 2, 3}, 4};
++
+ class StainlessSyncFileTest : public testing::Test {
+  protected:
+   void SetUp() override {
+@@ -34,7 +36,7 @@ class StainlessSyncFileTest : public testing::Test {
+     SyncFile file(path_);
+     const auto contents = file.Open();
+     EXPECT_FALSE(contents.has_value());
+-    EXPECT_FALSE(file.SaveState({1}));
++    EXPECT_FALSE(file.SaveState({1}, kMark));
+     EXPECT_TRUE(base::PathExists(path_));
+     return contents.error();
+   }
+@@ -69,19 +71,20 @@ TEST_F(StainlessSyncFileTest, KeepsWhatIsWritten) {
+ 
+   EXPECT_TRUE(file.AddEntries({{8}}));
+   EXPECT_TRUE(file.AddEntries({{9}}));
+-  EXPECT_TRUE(file.SaveState({10}));
+-  EXPECT_TRUE(file.SaveState({11, 11}));
++  EXPECT_TRUE(file.SaveState({10}, kMark));
++  EXPECT_TRUE(file.SaveState({11, 11}, kMark));
+   contents = file.Open();
+   ASSERT_TRUE(contents.has_value());
+   EXPECT_EQ(contents->entries, std::vector<Bytes>({{5}, {6}, {7}, {8}, {9}}));
+   EXPECT_EQ(contents->state, Bytes({11, 11}));
++  EXPECT_EQ(contents->mark, kMark);
+ }
+ 
+ TEST_F(StainlessSyncFileTest, ReplacesNothing) {
+   SyncFile file(path_);
+   EXPECT_EQ(file.Open().error(), Error::kMissing);
+   EXPECT_FALSE(file.AddEntries({{7}}));
+-  EXPECT_FALSE(file.SaveState({7}));
++  EXPECT_FALSE(file.SaveState({7}, kMark));
+   EXPECT_FALSE(base::PathExists(path_));
+ 
+   ASSERT_TRUE(file.Create(contents_));
+@@ -91,7 +94,7 @@ TEST_F(StainlessSyncFileTest, ReplacesNothing) {
+ 
+   EXPECT_TRUE(file.Delete());
+   EXPECT_FALSE(base::PathExists(path_));
+-  EXPECT_FALSE(file.SaveState({7}));
++  EXPECT_FALSE(file.SaveState({7}, kMark));
+   EXPECT_TRUE(file.Create(contents_));
+ }
+ 
+@@ -126,7 +129,7 @@ TEST_F(StainlessSyncFileTest, NoticesOneThatIsInUse) {
+   SyncFile first(path_);
+   ASSERT_TRUE(first.Create(contents_));
+   EXPECT_EQ(OpenError(), Error::kUnavailable);
+-  EXPECT_TRUE(first.SaveState({7}));
++  EXPECT_TRUE(first.SaveState({7}, kMark));
+ }
+ 
+ }  // namespace
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+index 23a1ba8550180e5baf28a61fd4c43a8245aa318f..e17fe1b9b779ddcff6c7e63118ee0ee0b70cb924 100644
+--- a/chrome/browser/stainless_sync/sync_page.cc
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -27,8 +27,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ <section data-state="off" hidden>
+   <p>Sync will keep your own devices the same, through a server that you or
+   someone you trust runs. The server cannot read your data.</p>
+-  <p><strong>This version only connects this Mac to a server. It does not sync
+-  bookmarks or anything else yet.</strong></p>
++  <p><strong>This version only keeps the bookmarks of this profile on the server,
++  encrypted. It cannot add a second device yet.</strong></p>
+   <form id="create">
+     <label for="server">Address of the server</label>
+     <input id="server" type="url" autocomplete="off" spellcheck="false" required
+@@ -60,7 +60,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ <section data-state="on" hidden>
+   <p id="engine"></p>
+   <p id="devices"></p>
+-  <p>This version does not sync bookmarks or anything else yet.</p>
++  <p>The bookmarks of this profile are on the server, encrypted. This version
++  cannot add a second device or sync anything else yet.</p>
+ </section>
+ 
+ <section data-state="damaged" hidden>
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index 2154f92107e6e9d449e311f82bbaa4768ee5113f..9c2269cae8ef8c241e38fd8f83aaaea30b184a5c 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -11,6 +11,7 @@
+ #include "base/task/thread_pool.h"
+ #include "chrome/browser/stainless_sync/sync_platform.h"
+ #include "chrome/browser/stainless_sync/sync_server.h"
++#include "crypto/random.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+ 
+ namespace stainless_sync {
+@@ -67,6 +68,32 @@ void SyncService::RemoveObserver(Observer* observer) {
+   observers_.RemoveObserver(observer);
+ }
+ 
++bool SyncService::IsOff() const {
++  return state_ == SyncState::kOff;
++}
++
++bool SyncService::TakesChanges() const {
++  if (!engine_) {
++    return false;
++  }
++  switch (engine_->status()) {
++    case SyncEngine::Status::kStarting:
++    case SyncEngine::Status::kSyncing:
++    case SyncEngine::Status::kUpToDate:
++    case SyncEngine::Status::kRetrying:
++    case SyncEngine::Status::kAsking:
++      return true;
++    case SyncEngine::Status::kRemoved:
++    case SyncEngine::Status::kStopped:
++    case SyncEngine::Status::kCannotSave:
++      return false;
++  }
++}
++
++const StateMark& SyncService::state_mark() const {
++  return mark_;
++}
++
+ void SyncService::ChangeBookmarks(
+     std::vector<mojom::BookmarkChangePtr> changes) {
+   CHECK(engine_);
+@@ -210,6 +237,10 @@ bool SyncService::StartEngine(SyncFile::Contents contents) {
+   std::optional<mojo_base::BigBuffer> state;
+   if (contents.state && !forget_state_) {
+     state.emplace(*contents.state);
++    mark_ = contents.mark;
++  } else {
++    mark_ = {};
++    crypto::RandBytes(mark_.origin);
+   }
+   forget_state_ = false;
+   const Member& member = keys_->member();
+@@ -242,9 +273,10 @@ void SyncService::SaveEntries(const SyncEngine::Entries& entries, Saved saved) {
+ }
+ 
+ void SyncService::SaveState(mojo_base::BigBuffer sealed, Saved saved) {
++  ++mark_.count;
+   const base::span<const uint8_t> bytes = sealed;
+   file_.AsyncCall(&SyncFile::SaveState)
+-      .WithArgs(std::vector<uint8_t>(bytes.begin(), bytes.end()))
++      .WithArgs(std::vector<uint8_t>(bytes.begin(), bytes.end()), mark_)
+       .Then(std::move(saved));
+ }
+ 
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index a3e9e7667e4fccd2609dad8eaba4ecae2249e918..d6632166920665c79ffc9056c6d96d3c5feaeb17 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -13,13 +13,13 @@
+ #include "base/memory/raw_ref.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/observer_list.h"
+-#include "base/observer_list_types.h"
+ #include "base/threading/sequence_bound.h"
+ #include "base/timer/timer.h"
+ #include "base/types/expected.h"
+ #include "chrome/browser/stainless_sync/sync_engine.h"
+ #include "chrome/browser/stainless_sync/sync_file.h"
+ #include "chrome/browser/stainless_sync/sync_setup.h"
++#include "chrome/browser/stainless_sync/synced_bookmarks.h"
+ #include "components/keyed_service/core/keyed_service.h"
+ #include "components/stainless_sync/enclave/device_signer.h"
+ #include "services/network/public/cpp/network_connection_tracker.h"
+@@ -43,19 +43,11 @@ enum class SyncState {
+ // Syncs one profile as long as it is open, if it belongs to a group.
+ class SyncService
+     : public KeyedService,
++      public SyncedBookmarks,
+       public SyncEngine::Client,
+       public network::NetworkConnectionTracker::NetworkConnectionObserver {
+  public:
+-  class Observer : public base::CheckedObserver {
+-   public:
+-    // The state, the engine's status or the group.
+-    virtual void OnSyncChanged() {}
+-    // See SyncEngine::Client.
+-    virtual void OnSyncedBookmarks(
+-        const std::vector<mojom::BookmarkPtr>& bookmarks) {}
+-    virtual void OnBookmarkChangesRefused(
+-        const std::vector<mojom::BookmarkChangePtr>& changes) {}
+-  };
++  using Observer = SyncedBookmarks::Observer;
+ 
+   SyncService(const base::FilePath& path,
+               std::unique_ptr<SyncPlatform> platform,
+@@ -64,8 +56,14 @@ class SyncService
+   SyncService& operator=(const SyncService&) = delete;
+   ~SyncService() override;
+ 
+-  void AddObserver(Observer* observer);
+-  void RemoveObserver(Observer* observer);
++  // SyncedBookmarks:
++  void AddObserver(Observer* observer) override;
++  void RemoveObserver(Observer* observer) override;
++  bool IsOff() const override;
++  bool TakesChanges() const override;
++  const StateMark& state_mark() const override;
++  // Only while it is on.
++  void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes) override;
+ 
+   SyncState state() const { return state_; }
+   // Only while it is on.
+@@ -73,7 +71,6 @@ class SyncService
+   const mojom::GroupState* group() const { return group_.get(); }
+ 
+   // Only while it is on.
+-  void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes);
+   void AnswerDeletions(bool accept);
+ 
+   // Only while it is off. First makes a group for the server at `address`,
+@@ -130,6 +127,7 @@ class SyncService
+   mojom::GroupStatePtr group_;
+   // The saved state is an old copy, so read everything again.
+   bool forget_state_ = false;
++  StateMark mark_;
+   int restarts_ = 0;
+   base::OneShotTimer restart_timer_;
+ 
+diff --git a/chrome/browser/stainless_sync/sync_service_unittest.cc b/chrome/browser/stainless_sync/sync_service_unittest.cc
+index 2260de3d09784658671dc79d93081442c4d50bbc..e6ed604a12307faeb6ab11b6456e0030555fc512 100644
+--- a/chrome/browser/stainless_sync/sync_service_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_service_unittest.cc
+@@ -330,14 +330,19 @@ TEST_F(StainlessSyncServiceTest, KeepsWhatItSynced) {
+   Add(7, "One");
+   Run(base::Seconds(5));
+   EXPECT_EQ(world_.batches.size(), 1u);
++  const StateMark first_mark = service_->state_mark();
+   // Not sent, but stored.
+   world_.is_online = false;
+   Add(8, "Two");
+   Run(base::Seconds(5));
++  const StateMark mark = service_->state_mark();
++  EXPECT_FALSE(first_mark.Follows(mark));
+   End();
+ 
+   Start();
+   EXPECT_EQ(titles_, Titles({"One", "Two"}));
++  // This state comes after all that were saved before.
++  EXPECT_TRUE(service_->state_mark().Follows(mark));
+   EXPECT_EQ(world_.batches.size(), 1u);
+   world_.is_online = true;
+   Run(base::Minutes(1));
+@@ -418,9 +423,11 @@ TEST_F(StainlessSyncServiceTest, ReadsEverythingAgainAfterAnOldCopy) {
+ 
+   Start();
+   EXPECT_EQ(status(), Status::kStopped);
++  const StateMark old_mark = service_->state_mark();
+   Run(base::Seconds(6));
+   EXPECT_EQ(status(), Status::kUpToDate);
+   EXPECT_EQ(titles_, Titles({"One", "Two", "Three"}));
++  EXPECT_NE(service_->state_mark().origin, old_mark.origin);
+   Add(10, "Four");
+   Run(base::Seconds(5));
+   EXPECT_EQ(world_.batches.size(), 3u);
+diff --git a/chrome/browser/stainless_sync/synced_bookmarks.h b/chrome/browser/stainless_sync/synced_bookmarks.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c9df3b94389687efc7b84547f18467fe590d78f
+--- /dev/null
++++ b/chrome/browser/stainless_sync/synced_bookmarks.h
+@@ -0,0 +1,47 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNCED_BOOKMARKS_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNCED_BOOKMARKS_H_
++
++#include <vector>
++
++#include "base/observer_list_types.h"
++#include "chrome/browser/stainless_sync/state_mark.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++
++namespace stainless_sync {
++
++// The part of SyncService that has to do with bookmarks.
++class SyncedBookmarks {
++ public:
++  class Observer : public base::CheckedObserver {
++   public:
++    // The state, the engine's status or the group.
++    virtual void OnSyncChanged() {}
++    // See SyncEngine::Client.
++    virtual void OnSyncedBookmarks(
++        const std::vector<mojom::BookmarkPtr>& bookmarks) {}
++    virtual void OnBookmarkChangesRefused(
++        const std::vector<mojom::BookmarkChangePtr>& changes) {}
++  };
++
++  virtual void AddObserver(Observer* observer) = 0;
++  virtual void RemoveObserver(Observer* observer) = 0;
++
++  // This profile does not sync.
++  virtual bool IsOff() const = 0;
++  // Otherwise changes get lost.
++  virtual bool TakesChanges() const = 0;
++  // Of the last state that was saved.
++  virtual const StateMark& state_mark() const = 0;
++  // OnSyncedBookmarks() follows once they are saved.
++  virtual void ChangeBookmarks(
++      std::vector<mojom::BookmarkChangePtr> changes) = 0;
++
++ protected:
++  virtual ~SyncedBookmarks() = default;
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNCED_BOOKMARKS_H_
+diff --git a/components/stainless_sync/bookmarks.cc b/components/stainless_sync/bookmarks.cc
+index abbdabca45fdb13b4a990498dcfeadbd0213ac2d..ed5b34cb243216db3a28b7f76d7030af19403e31 100644
+--- a/components/stainless_sync/bookmarks.cc
++++ b/components/stainless_sync/bookmarks.cc
+@@ -20,10 +20,6 @@ namespace {
+ 
+ constexpr size_t kIdSize = std::tuple_size_v<Id>;
+ 
+-bool IsPermanent(const Id& id) {
+-  return id == kBookmarkBar || id == kOtherBookmarks || id == kMobileBookmarks;
+-}
+-
+ const Records::Value* GetField(const Records& records,
+                                const Id& id,
+                                BookmarkField field) {
+@@ -66,7 +62,7 @@ std::vector<std::vector<Id>> FindCircles(const std::map<Id, Item>& items) {
+     std::vector<Id> path;
+     std::set<Id> on_path;
+     Id id = start;
+-    while (!IsPermanent(id) && !done.contains(id)) {
++    while (!IsPermanentFolder(id) && !done.contains(id)) {
+       if (!on_path.insert(id).second) {
+         circles.emplace_back(std::ranges::find(path, id), path.end());
+         break;
+@@ -148,7 +144,7 @@ std::vector<uint8_t> PositionBetween(base::span<const uint8_t> before,
+ BookmarkTree ReadBookmarks(const Records& records) {
+   std::map<Id, Item> items;
+   for (const Id& id : records.List()) {
+-    if (IsPermanent(id)) {
++    if (IsPermanentFolder(id)) {
+       continue;
+     }
+     Item& item = items[id];
+@@ -158,7 +154,7 @@ BookmarkTree ReadBookmarks(const Records& records) {
+     }
+   }
+   const auto existing = [&](const Id& folder) {
+-    return IsPermanent(folder) ||
++    return IsPermanentFolder(folder) ||
+                    (items.contains(folder) && IsFolder(records, folder))
+                ? folder
+                : kOtherBookmarks;
+@@ -240,10 +236,10 @@ BookmarkEditor::~BookmarkEditor() = default;
+ 
+ bool BookmarkEditor::Put(const Bookmark& bookmark, uint64_t unix_milliseconds) {
+   const Id& id = bookmark.id;
+-  if (IsPermanent(id)) {
++  if (IsPermanentFolder(id)) {
+     return false;
+   }
+-  for (Id folder = bookmark.folder; !IsPermanent(folder);
++  for (Id folder = bookmark.folder; !IsPermanentFolder(folder);
+        folder = folder_of_.at(folder)) {
+     if (folder == id || !folder_of_.contains(folder) ||
+         !IsFolder(*records_, folder)) {
+diff --git a/components/stainless_sync/bookmarks.h b/components/stainless_sync/bookmarks.h
+index 2eb62aa7b1c07a0773c5eea30b30ce9866114efe..5b5598e7d18495a4b568d2d3fa249958e9bf7c0a 100644
+--- a/components/stainless_sync/bookmarks.h
++++ b/components/stainless_sync/bookmarks.h
+@@ -36,6 +36,10 @@ inline constexpr Id kBookmarkBar = {1};
+ inline constexpr Id kOtherBookmarks = {2};
+ inline constexpr Id kMobileBookmarks = {3};
+ 
++constexpr bool IsPermanentFolder(const Id& id) {
++  return id == kBookmarkBar || id == kOtherBookmarks || id == kMobileBookmarks;
++}
++
+ // The folder and the order in it are one field, so that they never come from
+ // different devices.
+ struct BookmarkPlace {

@@ -681,12 +681,13 @@ fn check_second_window(driver: &Driver, session: &str, url: &str) -> Result<()> 
 }
 
 const SYNTHETIC_BOOKMARK: &str = "Stainless synthetic bookmark";
+const SYNCED_BOOKMARK: &str = "Stainless synced bookmark";
 
-/// The addresses saved under the synthetic bookmark's title, read through the bookmark
-/// manager's own API. With `create`, first saves that address on the bookmarks bar.
+/// The addresses saved under `title`, read through the bookmark manager's own API. With `create`, first saves that address on the bookmarks bar.
 fn synthetic_bookmarks(
     driver: &Driver,
     session: &str,
+    title: &str,
     create: Option<&str>,
 ) -> Result<Vec<String>> {
     driver.post(session, "/url", json!({"url": "chrome://bookmarks/"}))?;
@@ -707,7 +708,7 @@ fn synthetic_bookmarks(
                     search();
                 }
             "#,
-            "args": [SYNTHETIC_BOOKMARK, create]
+            "args": [title, create]
         }),
     )?;
     ensure!(
@@ -1553,6 +1554,8 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
     let workers = || worker_processes("stainless_sync.mojom.SyncWorker", profile);
     let file = profile.join("Default/Stainless Sync");
 
+    let bookmarked = "http://127.0.0.1:1/synced";
+    synthetic_bookmarks(driver, session, SYNCED_BOOKMARK, Some(bookmarked))?;
     driver.post(session, "/url", json!({"url": "chrome://sync/"}))?;
     run(
         "opening the page",
@@ -1605,6 +1608,58 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         workers()? == 1 && file.is_file(),
         "Sync has no process of its own, or no file"
     );
+    let until = |what: &str, ready: &dyn Fn() -> Result<bool>| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready()? {
+            ensure!(Instant::now() < deadline, "Sync, waited for {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    };
+    let batches = || -> Result<u32> {
+        let count = output(
+            Command::new("/usr/bin/sqlite3")
+                .arg("-readonly")
+                .arg(&database)
+                .arg("SELECT count(*) FROM batches"),
+        )?;
+        Ok(count.trim().parse()?)
+    };
+    // Chromium writes this file a few seconds after a change.
+    let stored = |agreed: bool| -> Result<bool> {
+        let path = profile.join("Default/Bookmarks");
+        if !path.exists() {
+            return Ok(false);
+        }
+        let file: Value = serde_json::from_slice(&fs::read(path)?)?;
+        Ok(
+            bookmarks_bar_addresses(&file, SYNCED_BOOKMARK) == [bookmarked]
+                && file["roots"]["bookmark_bar"]["meta_info"]["stainless_sync"].is_string()
+                    == agreed,
+        )
+    };
+    until("the bookmark on the server", &|| Ok(batches()? > 0))?;
+    until("the bookmarks that both sides have", &|| stored(true))?;
+    for data in [database.clone(), folder.path().join("sync.db-wal")] {
+        let bytes = fs::read(data).unwrap_or_default();
+        for text in [SYNCED_BOOKMARK, bookmarked] {
+            ensure!(
+                !bytes
+                    .windows(text.len())
+                    .any(|part| part == text.as_bytes()),
+                "The sync server can read a bookmark"
+            );
+        }
+    }
+    let before = batches()?;
+    synthetic_bookmarks(
+        driver,
+        session,
+        "Stainless second synced bookmark",
+        Some("http://127.0.0.1:1/second-synced"),
+    )?;
+    until("a new bookmark on the server", &|| Ok(batches()? > before))?;
+    driver.post(session, "/url", json!({"url": "chrome://sync/"}))?;
     driver.post(session, "/refresh", json!({}))?;
     run(
         "turning it off",
@@ -1617,15 +1672,9 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
     "#,
     )?;
     ensure!(!file.exists(), "Turning sync off left its file");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while workers()? != 0 {
-        ensure!(
-            Instant::now() < deadline,
-            "Turning sync off left its process"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Ok(())
+    until("its process to end", &|| Ok(workers()? == 0))?;
+    // The bookmarks stay.
+    until("the bookmarks without sync", &|| stored(false))
 }
 
 /// Creates a vault and uses it on its own page. macOS cannot ask for the user here, so everything that
@@ -3507,7 +3556,8 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     );
     let bookmarked = fixture.url("/second");
     ensure!(
-        synthetic_bookmarks(&driver, &session, Some(&bookmarked))? == [bookmarked.as_str()],
+        synthetic_bookmarks(&driver, &session, SYNTHETIC_BOOKMARK, Some(&bookmarked))?
+            == [bookmarked.as_str()],
         "The bookmark manager did not save the synthetic bookmark"
     );
     session.close()?;
@@ -3635,7 +3685,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         "Normal-profile cookie did not survive restart or Incognito isolation"
     );
     ensure!(
-        synthetic_bookmarks(&driver, &session, None)? == [bookmarked.as_str()],
+        synthetic_bookmarks(&driver, &session, SYNTHETIC_BOOKMARK, None)? == [bookmarked.as_str()],
         "The synthetic bookmark did not survive the browser restarts"
     );
     check_certificate_warning(&driver, &session, tls_port, true)?;
