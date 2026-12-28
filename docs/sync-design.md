@@ -141,6 +141,10 @@ Each entry has the hash of the one before and the signature of a member. Every d
    right one.
 4. The new Mac shows what will change before it changes anything: what it gets, what it adds, and duplicates.
 
+If the connection fails in between, both Macs go on once it is back, as long as the code works. The code ends on the paired
+Mac after 9 minutes, so that there is time to add the new one. If the new Mac did not hear of the yes in time, it is in
+the list but does not sync. The paired Mac says so, and it has to be removed there.
+
 The code has 128 random bits, so the server cannot guess it. A shorter code would need another protocol (PAKE). If
 someone gets the code, they still need step 3.
 
@@ -322,7 +326,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
 5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
    worker, the browser's requests to the server, the engine that decides when to send and read, and the file and
    service of a profile, which can also make a new group, are *in the source*. `chrome://sync` makes a group and turns
-   sync off, and the browser's bookmarks sync. No menu links to it, because a second device cannot join yet
+   sync off, and the browser's bookmarks sync. Pairing is *in the source* without its page. No menu links to it, because a second device
+   cannot join yet
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault
