@@ -327,6 +327,11 @@ the group that was never let in cannot replace the key. Two vaults can make a ke
 vaults then keep both, and use the one with the higher ID. An approval only counts if it is sealed with the last key, so a
 vault that left has to ask again.
 
+**Copies of a vault** on two devices have the same ID and key pair, but each can replace its recovery key. A vault that
+finds other public keys in its own field 2 keeps them if the key pair is its own, and field 3 has an approval for exactly
+them, sealed with a key of the last generation. An older approval can be for a recovery key that was replaced, so the
+vault then writes its own again.
+
 **With all devices lost,** a new vault opens field 3 of a lost one with the recovery key of that vault. The approval has to
 be for exactly that vault.
 
