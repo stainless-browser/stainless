@@ -1559,7 +1559,7 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
 
     let bookmarked = "http://127.0.0.1:1/synced";
     synthetic_bookmarks(driver, session, SYNCED_BOOKMARK, Some(bookmarked))?;
-    driver.post(session, "/url", json!({"url": "chrome://sync/"}))?;
+    driver.post(session, "/url", json!({"url": "stainless://sync/"}))?;
     run(
         "opening the page",
         "await until(() => state() === 'off'); return {};",
@@ -1694,7 +1694,7 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         Ok(agreed_font_size()? == "17")
     })?;
     set_font_size(16)?;
-    driver.post(session, "/url", json!({"url": "chrome://sync/"}))?;
+    driver.post(session, "/url", json!({"url": "stainless://sync/"}))?;
     driver.post(session, "/refresh", json!({}))?;
     run(
         "turning it off",
@@ -1786,7 +1786,7 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         }),
     )?;
     ensure!(deleted["error"].is_null(), "Cannot delete it: {deleted}");
-    driver.post(session, "/url", json!({"url": "chrome://sync/"}))?;
+    driver.post(session, "/url", json!({"url": "stainless://sync/"}))?;
     // It is sent after 10 seconds, in which the user can undo it.
     run(
         "restoring a deleted bookmark",
@@ -1937,7 +1937,7 @@ fn check_vault(
     let workers = || worker_processes("stainless_vault.mojom.VaultWorker", profile);
     let file = profile.join("Default/Stainless Vault");
 
-    driver.post(session, "/url", json!({"url": "chrome://vault/"}))?;
+    driver.post(session, "/url", json!({"url": "stainless://vault/"}))?;
     run(
         "creating",
         r#"
@@ -2214,7 +2214,7 @@ fn check_vault(
         form == json!([false, false, false]),
         "The vault filled a form without the user: {form}"
     );
-    driver.post(session, "/url", json!({"url": "chrome://vault/"}))?;
+    driver.post(session, "/url", json!({"url": "stainless://vault/"}))?;
     let unlocked = run(
         "using it again",
         r#"

@@ -176,7 +176,7 @@ Any device can remove any other, after Touch ID or the password. If the server d
 **A removed device keeps what it already received.** The app says this and suggests changing passwords if the vault was
 synced. Nothing is wiped remotely, because a stolen Mac that is offline would not obey.
 
-**Devices** on `chrome://sync` shows each device's name, when it joined and when it last changed something, by its own
+**Devices** on `stainless://sync` shows each device's name, when it joined and when it last changed something, by its own
 clock. A device that only reads leaves no trace there. Each device can rename itself.
 
 ## Changes and conflicts
@@ -330,7 +330,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
    ask before large deletions, and folders (*in the source*)
 5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
    worker, the browser's requests to the server, the engine that decides when to send and read, and the file and
-   service of a profile, which can also make a new group, are *in the source*. `chrome://sync` makes a group and turns
+   service of a profile, which can also make a new group, are *in the source*. `stainless://sync` makes a group and turns
    sync off, adds and joins devices, and asks before large deletions. The browser's bookmarks sync. Snapshots keep the
    server small, and **Devices** lists, renames and removes devices. No menu links to the page before someone else has
    reviewed the keys and the list of members

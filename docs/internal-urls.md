@@ -13,12 +13,15 @@ queries and fragments:
 
 `settings`, `password-manager`, `history`, `downloads`, `bookmarks`,
 `extensions`, `version`, `policy`, `components`, `credits`,
-`certificate-manager`, `chrome-urls`, `about`, `help`, `search` and `whats-new`.
+`certificate-manager`, `chrome-urls`, `about`, `help`, `search`, `sync`, `vault` and
+`whats-new`.
 
 `stainless://search` is the optional [Stainless Search](search-aggregator.md) page. Unlike
 most other hosts it is a Stainless page, not a renamed Chromium one.
 `stainless://whats-new` is also a Stainless page: the
 [release notes](install-macos.md#whats-new) built into the browser.
+`stainless://vault` opens the [vault](vault.md) and `stainless://sync` the page for
+[sync](sync-server.md). preview.18 and older know the vault only as `chrome://vault`, which still works.
 
 Availability still follows the canonical native page; aliases do not enable
 disabled or unavailable features.

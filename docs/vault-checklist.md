@@ -11,7 +11,7 @@ password, a recovery key or a screenshot that shows one.
 
 | # | Do | Expect |
 | --- | --- | --- |
-| 1 | Create a vault with Touch ID at `chrome://vault`, lock it and unlock it | Unlocking asks once, and the prompt names Stainless |
+| 1 | Create a vault with Touch ID at `stainless://vault` (up to preview.18: `chrome://vault`), lock it and unlock it | Unlocking asks once, and the prompt names Stainless |
 | 2 | Sign in to a website with a test account and accept the offer to save | The password is in the vault, not in Password Manager |
 | 3 | Sign out, go back and click the user name field | The account is offered. Choosing it fills both fields |
 | 4 | Lock the vault and click the field again | **Unlock vault** is offered, and after the prompt the account |
