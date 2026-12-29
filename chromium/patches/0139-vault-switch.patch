@@ -1,0 +1,1146 @@
+diff --git a/chrome/browser/stainless_sync/vault_bridge.cc b/chrome/browser/stainless_sync/vault_bridge.cc
+index a000df576d0b618513fad3b04af70c54f0bb8cf4..0aed10d845c0330fdce7a0fdde6b2dfb08f9463b 100644
+--- a/chrome/browser/stainless_sync/vault_bridge.cc
++++ b/chrome/browser/stainless_sync/vault_bridge.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "chrome/browser/stainless_sync/vault_bridge.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "base/containers/to_vector.h"
+@@ -36,6 +37,23 @@ mojom::StampPtr ToSync(const vault::ItemStampPtr& stamp) {
+   return result;
+ }
+ 
++std::vector<vault::SharingRecordPtr> RecordsToVault(
++    const std::vector<mojom::VaultKeyRecordPtr>& records) {
++  std::vector<vault::SharingRecordPtr> result;
++  for (const mojom::VaultKeyRecordPtr& record : records) {
++    result.push_back(vault::SharingRecord::New(record->id, record->value));
++  }
++  return result;
++}
++
++const mojom::VaultKeyRecord* Find(
++    const std::vector<mojom::VaultKeyRecordPtr>& records,
++    const Id& vault_id) {
++  const auto record =
++      std::ranges::find(records, vault_id, &mojom::VaultKeyRecord::id);
++  return record == records.end() ? nullptr : record->get();
++}
++
+ }  // namespace
+ 
+ VaultBridge::VaultBridge(SyncedData& synced,
+@@ -43,6 +61,7 @@ VaultBridge::VaultBridge(SyncedData& synced,
+     : synced_(synced), vault_(vault) {
+   sync_observation_.Observe(&synced);
+   vault_observation_.Observe(&vault);
++  MergeAfter(kDelay);
+ }
+ 
+ VaultBridge::~VaultBridge() = default;
+@@ -54,6 +73,100 @@ void VaultBridge::Shutdown() {
+   vault_observation_.Reset();
+ }
+ 
++void VaultBridge::AddObserver(Observer* observer) {
++  observers_.AddObserver(observer);
++}
++
++void VaultBridge::RemoveObserver(Observer* observer) {
++  observers_.RemoveObserver(observer);
++}
++
++void VaultBridge::TurnOn(ResultCallback callback) {
++  if (sharing_ != Sharing::kOff || !synced_->TakesChanges()) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  synced_->GetVault(base::BindOnce(&VaultBridge::OnVaultToTurnOn,
++                                   weak_factory_.GetWeakPtr(),
++                                   std::move(callback)));
++}
++
++void VaultBridge::OnVaultToTurnOn(ResultCallback callback,
++                                  mojom::VaultDataPtr data) {
++  if (!data) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  const bool others_share = std::ranges::any_of(
++      data->wrapped_keys,
++      [&](const auto& record) { return record->id != vault_->vault_id(); });
++  vault_->StartSharing(/*is_first=*/!others_share, std::move(callback));
++}
++
++void VaultBridge::LetIn(const SharingDevice& device,
++                        const std::string& name,
++                        ResultCallback callback) {
++  if (!std::ranges::contains(waiting_, device) || !synced_->TakesChanges()) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  vault_->LetVaultIn(
++      vault::SharingRecord::New(device.vault_id, requests_.at(device.vault_id)),
++      name,
++      base::BindOnce(&VaultBridge::OnLetIn, weak_factory_.GetWeakPtr(),
++                     device.vault_id, std::move(callback)));
++}
++
++void VaultBridge::OnLetIn(const stainless_vault::ItemId& vault_id,
++                          ResultCallback callback,
++                          VaultResult result,
++                          const std::optional<std::vector<uint8_t>>& keys) {
++  if (!keys) {
++    std::move(callback).Run(result);
++    return;
++  }
++  std::vector<mojom::NewVaultKeyRecordPtr> records;
++  records.push_back(mojom::NewVaultKeyRecord::New(
++      mojom::VaultKeyField::kWrappedKey, vault_id, *keys));
++  synced_->ChangeVault(
++      {}, std::move(records),
++      base::BindOnce(
++          [](ResultCallback callback,
++             std::optional<std::vector<mojom::StampPtr>> stamps) {
++            std::move(callback).Run(stamps ? VaultResult::kOk
++                                           : VaultResult::kFailed);
++          },
++          std::move(callback)));
++}
++
++void VaultBridge::Accept(const SharingDevice& device,
++                         const std::string& name,
++                         ResultCallback callback) {
++  if (let_in_by_ != device) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  vault_->AcceptKeys(offered_keys_, name, std::move(callback));
++}
++
++void VaultBridge::TurnOff(ResultCallback callback) {
++  // The next merge deletes what sync has about this vault.
++  vault_->StopSharing(std::move(callback));
++}
++
++void VaultBridge::SetSharing(Sharing sharing) {
++  sharing_ = sharing;
++  if (sharing != Sharing::kOn) {
++    waiting_.clear();
++    requests_.clear();
++  }
++  if (sharing != Sharing::kWaiting) {
++    let_in_by_.reset();
++    offered_keys_.clear();
++  }
++  observers_.Notify(&Observer::OnVaultSharingChanged);
++}
++
+ void VaultBridge::AnswerDeletions(bool accept) {
+   if (!deleted_items_) {
+     return;
+@@ -66,6 +179,11 @@ void VaultBridge::AnswerDeletions(bool accept) {
+ void VaultBridge::OnSyncChanged() {
+   if (synced_->IsOff()) {
+     deleted_items_.reset();
++    if (sharing_ != Sharing::kUnknown) {
++      SetSharing(Sharing::kUnknown);
++    }
++  } else if (sharing_ == Sharing::kUnknown && synced_->TakesChanges()) {
++    MergeAfter(kDelay);
+   }
+ }
+ 
+@@ -78,6 +196,9 @@ void VaultBridge::OnVaultChanged() {
+     // The next merge asks again.
+     deleted_items_.reset();
+     answered_ = 0;
++    if (sharing_ != Sharing::kUnknown) {
++      SetSharing(Sharing::kUnknown);
++    }
+     return;
+   }
+   MergeAfter(kDelay);
+@@ -109,9 +230,88 @@ void VaultBridge::OnSyncedItems(mojom::VaultDataPtr data) {
+     Done();
+     return;
+   }
++  std::vector<vault::SharingRecordPtr> vaults = RecordsToVault(data->vaults);
++  std::vector<vault::SharingRecordPtr> keys =
++      RecordsToVault(data->wrapped_keys);
++  vault_->CheckSharing(
++      std::move(vaults), std::move(keys),
++      base::BindOnce(&VaultBridge::OnSharingChecked, weak_factory_.GetWeakPtr(),
++                     std::move(data)));
++}
++
++void VaultBridge::OnSharingChecked(mojom::VaultDataPtr data,
++                                   vault::SharingStatusPtr status) {
++  if (!status) {
++    // The vault waits for the user, or is locked now.
++    TryAgain();
++    return;
++  }
++  const Id& own_id = vault_->vault_id();
++  std::vector<mojom::NewVaultKeyRecordPtr> records;
++  if (!status->shares) {
++    // Another Mac can have a copy of this vault that still shares.
++    if (const auto* own = Find(data->vaults, own_id); own && own->is_this) {
++      records.push_back(mojom::NewVaultKeyRecord::New(
++          mojom::VaultKeyField::kVault, own_id, std::nullopt));
++    }
++  }
++  if (status->own_vault) {
++    records.push_back(mojom::NewVaultKeyRecord::New(
++        mojom::VaultKeyField::kVault, own_id, std::move(*status->own_vault)));
++  }
++  if (status->own_keys) {
++    records.push_back(
++        mojom::NewVaultKeyRecord::New(mojom::VaultKeyField::kWrappedKey, own_id,
++                                      std::move(*status->own_keys)));
++  }
++
++  waiting_.clear();
++  requests_.clear();
++  for (const Id& id : status->waiting) {
++    // It comes from this list.
++    const mojom::VaultKeyRecord* vault = Find(data->vaults, id);
++    waiting_.push_back({.vault_id = id, .device = vault->device});
++    requests_[id] = vault->value;
++  }
++  let_in_by_.reset();
++  if (status->can_accept) {
++    const mojom::VaultKeyRecord* keys = Find(data->wrapped_keys, own_id);
++    let_in_by_ = {.vault_id = own_id, .device = keys->device};
++    offered_keys_ = keys->value;
++  }
++  SetSharing(!status->shares    ? Sharing::kOff
++             : status->has_keys ? Sharing::kOn
++                                : Sharing::kWaiting);
++
++  if (records.empty()) {
++    StartMerge(std::move(data->items));
++    return;
++  }
++  synced_->ChangeVault(
++      {}, std::move(records),
++      base::BindOnce(&VaultBridge::OnKeysSent, weak_factory_.GetWeakPtr(),
++                     std::move(data->items)));
++}
++
++void VaultBridge::OnKeysSent(
++    std::vector<mojom::VaultItemPtr> items,
++    std::optional<std::vector<mojom::StampPtr>> stamps) {
++  if (!stamps) {
++    LOG(WARNING) << "Sync could not save the keys of the vault";
++    TryAgain();
++    return;
++  }
++  StartMerge(std::move(items));
++}
++
++void VaultBridge::StartMerge(std::vector<mojom::VaultItemPtr> synced) {
++  if (sharing_ != Sharing::kOn) {
++    Done();
++    return;
++  }
+   std::vector<vault::SyncedItemPtr> items;
+-  items.reserve(data->items.size());
+-  for (mojom::VaultItemPtr& item : data->items) {
++  items.reserve(synced.size());
++  for (mojom::VaultItemPtr& item : synced) {
+     items.push_back(vault::SyncedItem::New(item->id, std::move(item->sealed),
+                                            ToVault(item->stamp)));
+   }
+@@ -121,18 +321,25 @@ void VaultBridge::OnSyncedItems(mojom::VaultDataPtr data) {
+ }
+ 
+ void VaultBridge::OnMergeStarted(vault::StartedMergePtr merge) {
+-  deleted_items_.reset();
++  if (std::exchange(deleted_items_, std::nullopt)) {
++    observers_.Notify(&Observer::OnVaultSharingChanged);
++  }
+   if (merge && !merge->unreadable.empty()) {
+     LOG(WARNING) << "Sync: this vault cannot read " << merge->unreadable.size()
+                  << " items of others";
+   }
+-  if (!merge || !merge->has_changes) {
++  if (!merge) {
++    TryAgain();
++    return;
++  }
++  if (!merge->has_changes) {
+     Done();
+     return;
+   }
+   const size_t deleted = merge->remove.size();
+   if (IsLargeDeletion(deleted, merge->item_count) && deleted > answered_) {
+     deleted_items_ = deleted;
++    observers_.Notify(&Observer::OnVaultSharingChanged);
+     Done();
+     return;
+   }
+@@ -156,8 +363,7 @@ void VaultBridge::OnSent(std::optional<std::vector<mojom::StampPtr>> stamps) {
+   if (!stamps) {
+     LOG(WARNING) << "Sync could not save changes of the vault. They are "
+                     "compared again.";
+-    MergeAfter(kRetryDelay);
+-    Done();
++    TryAgain();
+     return;
+   }
+   // An answer is only for deletions that the user was asked about.
+@@ -170,12 +376,17 @@ void VaultBridge::OnSent(std::optional<std::vector<mojom::StampPtr>> stamps) {
+ void VaultBridge::OnMerged(VaultResult result) {
+   if (result == VaultResult::kOk) {
+     answered_ = 0;
+-  } else {
+-    // It is locked, or its recovery key is being replaced.
+-    LOG(WARNING) << "Sync: the vault could not take changes. They are compared "
+-                    "again.";
+-    MergeAfter(kRetryDelay);
++    Done();
++    return;
+   }
++  // It is locked, or its recovery key is being replaced.
++  LOG(WARNING) << "Sync: the vault could not take changes. They are compared "
++                  "again.";
++  TryAgain();
++}
++
++void VaultBridge::TryAgain() {
++  MergeAfter(kRetryDelay);
+   Done();
+ }
+ 
+diff --git a/chrome/browser/stainless_sync/vault_bridge.h b/chrome/browser/stainless_sync/vault_bridge.h
+index fe0fb7f2d71c6695bf3ca918e313e54ba8422379..de1524a744449f5f1067f4979078ee40727f32a8 100644
+--- a/chrome/browser/stainless_sync/vault_bridge.h
++++ b/chrome/browser/stainless_sync/vault_bridge.h
+@@ -4,26 +4,41 @@
+ #define CHROME_BROWSER_STAINLESS_SYNC_VAULT_BRIDGE_H_
+ 
+ #include <cstdint>
++#include <map>
+ #include <optional>
++#include <string>
+ #include <vector>
+ 
+ #include "base/memory/raw_ref.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/observer_list.h"
++#include "base/observer_list_types.h"
+ #include "base/scoped_observation.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "chrome/browser/stainless_sync/synced_data.h"
+ #include "chrome/browser/stainless_vault/vault_service.h"
+ #include "components/keyed_service/core/keyed_service.h"
++#include "components/stainless_sync/types.h"
+ 
+ namespace stainless_sync {
+ 
++// Another device that has to do with the shared keys. Its signature is on what
++// it wrote. Its name comes from SyncService.
++struct SharingDevice {
++  bool operator==(const SharingDevice&) const = default;
++
++  stainless_vault::ItemId vault_id = {};
++  Id device = {};
++};
++
+ // Merges the items of an open vault with those that sync has, each time one of
+ // them changes. Both sides are encrypted here. It does nothing for a vault that
+ // does not share its items.
+ //
+ // First sync saves what is new in the vault, and then the vault what is new in
+ // sync. If the browser ends in between, the next merge finds both versions.
++// It also lets vaults get the shared keys from each other, with the user's yes.
+ class VaultBridge : public KeyedService,
+                     public SyncedData::Observer,
+                     public stainless_vault::VaultService::Observer {
+@@ -36,6 +51,41 @@ class VaultBridge : public KeyedService,
+   VaultBridge& operator=(const VaultBridge&) = delete;
+   ~VaultBridge() override;
+ 
++  class Observer : public base::CheckedObserver {
++   public:
++    // Anything below.
++    virtual void OnVaultSharingChanged() = 0;
++  };
++  void AddObserver(Observer* observer);
++  void RemoveObserver(Observer* observer);
++
++  enum class Sharing {
++    // The vault is locked, or sync does not work now.
++    kUnknown,
++    kOff,
++    // Until another vault lets this one in.
++    kWaiting,
++    kOn,
++  };
++  Sharing sharing() const { return sharing_; }
++  // The vaults that wait for this one.
++  const std::vector<SharingDevice>& waiting() const { return waiting_; }
++  // The device that let this vault in, until the user agrees to it.
++  const std::optional<SharingDevice>& let_in_by() const { return let_in_by_; }
++
++  // These ask for Touch ID or the password, with `name` as the name of the
++  // device. They do nothing if it wrote something else since.
++  using ResultCallback = stainless_vault::VaultService::ResultCallback;
++  void TurnOn(ResultCallback callback);
++  void LetIn(const SharingDevice& device,
++             const std::string& name,
++             ResultCallback callback);
++  void Accept(const SharingDevice& device,
++              const std::string& name,
++              ResultCallback callback);
++  // Does not ask. All items stay in this vault.
++  void TurnOff(ResultCallback callback);
++
+   // Other devices deleted so many items that the user has to agree. Nothing is
+   // merged until then.
+   std::optional<size_t> deleted_items() const { return deleted_items_; }
+@@ -56,15 +106,36 @@ class VaultBridge : public KeyedService,
+   void MergeAfter(base::TimeDelta delay);
+   void Merge();
+   void OnSyncedItems(mojom::VaultDataPtr data);
++  void OnSharingChecked(mojom::VaultDataPtr data,
++                        stainless_vault::mojom::SharingStatusPtr status);
++  void OnKeysSent(std::vector<mojom::VaultItemPtr> items,
++                  std::optional<std::vector<mojom::StampPtr>> stamps);
++  void StartMerge(std::vector<mojom::VaultItemPtr> items);
+   void OnMergeStarted(stainless_vault::mojom::StartedMergePtr merge);
+   void OnSent(std::optional<std::vector<mojom::StampPtr>> stamps);
+   void OnMerged(stainless_vault::VaultResult result);
+   // Ends a merge.
+   void Done();
++  void TryAgain();
++
++  void OnVaultToTurnOn(ResultCallback callback, mojom::VaultDataPtr data);
++  void OnLetIn(const stainless_vault::ItemId& vault_id,
++               ResultCallback callback,
++               stainless_vault::VaultResult result,
++               const std::optional<std::vector<uint8_t>>& keys);
++  void SetSharing(Sharing sharing);
+ 
+   const raw_ref<SyncedData> synced_;
+   const raw_ref<stainless_vault::VaultService> vault_;
+ 
++  Sharing sharing_ = Sharing::kUnknown;
++  std::vector<SharingDevice> waiting_;
++  std::optional<SharingDevice> let_in_by_;
++  // What they wrote, by the vault it is about.
++  std::map<stainless_vault::ItemId, std::vector<uint8_t>> requests_;
++  std::vector<uint8_t> offered_keys_;
++  base::ObserverList<Observer> observers_;
++
+   bool is_merging_ = false;
+   // Something changed during a merge.
+   bool merges_again_ = false;
+diff --git a/chrome/browser/stainless_sync/vault_bridge_unittest.cc b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+index b29370e3b415c9c107554fd9494b0df6707b8bc1..6ed9c21b36d438bf9c56c95d931bf4ce8b9e3655 100644
+--- a/chrome/browser/stainless_sync/vault_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/browser/stainless_vault/vault_service_test_base.h"
+ #include "components/stainless_sync/records.h"
+ #include "components/stainless_sync/vault_items.h"
++#include "components/stainless_vault/sharing_records.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+ namespace stainless_sync {
+@@ -62,6 +63,16 @@ class FakeSync : public SyncedData {
+       data->items.push_back(mojom::VaultItem::New(
+           item.id, std::move(item.sealed), ToMojom(item.stamp)));
+     }
++    const auto list = [&](VaultKeyField field) {
++      std::vector<mojom::VaultKeyRecordPtr> result;
++      for (VaultKeyRecord& record : ListVaultKeyRecords(records, field)) {
++        result.push_back(mojom::VaultKeyRecord::New(
++            record.id, record.value, record.device, record.device == Id{1}));
++      }
++      return result;
++    };
++    data->vaults = list(VaultKeyField::kVault);
++    data->wrapped_keys = list(VaultKeyField::kWrappedKey);
+     if (std::exchange(is_slow, false)) {
+       waiting = base::BindOnce(std::move(callback), std::move(data));
+       return;
+@@ -81,7 +92,9 @@ class FakeSync : public SyncedData {
+       std::move(callback).Run(std::nullopt);
+       return;
+     }
+-    ++changes;
++    if (!items.empty()) {
++      ++changes;
++    }
+     std::vector<mojom::StampPtr> stamps;
+     for (const auto& item : items) {
+       VaultItemChange change;
+@@ -92,6 +105,15 @@ class FakeSync : public SyncedData {
+       const auto stamp = ChangeVaultItem(records, std::move(change), 1000);
+       stamps.push_back(stamp ? ToMojom(*stamp) : nullptr);
+     }
++    for (auto& key : keys) {
++      ++key_changes;
++      if (key->value) {
++        records.Set(key->id, static_cast<uint64_t>(key->field), *key->value,
++                    1000);
++      } else {
++        records.Delete(key->id, 1000);
++      }
++    }
+     std::move(callback).Run(std::move(stamps));
+     TellNews();
+   }
+@@ -111,6 +133,33 @@ class FakeSync : public SyncedData {
+     });
+   }
+ 
++  void SetKeyByOther(VaultKeyField field,
++                     const Id& vault_id,
++                     std::vector<uint8_t> value) {
++    Exchange([&](Records& other) {
++      other.Set(vault_id, static_cast<uint64_t>(field), std::move(value), 2000);
++    });
++  }
++  std::optional<VaultKeyRecord> Key(VaultKeyField field, const Id& vault_id) {
++    for (VaultKeyRecord& record : ListVaultKeyRecords(records, field)) {
++      if (record.id == vault_id) {
++        return std::move(record);
++      }
++    }
++    return std::nullopt;
++  }
++
++  // Without deleted ones.
++  std::vector<Id> Items() const {
++    std::vector<Id> items;
++    for (const VaultItem& item : ListVaultItems(records)) {
++      if (item.sealed) {
++        items.push_back(item.id);
++      }
++    }
++    return items;
++  }
++
+   std::vector<uint8_t> Sealed(const Id& id) const {
+     return *records.Get(id, 1);
+   }
+@@ -121,7 +170,9 @@ class FakeSync : public SyncedData {
+   bool is_complete = true;
+   bool can_save = true;
+   int reads = 0;
++  // Of items, and of keys.
+   int changes = 0;
++  int key_changes = 0;
+   // The next answer of GetVault() only comes when `waiting` runs.
+   bool is_slow = false;
+   base::OnceClosure waiting;
+@@ -161,10 +212,12 @@ class StainlessSyncVaultBridgeTest
+   }
+ 
+   void Share() {
++    Wait();
+     base::test::TestFuture<VaultResult> shared;
+-    service_->StartSharing(shared.GetCallback());
++    bridge_->TurnOn(shared.GetCallback());
+     ASSERT_EQ(shared.Get(), VaultResult::kOk);
+     Wait();
++    ASSERT_EQ(bridge_->sharing(), VaultBridge::Sharing::kOn);
+   }
+ 
+   void Wait(base::TimeDelta time = base::Seconds(4)) {
+@@ -214,7 +267,7 @@ TEST_F(StainlessSyncVaultBridgeTest, DoesNothingUnlessTheVaultShares) {
+   Wait();
+   EXPECT_EQ(sync_.changes, 0);
+   Share();
+-  EXPECT_EQ(sync_.records.List().size(), 1u);
++  EXPECT_EQ(sync_.Items().size(), 1u);
+ }
+ 
+ TEST_F(StainlessSyncVaultBridgeTest, SendsAndTakesChanges) {
+@@ -268,8 +321,8 @@ TEST_F(StainlessSyncVaultBridgeTest, MergesOnceTheVaultIsOpen) {
+ }
+ 
+ TEST_F(StainlessSyncVaultBridgeTest, WaitsForSync) {
+-  sync_.is_complete = false;
+   Share();
++  sync_.is_complete = false;
+   EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
+   Wait();
+   EXPECT_EQ(sync_.changes, 0);
+@@ -284,7 +337,7 @@ TEST_F(StainlessSyncVaultBridgeTest, WaitsForSync) {
+   Wait();
+   sync_.can_save = true;
+   Wait(base::Seconds(10));
+-  EXPECT_EQ(sync_.records.List().size(), 2u);
++  EXPECT_EQ(sync_.Items().size(), 2u);
+ 
+   sync_.is_off = true;
+   sync_.reads = 0;
+@@ -327,7 +380,7 @@ TEST_F(StainlessSyncVaultBridgeTest, SeesChangesDuringAMerge) {
+         base::DoNothing());
+   });
+   Wait();
+-  EXPECT_EQ(sync_.records.List().size(), 2u);
++  EXPECT_EQ(sync_.Items().size(), 2u);
+ }
+ 
+ // What sync says can be too old when it comes.
+@@ -359,7 +412,7 @@ TEST_F(StainlessSyncVaultBridgeTest, WaitsForANewRecoveryKey) {
+   slots.new_recovery_key = stainless_vault::mojom::RecoveryKind::kOneKey;
+   const auto setup = Change(slots);
+   ASSERT_EQ(service_->state(), VaultState::kConfirmingRecoveryKey);
+-  sync_.DeleteByOther({sync_.records.List()[0]});
++  sync_.DeleteByOther({sync_.Items()[0]});
+   Wait();
+   // The old key still opens the file.
+   service_->Lock();
+@@ -376,7 +429,7 @@ TEST_F(StainlessSyncVaultBridgeTest, AsksBeforeManyAreDeleted) {
+   }
+   Wait();
+   EXPECT_FALSE(bridge_->deleted_items());
+-  std::vector<Id> ids = sync_.records.List();
++  std::vector<Id> ids = sync_.Items();
+   ASSERT_EQ(ids.size(), 12u);
+   const Id last = ids.back();
+   ids.pop_back();
+@@ -396,7 +449,7 @@ TEST_F(StainlessSyncVaultBridgeTest, AsksBeforeManyAreDeleted) {
+   Wait();
+   EXPECT_FALSE(bridge_->deleted_items());
+   EXPECT_EQ(Items().size(), 12u);
+-  EXPECT_EQ(sync_.records.List().size(), 12u);
++  EXPECT_EQ(sync_.Items().size(), 12u);
+ 
+   // The answer was only for those. One more than the user knew of asks again.
+   sync_.DeleteByOther(ids);
+@@ -411,7 +464,207 @@ TEST_F(StainlessSyncVaultBridgeTest, AsksBeforeManyAreDeleted) {
+   Wait();
+   EXPECT_FALSE(bridge_->deleted_items());
+   EXPECT_TRUE(Items().empty());
+-  EXPECT_TRUE(sync_.records.List().empty());
++  EXPECT_TRUE(sync_.Items().empty());
++}
++
++// The other vault is only its keys.
++class StainlessSyncVaultBridgeSharingTest
++    : public StainlessSyncVaultBridgeTest {
++ protected:
++  using Sharing = VaultBridge::Sharing;
++
++  static constexpr Id kOther = {7};
++
++  VaultResult TurnOn() {
++    base::test::TestFuture<VaultResult> result;
++    bridge_->TurnOn(result.GetCallback());
++    return result.Get();
++  }
++  VaultResult TurnOff() {
++    base::test::TestFuture<VaultResult> result;
++    bridge_->TurnOff(result.GetCallback());
++    return result.Get();
++  }
++  VaultResult LetIn(const SharingDevice& device) {
++    base::test::TestFuture<VaultResult> result;
++    bridge_->LetIn(device, "Synthetic Mac", result.GetCallback());
++    return result.Get();
++  }
++  VaultResult Accept(const SharingDevice& device) {
++    base::test::TestFuture<VaultResult> result;
++    bridge_->Accept(device, "Synthetic Mac", result.GetCallback());
++    return result.Get();
++  }
++
++  stainless_vault::SharingVault OtherVault() const {
++    return *stainless_vault::MakeSharingVault(
++        kOther, other_secret_,
++        stainless_vault::MakeRecoverySlotKey(kOther, other_recovery_));
++  }
++  // The other vault shares with a key of its own.
++  void ShareOther() {
++    sync_.SetKeyByOther(VaultKeyField::kVault, kOther,
++                        EncodeSharingVault(OtherVault()));
++    sync_.SetKeyByOther(VaultKeyField::kWrappedKey, kOther,
++                        *WrapKeysForVault(keys_, OtherVault()));
++  }
++  void LetThisIn() {
++    const Id id = service_->vault_id();
++    const auto vault = stainless_vault::DecodeSharingVault(
++        id, sync_.Key(VaultKeyField::kVault, id)->value);
++    sync_.SetKeyByOther(VaultKeyField::kWrappedKey, id,
++                        *WrapKeysForVault(keys_, *vault));
++  }
++
++  const stainless_vault::SecretKey other_secret_ =
++      stainless_vault::SecretKey::Random();
++  const stainless_vault::SecretKey other_recovery_ =
++      stainless_vault::SecretKey::Random();
++  std::vector<stainless_vault::SharedKey> keys_ = [] {
++    std::vector<stainless_vault::SharedKey> keys;
++    keys.push_back(stainless_vault::SharedKey::Random());
++    return keys;
++  }();
++};
++
++TEST_F(StainlessSyncVaultBridgeSharingTest, LetsAnotherVaultIn) {
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kOff);
++  EXPECT_EQ(sync_.key_changes, 0);
++  sync_.reads = 0;
++  Wait(base::Minutes(10));
++  EXPECT_EQ(sync_.reads, 0);
++  platform_->answer =
++      base::unexpected(stainless_vault::EnclaveError::kCancelled);
++  EXPECT_EQ(TurnOn(), VaultResult::kCancelled);
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kOff);
++  platform_->answer = base::ok();
++  EXPECT_EQ(TurnOn(), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kOn);
++  EXPECT_EQ(TurnOn(), VaultResult::kNotNow);
++  // Its public keys, and the shared key for its recovery key.
++  EXPECT_TRUE(sync_.Key(VaultKeyField::kVault, service_->vault_id()));
++  EXPECT_TRUE(sync_.Key(VaultKeyField::kWrappedKey, service_->vault_id()));
++  EXPECT_TRUE(bridge_->waiting().empty());
++
++  sync_.SetKeyByOther(VaultKeyField::kVault, kOther,
++                      EncodeSharingVault(OtherVault()));
++  Wait();
++  const SharingDevice other = {.vault_id = kOther, .device = Id{2}};
++  ASSERT_EQ(bridge_->waiting(), std::vector{other});
++  // Nothing happens before the yes, or for a device that the user did not see.
++  EXPECT_EQ(LetIn({.vault_id = kOther, .device = Id{3}}), VaultResult::kNotNow);
++  platform_->answer =
++      base::unexpected(stainless_vault::EnclaveError::kCancelled);
++  EXPECT_EQ(LetIn(other), VaultResult::kCancelled);
++  EXPECT_EQ(platform_->reason,
++            u"let Synthetic Mac read everything in your vault");
++  EXPECT_FALSE(sync_.Key(VaultKeyField::kWrappedKey, kOther));
++  platform_->answer = base::ok();
++  EXPECT_EQ(LetIn(other), VaultResult::kOk);
++  Wait();
++  EXPECT_TRUE(bridge_->waiting().empty());
++  const auto keys = stainless_vault::DecodeKeysForVault(
++      sync_.Key(VaultKeyField::kWrappedKey, kOther)->value);
++  EXPECT_TRUE(UnwrapKeysForVault(*keys, OtherVault(), other_secret_));
++
++  service_->Lock();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kUnknown);
++  EXPECT_EQ(TurnOff(), VaultResult::kNotNow);
++}
++
++TEST_F(StainlessSyncVaultBridgeSharingTest, IsLetIn) {
++  ShareOther();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(TurnOn(), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kWaiting);
++  EXPECT_FALSE(bridge_->let_in_by());
++
++  LetThisIn();
++  Wait();
++  const SharingDevice device = {.vault_id = service_->vault_id(),
++                                .device = Id{2}};
++  ASSERT_EQ(bridge_->let_in_by(), device);
++  // Nothing is sent before the user knows who that is.
++  EXPECT_EQ(sync_.changes, 0);
++  EXPECT_EQ(Accept({.vault_id = service_->vault_id(), .device = Id{3}}),
++            VaultResult::kNotNow);
++  platform_->answer =
++      base::unexpected(stainless_vault::EnclaveError::kCancelled);
++  EXPECT_EQ(Accept(device), VaultResult::kCancelled);
++  EXPECT_EQ(platform_->reason,
++            u"share everything in your vault with Synthetic Mac");
++  Wait();
++  EXPECT_EQ(sync_.changes, 0);
++  platform_->answer = base::ok();
++  EXPECT_EQ(Accept(device), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kOn);
++  EXPECT_FALSE(bridge_->let_in_by());
++  ASSERT_EQ(sync_.Items().size(), 1u);
++  EXPECT_TRUE(
++      keys_[0].OpenItem(sync_.Items()[0], sync_.Sealed(sync_.Items()[0])));
++}
++
++TEST_F(StainlessSyncVaultBridgeSharingTest, TurnsOff) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  const Id id = service_->vault_id();
++  EXPECT_EQ(TurnOff(), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kOff);
++  EXPECT_FALSE(sync_.Key(VaultKeyField::kVault, id));
++  EXPECT_FALSE(sync_.Key(VaultKeyField::kWrappedKey, id));
++  EXPECT_EQ(Items().size(), 1u);
++  EXPECT_EQ(sync_.Items().size(), 1u);
++
++  // A copy of this vault on another Mac shares. It keeps its record.
++  sync_.SetKeyByOther(VaultKeyField::kVault, id, {1});
++  sync_.key_changes = 0;
++  Wait();
++  EXPECT_EQ(sync_.key_changes, 0);
++}
++
++TEST_F(StainlessSyncVaultBridgeSharingTest, FollowsSync) {
++  sync_.is_complete = false;
++  sync_.TellNews();
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kUnknown);
++  EXPECT_EQ(TurnOn(), VaultResult::kNotNow);
++  sync_.is_complete = true;
++  sync_.TellNews();
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kOff);
++  // The keys are saved again later.
++  sync_.can_save = false;
++  EXPECT_EQ(TurnOn(), VaultResult::kOk);
++  Wait();
++  EXPECT_FALSE(sync_.Key(VaultKeyField::kVault, service_->vault_id()));
++  sync_.can_save = true;
++  Wait(base::Seconds(10));
++  EXPECT_TRUE(sync_.Key(VaultKeyField::kVault, service_->vault_id()));
++
++  // An open question makes the vault busy. The merge comes after it.
++  platform_->leave_open = true;
++  service_->StartSharing(/*is_first=*/true, base::DoNothing());
++  ASSERT_TRUE(platform_->pending);
++  sync_.SetKeyByOther(VaultKeyField::kVault, kOther,
++                      EncodeSharingVault(OtherVault()));
++  Wait();
++  EXPECT_TRUE(bridge_->waiting().empty());
++  std::move(platform_->pending)
++      .Run(base::unexpected(stainless_vault::EnclaveError::kCancelled));
++  Wait(base::Seconds(10));
++  EXPECT_EQ(bridge_->waiting().size(), 1u);
++
++  sync_.is_off = true;
++  bridge_->OnSyncChanged();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kUnknown);
+ }
+ 
+ }  // namespace
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index ef35389da2593ac0be0b364edd5878915decab60..f2e39794302ba98f3e6a453488de7ed27dc28dac 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -1061,15 +1061,125 @@ void VaultService::ReadCardToFill(const ItemId& id,
+        std::move(callback));
+ }
+ 
+-void VaultService::StartSharing(ResultCallback callback) {
++void VaultService::AskBefore(const std::u16string& reason,
++                             base::OnceCallback<void(ResultCallback)> action,
++                             ResultCallback callback) {
++  if (!Begin({VaultState::kUnlocked})) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  OnUsed();
++  platform_->AskForUser(
++      reason, base::BindOnce(&VaultService::OnAskedBefore,
++                             session_factory_.GetWeakPtr(), std::move(action),
++                             AlwaysRun(std::move(callback))));
++}
++
++void VaultService::OnAskedBefore(
++    base::OnceCallback<void(ResultCallback)> action,
++    ResultCallback callback,
++    base::expected<void, EnclaveError> allowed) {
++  busy_ = false;
++  if (!allowed.has_value()) {
++    std::move(callback).Run(ToResult(allowed.error()));
++    return;
++  }
++  std::move(action).Run(std::move(callback));
++}
++
++void VaultService::StartSharing(bool is_first, ResultCallback callback) {
++  AskBefore(u"share your vault with your other devices",
++            base::BindOnce(
++                [](VaultService* self, bool is_first, ResultCallback callback) {
++                  auto changed = base::BindOnce(
++                      &VaultService::OnChange,
++                      self->session_factory_.GetWeakPtr(), std::move(callback));
++                  if (is_first) {
++                    self->worker_->StartSharing(std::move(changed));
++                  } else {
++                    self->worker_->AskForKeys(std::move(changed));
++                  }
++                },
++                base::Unretained(this), is_first),
++            std::move(callback));
++}
++
++void VaultService::LetVaultIn(mojom::SharingRecordPtr vault,
++                              const std::string& device,
++                              KeysCallback callback) {
++  if (!Begin({VaultState::kUnlocked})) {
++    std::move(callback).Run(VaultResult::kNotNow, std::nullopt);
++    return;
++  }
++  OnUsed();
++  platform_->AskForUser(
++      base::StrCat({u"let ", base::UTF8ToUTF16(device),
++                    u" read everything in your vault"}),
++      base::BindOnce(
++          &VaultService::OnLetInAllowed, session_factory_.GetWeakPtr(),
++          std::move(vault),
++          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++              std::move(callback), VaultResult::kCancelled, std::nullopt)));
++}
++
++void VaultService::OnLetInAllowed(mojom::SharingRecordPtr vault,
++                                  KeysCallback callback,
++                                  base::expected<void, EnclaveError> allowed) {
++  busy_ = false;
++  if (!allowed.has_value()) {
++    std::move(callback).Run(ToResult(allowed.error()), std::nullopt);
++    return;
++  }
++  worker_->LetVaultIn(std::move(vault),
++                      base::BindOnce(
++                          [](KeysCallback callback,
++                             const std::optional<std::vector<uint8_t>>& keys) {
++                            std::move(callback).Run(
++                                keys ? VaultResult::kOk : VaultResult::kFailed,
++                                keys);
++                          },
++                          std::move(callback)));
++}
++
++void VaultService::AcceptKeys(std::vector<uint8_t> keys,
++                              const std::string& device,
++                              ResultCallback callback) {
++  AskBefore(base::StrCat({u"share everything in your vault with ",
++                          base::UTF8ToUTF16(device)}),
++            base::BindOnce(
++                [](VaultService* self, std::vector<uint8_t> keys,
++                   ResultCallback callback) {
++                  self->worker_->AcceptKeys(
++                      keys, base::BindOnce(&VaultService::OnChange,
++                                           self->session_factory_.GetWeakPtr(),
++                                           std::move(callback)));
++                },
++                base::Unretained(this), std::move(keys)),
++            std::move(callback));
++}
++
++void VaultService::StopSharing(ResultCallback callback) {
+   if (busy_ || state_ != VaultState::kUnlocked) {
+     std::move(callback).Run(VaultResult::kNotNow);
+     return;
+   }
+   OnUsed();
+-  worker_->StartSharing(base::BindOnce(&VaultService::OnChange,
+-                                       session_factory_.GetWeakPtr(),
+-                                       AlwaysRun(std::move(callback))));
++  worker_->StopSharing(base::BindOnce(&VaultService::OnChange,
++                                      session_factory_.GetWeakPtr(),
++                                      AlwaysRun(std::move(callback))));
++}
++
++void VaultService::CheckSharing(
++    std::vector<mojom::SharingRecordPtr> vaults,
++    std::vector<mojom::SharingRecordPtr> keys,
++    base::OnceCallback<void(mojom::SharingStatusPtr)> callback) {
++  if (busy_ || state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  worker_->CheckSharing(std::move(vaults), std::move(keys),
++                        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                            std::move(callback), nullptr));
+ }
+ 
+ void VaultService::StartMerge(std::vector<mojom::SyncedItemPtr> items,
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 668713a4ddb181f6810b7989202a4a5d0dcd93e4..eef0fe6f2f04b03ccbe64c019faf25d887c9db5c 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -156,6 +156,7 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void RemoveObserver(Observer* observer);
+ 
+   VaultState state() const { return state_; }
++  const VaultId& vault_id() const { return header_.vault_id; }
+   // How the existing vault can be unlocked, besides the recovery key.
+   bool HasSlot(SlotType type) const;
+   bool HasEnclave() const { return platform_->HasEnclave(); }
+@@ -345,10 +346,27 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+               bool write,
+               ImportCallback callback);
+ 
+-  // Makes the first shared key, so that other vaults of the user can get it.
+-  void StartSharing(ResultCallback callback);
+-  // See VaultWorker. Neither counts as use. The first one runs its callback
+-  // with null if the vault does not share its items, or not now.
++  // For sync, see VaultWorker. The first three ask the user. `device` is the
++  // name of the other device, for the question.
++  //
++  // Makes the first shared key if `is_first`. Otherwise another vault has to
++  // let this one in.
++  void StartSharing(bool is_first, ResultCallback callback);
++  using KeysCallback =
++      base::OnceCallback<void(VaultResult,
++                              const std::optional<std::vector<uint8_t>>&)>;
++  void LetVaultIn(mojom::SharingRecordPtr vault,
++                  const std::string& device,
++                  KeysCallback callback);
++  void AcceptKeys(std::vector<uint8_t> keys,
++                  const std::string& device,
++                  ResultCallback callback);
++  void StopSharing(ResultCallback callback);
++  // The rest does not count as use. Runs the callback with null if it is not
++  // possible now.
++  void CheckSharing(std::vector<mojom::SharingRecordPtr> vaults,
++                    std::vector<mojom::SharingRecordPtr> keys,
++                    base::OnceCallback<void(mojom::SharingStatusPtr)> callback);
+   using MergeCallback = base::OnceCallback<void(mojom::StartedMergePtr)>;
+   void StartMerge(std::vector<mojom::SyncedItemPtr> items,
+                   MergeCallback callback);
+@@ -407,6 +425,16 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void ReadHeader();
+   void OnHeader(base::expected<Header, VaultStore::Error> header);
+   // Starts something that nothing else may interrupt except locking.
++  // Runs `action` only if the user agreed.
++  void AskBefore(const std::u16string& reason,
++                 base::OnceCallback<void(ResultCallback)> action,
++                 ResultCallback callback);
++  void OnAskedBefore(base::OnceCallback<void(ResultCallback)> action,
++                     ResultCallback callback,
++                     base::expected<void, EnclaveError> allowed);
++  void OnLetInAllowed(mojom::SharingRecordPtr vault,
++                      KeysCallback callback,
++                      base::expected<void, EnclaveError> allowed);
+   bool Begin(std::initializer_list<VaultState> states);
+   void StartWorker();
+   // Drops the worker and everything that waits for it, a prompt or the file.
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index be24f50e24aabdf584ad18b8aebfc20cdb135e35..80e150370f30000fdb955ad32798c103bc7edf69 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -287,7 +287,9 @@ struct VaultItemChange {
+ struct VaultKeyRecord {
+   Id id;
+   array<uint8> value;
++  // Who wrote it, and whether that is this device.
+   Id device;
++  bool is_this;
+ };
+ 
+ // The numbers are part of the format.
+diff --git a/components/stainless_sync/vault_merge_unittest.cc b/components/stainless_sync/vault_merge_unittest.cc
+index 84bdbb0018343089097a68a7ac6ad01181006e51..82f61bf63f9bb5e98d26c42214a649dae96097c4 100644
+--- a/components/stainless_sync/vault_merge_unittest.cc
++++ b/components/stainless_sync/vault_merge_unittest.cc
+@@ -790,7 +790,7 @@ class StainlessSyncVaultSharingTest : public StainlessSyncVaultMergeTest {
+ };
+ 
+ TEST_F(StainlessSyncVaultSharingTest, LetsAnotherVaultIn) {
+-  EXPECT_FALSE(a_.CheckSharing());
++  EXPECT_FALSE(a_.CheckSharing()->shares);
+   a_.Put(std::nullopt, Note("first", "one"));
+   b_.Put(std::nullopt, Note("second", "two"));
+   StartAndAsk();
+@@ -909,10 +909,10 @@ TEST_F(StainlessSyncVaultSharingTest, StopsAndAsksAgain) {
+ 
+   EXPECT_TRUE(b_.StopSharing());
+   EXPECT_FALSE(b_.StopSharing());
+-  EXPECT_FALSE(b_.CheckSharing());
++  EXPECT_FALSE(b_.CheckSharing()->shares);
+   EXPECT_FALSE(b_.StartMerge());
+   b_.Restart();
+-  EXPECT_FALSE(b_.CheckSharing());
++  EXPECT_FALSE(b_.CheckSharing()->shares);
+   // All items stay.
+   EXPECT_THAT(b_.Texts(), ElementsAre("first:one"));
+ 
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 870cde700269701ceac0a76ba0915b2833db76d0..27e9ade60181b49546c5a8fa186bd1b2a2e16cd7 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -884,7 +884,8 @@ void SyncWorker::GetVault(GetVaultCallback callback) {
+     std::vector<mojom::VaultKeyRecordPtr> result;
+     for (VaultKeyRecord& record : ListVaultKeyRecords(records, field)) {
+       result.push_back(mojom::VaultKeyRecord::New(
+-          record.id, std::move(record.value), record.device));
++          record.id, std::move(record.value), record.device,
++          record.device == device_->id()));
+     }
+     return result;
+   };
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index 361e017e277e3610c08729df73b304d22391f86d..1f63baedfb88daac53a3051b98f93b465f9083bf 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -756,6 +756,8 @@ TEST_F(StainlessSyncWorkerBookmarksTest, SyncsTheVault) {
+   ASSERT_EQ(data->vaults.size(), 1u);
+   EXPECT_EQ(data->vaults[0]->value, Bytes{2});
+   EXPECT_EQ(data->vaults[0]->device, stamp->device);
++  EXPECT_FALSE(data->vaults[0]->is_this);
++  EXPECT_TRUE(get(a_)->vaults[0]->is_this);
+   ASSERT_EQ(data->wrapped_keys.size(), 1u);
+   EXPECT_EQ(data->wrapped_keys[0]->value, Bytes{3});
+ 
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index 8c777bef9efcfb7ba541208bc789654726d57bdb..bbbd5e16768b467c889df11a8cb3b00aef7b5eea 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -189,6 +189,8 @@ struct SharingRecord {
+ };
+ 
+ struct SharingStatus {
++  // Otherwise nothing below is set.
++  bool shares;
+   // Without them this vault still waits for another one.
+   bool has_keys;
+   // Without keys: another vault let this one in, if the user agrees. See
+@@ -463,8 +465,7 @@ interface VaultWorker {
+   AskForKeys() => (Change? change);
+   // Forgets the shared keys and what was merged. All items stay.
+   StopSharing() => (Change? change);
+-  // Compares what sync has about all vaults with this one. Returns nothing if
+-  // the vault does not share.
++  // Compares what sync has about all vaults with this one.
+   CheckSharing(array<SharingRecord> vaults, array<SharingRecord> keys)
+       => (SharingStatus? status);
+   // Wraps all shared keys for another vault. Only after the user agreed to
+diff --git a/components/stainless_vault/worker/vault_worker_sharing.cc b/components/stainless_vault/worker/vault_worker_sharing.cc
+index 21a0d5c9266eb45105ff4467e6a81801fa77914a..6ccba81ff1ab881657a05654183701efa9bd6e41 100644
+--- a/components/stainless_vault/worker/vault_worker_sharing.cc
++++ b/components/stainless_vault/worker/vault_worker_sharing.cc
+@@ -63,10 +63,16 @@ void VaultWorker::StopSharing(StopSharingCallback callback) {
+ void VaultWorker::CheckSharing(std::vector<mojom::SharingRecordPtr> vaults,
+                                std::vector<mojom::SharingRecordPtr> keys,
+                                CheckSharingCallback callback) {
+-  if (!loaded_ || !sharing_) {
++  if (!loaded_) {
+     std::move(callback).Run(nullptr);
+     return;
+   }
++  auto status = mojom::SharingStatus::New();
++  status->shares = sharing_.has_value();
++  if (!sharing_) {
++    std::move(callback).Run(std::move(status));
++    return;
++  }
+   std::map<VaultId, SharedKeysForVault> let_in;
+   for (const auto& record : keys) {
+     if (auto decoded = DecodeKeysForVault(record->value)) {
+@@ -74,7 +80,6 @@ void VaultWorker::CheckSharing(std::vector<mojom::SharingRecordPtr> vaults,
+     }
+   }
+   const SharingVault own = OwnSharingVault();
+-  auto status = mojom::SharingStatus::New();
+   status->has_keys = !sharing_->keys.empty();
+ 
+   bool knows_own = false;
