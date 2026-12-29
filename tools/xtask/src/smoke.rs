@@ -1769,6 +1769,49 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         .replace("TITLE", &json!(SYNCED_BOOKMARK).to_string()),
     )?;
     until("the restored bookmark", &|| stored(true))?;
+    // Only two browsers can make a real conflict.
+    run(
+        "showing a conflict",
+        r#"
+        const send = chrome.send;
+        const settled = [];
+        const conflict = {
+            id: '07', device: '0A', time: '118000000000000001', isFolder: false,
+            title: '<b>Used</b>', address: 'http://127.0.0.1:1/', used: '<b>Used</b>', other: 'Lost',
+            canUseOther: true, date: 1800000000000,
+        };
+        const conflicts = [
+            {...conflict, kind: 'title'}, {...conflict, kind: 'deleted'},
+            {...conflict, kind: 'folder', canUseOther: false},
+        ];
+        const list = $('conflict-list');
+        if (list.children.length || $('no-conflicts').hidden) throw new Error('There are conflicts');
+        chrome.send = (name, args) => {
+            if (name === 'getConflicts') cr.webUIResponse(args[0], true, conflicts);
+            else if (name === 'settleConflict') { settled.push(args.slice(1)); cr.webUIResponse(args[0], true, null); }
+            else send.call(chrome, name, args);
+        };
+        try {
+            cr.webUIListenerCallback('sync-changed');
+            await until(() => list.children.length === 3 && !$('conflicts').hidden);
+            const buttons = [...list.querySelectorAll('button')].map(button => button.textContent);
+            const expected = ['Keep what is in use', 'Use the other', 'Keep it', 'Delete it', 'Keep what is in use'];
+            const text = list.children[0].innerText;
+            if (String(buttons) !== String(expected) || !text.startsWith('<b>Used</b>') || !text.includes('Lost') ||
+                !text.includes('a device that was removed')) {
+                throw new Error('The page shows ' + list.innerText);
+            }
+            list.querySelectorAll('button')[1].click();
+            await until(() => settled.length === 1);
+            if (JSON.stringify(settled[0]) !== JSON.stringify(['07', '0A', conflict.time, true])) {
+                throw new Error('The page sent ' + JSON.stringify(settled));
+            }
+        } finally {
+            chrome.send = send;
+        }
+        return {};
+    "#,
+    )?;
     // The client cannot read bookmarks, so it cannot use its own command here.
     let own = first.id();
     drop(first);
