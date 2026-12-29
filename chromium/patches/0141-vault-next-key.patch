@@ -1,0 +1,1324 @@
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+index 816ee4f99e163578de9a75913172bf353137961a..8628c3905f775601eef68cd584460d2775643dd1 100644
+--- a/chrome/browser/stainless_sync/sync_engine_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -791,10 +791,13 @@ TEST_F(StainlessSyncEngineTest, EndsWhenItIsRemoved) {
+   Run(base::Seconds(3));
+   stainless_sync::Change change;
+   change.remove_devices = {{b_.keys.id(), 0}};
++  a_.vault_news = 0;
+   server_.entries.push_back(NextEntry(server_.entries, a_.keys, change, kNow));
+   Run(base::Seconds(1));
+   EXPECT_EQ(b_.status(), Status::kRemoved);
+   EXPECT_EQ(b_.entries.size(), 3u);
++  // The vault makes a new key then.
++  EXPECT_GT(a_.vault_news, 0);
+   EXPECT_EQ(a_.status(), Status::kUpToDate);
+   EXPECT_EQ(a_.members, 2u);
+   b_.requests = 0;
+@@ -815,10 +818,12 @@ TEST_F(StainlessSyncEngineTest, EndsWhenItIsRemoved) {
+ 
+ TEST_F(StainlessSyncEngineTest, RemovesADevice) {
+   StartWithData();
++  a_.vault_news = 0;
+   RemoveSecond();
+   EXPECT_FALSE(removed_);
+   Run(base::Seconds(1));
+   EXPECT_EQ(removed_, true);
++  EXPECT_GT(a_.vault_news, 0);
+   EXPECT_EQ(a_.allowed_entries, 1);
+   EXPECT_EQ(a_.members, 2u);
+   EXPECT_EQ(a_.status(), Status::kUpToDate);
+diff --git a/chrome/browser/stainless_sync/vault_bridge.cc b/chrome/browser/stainless_sync/vault_bridge.cc
+index 0aed10d845c0330fdce7a0fdde6b2dfb08f9463b..71c16d2c78e81d9c3e568b2f26c13154573f6866 100644
+--- a/chrome/browser/stainless_sync/vault_bridge.cc
++++ b/chrome/browser/stainless_sync/vault_bridge.cc
+@@ -265,6 +265,16 @@ void VaultBridge::OnSharingChecked(mojom::VaultDataPtr data,
+                                       std::move(*status->own_keys)));
+   }
+ 
++  for (vault::SharingRecordPtr& member : status->member_keys) {
++    records.push_back(
++        mojom::NewVaultKeyRecord::New(mojom::VaultKeyField::kWrappedKey,
++                                      member->id, std::move(member->value)));
++  }
++  for (const Id& id : status->gone) {
++    records.push_back(mojom::NewVaultKeyRecord::New(
++        mojom::VaultKeyField::kWrappedKey, id, std::nullopt));
++  }
++
+   waiting_.clear();
+   requests_.clear();
+   for (const Id& id : status->waiting) {
+diff --git a/chrome/browser/stainless_sync/vault_bridge_unittest.cc b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+index 6ed9c21b36d438bf9c56c95d931bf4ce8b9e3655..fe062cdde9f4703c8a72bc0b95ff47f5687868ad 100644
+--- a/chrome/browser/stainless_sync/vault_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+@@ -72,6 +72,9 @@ class FakeSync : public SyncedData {
+       return result;
+     };
+     data->vaults = list(VaultKeyField::kVault);
++    std::erase_if(data->vaults, [&](const auto& record) {
++      return record->id == removed_vault;
++    });
+     data->wrapped_keys = list(VaultKeyField::kWrappedKey);
+     if (std::exchange(is_slow, false)) {
+       waiting = base::BindOnce(std::move(callback), std::move(data));
+@@ -173,6 +176,8 @@ class FakeSync : public SyncedData {
+   // Of items, and of keys.
+   int changes = 0;
+   int key_changes = 0;
++  // Its device was removed from the group.
++  std::optional<Id> removed_vault;
+   // The next answer of GetVault() only comes when `waiting` runs.
+   bool is_slow = false;
+   base::OnceClosure waiting;
+@@ -610,6 +615,40 @@ TEST_F(StainlessSyncVaultBridgeSharingTest, IsLetIn) {
+       keys_[0].OpenItem(sync_.Items()[0], sync_.Sealed(sync_.Items()[0])));
+ }
+ 
++TEST_F(StainlessSyncVaultBridgeSharingTest, MakesAnotherKeyWhenAVaultLeaves) {
++  Share();
++  constexpr Id kGone = {8};
++  auto gone = OtherVault();
++  gone.vault_id = kGone;
++  for (const auto& vault : {OtherVault(), gone}) {
++    sync_.SetKeyByOther(VaultKeyField::kVault, vault.vault_id,
++                        EncodeSharingVault(vault));
++    Wait();
++    EXPECT_EQ(LetIn({.vault_id = vault.vault_id, .device = Id{2}}),
++              VaultResult::kOk);
++  }
++  Wait();
++  sync_.removed_vault = kGone;
++  // It is in the file before anybody else gets it.
++  sync_.can_save = false;
++  sync_.TellNews();
++  Wait();
++  service_->Lock();
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  sync_.can_save = true;
++  Wait(base::Seconds(10));
++
++  for (const Id& id : {service_->vault_id(), kOther}) {
++    const auto read = stainless_vault::DecodeKeysForVault(
++        sync_.Key(VaultKeyField::kWrappedKey, id)->value);
++    ASSERT_EQ(read->keys.size(), 2u);
++    EXPECT_EQ(read->keys[1].generation, 2);
++  }
++  EXPECT_FALSE(sync_.Key(VaultKeyField::kWrappedKey, kGone));
++  EXPECT_TRUE(bridge_->waiting().empty());
++  EXPECT_EQ(bridge_->sharing(), Sharing::kOn);
++}
++
+ TEST_F(StainlessSyncVaultBridgeSharingTest, TurnsOff) {
+   Share();
+   EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index f2e39794302ba98f3e6a453488de7ed27dc28dac..7b3efeb5661d822c75460438b1b6dec46567ea4a 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -1177,9 +1177,32 @@ void VaultService::CheckSharing(
+     std::move(callback).Run(nullptr);
+     return;
+   }
+-  worker_->CheckSharing(std::move(vaults), std::move(keys),
+-                        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+-                            std::move(callback), nullptr));
++  // The caller also gets an answer if the vault is locked in between.
++  worker_->CheckSharing(
++      std::move(vaults), std::move(keys),
++      base::BindOnce(&VaultService::OnSharingChecked,
++                     session_factory_.GetWeakPtr(),
++                     mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                         std::move(callback), nullptr)));
++}
++
++void VaultService::OnSharingChecked(
++    base::OnceCallback<void(mojom::SharingStatusPtr)> callback,
++    mojom::SharingStatusPtr status) {
++  if (!status || !status->change) {
++    std::move(callback).Run(std::move(status));
++    return;
++  }
++  // A new key is in the file before others get it.
++  mojom::ChangePtr change = std::move(status->change);
++  OnChange(base::BindOnce(
++               [](base::OnceCallback<void(mojom::SharingStatusPtr)> callback,
++                  mojom::SharingStatusPtr status, VaultResult result) {
++                 std::move(callback).Run(
++                     result == VaultResult::kOk ? std::move(status) : nullptr);
++               },
++               std::move(callback), std::move(status)),
++           std::move(change));
+ }
+ 
+ void VaultService::StartMerge(std::vector<mojom::SyncedItemPtr> items,
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index eef0fe6f2f04b03ccbe64c019faf25d887c9db5c..2e7482004258ab04379244f0ba7d3b78d9f1bfd8 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -508,6 +508,9 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                     base::expected<void, EnclaveError> allowed);
+   void OnChange(ResultCallback callback, mojom::ChangePtr change);
+   void OnWritten(ResultCallback callback, bool written);
++  void OnSharingChecked(
++      base::OnceCallback<void(mojom::SharingStatusPtr)> callback,
++      mojom::SharingStatusPtr status);
+ 
+   void AskForPasskey(const std::u16string& reason, ResultCallback callback);
+   void OnUnlockedForPasskey(ResultCallback callback, VaultResult result);
+diff --git a/components/stainless_sync/vault_merge_unittest.cc b/components/stainless_sync/vault_merge_unittest.cc
+index 82f61bf63f9bb5e98d26c42214a649dae96097c4..df6fcec0109e69f79dc6b3a418ab5a555657952b 100644
+--- a/components/stainless_sync/vault_merge_unittest.cc
++++ b/components/stainless_sync/vault_merge_unittest.cc
+@@ -17,6 +17,7 @@
+ #include "components/stainless_sync/vault_items.h"
+ #include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/sharing.h"
++#include "components/stainless_vault/sharing_records.h"
+ #include "components/stainless_vault/worker/item.h"
+ #include "components/stainless_vault/worker/passkey.h"
+ #include "components/stainless_vault/worker/vault_worker.h"
+@@ -223,6 +224,17 @@ class Device {
+                           list(VaultKeyField::kWrappedKey),
+                           future.GetCallback());
+     auto status = future.Take();
++    if (status && status->change) {
++      Write(*status->change);
++    }
++    if (status) {
++      for (const auto& member : status->member_keys) {
++        SetKeyRecord(VaultKeyField::kWrappedKey, member->id, member->value);
++      }
++      for (const ItemId& gone : status->gone) {
++        records.Delete(gone, Now());
++      }
++    }
+     if (status && status->own_vault) {
+       SetKeyRecord(VaultKeyField::kVault, vault_id(), *status->own_vault);
+     }
+@@ -243,6 +255,29 @@ class Device {
+     return true;
+   }
+ 
++  // The generations of the keys that sync has for this vault.
++  std::vector<int> Generations(const Id& vault_id) {
++    const auto record = FindKeyRecord(VaultKeyField::kWrappedKey, vault_id);
++    std::vector<int> result;
++    if (record) {
++      for (const auto& key :
++           stainless_vault::DecodeKeysForVault(record->value)->keys) {
++        result.push_back(key.generation);
++      }
++    }
++    return result;
++  }
++
++  void ReplaceRecoveryKey() {
++    base::test::TestFuture<vault::ReplacedSlotsPtr> future;
++    remote_->ReplaceSlots(vault::RecoveryKind::kOneKey, nullptr, nullptr,
++                          future.GetCallback());
++    const auto replaced = future.Take();
++    ASSERT_TRUE(replaced);
++    recovery_key_ = *replaced->recovery_key;
++    Write(*replaced->change);
++  }
++
+   std::optional<VaultKeyRecord> FindKeyRecord(VaultKeyField field,
+                                               const Id& vault_id) {
+     for (VaultKeyRecord& record : ListVaultKeyRecords(records, field)) {
+@@ -346,7 +381,13 @@ class Device {
+   }
+ 
+   void Write(const vault::Change& change) {
++    if (change.header) {
++      header_ = *change.header;
++    }
+     index_ = change.index;
++    for (const auto& key : change.wrapped_keys) {
++      rows_.at(key->id)->wrapped_key = key->wrapped_key;
++    }
+     if (change.sharing) {
+       sharing_ = change.sharing;
+       if (sharing_->empty()) {
+@@ -785,6 +826,47 @@ class StainlessSyncVaultSharingTest : public StainlessSyncVaultMergeTest {
+     return *b_.FindKeyRecord(VaultKeyField::kWrappedKey, b_.vault_id());
+   }
+ 
++  // All three devices look at sync until nothing changes.
++  void CheckAll() {
++    for (int i = 0; i < 4; ++i) {
++      for (Device* device : {&a_, &b_, &c_}) {
++        device->CheckSharing();
++        Exchange();
++      }
++    }
++    for (Device* device : {&a_, &b_, &c_}) {
++      const auto status = device->CheckSharing();
++      EXPECT_FALSE(status->change);
++      EXPECT_FALSE(status->own_vault);
++      EXPECT_FALSE(status->own_keys);
++      EXPECT_THAT(status->member_keys, IsEmpty());
++    }
++  }
++  // A lets both others in.
++  void ShareAll() {
++    ASSERT_TRUE(a_.StartSharing());
++    a_.CheckSharing();
++    for (Device* device : {&b_, &c_}) {
++      ASSERT_TRUE(device->AskForKeys());
++      device->CheckSharing();
++      Exchange();
++      ASSERT_TRUE(a_.LetIn(
++          *a_.FindKeyRecord(VaultKeyField::kVault, device->vault_id())));
++      Exchange();
++      ASSERT_TRUE(device->AcceptKeys(
++          device->FindKeyRecord(VaultKeyField::kWrappedKey, device->vault_id())
++              ->value));
++    }
++    CheckAll();
++  }
++  // Like the browser of a device whose vault does not share any more.
++  void Leave(Device& device) {
++    ASSERT_TRUE(device.StopSharing());
++    device.records.Delete(device.vault_id(),
++                          base::Time::Now().InMillisecondsSinceUnixEpoch());
++    Exchange();
++  }
++
+   // In the group, but not let into the vault.
+   Device c_{3};
+ };
+@@ -878,6 +960,11 @@ TEST_F(StainlessSyncVaultSharingTest, KeepsOtherDevicesOfTheGroupOut) {
+   // B writes its own again.
+   EXPECT_TRUE(b_.CheckSharing()->own_vault);
+   Exchange();
++  // A has another key since it saw other public keys, so it asks again.
++  EXPECT_THAT(a_.CheckSharing()->waiting,
++              UnorderedElementsAre(b_.vault_id(), c_.vault_id()));
++  ASSERT_TRUE(a_.LetIn(Request()));
++  Exchange();
+   EXPECT_THAT(a_.CheckSharing()->waiting, ElementsAre(c_.vault_id()));
+   EXPECT_EQ(KeysForB().device, a_.id);
+   EXPECT_TRUE(b_.AcceptKeys(KeysForB().value));
+@@ -934,5 +1021,148 @@ TEST_F(StainlessSyncVaultSharingTest, StopsAndAsksAgain) {
+   EXPECT_TRUE(c_.CheckSharing()->has_keys);
+ }
+ 
++TEST_F(StainlessSyncVaultSharingTest, MakesAnotherKeyWhenAVaultLeaves) {
++  ShareAll();
++  EXPECT_THAT(a_.Generations(c_.vault_id()), ElementsAre(1));
++  // What C could keep.
++  const VaultKeyRecord request =
++      *a_.FindKeyRecord(VaultKeyField::kVault, c_.vault_id());
++  const VaultKeyRecord approval =
++      *a_.FindKeyRecord(VaultKeyField::kWrappedKey, c_.vault_id());
++  Leave(c_);
++
++  const auto status = a_.CheckSharing();
++  EXPECT_TRUE(status->change);
++  EXPECT_THAT(status->waiting, IsEmpty());
++  // It asks nobody, and only once, also after a restart.
++  EXPECT_FALSE(a_.CheckSharing()->change);
++  a_.Restart();
++  EXPECT_FALSE(a_.CheckSharing()->change);
++  EXPECT_THAT(a_.Generations(a_.vault_id()), ElementsAre(1, 2));
++  EXPECT_THAT(a_.Generations(b_.vault_id()), ElementsAre(1, 2));
++  EXPECT_THAT(a_.Generations(c_.vault_id()), IsEmpty());
++  Exchange();
++
++  // B takes the key without a question.
++  EXPECT_TRUE(b_.CheckSharing()->change);
++  EXPECT_THAT(b_.Generations(b_.vault_id()), ElementsAre(1, 2));
++  b_.Restart();
++  EXPECT_FALSE(b_.CheckSharing()->change);
++  a_.Put(std::nullopt, Note("later", "two"));
++  SyncAll();
++  EXPECT_THAT(b_.Texts(), ElementsAre("later:two"));
++
++  // The old approval is not enough to get in again.
++  c_.SetKeyRecord(VaultKeyField::kVault, c_.vault_id(), request.value);
++  c_.SetKeyRecord(VaultKeyField::kWrappedKey, c_.vault_id(), approval.value);
++  Exchange();
++  EXPECT_THAT(a_.CheckSharing()->waiting, ElementsAre(c_.vault_id()));
++  EXPECT_THAT(b_.CheckSharing()->waiting, ElementsAre(c_.vault_id()));
++  EXPECT_THAT(a_.Generations(c_.vault_id()), ElementsAre(1));
++}
++
++// B was offline while A let C in and C's device was removed.
++TEST_F(StainlessSyncVaultSharingTest, FindsOutLaterThatAVaultLeft) {
++  StartAndAsk();
++  ASSERT_TRUE(a_.LetIn(Request()));
++  Exchange();
++  ASSERT_TRUE(b_.AcceptKeys(KeysForB().value));
++  b_.CheckSharing();
++  Exchange();
++  ASSERT_TRUE(c_.AskForKeys());
++  c_.CheckSharing();
++  Exchange();
++  const VaultKeyRecord request =
++      *a_.FindKeyRecord(VaultKeyField::kVault, c_.vault_id());
++  ASSERT_TRUE(a_.LetIn(request));
++  const VaultKeyRecord approval =
++      *a_.FindKeyRecord(VaultKeyField::kWrappedKey, c_.vault_id());
++  // All that B sees is the approval.
++  b_.records.Delete(c_.vault_id(),
++                    base::Time::Now().InMillisecondsSinceUnixEpoch());
++  b_.SetKeyRecord(VaultKeyField::kVault, c_.vault_id(), {});
++  b_.SetKeyRecord(VaultKeyField::kWrappedKey, c_.vault_id(), approval.value);
++
++  EXPECT_TRUE(b_.CheckSharing()->change);
++  EXPECT_THAT(b_.Generations(b_.vault_id()), ElementsAre(1, 2));
++  b_.Restart();
++  EXPECT_FALSE(b_.CheckSharing()->change);
++  EXPECT_THAT(b_.Generations(b_.vault_id()), ElementsAre(1, 2));
++}
++
++TEST_F(StainlessSyncVaultSharingTest, KeepsBothKeysOfTheSameMoment) {
++  ShareAll();
++  a_.Put(std::nullopt, Note("first", "one"));
++  b_.Put(std::nullopt, Note("second", "two"));
++  Leave(c_);
++  EXPECT_TRUE(a_.CheckSharing()->change);
++  EXPECT_TRUE(b_.CheckSharing()->change);
++  // Both already sent something under their own key.
++  a_.Merge();
++  b_.Merge();
++  Exchange();
++  // Each sees only its own key in its record. A sends B the other one, and B
++  // saves it.
++  EXPECT_EQ(a_.CheckSharing()->member_keys.size(), 1u);
++  Exchange();
++  EXPECT_TRUE(b_.CheckSharing()->change);
++  CheckAll();
++  EXPECT_THAT(a_.Generations(a_.vault_id()), ElementsAre(1, 2, 2));
++  EXPECT_THAT(b_.Generations(b_.vault_id()), ElementsAre(1, 2, 2));
++  EXPECT_EQ(a_.CheckSharing()->waiting.size(), 0u);
++  SyncAll();
++  EXPECT_THAT(a_.Texts(), UnorderedElementsAre("first:one", "second:two"));
++}
++
++TEST_F(StainlessSyncVaultSharingTest, MakesAnotherKeyForANewRecoveryKey) {
++  ShareAll();
++  a_.Put(std::nullopt, Note("first", "one"));
++  a_.ReplaceRecoveryKey();
++  const auto status = a_.CheckSharing();
++  EXPECT_TRUE(status->change);
++  EXPECT_TRUE(status->own_vault);
++  EXPECT_FALSE(a_.CheckSharing()->change);
++  a_.Restart();
++  EXPECT_FALSE(a_.CheckSharing()->change);
++  Exchange();
++  // Nobody is asked again, and the others make no key of their own.
++  for (Device* device : {&b_, &c_}) {
++    EXPECT_THAT(device->CheckSharing()->waiting, IsEmpty());
++  }
++  CheckAll();
++  for (Device* device : {&a_, &b_, &c_}) {
++    EXPECT_THAT(a_.Generations(device->vault_id()), ElementsAre(1, 2));
++  }
++  SyncAll();
++  EXPECT_THAT(b_.Texts(), ElementsAre("first:one"));
++}
++
++// A device of the group without the vault cannot replace the key.
++TEST_F(StainlessSyncVaultSharingTest, TakesNoKeyFromOutside) {
++  StartAndAsk();
++  ASSERT_TRUE(a_.LetIn(Request()));
++  Exchange();
++  ASSERT_TRUE(b_.AcceptKeys(KeysForB().value));
++  b_.CheckSharing();
++  Exchange();
++  const std::vector<uint8_t> real = KeysForB().value;
++
++  // C knows the ID of the real key, but not the key.
++  std::vector<SharedKey> keys;
++  keys.push_back(SharedKey::Random());
++  keys.push_back(SharedKey::Random(2));
++  const auto b_vault =
++      stainless_vault::DecodeSharingVault(b_.vault_id(), Request().value);
++  c_.SetKeyRecord(VaultKeyField::kWrappedKey, b_.vault_id(),
++                  *WrapKeysForVault(keys, *b_vault));
++  Exchange();
++  const auto status = b_.CheckSharing();
++  EXPECT_FALSE(status->change);
++  EXPECT_TRUE(status->own_keys);
++  EXPECT_THAT(b_.Generations(b_.vault_id()), ElementsAre(1));
++  EXPECT_EQ(stainless_vault::DecodeKeysForVault(KeysForB().value)->keys[0].id,
++            stainless_vault::DecodeKeysForVault(real)->keys[0].id);
++}
++
+ }  // namespace
+ }  // namespace stainless_sync
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 27e9ade60181b49546c5a8fa186bd1b2a2e16cd7..8e1e48238841a2a92ac3fc7b084c1ce608582185 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -890,6 +890,10 @@ void SyncWorker::GetVault(GetVaultCallback callback) {
+     return result;
+   };
+   data->vaults = list(VaultKeyField::kVault);
++  // Without these, the vault makes a key that a removed device does not get.
++  std::erase_if(data->vaults, [&](const auto& record) {
++    return !group_->IsMember(record->device);
++  });
+   data->wrapped_keys = list(VaultKeyField::kWrappedKey);
+   std::move(callback).Run(std::move(data));
+ }
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index 1f63baedfb88daac53a3051b98f93b465f9083bf..1980173a0664187c1ad10ee50a172923c6dc0781 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -565,6 +565,38 @@ class StainlessSyncWorkerBookmarksTest : public StainlessSyncWorkerTest {
+   BookmarkDevice b_{second_};
+ };
+ 
++// So that the vault makes a key that the device does not get.
++TEST_F(StainlessSyncWorkerBookmarksTest, LeavesOutTheVaultOfARemovedDevice) {
++  for (BookmarkDevice* device : {&a_, &b_}) {
++    std::vector<mojom::NewVaultKeyRecordPtr> keys;
++    for (auto field :
++         {mojom::VaultKeyField::kVault, mojom::VaultKeyField::kWrappedKey}) {
++      keys.push_back(mojom::NewVaultKeyRecord::New(
++          field, Id{device == &a_ ? uint8_t{1} : uint8_t{2}}, Bytes{3}));
++    }
++    const auto changed = Get<mojom::ChangedVaultPtr>([&](auto callback) {
++      device->worker().ChangeVault({}, std::move(keys), kNow * 1000,
++                                   std::move(callback));
++    });
++    ASSERT_TRUE(changed.has_value());
++    device->Keep((*changed)->state);
++  }
++  ASSERT_TRUE(a_.Read(b_.Send()).has_value());
++  const auto get = [&] {
++    return *Get<mojom::VaultDataPtr>(
++        [&](auto callback) { a_.worker().GetVault(std::move(callback)); });
++  };
++  EXPECT_EQ(get()->vaults.size(), 2u);
++
++  Change change;
++  change.remove_devices = {{second_.keys.id(), 0}};
++  ASSERT_TRUE(first_.Add(EntriesAnswer({NextEntry(change)})).has_value());
++  const auto data = get();
++  ASSERT_EQ(data->vaults.size(), 1u);
++  EXPECT_EQ(data->vaults[0]->id, Id{1});
++  EXPECT_EQ(data->wrapped_keys.size(), 2u);
++}
++
+ TEST_F(StainlessSyncWorkerBookmarksTest, SyncsBookmarks) {
+   ASSERT_FALSE(a_.Put({7}, "One"));
+   ASSERT_FALSE(a_.Put({8}, "Two"));
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index bbbd5e16768b467c889df11a8cb3b00aef7b5eea..5ed12e0a87ddf25e2b9ca8f61048f6eb8b85eb61 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -201,6 +201,13 @@ struct SharingStatus {
+   array<uint8>? own_keys;
+   // With keys: vaults that ask for them, or whose public keys changed.
+   array<ItemId> waiting;
++  // With keys: what sync should have for other vaults that were let in, and
++  // vaults that are gone, of which it still has keys.
++  array<SharingRecord> member_keys;
++  array<ItemId> gone;
++  // To write first: the vault made the next key, got it from another vault, or
++  // knows other members now.
++  Change? change;
+ };
+ 
+ // Which write of an item sync uses: when, and by which device.
+diff --git a/components/stainless_vault/shared_key.cc b/components/stainless_vault/shared_key.cc
+index 5e0a7594a2b12bfaeb2b16480050874915c75315..c1f65e7fcf1fcdb8bffe8ade036cd7567fa8e049 100644
+--- a/components/stainless_vault/shared_key.cc
++++ b/components/stainless_vault/shared_key.cc
+@@ -17,6 +17,7 @@ constexpr std::string_view kVaultKeyLabel = "Stainless Vault sync 1 vault key";
+ constexpr std::string_view kWrapLabel = "Stainless Vault sync 1 wrap";
+ constexpr std::string_view kItemLabel = "Stainless Vault sync 1 item";
+ constexpr std::string_view kVaultsLabel = "Stainless Vault sync 1 vaults";
++constexpr std::string_view kNextKeyLabel = "Stainless Vault sync 1 next key";
+ 
+ constexpr size_t kPublicKeySize = 32;
+ constexpr size_t kVaultEntrySize = sizeof(VaultId) + 2 * kPublicKeySize;
+@@ -77,15 +78,17 @@ std::optional<SecretBytes> OpenWithId(const SharedKeyId& key_id,
+ std::optional<SharedKey> UnwrapFor(const VaultId& vault_id,
+                                    WrappedFor wrapped_for,
+                                    const crypto::keypair::PrivateKey& key,
+-                                   const SharedKeyId& id,
+-                                   base::span<const uint8_t> wrapped) {
+-  std::optional<SecretKey> bytes = UnwrapKey(
+-      key, wrapped, kWrapLabel, WrapContext(vault_id, wrapped_for, id));
++                                   const WrappedSharedKey& wrapped) {
++  std::optional<SecretKey> bytes =
++      UnwrapKey(key,
++                wrapped_for == WrappedFor::kVault ? wrapped.for_vault
++                                                  : wrapped.for_recovery_key,
++                kWrapLabel, WrapContext(vault_id, wrapped_for, wrapped.id));
+   if (!bytes) {
+     return std::nullopt;
+   }
+-  SharedKey shared(std::move(*bytes));
+-  return shared.id() == id ? std::make_optional(std::move(shared))
++  SharedKey shared(std::move(*bytes), wrapped.generation);
++  return shared.id() == wrapped.id ? std::make_optional(std::move(shared))
+                            : std::nullopt;
+ }
+ 
+@@ -120,8 +123,9 @@ WrappedSharedKey& WrappedSharedKey::operator=(const WrappedSharedKey&) =
+ WrappedSharedKey& WrappedSharedKey::operator=(WrappedSharedKey&&) = default;
+ WrappedSharedKey::~WrappedSharedKey() = default;
+ 
+-SharedKey::SharedKey(SecretKey key)
++SharedKey::SharedKey(SecretKey key, uint8_t generation)
+     : key_(std::move(key)),
++      generation_(generation),
+       id_(MakeId(key_)),
+       item_key_(DeriveKey(key_, {}, kItemLabel)),
+       vaults_key_(DeriveKey(key_, {}, kVaultsLabel)) {}
+@@ -130,8 +134,8 @@ SharedKey& SharedKey::operator=(SharedKey&&) = default;
+ SharedKey::~SharedKey() = default;
+ 
+ // static
+-SharedKey SharedKey::Random() {
+-  return SharedKey(SecretKey::Random());
++SharedKey SharedKey::Random(uint8_t generation) {
++  return SharedKey(SecretKey::Random(), generation);
+ }
+ 
+ // static
+@@ -139,8 +143,7 @@ std::optional<SharedKey> SharedKey::Unwrap(const VaultId& vault_id,
+                                            const SecretKey& secret,
+                                            const WrappedSharedKey& wrapped) {
+   return UnwrapFor(vault_id, WrappedFor::kVault,
+-                   VaultPrivateKey(vault_id, secret), wrapped.id,
+-                   wrapped.for_vault);
++                   VaultPrivateKey(vault_id, secret), wrapped);
+ }
+ 
+ // static
+@@ -149,8 +152,7 @@ std::optional<SharedKey> SharedKey::UnwrapWithRecoveryKey(
+     const SecretKey& recovery_key,
+     const WrappedSharedKey& wrapped) {
+   return UnwrapFor(vault_id, WrappedFor::kRecoveryKey,
+-                   RecoveryPrivateKey(vault_id, recovery_key), wrapped.id,
+-                   wrapped.for_recovery_key);
++                   RecoveryPrivateKey(vault_id, recovery_key), wrapped);
+ }
+ 
+ std::optional<WrappedSharedKey> SharedKey::Wrap(
+@@ -166,11 +168,22 @@ std::optional<WrappedSharedKey> SharedKey::Wrap(
+   }
+   WrappedSharedKey wrapped;
+   wrapped.id = id_;
++  wrapped.generation = generation_;
+   wrapped.for_vault = std::move(*for_vault);
+   wrapped.for_recovery_key = std::move(*for_recovery_key);
+   return wrapped;
+ }
+ 
++SharedKey::Voucher SharedKey::VouchFor(const SharedKeyId& next,
++                                       uint8_t generation) const {
++  std::vector<uint8_t> salt(next.begin(), next.end());
++  salt.push_back(generation);
++  const SecretKey bytes = DeriveKey(key_, salt, kNextKeyLabel);
++  Voucher voucher;
++  base::span(voucher).copy_from(bytes.bytes());
++  return voucher;
++}
++
+ std::optional<std::vector<uint8_t>> SharedKey::SealVaults(
+     std::vector<SharingVault> vaults) const {
+   std::ranges::sort(vaults);
+diff --git a/components/stainless_vault/shared_key.h b/components/stainless_vault/shared_key.h
+index debc55e9b10871d65996272ea8a28fd19ef2b8a0..44a5bff5754e7c6c34339e1cdcbf945051bbb05c 100644
+--- a/components/stainless_vault/shared_key.h
++++ b/components/stainless_vault/shared_key.h
+@@ -55,13 +55,14 @@ struct WrappedSharedKey {
+   ~WrappedSharedKey();
+ 
+   SharedKeyId id = {};
++  uint8_t generation = 1;
+   std::vector<uint8_t> for_vault;
+   std::vector<uint8_t> for_recovery_key;
+ };
+ 
+ class SharedKey {
+  public:
+-  static SharedKey Random();
++  static SharedKey Random(uint8_t generation = 1);
+   // With the vault's own secret, or with its recovery key.
+   static std::optional<SharedKey> Unwrap(const VaultId& vault_id,
+                                          const SecretKey& secret,
+@@ -71,13 +72,16 @@ class SharedKey {
+       const SecretKey& recovery_key,
+       const WrappedSharedKey& wrapped);
+ 
+-  explicit SharedKey(SecretKey key);
++  explicit SharedKey(SecretKey key, uint8_t generation = 1);
+   SharedKey(SharedKey&&);
+   SharedKey& operator=(SharedKey&&);
+   ~SharedKey();
+ 
+   // Comes from the key, so nobody can give another key the same ID.
+   const SharedKeyId& id() const { return id_; }
++  // One more than that of the key before it. Two vaults can make a next key at
++  // the same time, so several keys can have the same one.
++  uint8_t generation() const { return generation_; }
+   // For the vault to keep.
+   const SecretKey& key() const { return key_; }
+ 
+@@ -85,6 +89,11 @@ class SharedKey {
+   // keys is not valid.
+   std::optional<WrappedSharedKey> Wrap(const SharingVault& vault) const;
+ 
++  // Shows a vault that has this key that `next` comes from another one that has
++  // it. Nobody without this key can make it.
++  using Voucher = std::array<uint8_t, 32>;
++  Voucher VouchFor(const SharedKeyId& next, uint8_t generation) const;
++
+   // The vaults that a next key may be wrapped for. Only a vault that has this
+   // key can write the list, so a device cannot add itself.
+   //
+@@ -104,6 +113,7 @@ class SharedKey {
+ 
+  private:
+   SecretKey key_;
++  uint8_t generation_;
+   SharedKeyId id_;
+   SecretKey item_key_;
+   SecretKey vaults_key_;
+diff --git a/components/stainless_vault/sharing.cc b/components/stainless_vault/sharing.cc
+index 85cca7124cded23d6fd871c7d37b04c843795ab7..a0e6a47464b4273b5d899c986333e2ab2953907c 100644
+--- a/components/stainless_vault/sharing.cc
++++ b/components/stainless_vault/sharing.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "components/stainless_vault/sharing.h"
+ 
++#include <tuple>
+ #include <utility>
+ 
+ #include "base/check_op.h"
+@@ -13,6 +14,10 @@ namespace stainless_vault {
+ namespace {
+ 
+ constexpr uint8_t kFormat = 1;
++constexpr size_t kKeySize = SecretKey::kSize + 1;
++constexpr size_t kMemberSize = sizeof(VaultId) +
++                               sizeof(SharingVault::public_key) +
++                               sizeof(SharingVault::recovery_public_key);
+ constexpr size_t kMergedSize =
+     sizeof(ItemId) + 2 * sizeof(uint64_t) + sizeof(ItemStamp::device);
+ 
+@@ -23,14 +28,22 @@ Sharing::Sharing(Sharing&&) = default;
+ Sharing& Sharing::operator=(Sharing&&) = default;
+ Sharing::~Sharing() = default;
+ 
+-// The format, the secret, the number of keys and the keys. The rest is the
+-// merged items: ID, version, time and device, sorted by ID.
++bool IsOlderKey(const SharedKey& a, const SharedKey& b) {
++  return std::tuple(a.generation(), a.id()) <
++         std::tuple(b.generation(), b.id());
++}
++
++// The format, the secret, the number of keys, and the keys with their
++// generations. Then the number of members, and their IDs and public keys. The
++// rest is the merged items: ID, version, time and device, sorted by ID.
+ SecretBytes EncodeSharing(const Sharing& sharing) {
+   CHECK_LE(sharing.keys.size(), kMaxSharedKeys);
++  CHECK_LE(sharing.members.size(), kMaxSharingVaults);
+   CHECK_LE(sharing.merged.size(), kMaxItems);
+   SecretBytes out;
+   // No copies stay behind in memory.
+-  out.reserve(2 + SecretKey::kSize * (1 + sharing.keys.size()) +
++  out.reserve(3 + SecretKey::kSize + kKeySize * sharing.keys.size() +
++              kMemberSize * sharing.members.size() +
+               kMergedSize * sharing.merged.size());
+   const auto append = [&out](base::span<const uint8_t> bytes) {
+     out.insert(out.end(), bytes.begin(), bytes.end());
+@@ -40,6 +53,13 @@ SecretBytes EncodeSharing(const Sharing& sharing) {
+   out.push_back(static_cast<uint8_t>(sharing.keys.size()));
+   for (const SharedKey& key : sharing.keys) {
+     append(key.key().bytes());
++    out.push_back(key.generation());
++  }
++  out.push_back(static_cast<uint8_t>(sharing.members.size()));
++  for (const SharingVault& member : sharing.members) {
++    append(member.vault_id);
++    append(member.public_key);
++    append(member.recovery_public_key);
+   }
+   for (const auto& [id, item] : sharing.merged) {
+     append(id);
+@@ -63,10 +83,31 @@ std::optional<Sharing> DecodeSharing(base::span<const uint8_t> bytes) {
+   Sharing sharing((SecretKey(*secret)));
+   for (size_t i = 0; i < key_count; ++i) {
+     const auto key = reader.Read<SecretKey::kSize>();
+-    if (!key) {
++    uint8_t generation;
++    if (!key || !reader.ReadU8BigEndian(generation)) {
++      return std::nullopt;
++    }
++    SharedKey shared(SecretKey(*key), generation);
++    if (!sharing.keys.empty() && !IsOlderKey(sharing.keys.back(), shared)) {
++      return std::nullopt;
++    }
++    sharing.keys.push_back(std::move(shared));
++  }
++  uint8_t member_count;
++  if (!reader.ReadU8BigEndian(member_count) ||
++      member_count > kMaxSharingVaults) {
++    return std::nullopt;
++  }
++  for (size_t i = 0; i < member_count; ++i) {
++    SharingVault member;
++    if (!reader.ReadCopy(member.vault_id) ||
++        !reader.ReadCopy(member.public_key) ||
++        !reader.ReadCopy(member.recovery_public_key) ||
++        (!sharing.members.empty() &&
++         sharing.members.back().vault_id >= member.vault_id)) {
+       return std::nullopt;
+     }
+-    sharing.keys.emplace_back(SecretKey(*key));
++    sharing.members.push_back(member);
+   }
+   if (reader.remaining() % kMergedSize != 0 ||
+       reader.remaining() / kMergedSize > kMaxItems) {
+diff --git a/components/stainless_vault/sharing.h b/components/stainless_vault/sharing.h
+index 23c486f552f06733de8a3deb49012386348a9dd5..0c5d9e5845410a1744d2c5eee8b8e79486da7223 100644
+--- a/components/stainless_vault/sharing.h
++++ b/components/stainless_vault/sharing.h
+@@ -26,13 +26,20 @@ struct Sharing {
+ 
+   // See MakeSharingVault().
+   SecretKey secret;
+-  // The last one is for new items. Empty until another vault lets this one in.
++  // Sorted by IsOlderKey(). The last one is for new items. Empty until another
++  // vault lets this one in.
+   std::vector<SharedKey> keys;
++  // This vault and all others that may have the last key, sorted by ID. If one
++  // is gone, the next key keeps it out.
++  std::vector<SharingVault> members;
+   MergedItems merged;
+ };
+ 
+-// To be sealed with Vault::SealSharing(). There can be at most kMaxSharedKeys
+-// and kMaxItems.
++// The order in which all vaults have the same keys, however they got them.
++bool IsOlderKey(const SharedKey& a, const SharedKey& b);
++
++// To be sealed with Vault::SealSharing(). There can be at most kMaxSharedKeys,
++// kMaxSharingVaults and kMaxItems.
+ SecretBytes EncodeSharing(const Sharing& sharing);
+ // Returns nothing if the bytes are not what EncodeSharing() returns.
+ std::optional<Sharing> DecodeSharing(base::span<const uint8_t> bytes);
+diff --git a/components/stainless_vault/sharing_records.cc b/components/stainless_vault/sharing_records.cc
+index b817da565acc51ad8d44c8934d95420940783d3c..84ee40cf136e23ea8d96364dd250fe2e5ca97621 100644
+--- a/components/stainless_vault/sharing_records.cc
++++ b/components/stainless_vault/sharing_records.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "components/stainless_vault/sharing_records.h"
+ 
++#include <algorithm>
+ #include <set>
+ #include <utility>
+ 
+@@ -10,6 +11,7 @@
+ #include "base/containers/span_reader.h"
+ #include "base/containers/to_vector.h"
+ #include "components/stainless_vault/sharing.h"
++#include "crypto/secure_util.h"
+ 
+ namespace stainless_vault {
+ 
+@@ -48,8 +50,8 @@ SharedKeysForVault& SharedKeysForVault::operator=(SharedKeysForVault&&) =
+     default;
+ SharedKeysForVault::~SharedKeysForVault() = default;
+ 
+-// The format, the number of keys, each with its ID and wrapped twice, and the
+-// approval.
++// The format, the number of keys, each with its ID, its generation, wrapped
++// twice and with its voucher, and the approval.
+ std::optional<std::vector<uint8_t>> WrapKeysForVault(
+     base::span<const SharedKey> keys,
+     const SharingVault& vault) {
+@@ -64,9 +66,15 @@ std::optional<std::vector<uint8_t>> WrapKeysForVault(
+     }
+     CHECK_EQ(wrapped->for_vault.size(), kWrappedSize);
+     CHECK_EQ(wrapped->for_recovery_key.size(), kWrappedSize);
++    const auto previous =
++        std::ranges::find(keys, key.generation() - 1, &SharedKey::generation);
+     base::Extend(out, wrapped->id);
++    out.push_back(wrapped->generation);
+     base::Extend(out, wrapped->for_vault);
+     base::Extend(out, wrapped->for_recovery_key);
++    base::Extend(out, previous == keys.end()
++                          ? SharedKey::Voucher()
++                          : previous->VouchFor(key.id(), key.generation()));
+   }
+   base::Extend(out, *keys.back().SealVaults({vault}));
+   return out;
+@@ -86,9 +94,11 @@ std::optional<SharedKeysForVault> DecodeKeysForVault(
+   for (size_t i = 0; i < count; ++i) {
+     WrappedSharedKey& key = result.keys.emplace_back();
+     const auto read_id = reader.ReadCopy(key.id);
++    const auto read_generation = reader.ReadU8BigEndian(key.generation);
+     const auto for_vault = reader.Read<kWrappedSize>();
+     const auto for_recovery_key = reader.Read<kWrappedSize>();
+-    if (!read_id || !for_vault || !for_recovery_key ||
++    if (!read_id || !read_generation || !for_vault || !for_recovery_key ||
++        !reader.ReadCopy(result.vouchers.emplace_back()) ||
+         !ids.insert(key.id).second) {
+       return std::nullopt;
+     }
+@@ -118,10 +128,38 @@ std::optional<std::vector<SharedKey>> UnwrapKeysForVault(
+     }
+     result.push_back(*std::move(key));
+   }
+-  if (result.empty() || !IsApproved(keys, result.back(), vault)) {
++  if (result.empty() || !std::ranges::is_sorted(result, IsOlderKey) ||
++      !IsApproved(keys, result.back(), vault)) {
+     return std::nullopt;
+   }
+   return result;
+ }
+ 
++bool AddNextKeys(const SharedKeysForVault& record,
++                 const VaultId& vault_id,
++                 const SecretKey& secret,
++                 std::vector<SharedKey>& keys) {
++  bool found = false;
++  // Sorted, so the key that vouches for another one comes first.
++  for (size_t i = 0; i < record.keys.size(); ++i) {
++    const WrappedSharedKey& wrapped = record.keys[i];
++    if (keys.size() == kMaxSharedKeys ||
++        std::ranges::contains(keys, wrapped.id, &SharedKey::id) ||
++        std::ranges::none_of(keys, [&](const SharedKey& key) {
++          return key.generation() + 1 == wrapped.generation &&
++                 crypto::SecureMemEqual(
++                     key.VouchFor(wrapped.id, wrapped.generation),
++                     record.vouchers[i]);
++        })) {
++      continue;
++    }
++    if (auto key = SharedKey::Unwrap(vault_id, secret, wrapped)) {
++      keys.insert(std::ranges::upper_bound(keys, *key, IsOlderKey),
++                  *std::move(key));
++      found = true;
++    }
++  }
++  return found;
++}
++
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/sharing_records.h b/components/stainless_vault/sharing_records.h
+index 74cab3be72f63b3d2fdd384abf8fff247a263383..89cd02c50b79fe270e5d74a799958297b7fff6ba 100644
+--- a/components/stainless_vault/sharing_records.h
++++ b/components/stainless_vault/sharing_records.h
+@@ -21,7 +21,7 @@ std::vector<uint8_t> EncodeSharingVault(const SharingVault& vault);
+ std::optional<SharingVault> DecodeSharingVault(const VaultId& vault_id,
+                                                base::span<const uint8_t> bytes);
+ 
+-// All shared keys for one vault, the one for new items last.
++// All shared keys for one vault, sorted by IsOlderKey().
+ struct SharedKeysForVault {
+   SharedKeysForVault();
+   SharedKeysForVault(SharedKeysForVault&&);
+@@ -29,6 +29,8 @@ struct SharedKeysForVault {
+   ~SharedKeysForVault();
+ 
+   std::vector<WrappedSharedKey> keys;
++  // For each key, from a key of the generation before. Zeros without one.
++  std::vector<SharedKey::Voucher> vouchers;
+   // From SharedKey::SealVaults() of the last key, with only this vault. Shows
+   // others that a vault with the key let it in.
+   std::vector<uint8_t> approval;
+@@ -48,13 +50,21 @@ bool IsApproved(const SharedKeysForVault& keys,
+                 const SharingVault& vault);
+ 
+ // The keys of `keys`, for the vault with this secret. Returns nothing if one of
+-// them is not for it, or it is not approved with the last one. This does not
+-// show who made them: see VaultWorker.AcceptKeys().
++// them is not for it, they are not sorted, or it is not approved with the last.
++// This does not show who made them: see VaultWorker.AcceptKeys().
+ std::optional<std::vector<SharedKey>> UnwrapKeysForVault(
+     const SharedKeysForVault& keys,
+     const SharingVault& vault,
+     const SecretKey& secret);
+ 
++// Adds the keys of `record` that `keys` does not have. Each one needs a voucher
++// from a key that the vault has, so only a vault that shares already can make
++// one. Returns whether there were any.
++bool AddNextKeys(const SharedKeysForVault& record,
++                 const VaultId& vault_id,
++                 const SecretKey& secret,
++                 std::vector<SharedKey>& keys);
++
+ }  // namespace stainless_vault
+ 
+ #endif  // COMPONENTS_STAINLESS_VAULT_SHARING_RECORDS_H_
+diff --git a/components/stainless_vault/sharing_records_unittest.cc b/components/stainless_vault/sharing_records_unittest.cc
+index 4c1880c00f5ac22464a8f60df616bf0fb783e8b3..fe8db9b0addec53a7214cf6b2e7cc623bf936522 100644
+--- a/components/stainless_vault/sharing_records_unittest.cc
++++ b/components/stainless_vault/sharing_records_unittest.cc
+@@ -2,6 +2,9 @@
+ 
+ #include "components/stainless_vault/sharing_records.h"
+ 
++#include <algorithm>
++#include <utility>
++
+ #include "components/stainless_vault/sharing.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -25,6 +28,7 @@ std::vector<SharedKey> Keys(size_t count) {
+   for (size_t i = 0; i < count; ++i) {
+     keys.push_back(SharedKey::Random());
+   }
++  std::ranges::sort(keys, IsOlderKey);
+   return keys;
+ }
+ 
+@@ -88,14 +92,14 @@ TEST(StainlessVaultSharingRecordsTest, RefusesAnythingElse) {
+   const std::vector<SharedKey> keys = Keys(2);
+   const std::vector<uint8_t> bytes = *WrapKeysForVault(keys, test.vault);
+   // The approval can be any bytes until it is checked.
+-  constexpr size_t kKeySize = 16 + 2 * 80;
++  constexpr size_t kKeySize = 16 + 1 + 2 * 80 + 32;
+   constexpr size_t kApproval = 2 + 2 * kKeySize;
+   for (size_t size = 0; size < bytes.size(); ++size) {
+     const auto read = DecodeKeysForVault(base::span(bytes).first(size));
+     EXPECT_EQ(read.has_value(), size >= kApproval) << size;
+     EXPECT_FALSE(read && UnwrapKeysForVault(*read, test.vault, test.secret));
+   }
+-  for (size_t place : {size_t{2}, 2 + kKeySize - 100, bytes.size() - 1}) {
++  for (size_t place : {size_t{2}, size_t{2 + 30}, bytes.size() - 1}) {
+     std::vector<uint8_t> changed = bytes;
+     changed[place] ^= 1;
+     const auto read = DecodeKeysForVault(changed);
+@@ -116,5 +120,83 @@ TEST(StainlessVaultSharingRecordsTest, RefusesAnythingElse) {
+   EXPECT_FALSE(DecodeKeysForVault(changed));
+ }
+ 
++SharedKey Copy(const SharedKey& key) {
++  return SharedKey(SecretKey(key.key().bytes()), key.generation());
++}
++
++std::vector<SharedKeyId> Ids(const std::vector<SharedKey>& keys) {
++  std::vector<SharedKeyId> ids;
++  for (const SharedKey& key : keys) {
++    ids.push_back(key.id());
++  }
++  return ids;
++}
++
++TEST(StainlessVaultSharingRecordsTest, TakesOnlyKeysWithAVoucher) {
++  const TestVault test;
++  std::vector<SharedKey> all;
++  for (uint8_t generation : {1, 2, 2, 3}) {
++    all.push_back(SharedKey::Random(generation));
++  }
++  std::ranges::sort(all, IsOlderKey);
++  const auto record = *DecodeKeysForVault(*WrapKeysForVault(all, test.vault));
++
++  // Each key comes from the one before, up to the last.
++  std::vector<SharedKey> keys;
++  keys.push_back(Copy(all[0]));
++  EXPECT_TRUE(AddNextKeys(record, kVault, test.secret, keys));
++  EXPECT_EQ(Ids(keys), Ids(all));
++  EXPECT_FALSE(AddNextKeys(record, kVault, test.secret, keys));
++
++  // The other key that was made at the same time goes in between.
++  keys.clear();
++  keys.push_back(Copy(all[0]));
++  keys.push_back(Copy(all[1]));
++  keys.push_back(Copy(all[3]));
++  EXPECT_TRUE(AddNextKeys(record, kVault, test.secret, keys));
++  EXPECT_EQ(Ids(keys), Ids(all));
++
++  // A vault with another first key, and one that this is not for.
++  keys.clear();
++  keys.push_back(SharedKey::Random());
++  EXPECT_FALSE(AddNextKeys(record, kVault, test.secret, keys));
++  keys[0] = Copy(all[0]);
++  EXPECT_FALSE(AddNextKeys(record, kVault, SecretKey::Random(), keys));
++
++  EXPECT_NE(all[0].VouchFor(all[1].id(), 2), all[0].VouchFor(all[1].id(), 3));
++  EXPECT_NE(all[0].VouchFor(all[1].id(), 2), all[0].VouchFor(all[2].id(), 2));
++
++  // A changed voucher, or a voucher for another generation.
++  auto changed = *DecodeKeysForVault(
++      *WrapKeysForVault(base::span(all).first(2u), test.vault));
++  changed.vouchers[1][0] ^= 1;
++  EXPECT_FALSE(AddNextKeys(changed, kVault, test.secret, keys));
++  changed.vouchers[1][0] ^= 1;
++  changed.keys[1].generation = 3;
++  EXPECT_FALSE(AddNextKeys(changed, kVault, test.secret, keys));
++  changed.keys[1].generation = 2;
++  EXPECT_TRUE(AddNextKeys(changed, kVault, test.secret, keys));
++}
++
++TEST(StainlessVaultSharingRecordsTest, KeepsAtMostSoManyKeys) {
++  const TestVault test;
++  std::vector<SharedKey> keys = Keys(kMaxSharedKeys);
++  std::vector<SharedKey> next;
++  next.push_back(Copy(keys[0]));
++  next.push_back(SharedKey::Random(2));
++  const auto record = *DecodeKeysForVault(*WrapKeysForVault(next, test.vault));
++  EXPECT_FALSE(AddNextKeys(record, kVault, test.secret, keys));
++  EXPECT_EQ(keys.size(), kMaxSharedKeys);
++}
++
++TEST(StainlessVaultSharingRecordsTest, WantsSortedKeys) {
++  const TestVault test;
++  std::vector<SharedKey> keys;
++  keys.push_back(SharedKey::Random(2));
++  keys.push_back(SharedKey::Random(1));
++  const auto record = *DecodeKeysForVault(*WrapKeysForVault(keys, test.vault));
++  EXPECT_FALSE(UnwrapKeysForVault(record, test.vault, test.secret));
++}
++
+ }  // namespace
+ }  // namespace stainless_vault
+diff --git a/components/stainless_vault/sharing_unittest.cc b/components/stainless_vault/sharing_unittest.cc
+index 8cac0ca4dc05bd287fd1a3493476b369c50e0298..3e2cd359c6e40d4227ddee140be325997fb62c4d 100644
+--- a/components/stainless_vault/sharing_unittest.cc
++++ b/components/stainless_vault/sharing_unittest.cc
+@@ -10,7 +10,10 @@ namespace {
+ Sharing MakeSharing() {
+   Sharing sharing(SecretKey::Random());
+   sharing.keys.push_back(SharedKey::Random());
+-  sharing.keys.push_back(SharedKey::Random());
++  sharing.keys.push_back(SharedKey::Random(2));
++  sharing.members = {
++      {.vault_id = {7}, .public_key = {1}, .recovery_public_key = {2}},
++      {.vault_id = {8}, .public_key = {3}, .recovery_public_key = {4}}};
+   sharing.merged = {
+       {{1}, {.version = 1, .stamp = {.time = 2, .device = {3}}}},
+       {{4}, {.version = UINT64_MAX, .stamp = {.time = 5, .device = {6}}}}};
+@@ -25,6 +28,9 @@ TEST(StainlessVaultSharingTest, KeepsEverything) {
+   ASSERT_EQ(read->keys.size(), 2u);
+   EXPECT_EQ(read->keys[0].id(), sharing.keys[0].id());
+   EXPECT_EQ(read->keys[1].id(), sharing.keys[1].id());
++  EXPECT_EQ(read->keys[0].generation(), 1);
++  EXPECT_EQ(read->keys[1].generation(), 2);
++  EXPECT_EQ(read->members, sharing.members);
+   EXPECT_EQ(read->merged, sharing.merged);
+ 
+   const Sharing empty(SecretKey::Random());
+@@ -36,7 +42,9 @@ TEST(StainlessVaultSharingTest, KeepsEverything) {
+ 
+ TEST(StainlessVaultSharingTest, RefusesAnythingElse) {
+   const SecretBytes bytes = EncodeSharing(MakeSharing());
+-  constexpr size_t kItems = 2 + 3 * 32;
++  constexpr size_t kKeys = 2 + 32;
++  constexpr size_t kMembers = kKeys + 2 * 33 + 1;
++  constexpr size_t kItems = kMembers + 2 * 80;
+   constexpr size_t kItemSize = 48;
+   ASSERT_EQ(bytes.size(), kItems + 2 * kItemSize);
+   for (size_t size = 0; size < bytes.size(); ++size) {
+@@ -48,6 +56,23 @@ TEST(StainlessVaultSharingTest, RefusesAnythingElse) {
+   SecretBytes changed = bytes;
+   changed[0] = 2;
+   EXPECT_FALSE(DecodeSharing(changed));
++  // Keys and members in a wrong order, and too many members.
++  changed = bytes;
++  changed[kKeys + 32] = 3;
++  EXPECT_FALSE(DecodeSharing(changed));
++  changed = bytes;
++  changed[kMembers] = 8;
++  EXPECT_FALSE(DecodeSharing(changed));
++  Sharing large = MakeSharing();
++  large.members.clear();
++  for (uint8_t i = 0; i < kMaxSharingVaults; ++i) {
++    large.members.push_back({.vault_id = {i}});
++  }
++  SecretBytes many = EncodeSharing(large);
++  EXPECT_TRUE(DecodeSharing(many));
++  many[kMembers - 1] = kMaxSharingVaults + 1;
++  many.insert(many.begin() + kMembers + 80 * kMaxSharingVaults, 80, 0xff);
++  EXPECT_FALSE(DecodeSharing(many));
+   // The same item twice, and a wrong order.
+   changed = bytes;
+   changed[kItems] = 4;
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 9fbe89f20059326da2379bbd16135d7f1eb62b65..dcff682326e1711e78bb1466e218b432f77e7ef4 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -11,6 +11,7 @@
+ 
+ #include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
+ #include "components/stainless_vault/sharing.h"
++#include "components/stainless_vault/sharing_records.h"
+ #include "components/stainless_vault/vault.h"
+ #include "components/stainless_vault/worker/handle_table.h"
+ #include "components/stainless_vault/worker/item.h"
+@@ -174,6 +175,10 @@ class VaultWorker : public mojom::VaultWorker {
+   SharingVault OwnSharingVault() const;
+   // What to write after `sharing_` changed.
+   mojom::ChangePtr WriteSharing() const;
++  // Returns whether `sharing_` changed.
++  bool UpdateMembers(const SharingVault& own,
++                     const std::map<VaultId, SharingVault>& others,
++                     const std::map<VaultId, SharedKeysForVault>& let_in);
+ 
+   mojom::StartedMergePtr DoStartMerge(std::vector<mojom::SyncedItemPtr> items);
+   mojom::ChangePtr DoFinishMerge(const std::vector<mojom::ItemStampPtr>& stamps,
+diff --git a/components/stainless_vault/worker/vault_worker_sharing.cc b/components/stainless_vault/worker/vault_worker_sharing.cc
+index 6ccba81ff1ab881657a05654183701efa9bd6e41..bd466c30e5c883c0001c0267cae00fb84ea0f48a 100644
+--- a/components/stainless_vault/worker/vault_worker_sharing.cc
++++ b/components/stainless_vault/worker/vault_worker_sharing.cc
+@@ -79,51 +79,128 @@ void VaultWorker::CheckSharing(std::vector<mojom::SharingRecordPtr> vaults,
+       let_in.emplace(record->id, *std::move(decoded));
+     }
+   }
++  std::map<VaultId, SharingVault> others;
+   const SharingVault own = OwnSharingVault();
+-  status->has_keys = !sharing_->keys.empty();
+-
+   bool knows_own = false;
+   for (const auto& record : vaults) {
+     const auto vault = DecodeSharingVault(record->id, record->value);
+     if (record->id == vault_id_) {
+       knows_own = vault == own;
+-      continue;
+-    }
+-    if (!vault || !status->has_keys) {
+-      continue;
+-    }
+-    const auto it = let_in.find(record->id);
+-    if (it == let_in.end() ||
+-        !IsApproved(it->second, sharing_->keys.back(), *vault)) {
+-      status->waiting.push_back(record->id);
++    } else if (vault) {
++      others.emplace(record->id, *vault);
+     }
+   }
+   if (!knows_own) {
+     status->own_vault = EncodeSharingVault(own);
+   }
+-
+-  const auto it = let_in.find(vault_id_);
+-  const auto own_keys =
+-      it == let_in.end()
+-          ? std::nullopt
+-          : UnwrapKeysForVault(it->second, own, sharing_->secret);
++  status->has_keys = !sharing_->keys.empty();
+   if (!status->has_keys) {
+-    status->can_accept = own_keys.has_value();
+-  } else if (!own_keys || !std::ranges::equal(*own_keys, sharing_->keys, {},
+-                                              &SharedKey::id, &SharedKey::id)) {
+-    // For the recovery key of this vault.
+-    status->own_keys = WrapKeysForVault(sharing_->keys, own);
+-    if (!status->own_keys) {
+-      LOG(ERROR) << "Cannot wrap the shared keys for this vault";
++    const auto it = let_in.find(vault_id_);
++    status->can_accept =
++        it != let_in.end() &&
++        UnwrapKeysForVault(it->second, own, sharing_->secret).has_value();
++    std::move(callback).Run(std::move(status));
++    return;
++  }
++
++  if (UpdateMembers(own, others, let_in)) {
++    status->change = WriteSharing();
++  }
++  for (const SharingVault& member : sharing_->members) {
++    const auto it = let_in.find(member.vault_id);
++    if (it != let_in.end() &&
++        std::ranges::equal(it->second.keys, sharing_->keys, {},
++                           &WrappedSharedKey::id, &SharedKey::id) &&
++        IsApproved(it->second, sharing_->keys.back(), member)) {
++      continue;
++    }
++    auto wrapped = WrapKeysForVault(sharing_->keys, member);
++    if (!wrapped) {
++      LOG(ERROR) << "Cannot wrap the shared keys for a vault";
++    } else if (member == own) {
++      // Also for the recovery key of this vault.
++      status->own_keys = std::move(wrapped);
++    } else {
++      status->member_keys.push_back(
++          mojom::SharingRecord::New(member.vault_id, *std::move(wrapped)));
++    }
++  }
++  for (const auto& [id, vault] : others) {
++    if (!std::ranges::contains(sharing_->members, vault)) {
++      status->waiting.push_back(id);
++    }
++  }
++  for (const auto& record : keys) {
++    if (record->id != vault_id_ &&
++        !std::ranges::contains(vaults, record->id, &mojom::SharingRecord::id)) {
++      status->gone.push_back(record->id);
+     }
+   }
+   std::move(callback).Run(std::move(status));
+ }
+ 
++// Takes the keys of others, finds out who has them, and makes the next key if
++// one of these vaults is gone.
++bool VaultWorker::UpdateMembers(
++    const SharingVault& own,
++    const std::map<VaultId, SharingVault>& others,
++    const std::map<VaultId, SharedKeysForVault>& let_in) {
++  std::vector<SharedKey>& keys = sharing_->keys;
++  const std::vector<SharingVault> before = sharing_->members;
++  const SharedKeyId last = keys.back().id();
++  const auto own_record = let_in.find(vault_id_);
++  const bool has_new_keys =
++      own_record != let_in.end() &&
++      AddNextKeys(own_record->second, vault_id_, sharing_->secret, keys);
++
++  std::map<VaultId, SharingVault> had_key;
++  bool makes_next_key = false;
++  for (const SharingVault& member : before) {
++    if (member.vault_id == vault_id_) {
++      // Its recovery key was replaced, and the old one opens the last key.
++      makes_next_key = member != own;
++    } else if (keys.back().id() == last) {
++      had_key.emplace(member.vault_id, member);
++    }
++    // Otherwise the vault that made the last key chose who gets it.
++  }
++  for (const auto& [id, record] : let_in) {
++    const auto approved = keys.back().OpenVaults(record.approval);
++    if (id != vault_id_ && approved && approved->size() == 1 &&
++        approved->front().vault_id == id) {
++      // A vault that replaced its recovery key made a key for that itself.
++      had_key.insert_or_assign(id, approved->front());
++    }
++  }
++
++  std::vector<SharingVault> members = {own};
++  for (const auto& [id, vault] : had_key) {
++    const auto it = others.find(id);
++    if (it == others.end() || it->second != vault) {
++      makes_next_key = true;
++    } else if (members.size() < kMaxSharingVaults) {
++      members.push_back(vault);
++    }
++  }
++  std::ranges::sort(members);
++  if (makes_next_key) {
++    if (keys.size() < kMaxSharedKeys && keys.back().generation() < UINT8_MAX) {
++      keys.push_back(SharedKey::Random(
++          static_cast<uint8_t>(keys.back().generation() + 1)));
++    } else {
++      LOG(ERROR) << "The vault has no room for another shared key";
++    }
++  }
++  const bool changed = has_new_keys || makes_next_key || members != before;
++  sharing_->members = std::move(members);
++  return changed;
++}
++
+ void VaultWorker::LetVaultIn(mojom::SharingRecordPtr vault,
+                              LetVaultInCallback callback) {
+   const auto decoded = DecodeSharingVault(vault->id, vault->value);
+-  if (!loaded_ || !sharing_ || !decoded || vault->id == vault_id_) {
++  if (!loaded_ || !sharing_ || !decoded || vault->id == vault_id_ ||
++      sharing_->members.size() >= kMaxSharingVaults) {
+     std::move(callback).Run(std::nullopt);
+     return;
+   }
