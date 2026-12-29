@@ -10,8 +10,9 @@ FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /source/target/release/stainless-sync-server /usr/local/bin/
 COPY --from=build /source/LICENSE /
 COPY --from=build --chown=nonroot:nonroot /data /data
-ENV STAINLESS_SYNC_DATABASE=/data/sync.db STAINLESS_SYNC_LISTEN=0.0.0.0:8480
+ENV STAINLESS_SYNC_DATABASE=/data/sync.db STAINLESS_SYNC_LISTEN=0.0.0.0:8480 \
+    STAINLESS_SYNC_DASHBOARD_LISTEN=0.0.0.0:8481
 VOLUME /data
-EXPOSE 8480
+EXPOSE 8480 8481
 ENTRYPOINT ["stainless-sync-server"]
 CMD ["serve"]

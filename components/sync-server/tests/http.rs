@@ -7,12 +7,13 @@ use stainless_sync::{
     Opened, Page, PairingCode, Position, Progress, RecoveryKey, Request, Sealed, SecretKeys,
     decode_list, to_hex,
 };
-use stainless_sync_server::{Limits, Settings, Store, serve, unix_seconds};
+use stainless_sync_server::{Dashboard, Limits, Settings, Store, serve, unix_seconds};
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const PASSWORD: &str = "a synthetic password";
 const MARKER: &[u8] = b"https://synthetic.example/marker";
 
 fn new_keys() -> SecretKeys {
@@ -23,6 +24,7 @@ fn new_keys() -> SecretKeys {
 
 struct Server {
     url: String,
+    dashboard: String,
     folder: tempfile::TempDir,
 }
 
@@ -37,8 +39,37 @@ impl Server {
             url: url.clone(),
             limits,
         };
-        std::thread::spawn(move || serve(store, settings, listener).unwrap());
-        Self { url, folder }
+        let dashboard_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dashboard = format!("http://{}", dashboard_listener.local_addr().unwrap());
+        let with_dashboard = Some((Dashboard::new(PASSWORD).unwrap(), dashboard_listener));
+        std::thread::spawn(move || serve(store, settings, listener, with_dashboard).unwrap());
+        Self {
+            url,
+            dashboard,
+            folder,
+        }
+    }
+
+    /// Asks the dashboard as a browser that shows it.
+    fn dashboard(&self, method: Method, path: &str) -> Response {
+        Client::new()
+            .request(method, format!("{}{path}", self.dashboard))
+            .basic_auth("admin", Some(PASSWORD))
+            .header("Origin", &self.dashboard)
+            .send()
+            .unwrap()
+    }
+
+    fn page(&self) -> String {
+        let answer = self.dashboard(Method::GET, "/");
+        assert_eq!(answer.status(), StatusCode::OK);
+        answer.text().unwrap()
+    }
+
+    fn click(&self, path: &str) -> String {
+        let answer = self.dashboard(Method::POST, path);
+        assert_eq!(answer.status(), StatusCode::OK, "{path}");
+        answer.text().unwrap()
     }
 
     fn database(&self) -> PathBuf {
@@ -625,4 +656,176 @@ fn a_new_device_joins_with_a_code() {
         assert_eq!(put("answer", answer), StatusCode::NO_CONTENT);
         assert_eq!(joined.join().unwrap().receive(), [MARKER]);
     });
+}
+
+/// What is between two texts.
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let (_, rest) = text.split_once(start).unwrap();
+    rest.split_once(end).unwrap().0
+}
+
+#[test]
+fn the_dashboard_needs_the_password_and_its_own_page() {
+    let server = Server::start(Limits::default());
+    let ask = |method: Method, path: &str| {
+        Client::new().request(method, format!("{}{path}", server.dashboard))
+    };
+    let bare = ask(Method::GET, "/").send().unwrap();
+    assert_eq!(bare.status(), StatusCode::UNAUTHORIZED);
+    assert!(bare.headers().contains_key("www-authenticate"));
+    for path in ["/v1/health", "/v1/entries"] {
+        let answer = server.dashboard(Method::GET, path);
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    }
+    // The port for devices has no dashboard.
+    let other_port = Client::new().get(&server.url).send().unwrap();
+    assert_eq!(other_port.status(), StatusCode::NOT_FOUND);
+
+    let known = |method, path| ask(method, path).basic_auth("", Some(PASSWORD));
+    let page = known(Method::GET, "/").send().unwrap();
+    let policy = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(policy.starts_with("default-src 'none'"));
+    assert_eq!(page.headers()["cache-control"], "no-store");
+    for origin in ["https://synthetic.example", "null", "http://127.0.0.1"] {
+        let answer = known(Method::POST, "/invitations").header("Origin", origin);
+        assert_eq!(answer.send().unwrap().status(), StatusCode::FORBIDDEN);
+    }
+    let no_origin = known(Method::POST, "/invitations").send().unwrap();
+    assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+    assert!(server.page().contains("No invitation is open"));
+
+    let mut refused = 0;
+    // In 2 minutes at most.
+    for _ in 0..21 {
+        let wrong = ask(Method::GET, "/").basic_auth("admin", Some("a wrong password"));
+        match wrong.send().unwrap().status() {
+            StatusCode::UNAUTHORIZED => {}
+            StatusCode::TOO_MANY_REQUESTS => refused += 1,
+            other => panic!("{other}"),
+        }
+    }
+    assert!(refused > 0);
+}
+
+#[test]
+fn the_dashboard_makes_and_revokes_invitations() {
+    let server = Server::start(Limits::default());
+    let new_group = |invitation: &str| {
+        let recovery = RecoveryKey::generate().unwrap().keys().unwrap();
+        let (_, entry) = Group::create(&new_keys(), &recovery, unix_seconds()).unwrap();
+        server.create(invitation, &entry)
+    };
+    let page = server.click("/invitations");
+    let invitation = between(&page, "New invitation: <code>", "</code>");
+    assert!(!server.page().contains(invitation));
+    assert_eq!(new_group(invitation), StatusCode::CREATED);
+    assert!(server.page().contains("No invitation is open"));
+
+    let page = server.click("/invitations");
+    let invitation = between(&page, "New invitation: <code>", "</code>");
+    let revoke = between(&page, "action=\"/invitations/", "\"");
+    let page = server.click(&format!("/invitations/{revoke}"));
+    assert!(page.contains("No invitation is open"));
+    assert_eq!(new_group(invitation), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn a_blocked_device_waits_until_it_is_allowed_again() {
+    let server = Server::start(Limits::default());
+    let mut first = server.device();
+    let mut second = first.add();
+    second.send(Kind::Bookmarks, b"before");
+    let id = to_hex(&second.keys.id());
+    let page = server.page();
+    assert!(page.contains(&format!("/devices/{id}/block")));
+    assert!(page.contains(&to_hex(first.group.id())));
+    // The recovery key is no device.
+    assert_eq!(page.matches("Allowed").count(), 2);
+
+    let batch = second.next_batch(Kind::Bookmarks, b"while blocked");
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let start = Instant::now();
+            let status = second.get("/v1/batches?after=1&entries=2&wait=30").status();
+            (status, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let page = server.click(&format!("/devices/{id}/block"));
+        assert!(page.contains(&format!("/devices/{id}/unblock")));
+        let (status, time) = waiting.join().unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(time < Duration::from_secs(20));
+    });
+    assert_eq!(second.get("/v1/entries").status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        second.post("/v1/batches", batch.clone()),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(first.get("/v1/entries").status(), StatusCode::OK);
+
+    server.click(&format!("/devices/{id}/unblock"));
+    assert_eq!(second.post("/v1/batches", batch), StatusCode::NO_CONTENT);
+    let unknown = to_hex(&[7; 16]);
+    for path in [unknown.as_str(), "7", "x"] {
+        let answer = server.dashboard(Method::POST, &format!("/devices/{path}/block"));
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[test]
+fn a_downloaded_backup_works_on_another_server() {
+    let server = Server::start(Limits::default());
+    let mut device = server.device();
+    // More than one part of the download.
+    for _ in 0..5 {
+        device.send(Kind::Bookmarks, &[b'x'; 500_000]);
+    }
+    let answer = server.dashboard(Method::POST, "/backup");
+    assert_eq!(answer.status(), StatusCode::OK);
+    let length = answer.content_length().unwrap();
+    let backup = answer.bytes().unwrap();
+    assert_eq!(length, backup.len() as u64);
+    let names: Vec<_> = std::fs::read_dir(server.folder.path())
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        names.iter().all(|name| name.starts_with("sync.db")),
+        "{names:?}"
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("sync.db");
+    std::fs::write(&path, backup).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    let overview = store.overview(unix_seconds()).unwrap();
+    assert_eq!(overview.group_count, 1);
+    assert_eq!(overview.groups[0].id, *device.group.id());
+    let page = store.page(device.group.id(), 0, &Limits::default());
+    assert_eq!(page.unwrap().position, 5);
+}
+
+#[test]
+fn a_database_of_the_first_server_still_works() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("sync.db");
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database
+        .execute_batch(include_str!("../src/schema.sql"))
+        .unwrap();
+    database.pragma_update(None, "user_version", 1).unwrap();
+    database
+        .execute_batch(
+            "INSERT INTO groups (id) VALUES (zeroblob(16));
+             INSERT INTO members (id, group_id) VALUES (zeroblob(16), zeroblob(16));",
+        )
+        .unwrap();
+    drop(database);
+    for _ in 0..2 {
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.group_of(&[0; 16]).unwrap(), [0; 16]);
+        store.set_blocked(&[0; 16], true).unwrap();
+        assert!(store.group_of(&[0; 16]).is_err());
+        store.set_blocked(&[0; 16], false).unwrap();
+    }
 }

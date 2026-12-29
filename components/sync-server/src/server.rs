@@ -1,3 +1,4 @@
+use crate::dashboard::Dashboard;
 use crate::mailbox::{Mailboxes, Side};
 use crate::{Refusal, Store, unix_seconds};
 use actix_web::http::StatusCode;
@@ -5,6 +6,7 @@ use actix_web::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use actix_web::web::{self, Bytes, Data, Payload, Query};
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, ResponseError};
 use anyhow::{Context, anyhow};
+use futures_util::future::try_join;
 use serde::Deserialize;
 use stainless_sync::{
     Authorization, Error, Id, MAX_BATCH, MAX_ENTRY, MAX_PAIRING, MAX_SNAPSHOT, Request,
@@ -64,24 +66,24 @@ struct Minute {
     requests: HashMap<Id, u32>,
 }
 
-struct Server {
+pub(crate) struct Server {
     store: Mutex<Store>,
-    settings: Settings,
+    pub(crate) settings: Settings,
     minute: Mutex<Minute>,
     waiting: Mutex<HashMap<Id, Arc<Notify>>>,
     mailboxes: Mutex<Mailboxes>,
 }
 
-type Answer<T> = Result<T, Refusal>;
+pub(crate) type Answer<T> = Result<T, Refusal>;
 
 /// Everything behind these locks is valid after a panic too: the database rolls back.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Server {
     /// Runs on a thread where it may wait for the disk.
-    async fn with_store<T: Send + 'static>(
+    pub(crate) async fn with_store<T: Send + 'static>(
         self: &Arc<Self>,
         work: impl FnOnce(&mut Store, &Settings) -> Answer<T> + Send + 'static,
     ) -> Answer<T> {
@@ -168,7 +170,7 @@ impl Server {
         Arc::clone(waiting.entry(*group).or_default())
     }
 
-    fn wake(&self, group: &Id) {
+    pub(crate) fn wake(&self, group: &Id) {
         if let Some(notify) = lock(&self.waiting).get(group) {
             notify.notify_waiters();
         }
@@ -185,7 +187,7 @@ impl ResponseError for Refusal {
             Self::Invalid(Error::MissingEntries | Error::Forked) => StatusCode::CONFLICT,
             Self::Invalid(Error::Crypto) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
-            Self::Invitation | Self::TooManyDevices => StatusCode::FORBIDDEN,
+            Self::Invitation | Self::Blocked | Self::TooManyDevices => StatusCode::FORBIDDEN,
             Self::Exists | Self::Outdated => StatusCode::CONFLICT,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
@@ -224,7 +226,7 @@ fn bytes(body: Vec<u8>) -> HttpResponse {
         .body(body)
 }
 
-type Shared = Data<Server>;
+pub(crate) type Shared = Data<Server>;
 
 async fn create_group(
     server: Shared,
@@ -453,7 +455,12 @@ fn mailbox_id(text: &str) -> Answer<Id> {
 
 /// Answers requests until the process is asked to stop.
 #[actix_web::main]
-pub async fn serve(store: Store, settings: Settings, listener: TcpListener) -> anyhow::Result<()> {
+pub async fn serve(
+    store: Store,
+    settings: Settings,
+    listener: TcpListener,
+    dashboard: Option<(Dashboard, TcpListener)>,
+) -> anyhow::Result<()> {
     let server = Data::new(Server {
         store: Mutex::new(store),
         settings,
@@ -461,7 +468,10 @@ pub async fn serve(store: Store, settings: Settings, listener: TcpListener) -> a
         waiting: Mutex::default(),
         mailboxes: Mutex::default(),
     });
-    HttpServer::new(move || {
+    let dashboard = dashboard
+        .map(|(dashboard, listener)| dashboard.listen(server.clone(), listener))
+        .transpose()?;
+    let devices = HttpServer::new(move || {
         App::new()
             .app_data(server.clone())
             .route("/v1/health", web::get().to(HttpResponse::NoContent))
@@ -479,7 +489,15 @@ pub async fn serve(store: Store, settings: Settings, listener: TcpListener) -> a
     })
     .listen(listener)
     .context("Cannot listen")?
-    .run()
-    .await
-    .context("The server stopped")
+    .run();
+    let dashboard = async {
+        match dashboard {
+            Some(dashboard) => dashboard.await,
+            None => Ok(()),
+        }
+    };
+    try_join(devices, dashboard)
+        .await
+        .context("The server stopped")?;
+    Ok(())
 }

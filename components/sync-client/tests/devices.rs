@@ -24,7 +24,7 @@ impl Fixture {
             url: url.clone(),
             limits: Limits::default(),
         };
-        std::thread::spawn(move || serve(store, settings, listener).unwrap());
+        std::thread::spawn(move || serve(store, settings, listener, None).unwrap());
         Self { url, folder }
     }
 

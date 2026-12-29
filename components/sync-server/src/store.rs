@@ -1,19 +1,31 @@
 use crate::Limits;
 use anyhow::{Context, Result};
 use aws_lc_rs::{digest, rand};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use stainless_sync::{
-    Authorization, Entry, Error, Group, Id, Page, Position, Request, Sealed, StoredBatch, to_hex,
+    Authorization, Entry, Error, Group, Id, Page, Position, Request, Role, Sealed, StoredBatch,
+    to_hex,
 };
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-const SCHEMA_VERSION: u32 = 1;
+/// Each one starts from the version before. The number of them is the version of the database.
+const MIGRATIONS: [&str; 2] = [
+    include_str!("schema.sql"),
+    "ALTER TABLE members ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;",
+];
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 const INVITATION_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// Checked lists of members in memory. The database has them all.
 const MAX_CACHED_GROUPS: usize = 1000;
+const MAX_SHOWN_GROUPS: usize = 200;
+/// The storage of the group `groups.id`.
+const USED: &str =
+    "((SELECT coalesce(sum(length(data)), 0) FROM batches WHERE group_id = groups.id)
+     + (SELECT coalesce(sum(length(data)), 0) FROM snapshots WHERE group_id = groups.id))";
 
 /// Why the server did not do something.
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +40,8 @@ pub enum Refusal {
     Outdated,
     #[error("Not found")]
     NotFound,
+    #[error("The administrator of this server has blocked this device")]
+    Blocked,
     #[error("The group has as many devices as this server allows")]
     TooManyDevices,
     #[error("Too many requests. Try again in a minute")]
@@ -46,7 +60,38 @@ impl From<rusqlite::Error> for Refusal {
 
 type Answer<T> = std::result::Result<T, Refusal>;
 
+/// What the server knows about its groups, for the administrator.
+#[derive(Debug, Default)]
+pub struct Overview {
+    /// Of the database.
+    pub bytes: u64,
+    pub invitations: Vec<Invitation>,
+    pub group_count: u64,
+    /// Those that use the most storage first, and not more than `MAX_SHOWN_GROUPS`.
+    pub groups: Vec<StoredGroup>,
+}
+
+#[derive(Debug)]
+pub struct Invitation {
+    pub hash: Vec<u8>,
+    pub expires: u64,
+}
+
+#[derive(Debug)]
+pub struct StoredGroup {
+    pub id: Id,
+    pub bytes: u64,
+    pub devices: Vec<StoredDevice>,
+}
+
+#[derive(Debug)]
+pub struct StoredDevice {
+    pub id: Id,
+    pub blocked: bool,
+}
+
 pub struct Store {
+    path: PathBuf,
     database: Connection,
     groups: HashMap<Id, Group>,
 }
@@ -60,30 +105,32 @@ impl Store {
             .mode(0o600)
             .open(path)
             .and_then(|_| Connection::open(path).map_err(std::io::Error::other))
-            .and_then(|database| Self::prepare(database).map_err(std::io::Error::other))
+            .and_then(|database| Self::prepare(path, database).map_err(std::io::Error::other))
             .with_context(|| format!("Cannot use the database {}", path.display()))
     }
 
-    fn prepare(database: Connection) -> Result<Self> {
-        database.busy_timeout(std::time::Duration::from_secs(10))?;
+    fn prepare(path: &Path, database: Connection) -> Result<Self> {
+        database.busy_timeout(BUSY_TIMEOUT)?;
         // Give space back, and overwrite what was deleted. The first works only before the tables.
         database.pragma_update(None, "auto_vacuum", "FULL")?;
         database.pragma_update(None, "secure_delete", true)?;
         database.pragma_update(None, "foreign_keys", true)?;
         database.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
         let mut store = Self {
+            path: path.into(),
             database,
             groups: HashMap::new(),
         };
         let transaction = store.database.transaction()?;
-        match transaction.pragma_query_value(None, "user_version", |row| row.get(0))? {
-            0 => {
-                transaction.execute_batch(include_str!("schema.sql"))?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            SCHEMA_VERSION => {}
-            newer => anyhow::bail!("A newer server made it (version {newer})"),
+        let version: u32 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let missing = MIGRATIONS
+            .get(usize::try_from(version)?..)
+            .with_context(|| format!("A newer server made it (version {version})"))?;
+        for migration in missing {
+            transaction.execute_batch(migration)?;
         }
+        transaction.pragma_update(None, "user_version", u32::try_from(MIGRATIONS.len())?)?;
         transaction.commit()?;
         Ok(store)
     }
@@ -147,29 +194,31 @@ impl Store {
     }
 
     /// The group of a member, whose list the server has checked before.
-    pub fn group_of(&mut self, member: &Id) -> Answer<Id> {
-        let id: Option<Id> = self
+    pub fn group_of(&self, member: &Id) -> Answer<Id> {
+        self.find_group(
+            member,
+            "SELECT group_id, blocked FROM members WHERE id = ?1 AND NOT removed",
+        )
+    }
+
+    fn find_group(&self, member: &Id, query: &str) -> Answer<Id> {
+        let found = self
             .database
-            .query_row(
-                "SELECT group_id FROM members WHERE id = ?1 AND NOT removed",
-                params![member],
-                |row| row.get(0),
-            )
+            .query_row(query, params![member], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
-        id.ok_or(Refusal::Invalid(Error::NotAMember))
+        match found {
+            Some((_, true)) => Err(Refusal::Blocked),
+            Some((id, false)) => Ok(id),
+            None => Err(Refusal::Invalid(Error::NotAMember)),
+        }
     }
 
     /// The group of a member, or of one that was removed, with the entry that did it.
     pub fn group_ever_of(&mut self, member: &Id) -> Answer<(Id, Option<u64>)> {
-        let id: Option<Id> = self
-            .database
-            .query_row(
-                "SELECT group_id FROM members WHERE id = ?1",
-                params![member],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let id = id.ok_or(Refusal::Invalid(Error::NotAMember))?;
+        let id = self.find_group(
+            member,
+            "SELECT group_id, blocked FROM members WHERE id = ?1",
+        )?;
         let removed = self.group(&id)?.removed_at(member);
         Ok((id, removed))
     }
@@ -467,6 +516,85 @@ impl Store {
         Ok(())
     }
 
+    /// What the dashboard shows.
+    pub fn overview(&mut self, now: u64) -> Answer<Overview> {
+        let mut overview = Overview::default();
+        let query = |query| self.database.query_row(query, [], |row| row.get(0));
+        overview.bytes = unsigned(query(
+            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+        )?)?;
+        overview.group_count = unsigned(query("SELECT count(*) FROM groups")?)?;
+
+        let mut statement = self.database.prepare_cached(
+            "SELECT hash, expires FROM invitations WHERE expires > ?1 ORDER BY expires, hash",
+        )?;
+        let mut rows = statement.query(params![number(now)?])?;
+        while let Some(row) = rows.next()? {
+            overview.invitations.push(Invitation {
+                hash: row.get(0)?,
+                expires: unsigned(row.get(1)?)?,
+            });
+        }
+        drop(rows);
+        drop(statement);
+
+        let mut statement = self.database.prepare_cached(&format!(
+            "SELECT id, {USED} AS used FROM groups ORDER BY used DESC, id LIMIT {MAX_SHOWN_GROUPS}"
+        ))?;
+        let groups = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(Id, i64)>>>()?;
+        drop(statement);
+        for (id, used) in groups {
+            let devices: Vec<Id> = self
+                .group(&id)?
+                .members()
+                .filter(|(member, _)| member.role == Role::Device)
+                .map(|(member, _)| member.id())
+                .collect();
+            let mut statement = self
+                .database
+                .prepare_cached("SELECT blocked FROM members WHERE id = ?1")?;
+            let devices = devices
+                .into_iter()
+                .map(|id| {
+                    let blocked = statement.query_row(params![id], |row| row.get(0))?;
+                    Ok(StoredDevice { id, blocked })
+                })
+                .collect::<rusqlite::Result<_>>()?;
+            overview.groups.push(StoredGroup {
+                id,
+                bytes: unsigned(used)?,
+                devices,
+            });
+        }
+        Ok(overview)
+    }
+
+    pub fn revoke(&mut self, invitation: &[u8]) -> Answer<()> {
+        self.database.execute(
+            "DELETE FROM invitations WHERE hash = ?1",
+            params![invitation],
+        )?;
+        Ok(())
+    }
+
+    /// Refuses all requests of a device, or allows them again. Returns its group.
+    pub fn set_blocked(&mut self, device: &Id, blocked: bool) -> Answer<Id> {
+        self.database
+            .query_row(
+                "UPDATE members SET blocked = ?2 WHERE id = ?1 RETURNING group_id",
+                params![device, blocked],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Refusal::NotFound)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn delete(&mut self, id: &Id) -> Answer<()> {
         self.groups.remove(id);
         // The other tables follow.
@@ -477,6 +605,21 @@ impl Store {
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
     }
+}
+
+/// Copies the database to an empty or new file, while a server uses it. The copy has nothing that
+/// was deleted before.
+pub fn back_up(database: &Path, file: &Path) -> Result<()> {
+    let to = file
+        .to_str()
+        .context("The path of the backup is not UTF-8")?;
+    Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .and_then(|database| {
+            database.busy_timeout(BUSY_TIMEOUT)?;
+            database.execute("VACUUM INTO ?1", params![to])
+        })
+        .with_context(|| format!("Cannot copy the database {}", database.display()))?;
+    Ok(())
 }
 
 fn hash(invitation: &str) -> Vec<u8> {
@@ -528,8 +671,7 @@ fn store_entry(transaction: &Transaction, group: &Group, bytes: &[u8]) -> Answer
 
 fn check_storage(transaction: &Transaction, group: &Id, limits: &Limits) -> Answer<()> {
     let used: i64 = transaction.query_row(
-        "SELECT (SELECT coalesce(sum(length(data)), 0) FROM batches WHERE group_id = ?1)
-              + (SELECT coalesce(sum(length(data)), 0) FROM snapshots WHERE group_id = ?1)",
+        &format!("SELECT {USED} FROM groups WHERE id = ?1"),
         params![group],
         |row| row.get(0),
     )?;

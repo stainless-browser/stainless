@@ -237,7 +237,7 @@ number N or higher, at the latest after S seconds and never after more than 50.
 - 401: a wrong signature, a wrong clock, or a device that does not belong to the group. A device that was removed can
   still get the entries up to the one that did it, and nothing else. So it does not have to trust the server that it was
   removed
-- 403: a wrong invitation or too many devices
+- 403: a wrong invitation, too many devices, or a device that the administrator blocked. It keeps its data and tries again
 - 409: the device first has to fetch what is new
 - 413: too large
 - 429: too many requests

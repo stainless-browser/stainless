@@ -2,12 +2,14 @@
 //! It has no key, and the devices check everything that it sends. docs/sync-protocol.md describes
 //! the requests.
 
+mod dashboard;
 mod mailbox;
 mod server;
 mod store;
 
+pub use dashboard::Dashboard;
 pub use server::{Limits, Settings, serve};
-pub use store::{Refusal, Store};
+pub use store::{Refusal, Store, back_up};
 
 pub fn unix_seconds() -> u64 {
     std::time::SystemTime::now()
