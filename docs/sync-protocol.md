@@ -5,7 +5,7 @@ The bytes behind the [sync design](sync-design.md), for anyone who writes a clie
 [`tests/vectors.py`](../components/sync/tests/vectors.py) is a second implementation that makes the test vectors. The
 browser has a third one in C++, `components/stainless_sync` in the Chromium patches.
 
-Ready: all but new shared keys after a removal. Until a release syncs, all of this can change without a new version number.
+Ready: all of it. Until a release syncs, all of this can change without a new version number.
 
 ## Building blocks
 
@@ -302,15 +302,33 @@ The records of the vault have one field each. In field 1 is the sealed content o
 | Field | Content |
 | --- | --- |
 | 2 | The byte 1, the public key of the vault's key pair, and the one of its recovery slot. 65 bytes |
-| 3 | The byte 1, the number of keys in one byte, the keys, and the approval. The key for new items is the last one |
+| 3 | The byte 1, the number of keys in one byte, the keys, and the approval. Keys are sorted by generation, then by ID. The key for new items is the last one |
 
-A key in field 3 is its ID, the key wrapped for the vault, and wrapped for its recovery slot, 176 bytes. The approval is a
+A key in field 3 is its ID, its generation in one byte, the key wrapped for the vault, and wrapped for its recovery slot,
+and a voucher, 209 bytes. The approval is a
 list of vaults with only this one, sealed with the last key. So a vault with that key knows that another one let this
 vault in.
 
 Any device of the group can write both fields, and wrap a key of its own. A vault that waits cannot tell such a key from
 the right one, and would encrypt its items for that device. So both sides name the device whose signature is on the
 record, and the user agrees to it on both.
+
+**The next key.** A vault makes one, with the generation after the last one, when
+
+- a vault that may have the last key is gone from field 2, has other public keys there without an approval for them, or
+  the device that wrote it was removed from the group
+- its own recovery key was replaced
+
+It then writes field 3 for itself and all vaults that are left, and deletes the records of the ones that are gone. The
+voucher is `hkdf(a key of the generation before, ID and generation of this key, "Stainless Vault sync 1 next key")`, or
+zeros for the first key. A vault takes a key by itself only if a key that it has already made the voucher. So a device of
+the group that was never let in cannot replace the key. Two vaults can make a key of the same generation at once. All
+vaults then keep both, and use the one with the higher ID. An approval only counts if it is sealed with the last key, so a
+vault that left has to ask again.
+
+A vault that left still has the old keys, so it could make vouchers. It cannot send them once its device is out of the
+group. A device that only turned vault sync off stays in the group: whoever controls it could give the others a key of
+their own. Remove a device from the group if you do not trust it.
 
 A device whose vault was changed names the
 write that the vault merged last as the one it saw, so later writes of others stay as conflicts. If the other version

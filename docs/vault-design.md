@@ -183,6 +183,11 @@ index of all items and their versions.
 - Starting to share, letting a vault in and accepting the device that let this one in each ask for Touch ID or the
   password. Turning it off does not, and the next merge deletes what sync has about this vault. A copy of the vault on
   another Mac, for example from a backup, keeps its own.
+- The row also lists the vaults that may have the last shared key. If one of them leaves, its device is removed, or this
+  vault's recovery key is replaced, the worker makes the next key. It is in this file before others get it.
+- **Known gaps:** if two vaults turn sharing on for the first time at the same moment, each has a key of its own, and one
+  of them has to turn it off and on again. If two Macs have copies of one vault and only one gets a new recovery key,
+  both write their record again and again while they are open.
 - An unknown format or a damaged header is refused, never repaired or reset. A damaged item is reported and
   the others stay usable.
 - Backups and update snapshots copy the file as it is. On another Mac the enclave slot does not work,
