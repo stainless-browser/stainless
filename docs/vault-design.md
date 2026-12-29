@@ -275,8 +275,8 @@ N = 2^20 are refused.
   records no use of an item, because that would reveal browsing. Never a site, title or value.
 - **Breach checks:** the existing opt-in check can also run on unlocked items, and sends the same five characters
   of a hash. The browser process loads the lists, and the worker compares them.
-- **Sync (#12):** would copy the encrypted items. The format is ready for it: random IDs, versions and no
-  plaintext. No code for it now.
+- **Sync (#12):** each Mac keeps its own vault and keys. Items are encrypted with a separate shared key that only the
+  vaults you let in have. The [sync design](sync-design.md#the-vault) describes it. Not in the source yet.
 - **Agents (#21):** will get handles with a purpose, an origin and an expiry. `reveal`, `copy` and `export` do not
   exist on their interface. A value that is filled into a page can be read by whoever controls that page, so
   an agent must not be able to read a page that the vault filled for it. That rule belongs to #21 and is a
