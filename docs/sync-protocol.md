@@ -123,8 +123,8 @@ previous one. If it names a later one, something is missing. A snapshot moves th
 
 ## Records
 
-The content of batches and snapshots of bookmarks, settings and the names of devices. A record has a random ID of 16
-bytes and numbered fields. So far only the browser's code reads it; for the server and the Rust library it is just bytes.
+The content of batches and snapshots of bookmarks, settings and the names of devices. A record has an ID of 16
+bytes, which is random unless its kind says otherwise, and numbered fields. So far only the browser's code reads it; for the server and the Rust library it is just bytes.
 
 A **write** is a new value for a field. It has a time, its device, and a list of the writes that its author saw and
 replaces. A field has all writes that no other write replaced. The latest one is used, and others that are left are
@@ -189,6 +189,19 @@ and no records.
   are none. Nothing is written for it, as all devices get the same result.
 - **Used folders:** if an item's folder is deleted but its content is still there, the device that notices restores the
   folder, and the one that this is in.
+
+### Settings
+
+Each setting is a record. Its ID is the first 16 bytes of the SHA-256 of `Stainless sync setting 1`, then the name, so all
+devices have the same one.
+
+| Field | Content |
+| --- | --- |
+| 1 | Name: 1 to 64 lower-case letters, digits and underscores |
+| 2 | Value: UTF-8 with 1 to 1024 bytes |
+
+A record whose name does not fit its ID, or with a name or value that is not valid, is left out. The meaning of a value
+depends on the name. A device keeps and passes on settings that it does not know, but does not apply them.
 
 ## Requests
 
