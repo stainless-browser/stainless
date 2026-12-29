@@ -1,0 +1,717 @@
+diff --git a/chrome/browser/stainless_sync/vault_bridge.cc b/chrome/browser/stainless_sync/vault_bridge.cc
+index 71c16d2c78e81d9c3e568b2f26c13154573f6866..9254a83804d6ce1cdf366e7f190a699a66533fd3 100644
+--- a/chrome/browser/stainless_sync/vault_bridge.cc
++++ b/chrome/browser/stainless_sync/vault_bridge.cc
+@@ -149,6 +149,24 @@ void VaultBridge::Accept(const SharingDevice& device,
+   vault_->AcceptKeys(offered_keys_, name, std::move(callback));
+ }
+ 
++void VaultBridge::Recover(const std::string& recovery_key,
++                          ResultCallback callback) {
++  if (!can_recover()) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  vault_->RecoverKeys(recovery_key, RecordsToVault(lost_keys_),
++                      std::move(callback));
++}
++
++void VaultBridge::StartAgain(ResultCallback callback) {
++  if (!can_recover()) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  vault_->StartSharing(/*is_first=*/true, std::move(callback));
++}
++
+ void VaultBridge::TurnOff(ResultCallback callback) {
+   // The next merge deletes what sync has about this vault.
+   vault_->StopSharing(std::move(callback));
+@@ -163,6 +181,7 @@ void VaultBridge::SetSharing(Sharing sharing) {
+   if (sharing != Sharing::kWaiting) {
+     let_in_by_.reset();
+     offered_keys_.clear();
++    lost_keys_.clear();
+   }
+   observers_.Notify(&Observer::OnVaultSharingChanged);
+ }
+@@ -289,6 +308,14 @@ void VaultBridge::OnSharingChecked(mojom::VaultDataPtr data,
+     let_in_by_ = {.vault_id = own_id, .device = keys->device};
+     offered_keys_ = keys->value;
+   }
++  lost_keys_.clear();
++  if (data->is_only_device) {
++    for (mojom::VaultKeyRecordPtr& keys : data->wrapped_keys) {
++      if (keys->id != own_id) {
++        lost_keys_.push_back(std::move(keys));
++      }
++    }
++  }
+   SetSharing(!status->shares    ? Sharing::kOff
+              : status->has_keys ? Sharing::kOn
+                                 : Sharing::kWaiting);
+diff --git a/chrome/browser/stainless_sync/vault_bridge.h b/chrome/browser/stainless_sync/vault_bridge.h
+index de1524a744449f5f1067f4979078ee40727f32a8..defe8e45d615093cfb7da5045ae80a7c3cb8219b 100644
+--- a/chrome/browser/stainless_sync/vault_bridge.h
++++ b/chrome/browser/stainless_sync/vault_bridge.h
+@@ -73,6 +73,10 @@ class VaultBridge : public KeyedService,
+   // The device that let this vault in, until the user agrees to it.
+   const std::optional<SharingDevice>& let_in_by() const { return let_in_by_; }
+ 
++  // This vault waits, but all devices that could let it in are gone. The
++  // recovery key of a vault that shared before opens what sync has.
++  bool can_recover() const { return !lost_keys_.empty(); }
++
+   // These ask for Touch ID or the password, with `name` as the name of the
+   // device. They do nothing if it wrote something else since.
+   using ResultCallback = stainless_vault::VaultService::ResultCallback;
+@@ -83,6 +87,10 @@ class VaultBridge : public KeyedService,
+   void Accept(const SharingDevice& device,
+               const std::string& name,
+               ResultCallback callback);
++  void Recover(const std::string& recovery_key, ResultCallback callback);
++  // Without that recovery key: a new start, with the items of this vault. What
++  // sync has from the lost ones can never be read again. Asks for Touch ID.
++  void StartAgain(ResultCallback callback);
+   // Does not ask. All items stay in this vault.
+   void TurnOff(ResultCallback callback);
+ 
+@@ -134,6 +142,8 @@ class VaultBridge : public KeyedService,
+   // What they wrote, by the vault it is about.
+   std::map<stainless_vault::ItemId, std::vector<uint8_t>> requests_;
+   std::vector<uint8_t> offered_keys_;
++  // For vaults that are gone.
++  std::vector<mojom::VaultKeyRecordPtr> lost_keys_;
+   base::ObserverList<Observer> observers_;
+ 
+   bool is_merging_ = false;
+diff --git a/chrome/browser/stainless_sync/vault_bridge_unittest.cc b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+index fe062cdde9f4703c8a72bc0b95ff47f5687868ad..c42babb9f83448db56dcc1c69477032d330f100c 100644
+--- a/chrome/browser/stainless_sync/vault_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/browser/stainless_vault/vault_service_test_base.h"
+ #include "components/stainless_sync/records.h"
+ #include "components/stainless_sync/vault_items.h"
++#include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/sharing_records.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -76,6 +77,7 @@ class FakeSync : public SyncedData {
+       return record->id == removed_vault;
+     });
+     data->wrapped_keys = list(VaultKeyField::kWrappedKey);
++    data->is_only_device = is_only_device;
+     if (std::exchange(is_slow, false)) {
+       waiting = base::BindOnce(std::move(callback), std::move(data));
+       return;
+@@ -176,6 +178,7 @@ class FakeSync : public SyncedData {
+   // Of items, and of keys.
+   int changes = 0;
+   int key_changes = 0;
++  bool is_only_device = false;
+   // Its device was removed from the group.
+   std::optional<Id> removed_vault;
+   // The next answer of GetVault() only comes when `waiting` runs.
+@@ -649,6 +652,77 @@ TEST_F(StainlessSyncVaultBridgeSharingTest, MakesAnotherKeyWhenAVaultLeaves) {
+   EXPECT_EQ(bridge_->sharing(), Sharing::kOn);
+ }
+ 
++TEST_F(StainlessSyncVaultBridgeSharingTest, RecoversWhenAllOthersAreLost) {
++  ShareOther();
++  const auto recover = [&](const std::string& key) {
++    base::test::TestFuture<VaultResult> result;
++    bridge_->Recover(key, result.GetCallback());
++    return result.Get();
++  };
++  const auto text = [](const stainless_vault::SecretKey& key) {
++    const auto secret = stainless_vault::RecoveryKeyToText(key);
++    return std::string(secret.begin(), secret.end());
++  };
++  const std::string key = text(other_recovery_);
++  Wait();
++  EXPECT_EQ(TurnOn(), VaultResult::kOk);
++  Wait();
++  // Another device of the group could have made these keys.
++  EXPECT_EQ(bridge_->sharing(), Sharing::kWaiting);
++  EXPECT_FALSE(bridge_->can_recover());
++  EXPECT_EQ(recover(key), VaultResult::kNotNow);
++
++  sync_.is_only_device = true;
++  sync_.removed_vault = kOther;
++  sync_.TellNews();
++  Wait();
++  EXPECT_TRUE(bridge_->can_recover());
++  service_->Lock();
++  EXPECT_FALSE(bridge_->can_recover());
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  Wait();
++  EXPECT_TRUE(bridge_->can_recover());
++  EXPECT_EQ(recover("ABCD"), VaultResult::kMistypedRecoveryKey);
++  EXPECT_EQ(recover(text(other_secret_)), VaultResult::kWrongSecret);
++  EXPECT_EQ(recover(key), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kOn);
++  EXPECT_FALSE(bridge_->can_recover());
++  // The lost vault does not get the next key.
++  EXPECT_FALSE(sync_.Key(VaultKeyField::kWrappedKey, kOther));
++  const auto read = stainless_vault::DecodeKeysForVault(
++      sync_.Key(VaultKeyField::kWrappedKey, service_->vault_id())->value);
++  ASSERT_EQ(read->keys.size(), 2u);
++  EXPECT_EQ(read->keys[0].id, keys_[0].id());
++}
++
++TEST_F(StainlessSyncVaultBridgeSharingTest, StartsAgainWithoutTheLostOnes) {
++  ShareOther();
++  const auto start_again = [&] {
++    base::test::TestFuture<VaultResult> result;
++    bridge_->StartAgain(result.GetCallback());
++    return result.Get();
++  };
++  Wait();
++  EXPECT_EQ(TurnOn(), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(start_again(), VaultResult::kNotNow);
++  sync_.is_only_device = true;
++  sync_.removed_vault = kOther;
++  sync_.TellNews();
++  Wait();
++  platform_->answer =
++      base::unexpected(stainless_vault::EnclaveError::kCancelled);
++  EXPECT_EQ(start_again(), VaultResult::kCancelled);
++  Wait();
++  EXPECT_TRUE(sync_.Key(VaultKeyField::kWrappedKey, kOther));
++  platform_->answer = base::ok();
++  EXPECT_EQ(start_again(), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(bridge_->sharing(), Sharing::kOn);
++  EXPECT_FALSE(sync_.Key(VaultKeyField::kWrappedKey, kOther));
++}
++
+ TEST_F(StainlessSyncVaultBridgeSharingTest, TurnsOff) {
+   Share();
+   EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 175044881cee0a2345b85bf5ce2f8f5db685c59a..d99ddd6b3d468cbf0f1b55d768a07114099c9a80 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -105,6 +105,24 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <button id="accept-now" type="button">Share with it</button>
+     <button id="stop-waiting" type="button">Turn vault sync off</button>
+   </div>
++  <div id="recover-sharing" class="question" hidden>
++    <h2>Get your synced items back</h2>
++    <p>No other device is left that could let this vault in. The recovery key of
++    a vault that was synced before opens them.</p>
++    <form id="recover-form">
++      <label for="recover-text">Recovery key of that vault, or enough of its parts
++        in any order</label>
++      <textarea id="recover-text" rows="3" autocomplete="off"
++          autocapitalize="characters" spellcheck="false"></textarea>
++      <button>Get them back</button>
++    </form>
++    <details>
++      <summary>I do not have it</summary>
++      <p>You can sync the items of this vault from now on. The ones that were
++      synced before <b>can then never be read again</b>.</p>
++      <button id="start-again" type="button">Start without them</button>
++    </details>
++  </div>
+   <div id="vaults" class="question" hidden>
+     <h2>Another device asks to share this vault</h2>
+     <p>It could then read everything in it, and add its own items. Only go on if
+@@ -909,9 +927,12 @@ function sameNameNote(device) {
+ async function updateSharing() {
+   const sharing = await sendWithPromise('getSharing');
+   document.body.dataset.sharing = sharing.state;
+-  const {letInBy, waiting = [], deleted = 0} = sharing;
++  const {letInBy, waiting = [], deleted = 0, canRecover = false} = sharing;
++  $('recover-sharing').hidden = !canRecover;
+   $('sharing').hidden = sharing.state === 'no_sync';
+-  $('sharing-state').textContent = sharingStates[sharing.state] || '';
++  $('sharing-state').textContent = canRecover ?
++      'It waits for a recovery key. Until then nothing of this vault is sent.' :
++      sharingStates[sharing.state] || '';
+   $('share').hidden = sharing.state !== 'off';
+   const isOn = ['waiting', 'on'].includes(sharing.state);
+   $('stop-sharing').hidden = !isOn;
+@@ -1073,6 +1094,17 @@ $('accept-now').addEventListener('click', async () => {
+   const {vault, device} = $('accept-now').dataset;
+   if (await ask('acceptDevice', vault, device)) say('This vault syncs now.');
+ });
++onSubmit('recover-form', async () => {
++  say('');
++  const {result} =
++      await sendWithPromise('recoverSharing', $('recover-text').value);
++  if (result === 'ok') $('recover-text').value = '';
++  say(result === 'ok' ? 'Your synced items are coming back.' :
++      result === 'wrong_secret' ?
++      'That is not the recovery key of a vault that was synced before.' :
++      failures[result]);
++});
++$('start-again').addEventListener('click', () => ask('startSharingAgain'));
+ $('delete-here').addEventListener('click', () => ask('answerDeletions', true));
+ $('keep-items').addEventListener('click', () => ask('answerDeletions', false));
+ $('lock-after').addEventListener('change',
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 7b3efeb5661d822c75460438b1b6dec46567ea4a..f4cc17da7f17a076e5f8d096338993e363ddd2f0 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -1158,6 +1158,30 @@ void VaultService::AcceptKeys(std::vector<uint8_t> keys,
+             std::move(callback));
+ }
+ 
++void VaultService::RecoverKeys(const std::string& recovery_key,
++                               std::vector<mojom::SharingRecordPtr> keys,
++                               ResultCallback callback) {
++  if (busy_ || state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  OnUsed();
++  worker_->RecoverKeys(recovery_key, std::move(keys),
++                       base::BindOnce(&VaultService::OnKeysRecovered,
++                                      session_factory_.GetWeakPtr(),
++                                      AlwaysRun(std::move(callback))));
++}
++
++void VaultService::OnKeysRecovered(ResultCallback callback,
++                                   mojom::UnlockResult result,
++                                   mojom::ChangePtr change) {
++  if (result != mojom::UnlockResult::kOk) {
++    std::move(callback).Run(ToResult(result));
++    return;
++  }
++  OnChange(std::move(callback), std::move(change));
++}
++
+ void VaultService::StopSharing(ResultCallback callback) {
+   if (busy_ || state_ != VaultState::kUnlocked) {
+     std::move(callback).Run(VaultResult::kNotNow);
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 2e7482004258ab04379244f0ba7d3b78d9f1bfd8..bb021a420019ac8fdfbb4ecc340e46c33fa6349e 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -361,6 +361,10 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void AcceptKeys(std::vector<uint8_t> keys,
+                   const std::string& device,
+                   ResultCallback callback);
++  // Does not ask for Touch ID: the recovery key of the other vault is enough.
++  void RecoverKeys(const std::string& recovery_key,
++                   std::vector<mojom::SharingRecordPtr> keys,
++                   ResultCallback callback);
+   void StopSharing(ResultCallback callback);
+   // The rest does not count as use. Runs the callback with null if it is not
+   // possible now.
+@@ -508,6 +512,9 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                     base::expected<void, EnclaveError> allowed);
+   void OnChange(ResultCallback callback, mojom::ChangePtr change);
+   void OnWritten(ResultCallback callback, bool written);
++  void OnKeysRecovered(ResultCallback callback,
++                       mojom::UnlockResult result,
++                       mojom::ChangePtr change);
+   void OnSharingChecked(
+       base::OnceCallback<void(mojom::SharingStatusPtr)> callback,
+       mojom::SharingStatusPtr status);
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 00fd8531c6e4f06e1eef55cff6e799838ce5fb63..09188482914dad09c6125b5cbc33dde58bea305b 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -236,6 +236,8 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("letVaultIn", 3, &VaultHandler::LetVaultIn);
+     Register("acceptDevice", 3, &VaultHandler::AcceptDevice);
+     Register("answerDeletions", 2, &VaultHandler::AnswerDeletions);
++    Register("recoverSharing", 2, &VaultHandler::RecoverSharing);
++    Register("startSharingAgain", 1, &VaultHandler::StartSharingAgain);
+   }
+ 
+   void OnJavascriptAllowed() override {
+@@ -916,6 +918,7 @@ class VaultHandler final : public content::WebUIMessageHandler,
+         base::DictValue()
+             .Set("state", state)
+             .Set("waiting", std::move(waiting))
++            .Set("canRecover", bridge->can_recover())
+             .Set("deleted",
+                  static_cast<int>(bridge->deleted_items().value_or(0)));
+     if (bridge->let_in_by()) {
+@@ -996,6 +999,26 @@ class VaultHandler final : public content::WebUIMessageHandler,
+                           Reply(callback));
+   }
+ 
++  void RecoverSharing(VaultService&,
++                      const base::Value& callback,
++                      const base::ListValue& args) {
++    if (bridge()) {
++      bridge()->Recover(args[1].GetString(), Reply(callback));
++    } else {
++      Resolve(callback.Clone(), VaultResult::kNotNow);
++    }
++  }
++
++  void StartSharingAgain(VaultService&,
++                         const base::Value& callback,
++                         const base::ListValue&) {
++    if (bridge()) {
++      bridge()->StartAgain(Reply(callback));
++    } else {
++      Resolve(callback.Clone(), VaultResult::kNotNow);
++    }
++  }
++
+   void AnswerDeletions(VaultService&,
+                        const base::Value& callback,
+                        const base::ListValue& args) {
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index 80e150370f30000fdb955ad32798c103bc7edf69..a7f2115eb978a1ef65705f9c71eeaad7612ecdce 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -309,6 +309,8 @@ struct VaultData {
+   array<VaultItem> items;
+   array<VaultKeyRecord> vaults;
+   array<VaultKeyRecord> wrapped_keys;
++  // No other device is in the group.
++  bool is_only_device;
+ };
+ 
+ struct ChangedVault {
+diff --git a/components/stainless_sync/vault_merge_unittest.cc b/components/stainless_sync/vault_merge_unittest.cc
+index df6fcec0109e69f79dc6b3a418ab5a555657952b..25befce30ff994ebe71018b1b90a2bd520743175 100644
+--- a/components/stainless_sync/vault_merge_unittest.cc
++++ b/components/stainless_sync/vault_merge_unittest.cc
+@@ -210,6 +210,22 @@ class Device {
+     return WriteIfChanged(future.Take());
+   }
+ 
++  vault::UnlockResult RecoverKeys(const std::string& recovery_key) {
++    std::vector<vault::SharingRecordPtr> keys;
++    for (const VaultKeyRecord& record :
++         ListVaultKeyRecords(records, VaultKeyField::kWrappedKey)) {
++      if (record.id != vault_id()) {
++        keys.push_back(vault::SharingRecord::New(record.id, record.value));
++      }
++    }
++    base::test::TestFuture<vault::UnlockResult, vault::ChangePtr> future;
++    remote_->RecoverKeys(recovery_key, std::move(keys), future.GetCallback());
++    auto [result, change] = future.Take();
++    EXPECT_EQ(result == vault::UnlockResult::kOk, !!change);
++    WriteIfChanged(std::move(change));
++    return result;
++  }
++
+   // Writes what sync should have about this vault, like the browser.
+   vault::SharingStatusPtr CheckSharing() {
+     const auto list = [&](VaultKeyField field) {
+@@ -337,6 +353,8 @@ class Device {
+   vault::SealedItem& row(const ItemId& item) { return *rows_.at(item); }
+   mojo::Remote<vault::VaultWorker>& remote() { return remote_; }
+ 
++  const std::string& recovery_key() const { return recovery_key_; }
++
+   const Id id;
+   Records records;
+ 
+@@ -1137,6 +1155,48 @@ TEST_F(StainlessSyncVaultSharingTest, MakesAnotherKeyForANewRecoveryKey) {
+   EXPECT_THAT(b_.Texts(), ElementsAre("first:one"));
+ }
+ 
++// A and B are lost. C is new and has a vault of its own.
++TEST_F(StainlessSyncVaultSharingTest, RecoversWithTheKeyOfALostVault) {
++  a_.Put(std::nullopt, Note("first", "one"));
++  StartAndAsk();
++  ASSERT_TRUE(a_.LetIn(Request()));
++  Exchange();
++  ASSERT_TRUE(b_.AcceptKeys(KeysForB().value));
++  b_.CheckSharing();
++  SyncAll();
++  // An item under a second key.
++  a_.ReplaceRecoveryKey();
++  a_.CheckSharing();
++  a_.Put(std::nullopt, Note("second", "two"));
++  a_.Merge();
++  Exchange();
++
++  c_.Put(std::nullopt, Note("third", "three"));
++  EXPECT_EQ(c_.RecoverKeys(b_.recovery_key()), vault::UnlockResult::kDamaged);
++  ASSERT_TRUE(c_.AskForKeys());
++  c_.CheckSharing();
++  EXPECT_EQ(c_.RecoverKeys(c_.recovery_key()),
++            vault::UnlockResult::kWrongSecret);
++  EXPECT_EQ(c_.RecoverKeys(b_.recovery_key().substr(1)),
++            vault::UnlockResult::kMistypedRecoveryKey);
++  EXPECT_FALSE(c_.CheckSharing()->has_keys);
++
++  // The one of B is enough, also for what A sent.
++  EXPECT_EQ(c_.RecoverKeys(b_.recovery_key()), vault::UnlockResult::kOk);
++  EXPECT_EQ(c_.RecoverKeys(b_.recovery_key()), vault::UnlockResult::kDamaged);
++  c_.Restart();
++  // As the sync worker does for devices that were removed.
++  for (Device* device : {&a_, &b_}) {
++    c_.SetKeyRecord(VaultKeyField::kVault, device->vault_id(), {});
++  }
++  const auto status = c_.CheckSharing();
++  EXPECT_TRUE(status->change);
++  EXPECT_THAT(c_.Generations(c_.vault_id()), ElementsAre(1, 2, 3));
++  EXPECT_TRUE(c_.Merge());
++  EXPECT_THAT(c_.Texts(),
++              UnorderedElementsAre("first:one", "second:two", "third:three"));
++}
++
+ // A device of the group without the vault cannot replace the key.
+ TEST_F(StainlessSyncVaultSharingTest, TakesNoKeyFromOutside) {
+   StartAndAsk();
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 8e1e48238841a2a92ac3fc7b084c1ce608582185..ee9a9d00be2c303424e3357991ac45c45ecbf673 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -895,6 +895,11 @@ void SyncWorker::GetVault(GetVaultCallback callback) {
+     return !group_->IsMember(record->device);
+   });
+   data->wrapped_keys = list(VaultKeyField::kWrappedKey);
++  data->is_only_device =
++      std::ranges::count_if(group_->records(), [](const auto& entry) {
++        return entry.second.member.role == Role::kDevice &&
++               !entry.second.removed;
++      }) == 1;
+   std::move(callback).Run(std::move(data));
+ }
+ 
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index 1980173a0664187c1ad10ee50a172923c6dc0781..c134267e0dc90facf62b154494474b8f1690579d 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -587,6 +587,7 @@ TEST_F(StainlessSyncWorkerBookmarksTest, LeavesOutTheVaultOfARemovedDevice) {
+         [&](auto callback) { a_.worker().GetVault(std::move(callback)); });
+   };
+   EXPECT_EQ(get()->vaults.size(), 2u);
++  EXPECT_FALSE(get()->is_only_device);
+ 
+   Change change;
+   change.remove_devices = {{second_.keys.id(), 0}};
+@@ -595,6 +596,7 @@ TEST_F(StainlessSyncWorkerBookmarksTest, LeavesOutTheVaultOfARemovedDevice) {
+   ASSERT_EQ(data->vaults.size(), 1u);
+   EXPECT_EQ(data->vaults[0]->id, Id{1});
+   EXPECT_EQ(data->wrapped_keys.size(), 2u);
++  EXPECT_TRUE(data->is_only_device);
+ }
+ 
+ TEST_F(StainlessSyncWorkerBookmarksTest, SyncsBookmarks) {
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index 5ed12e0a87ddf25e2b9ca8f61048f6eb8b85eb61..f56ec14e09c7c0bd16764cda3ffeeef2416e7b68 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -482,6 +482,11 @@ interface VaultWorker {
+   // group can do that, and could then read all items. So only after the user
+   // agreed to the device that wrote exactly these.
+   AcceptKeys(array<uint8> keys) => (Change? change);
++  // For a vault that waits when all others are lost: takes the keys that sync
++  // has for one of them, with the recovery key of that vault. Only if no other
++  // device is in the group, because it could have written these.
++  RecoverKeys(string recovery_key, array<SharingRecord> keys)
++      => (UnlockResult result, Change? change);
+ 
+   // Brings the vault and sync together, given all items that sync has. Changes
+   // nothing yet: first sync has to store what is in `send`, so that no version
+diff --git a/components/stainless_vault/sharing_records.cc b/components/stainless_vault/sharing_records.cc
+index 84ee40cf136e23ea8d96364dd250fe2e5ca97621..a4ac9263fe55de7ef3ea68d15d870279f59708be 100644
+--- a/components/stainless_vault/sharing_records.cc
++++ b/components/stainless_vault/sharing_records.cc
+@@ -21,6 +21,25 @@ constexpr uint8_t kFormat = 1;
+ // The public key of the sender, the shared key and the tag.
+ constexpr size_t kWrappedSize = 32 + SecretKey::kSize + 16;
+ 
++// Returns nothing if one is not for this vault, or they are not sorted.
++std::optional<std::vector<SharedKey>> UnwrapAll(
++    const SharedKeysForVault& keys,
++    const VaultId& vault_id,
++    const SecretKey& secret,
++    decltype(&SharedKey::Unwrap) unwrap) {
++  std::vector<SharedKey> result;
++  for (const WrappedSharedKey& wrapped : keys.keys) {
++    std::optional<SharedKey> key = unwrap(vault_id, secret, wrapped);
++    if (!key) {
++      return std::nullopt;
++    }
++    result.push_back(*std::move(key));
++  }
++  return !result.empty() && std::ranges::is_sorted(result, IsOlderKey)
++             ? std::make_optional(std::move(result))
++             : std::nullopt;
++}
++
+ }  // namespace
+ 
+ std::vector<uint8_t> EncodeSharingVault(const SharingVault& vault) {
+@@ -119,20 +138,25 @@ std::optional<std::vector<SharedKey>> UnwrapKeysForVault(
+     const SharedKeysForVault& keys,
+     const SharingVault& vault,
+     const SecretKey& secret) {
+-  std::vector<SharedKey> result;
+-  for (const WrappedSharedKey& wrapped : keys.keys) {
+-    std::optional<SharedKey> key =
+-        SharedKey::Unwrap(vault.vault_id, secret, wrapped);
+-    if (!key) {
+-      return std::nullopt;
+-    }
+-    result.push_back(*std::move(key));
+-  }
+-  if (result.empty() || !std::ranges::is_sorted(result, IsOlderKey) ||
+-      !IsApproved(keys, result.back(), vault)) {
++  auto result = UnwrapAll(keys, vault.vault_id, secret, &SharedKey::Unwrap);
++  return result && IsApproved(keys, result->back(), vault) ? std::move(result)
++                                                           : std::nullopt;
++}
++
++std::optional<std::vector<SharedKey>> UnwrapKeysWithRecoveryKey(
++    const SharedKeysForVault& keys,
++    const VaultId& vault_id,
++    const SecretKey& recovery_key) {
++  auto result = UnwrapAll(keys, vault_id, recovery_key,
++                          &SharedKey::UnwrapWithRecoveryKey);
++  if (!result) {
+     return std::nullopt;
+   }
+-  return result;
++  const auto approved = result->back().OpenVaults(keys.approval);
++  return approved && approved->size() == 1 &&
++                 approved->front().vault_id == vault_id
++             ? std::move(result)
++             : std::nullopt;
+ }
+ 
+ bool AddNextKeys(const SharedKeysForVault& record,
+diff --git a/components/stainless_vault/sharing_records.h b/components/stainless_vault/sharing_records.h
+index 89cd02c50b79fe270e5d74a799958297b7fff6ba..ff82342469aacf202ab9f6e908b42b9d9aea807f 100644
+--- a/components/stainless_vault/sharing_records.h
++++ b/components/stainless_vault/sharing_records.h
+@@ -57,6 +57,12 @@ std::optional<std::vector<SharedKey>> UnwrapKeysForVault(
+     const SharingVault& vault,
+     const SecretKey& secret);
+ 
++// The same with the recovery key of that vault, if nothing else is left of it.
++std::optional<std::vector<SharedKey>> UnwrapKeysWithRecoveryKey(
++    const SharedKeysForVault& keys,
++    const VaultId& vault_id,
++    const SecretKey& recovery_key);
++
+ // Adds the keys of `record` that `keys` does not have. Each one needs a voucher
+ // from a key that the vault has, so only a vault that shares already can make
+ // one. Returns whether there were any.
+diff --git a/components/stainless_vault/sharing_records_unittest.cc b/components/stainless_vault/sharing_records_unittest.cc
+index fe8db9b0addec53a7214cf6b2e7cc623bf936522..813be5c1a36bc5c79b9aeb85d372c792fceb075f 100644
+--- a/components/stainless_vault/sharing_records_unittest.cc
++++ b/components/stainless_vault/sharing_records_unittest.cc
+@@ -65,6 +65,19 @@ TEST(StainlessVaultSharingRecordsTest, WrapsAllKeys) {
+         keys[i].id());
+   }
+ 
++  const auto recovered =
++      UnwrapKeysWithRecoveryKey(*read, kVault, test.recovery);
++  ASSERT_TRUE(recovered);
++  EXPECT_EQ(recovered->back().id(), keys[2].id());
++  EXPECT_FALSE(UnwrapKeysWithRecoveryKey(*read, kVault, test.secret));
++  EXPECT_FALSE(UnwrapKeysWithRecoveryKey(*read, {2}, test.recovery));
++  // The approval has to be for this vault.
++  auto other = *DecodeKeysForVault(*bytes);
++  other.approval = *keys[2].SealVaults({TestVault({2}).vault});
++  EXPECT_FALSE(UnwrapKeysWithRecoveryKey(other, kVault, test.recovery));
++  other.approval = *keys[1].SealVaults({test.vault});
++  EXPECT_FALSE(UnwrapKeysWithRecoveryKey(other, kVault, test.recovery));
++
+   EXPECT_FALSE(UnwrapKeysForVault(*read, test.vault, SecretKey::Random()));
+   EXPECT_FALSE(UnwrapKeysForVault(*read, TestVault().vault, test.secret));
+   // Only a vault with the last key can approve.
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index 83a1721939e870278c96ff8261ae44a74df412ba..b166d5c6cb046f180f21e07863275eb01ce0466c 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -232,6 +232,13 @@ void VaultWorker::Unlock(mojom::SlotSecretPtr secret,
+   std::move(callback).Run(DoUnlock(*secret, header, index));
+ }
+ 
++// static
++mojom::UnlockResult VaultWorker::ToUnlockResult(RecoveryKeyError error) {
++  return error == RecoveryKeyError::kMissingParts
++             ? mojom::UnlockResult::kMissingRecoveryParts
++             : mojom::UnlockResult::kMistypedRecoveryKey;
++}
++
+ mojom::UnlockResult VaultWorker::DoUnlock(const mojom::SlotSecret& secret,
+                                           base::span<const uint8_t> header,
+                                           base::span<const uint8_t> index) {
+@@ -261,9 +268,7 @@ mojom::UnlockResult VaultWorker::DoUnlock(const mojom::SlotSecret& secret,
+           read.has_value()) {
+         key = std::move(*read);
+       } else {
+-        return read.error() == RecoveryKeyError::kMissingParts
+-                   ? mojom::UnlockResult::kMissingRecoveryParts
+-                   : mojom::UnlockResult::kMistypedRecoveryKey;
++        return ToUnlockResult(read.error());
+       }
+       break;
+     case mojom::SlotSecret::Tag::kPassphrase: {
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index dcff682326e1711e78bb1466e218b432f77e7ef4..a8d7d2024800ad27a0eff9d6d43fa330133104f2 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "components/stainless_vault/recovery_key.h"
+ #include "components/stainless_vault/sharing.h"
+ #include "components/stainless_vault/sharing_records.h"
+ #include "components/stainless_vault/vault.h"
+@@ -81,6 +82,9 @@ class VaultWorker : public mojom::VaultWorker {
+                   LetVaultInCallback callback) override;
+   void AcceptKeys(const std::vector<uint8_t>& keys,
+                   AcceptKeysCallback callback) override;
++  void RecoverKeys(const std::string& recovery_key,
++                   std::vector<mojom::SharingRecordPtr> keys,
++                   RecoverKeysCallback callback) override;
+   void StartMerge(std::vector<mojom::SyncedItemPtr> items,
+                   StartMergeCallback callback) override;
+   void FinishMerge(std::vector<mojom::ItemStampPtr> stamps,
+@@ -175,6 +179,7 @@ class VaultWorker : public mojom::VaultWorker {
+   SharingVault OwnSharingVault() const;
+   // What to write after `sharing_` changed.
+   mojom::ChangePtr WriteSharing() const;
++  static mojom::UnlockResult ToUnlockResult(RecoveryKeyError error);
+   // Returns whether `sharing_` changed.
+   bool UpdateMembers(const SharingVault& own,
+                      const std::map<VaultId, SharingVault>& others,
+diff --git a/components/stainless_vault/worker/vault_worker_sharing.cc b/components/stainless_vault/worker/vault_worker_sharing.cc
+index bd466c30e5c883c0001c0267cae00fb84ea0f48a..1315641ea53702891c0ceeb6ff6dabfbfd1e8d0e 100644
+--- a/components/stainless_vault/worker/vault_worker_sharing.cc
++++ b/components/stainless_vault/worker/vault_worker_sharing.cc
+@@ -224,4 +224,31 @@ void VaultWorker::AcceptKeys(const std::vector<uint8_t>& keys,
+   std::move(callback).Run(WriteSharing());
+ }
+ 
++void VaultWorker::RecoverKeys(const std::string& recovery_key,
++                              std::vector<mojom::SharingRecordPtr> keys,
++                              RecoverKeysCallback callback) {
++  if (!loaded_ || !sharing_ || !sharing_->keys.empty()) {
++    std::move(callback).Run(mojom::UnlockResult::kDamaged, nullptr);
++    return;
++  }
++  const auto key = RecoveryKeyFromText(recovery_key);
++  if (!key.has_value()) {
++    std::move(callback).Run(ToUnlockResult(key.error()), nullptr);
++    return;
++  }
++  for (const auto& record : keys) {
++    const auto decoded = DecodeKeysForVault(record->value);
++    auto unwrapped = decoded
++                         ? UnwrapKeysWithRecoveryKey(*decoded, record->id, *key)
++                         : std::nullopt;
++    if (unwrapped) {
++      // CheckSharing() then finds that this vault is gone, and makes a new key.
++      sharing_->keys = *std::move(unwrapped);
++      std::move(callback).Run(mojom::UnlockResult::kOk, WriteSharing());
++      return;
++    }
++  }
++  std::move(callback).Run(mojom::UnlockResult::kWrongSecret, nullptr);
++}
++
+ }  // namespace stainless_vault
