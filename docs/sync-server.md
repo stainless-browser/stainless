@@ -62,16 +62,46 @@ Put them in `.env` and run `docker compose up -d` again.
 | `STAINLESS_SYNC_MAX_MEGABYTES` | 50 | Storage for each person |
 | `STAINLESS_SYNC_MAX_DEVICES` | 20 | Devices for each person |
 | `STAINLESS_SYNC_MAX_REQUESTS` | 600 | Requests in a minute for each person |
+| `STAINLESS_SYNC_DASHBOARD_PASSWORD` | | At least 12 characters. Turns the [dashboard](#dashboard) on |
+| `STAINLESS_SYNC_DASHBOARD_PORT` | 8481 | The port of the dashboard on this computer |
 
 **Do not change the address later.** Devices sign it with each request, so they have to enter the new one.
+
+## Dashboard
+
+It shows the version, storage and limits, makes and revokes invitations, blocks devices and downloads a backup. It cannot
+show what people sync, because the server cannot read it.
+
+1. Put a password in `.env`, for example with
+   `echo "STAINLESS_SYNC_DASHBOARD_PASSWORD=$(openssl rand -hex 16)" >> .env`, and run `docker compose up -d`.
+2. Open <http://localhost:8481> on the server's computer. Any name goes with the password.
+
+**From another computer,** go through SSH: `ssh -L 8481:localhost:8481 sync.example.com`, then open the same address. The
+dashboard has no HTTPS, so do not open its port to a network.
+
+**A blocked device** cannot sync until you allow it again. It keeps its data and its keys. If someone stole it, remove it in
+Stainless on another device instead: only that keeps new data secret from it.
+
+After 10 wrong passwords, nobody gets in until the minute is over.
 
 ## Update and back up
 
 - **Update:** `git pull`, then `docker compose up -d --build`.
-- **Back up:** `docker compose stop server`, copy the volume `stainless-sync_data`, then `docker compose start server`. A copy has
-  only encrypted data, but also data that was deleted later.
+- **Back up:** use the dashboard, or the commands below. The server keeps running. A backup has only encrypted data, but
+  also data that was deleted later. While it is made, it needs as much free space as the database.
+- **Restore:** only if the server's data is lost. Devices remember what they saw and do not go back to an older state, so
+  those that synced after the backup can stop syncing. Then turn sync off on all devices and make a new group. Put the file
+  in the volume `stainless-sync_data` as `sync.db` while the server is stopped, without `sync.db-wal` and `sync.db-shm` of the old
+  one.
 - **Remove everything:** `docker compose down --volumes`. This deletes the data of all people on the server. What is on their
   devices stays.
+
+```sh
+docker compose exec server stainless-sync-server backup /data/backup.db
+docker compose cp server:/data/backup.db .
+```
+
+The next backup needs another name, because it never replaces a file.
 
 ## Without Docker
 
@@ -83,5 +113,6 @@ target/release/stainless-sync-server --database sync.db serve --url https://sync
 ```
 
 It listens on `127.0.0.1:8480`. Put a reverse proxy with HTTPS in front of it that passes on paths and the
-`Authorization` header unchanged, and allows requests of 40 MB that take a minute. `stainless-sync-server serve --help` lists
+`Authorization` header unchanged, and allows requests of 40 MB that take a minute. With `STAINLESS_SYNC_DASHBOARD_PASSWORD`
+in the environment, the dashboard is on `127.0.0.1:8481`. `stainless-sync-server serve --help` lists
 the settings.

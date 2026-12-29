@@ -1522,7 +1522,7 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
     let store = Store::open(&database)?;
     // It ends with the smoke.
     std::thread::spawn(move || {
-        if let Err(error) = stainless_sync_server::serve(store, settings, listener) {
+        if let Err(error) = stainless_sync_server::serve(store, settings, listener, None) {
             eprintln!("The sync server ended: {error:#}");
         }
     });

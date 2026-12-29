@@ -276,7 +276,7 @@ the outbox, encrypted.
   by default, PostgreSQL if you prefer. Docker Compose with a reverse proxy for the certificate.
 - It needs no email address or password. The administrator makes one-time invitations.
 - **Limits:** storage and requests per group, size of a batch, number of devices. All can be set.
-- **Dashboard:** on its own port, only on `localhost` unless changed. Health, storage, limits, invitations, blocked devices,
+- **Dashboard:** on its own port, only on `localhost` unless changed, and off without a password. Health, storage, limits, invitations, blocked devices,
   backup and version. Groups appear as random IDs, and there is nothing to look into.
 - **No reset:** it cannot let anyone back into a group. The recovery key does that.
 - Logs hold no addresses by default.
@@ -336,7 +336,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
    reviewed the keys and the list of members
 6. Settings, **Conflicts** and **Recently deleted**. The last two are *in the source*, without a mark in the S menu, and
    so are settings with shortcuts
-7. PostgreSQL and the dashboard
+7. The [dashboard](sync-server.md#dashboard) (*in the source*), then PostgreSQL
 8. The vault
 
 Before step 5 ships in a release, someone other than its author should review the keys and the list of members.
