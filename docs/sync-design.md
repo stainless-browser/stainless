@@ -195,7 +195,7 @@ logical time (a hybrid logical clock), and which version of the record it saw.
 | Two moves that would put folders inside each other | The earlier one counts, the other is listed |
 | A setting this version does not know | Kept and passed on, not applied |
 
-Nothing asks while you browse. A mark in the S menu says that there are conflicts. They stay for 90 days, within the [storage limits](#storage).
+**Conflicts** leaves out a different order in the same folder: the later one counts. Nothing asks while you browse. A mark in the S menu says that there are conflicts. They stay for 90 days, within the [storage limits](#storage).
 
 ### Storage
 
@@ -208,7 +208,7 @@ Sync should stay small, on the server and on each device. These are the defaults
 | Deletion marks | Without content after 30 days, about 100 bytes each. 180 days |
 | Conflicts | Only the field that lost, not the whole record. 90 days, at most 500 |
 
-- When the list of conflicts is full, the oldest one goes first, and **Conflicts** says that this happened.
+- When the list of conflicts is full, the oldest one goes first, and **Conflicts** says so.
 - When the server is full, it refuses new batches. Changes wait on the device, and the S menu says so. Nothing is
   deleted to make room.
 
@@ -332,7 +332,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
    sync off, adds and joins devices, and asks before large deletions. The browser's bookmarks sync. Snapshots keep the
    server small, and **Devices** lists, renames and removes devices. No menu links to the page before someone else has
    reviewed the keys and the list of members
-6. Settings, **Conflicts** and **Recently deleted**. The last one is *in the source*
+6. Settings, **Conflicts** and **Recently deleted**. The last two are *in the source*, without a mark in the S menu
 7. PostgreSQL and the dashboard
 8. The vault
 

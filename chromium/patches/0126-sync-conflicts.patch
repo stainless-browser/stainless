@@ -1,0 +1,1002 @@
+diff --git a/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+index bf47078a3da4d679bbe80c3e89bbbac8e81682e6..d1a3ac728a9da94cd8d992025ddced6590593c35 100644
+--- a/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+@@ -219,6 +219,11 @@ class Device : public SyncedBookmarks {
+         }
+       } else if (change->is_restored()) {
+         editor.Restore(change->get_restored(), kNow);
++      } else if (change->is_settled()) {
++        const auto& settled = change->get_settled();
++        editor.Settle(settled->id->bookmark,
++                      {settled->id->time, settled->id->device},
++                      settled->use_other, kNow);
+       } else {
+         editor.Delete(change->get_deleted(), kNow);
+       }
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index d78c1a0db0c69bc53f3c65e8c0aa03989614f873..a2fa48ddc5a7001f803936014fa6ba47fc9385d3 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -113,6 +113,15 @@ void SyncEngine::GetDevices(
+   }
+ }
+ 
++void SyncEngine::GetBookmarkConflicts(
++    base::OnceCallback<void(std::vector<mojom::BookmarkConflictPtr>)>
++        callback) {
++  auto on_conflicts = OrEmpty(std::move(callback));
++  if (worker_) {
++    worker_->GetBookmarkConflicts(std::move(on_conflicts));
++  }
++}
++
+ void SyncEngine::GetDeletedBookmarks(
+     base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)> callback) {
+   auto on_bookmarks = OrEmpty(std::move(callback));
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index c2e5cb422252ce8049877d4c6a96aa0367d152a6..45e4e2b9d64c76221cd4afee9679f2bd6325c778 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -113,6 +113,9 @@ class SyncEngine {
+   void GetDeletedBookmarks(
+       base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)>
+           callback);
++  void GetBookmarkConflicts(
++      base::OnceCallback<void(std::vector<mojom::BookmarkConflictPtr>)>
++          callback);
+   void GetDevices(
+       base::OnceCallback<void(std::vector<mojom::DeviceInfoPtr>)> callback);
+ 
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+index fb7baabe35b8f77083a5058f863cbe09b59d8c4a..d3e667172c772c8f825bb23929c2cfdea1c4f80f 100644
+--- a/chrome/browser/stainless_sync/sync_page.cc
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -109,6 +109,15 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <button>Rename</button>
+   </form>
+ 
++  <h2>Conflicts</h2>
++  <p id="no-conflicts">There are none.</p>
++  <div id="conflicts" hidden>
++    <p>Two devices changed the same thing before they heard of each other. You
++    can choose again for 90 days. If there are more than 500, the oldest go
++    first.</p>
++    <ul id="conflict-list"></ul>
++  </div>
++
+   <h2>Recently deleted</h2>
+   <p id="no-deleted">Nothing was deleted since this Mac syncs, or it is too long
+   ago.</p>
+@@ -183,7 +192,7 @@ button { margin-top: .75rem; }
+ #groups input { font-family: ui-monospace, monospace; }
+ details { margin-top: 2rem; }
+ li { overflow-wrap: anywhere; }
+-#deleted-list { max-height: 24rem; overflow-y: auto; }
++#conflict-list, #deleted-list { max-height: 24rem; overflow-y: auto; }
+ )CSS";
+ 
+ constexpr char kScript[] = R"JS(
+@@ -357,32 +366,91 @@ function renderDevices(devices) {
+   }
+ }
+ 
++function isolate(text) {
++  const element = document.createElement('bdi');
++  element.textContent = text;
++  return element;
++}
++
++function nameBookmark(bookmark) {
++  return isolate(
++      bookmark.title || bookmark.address || 'Folder without a name');
++}
++
++function nameDevice(devices, id) {
++  const device = devices.find(device => device.id === id);
++  return isolate(
++      !device ? 'a device that was removed' :
++      device.isThis ? 'this Mac' : device.name || 'a device without a name');
++}
++
++function makeButton(text, label, action) {
++  const button = document.createElement('button');
++  button.type = 'button';
++  button.textContent = text;
++  button.ariaLabel = label;
++  button.addEventListener('click', () => {
++    button.disabled = true;
++    action();
++  });
++  return button;
++}
++
++const conflictFields = {title: 'Name', address: 'Address', folder: 'Folder'};
++
++function renderConflicts(conflicts, devices) {
++  $('no-conflicts').hidden = conflicts.length > 0;
++  $('conflicts').hidden = conflicts.length === 0;
++  $('conflict-list').replaceChildren(...conflicts.map(conflict => {
++    const item = document.createElement('li');
++    const title = nameBookmark(conflict);
++    const device = nameDevice(devices, conflict.device);
++    const date = formatDate(conflict.date);
++    const isDeletion = conflict.kind === 'deleted';
++    const details = document.createElement('div');
++    if (isDeletion) {
++      details.append(
++          'Deleted ' + date + ' on ', device,
++          ', but another device changed it. It is still there.');
++    } else {
++      details.append(
++          conflictFields[conflict.kind] + ' in use: \u201c',
++          isolate(conflict.used), '\u201d. Not used: \u201c',
++          isolate(conflict.other), '\u201d, from ', device, ', ' + date + '.',
++          conflict.canUseOther ? '' :
++              ' That folder is gone, or it is inside this one.');
++    }
++    const settle = useOther => sendWithPromise(
++        'settleConflict', conflict.id, conflict.device, conflict.time,
++        useOther);
++    const keep = isDeletion ? 'Keep it' : 'Keep what is in use';
++    item.append(title, details, makeButton(
++        keep, keep + ': ' + title.textContent, () => settle(false)));
++    if (conflict.canUseOther) {
++      const use = !isDeletion ? 'Use the other' :
++          conflict.isFolder ? 'Delete it with everything in it' : 'Delete it';
++      item.append(' ', makeButton(
++          use, use + ': ' + title.textContent, () => settle(true)));
++    }
++    return item;
++  }));
++}
++
+ function renderDeleted(bookmarks, devices) {
+   $('no-deleted').hidden = bookmarks.length > 0;
+   $('deleted').hidden = bookmarks.length === 0;
+   $('deleted-list').replaceChildren(...bookmarks.map(bookmark => {
+     const item = document.createElement('li');
+-    const title = document.createElement('bdi');
+-    title.textContent = bookmark.title || bookmark.address ||
+-        'Folder without a name';
+-    const device = devices.find(device => device.id === bookmark.device);
+-    const name = document.createElement('bdi');
+-    name.textContent = !device ? 'a device that was removed' :
+-        device.isThis ? 'this Mac' : device.name || 'a device without a name';
++    const title = nameBookmark(bookmark);
+     const details = document.createElement('div');
+     details.append(
+         bookmark.isFolder ? 'Folder with ' + bookmark.others +
+             (bookmark.others === 1 ? ' item' : ' items') + '. ' : '',
+-        'Deleted ' + formatDate(bookmark.time) + ' on ', name, '.');
+-    const restore = document.createElement('button');
+-    restore.type = 'button';
+-    restore.textContent = 'Restore';
+-    restore.ariaLabel = 'Restore ' + title.textContent;
+-    restore.addEventListener('click', () => {
+-      restore.disabled = true;
+-      sendWithPromise('restoreBookmark', bookmark.id);
+-    });
+-    item.append(title, details, restore);
++        'Deleted ' + formatDate(bookmark.time) + ' on ',
++        nameDevice(devices, bookmark.device), '.');
++    item.append(title, details, makeButton(
++        'Restore', 'Restore ' + title.textContent,
++        () => sendWithPromise('restoreBookmark', bookmark.id)));
+     return item;
+   }));
+ }
+@@ -400,11 +468,13 @@ async function update() {
+   const reply = await sendWithPromise('getState');
+   render(reply);
+   if (reply.state !== 'on') return;
+-  const [devices, deleted] = await Promise.all([
++  const [devices, conflicts, deleted] = await Promise.all([
+     sendWithPromise('getDevices'),
++    sendWithPromise('getConflicts'),
+     sendWithPromise('getDeletedBookmarks'),
+   ]);
+   renderDevices(devices);
++  renderConflicts(conflicts, devices);
+   renderDeleted(deleted, devices);
+ }
+ 
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index b2b4234c515cc5404b9ed7fa48fad5e188f65f6d..c7976377929f794b0b6db0a9b8588f80c930d29b 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -126,9 +126,28 @@ void SyncService::GetDeletedBookmarks(
+ }
+ 
+ void SyncService::RestoreBookmark(const Id& id) {
++  ChangeBookmark(mojom::BookmarkChange::NewRestored(id));
++}
++
++void SyncService::GetBookmarkConflicts(
++    base::OnceCallback<void(std::vector<mojom::BookmarkConflictPtr>)>
++        callback) {
++  if (engine_) {
++    engine_->GetBookmarkConflicts(std::move(callback));
++  } else {
++    std::move(callback).Run({});
++  }
++}
++
++void SyncService::SettleBookmarkConflict(
++    mojom::SettledBookmarkConflictPtr settled) {
++  ChangeBookmark(mojom::BookmarkChange::NewSettled(std::move(settled)));
++}
++
++void SyncService::ChangeBookmark(mojom::BookmarkChangePtr change) {
+   if (TakesChanges()) {
+     std::vector<mojom::BookmarkChangePtr> changes;
+-    changes.push_back(mojom::BookmarkChange::NewRestored(id));
++    changes.push_back(std::move(change));
+     engine_->ChangeBookmarks(std::move(changes));
+   }
+ }
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index 377ae6353613d7a3855e98f1d22eaa70dbd52ae9..eda1a5801c8686822a6d09573f37b290a442c61e 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -80,6 +80,10 @@ class SyncService
+       base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)>
+           callback);
+   void RestoreBookmark(const Id& id);
++  void GetBookmarkConflicts(
++      base::OnceCallback<void(std::vector<mojom::BookmarkConflictPtr>)>
++          callback);
++  void SettleBookmarkConflict(mojom::SettledBookmarkConflictPtr settled);
+   // The user agreed to it. See SyncEngine. Never this one: use TurnOff().
+   void RemoveDevice(const Id& device, SyncEngine::Removed callback);
+   // Of this Mac in the group. Ignores one that is not possible.
+@@ -133,6 +137,9 @@ class SyncService
+   void OnPairingChanged() override;
+   void AllowOneEntry() override;
+ 
++  // From the page and not from the browser's bookmarks.
++  void ChangeBookmark(mojom::BookmarkChangePtr change);
++
+   void OnGroupCreated(
+       SyncSetup::KeyCallback callback,
+       base::expected<SyncSetup::NewRecoveryKey, SetupFailure> key);
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+index f183cbef7d73dc13b5ccd1b3492d53b3a4f5bda0..2193e918925efe9c77f7dc858b2bdd28bfa1f892 100644
+--- a/chrome/browser/stainless_sync/sync_ui.cc
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -24,6 +24,7 @@
+ #include "chrome/browser/stainless_sync/sync_url.h"
+ #include "components/device_reauth/device_authenticator.h"
+ #include "components/device_reauth/device_authenticator_common.h"
++#include "components/stainless_sync/bookmarks.h"
+ #include "components/stainless_sync/pairing.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+@@ -178,12 +179,43 @@ base::DictValue ToValue(const SetupFailure& failure) {
+   return value;
+ }
+ 
++const char* Name(mojom::BookmarkConflictKind kind) {
++  switch (kind) {
++    case mojom::BookmarkConflictKind::kTitle:
++      return "title";
++    case mojom::BookmarkConflictKind::kAddress:
++      return "address";
++    case mojom::BookmarkConflictKind::kFolder:
++      return "folder";
++    case mojom::BookmarkConflictKind::kDeleted:
++      return "deleted";
++  }
++}
++
+ std::string Shorten(const std::string& text, size_t size) {
+   std::string result;
+   base::TruncateUTF8ToByteSize(text, size, &result);
+   return result;
+ }
+ 
++// Enough to recognize a bookmark.
++std::string Shorten(const std::string& text) {
++  return Shorten(text, 200);
++}
++
++std::string FolderName(const Id& id, const std::string& title) {
++  if (id == kBookmarkBar) {
++    return "Bookmarks bar";
++  }
++  if (id == kOtherBookmarks) {
++    return "Other bookmarks";
++  }
++  if (id == kMobileBookmarks) {
++    return "Mobile bookmarks";
++  }
++  return title.empty() ? "Folder without a name" : Shorten(title);
++}
++
+ std::string ToDeviceName(const std::string& typed) {
+   return Shorten(typed, kMaxDeviceNameSize);
+ }
+@@ -203,6 +235,8 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     Register("getDevices", 1, &SyncHandler::GetDevices);
+     Register("getDeletedBookmarks", 1, &SyncHandler::GetDeletedBookmarks);
+     Register("restoreBookmark", 2, &SyncHandler::RestoreBookmark);
++    Register("getConflicts", 1, &SyncHandler::GetConflicts);
++    Register("settleConflict", 5, &SyncHandler::SettleConflict);
+     Register("removeDevice", 2, &SyncHandler::RemoveDevice);
+     Register("renameDevice", 2, &SyncHandler::RenameDevice);
+     Register("joinGroup", 4, &SyncHandler::JoinGroup);
+@@ -411,16 +445,14 @@ class SyncHandler final : public content::WebUIMessageHandler,
+ 
+   void SendDeletedBookmarks(base::Value callback,
+                             std::vector<mojom::DeletedBookmarkPtr> bookmarks) {
+-    // Enough to recognize it.
+-    constexpr size_t kMaxText = 200;
+     base::ListValue list;
+     for (const auto& deleted : bookmarks) {
+       const mojom::Bookmark& bookmark = *deleted->bookmark;
+       list.Append(base::DictValue()
+                       .Set("id", base::HexEncode(bookmark.id))
+                       .Set("isFolder", bookmark.is_folder)
+-                      .Set("title", Shorten(bookmark.title, kMaxText))
+-                      .Set("address", Shorten(bookmark.address, kMaxText))
++                      .Set("title", Shorten(bookmark.title))
++                      .Set("address", Shorten(bookmark.address))
+                       .Set("others", static_cast<double>(deleted->others))
+                       .Set("device", base::HexEncode(deleted->device))
+                       .Set("time", static_cast<double>(
+@@ -439,6 +471,60 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     ResolveJavascriptCallback(callback, base::Value());
+   }
+ 
++  void GetConflicts(SyncService& sync,
++                    const base::Value& callback,
++                    const base::ListValue&) {
++    sync.GetBookmarkConflicts(base::BindOnce(
++        &SyncHandler::SendConflicts, weak_.GetWeakPtr(), callback.Clone()));
++  }
++
++  void SendConflicts(base::Value callback,
++                     std::vector<mojom::BookmarkConflictPtr> conflicts) {
++    base::ListValue list;
++    for (const auto& conflict : conflicts) {
++      const mojom::Bookmark& bookmark = *conflict->bookmark;
++      const bool is_folder_conflict =
++          conflict->kind == mojom::BookmarkConflictKind::kFolder;
++      const bool is_address =
++          conflict->kind == mojom::BookmarkConflictKind::kAddress;
++      list.Append(
++          base::DictValue()
++              .Set("id", base::HexEncode(bookmark.id))
++              .Set("device", base::HexEncode(conflict->id->device))
++              // Too large for a number of the page.
++              .Set("time", base::NumberToString(conflict->id->time))
++              .Set("kind", Name(conflict->kind))
++              .Set("isFolder", bookmark.is_folder)
++              .Set("title", Shorten(bookmark.title))
++              .Set("address", Shorten(bookmark.address))
++              .Set(
++                  "used",
++                  is_folder_conflict
++                      ? FolderName(bookmark.folder, conflict->folder_title)
++                      : Shorten(is_address ? bookmark.address : bookmark.title))
++              .Set("other",
++                   is_folder_conflict
++                       ? FolderName(conflict->other_folder, conflict->other)
++                       : Shorten(conflict->other))
++              .Set("canUseOther", conflict->can_use_other)
++              .Set("date", static_cast<double>(conflict->unix_milliseconds)));
++    }
++    ResolveJavascriptCallback(callback, list);
++  }
++
++  void SettleConflict(SyncService& sync,
++                      const base::Value& callback,
++                      const base::ListValue& args) {
++    auto id = mojom::BookmarkConflictId::New();
++    if (base::HexStringToSpan(args[1].GetString(), id->bookmark) &&
++        base::HexStringToSpan(args[2].GetString(), id->device) &&
++        base::StringToUint64(args[3].GetString(), &id->time)) {
++      sync.SettleBookmarkConflict(mojom::SettledBookmarkConflict::New(
++          std::move(id), args[4].GetBool()));
++    }
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
+   void RemoveDevice(SyncService&,
+                     const base::Value& callback,
+                     const base::ListValue& args) {
+diff --git a/components/stainless_sync/bookmarks.cc b/components/stainless_sync/bookmarks.cc
+index 07305748b08ef6be56be7c601c5885cf24fff27b..4a2465861b561bd97d94d71d8c50c2c9c1c05eb8 100644
+--- a/components/stainless_sync/bookmarks.cc
++++ b/components/stainless_sync/bookmarks.cc
+@@ -37,13 +37,14 @@ std::optional<BookmarkPlace> GetPlace(const Records& records, const Id& id) {
+   return place ? ReadPlace(*place) : std::nullopt;
+ }
+ 
++std::string ToText(const Records::Value& value) {
++  const std::string_view text = base::as_string_view(value);
++  return base::IsStringUTF8(text) ? std::string(text) : std::string();
++}
++
+ std::string GetText(const Records& records, const Id& id, BookmarkField field) {
+   const auto* value = GetField(records, id, field);
+-  if (!value) {
+-    return std::string();
+-  }
+-  const std::string_view text = base::as_string_view(*value);
+-  return base::IsStringUTF8(text) ? std::string(text) : std::string();
++  return value ? ToText(*value) : std::string();
+ }
+ 
+ Bookmark GetBookmark(const Records& records, const Id& id, const Id& folder) {
+@@ -154,6 +155,14 @@ BookmarkTree& BookmarkTree::operator=(const BookmarkTree&) = default;
+ BookmarkTree& BookmarkTree::operator=(BookmarkTree&&) = default;
+ BookmarkTree::~BookmarkTree() = default;
+ 
++BookmarkConflict::BookmarkConflict() = default;
++BookmarkConflict::BookmarkConflict(const BookmarkConflict&) = default;
++BookmarkConflict::BookmarkConflict(BookmarkConflict&&) = default;
++BookmarkConflict& BookmarkConflict::operator=(const BookmarkConflict&) =
++    default;
++BookmarkConflict& BookmarkConflict::operator=(BookmarkConflict&&) = default;
++BookmarkConflict::~BookmarkConflict() = default;
++
+ std::vector<uint8_t> WritePlace(const BookmarkPlace& place) {
+   std::vector<uint8_t> bytes;
+   base::Extend(bytes, place.folder);
+@@ -300,6 +309,74 @@ std::vector<DeletedBookmark> ListDeletedBookmarks(const Records& records) {
+   return result;
+ }
+ 
++std::vector<BookmarkConflict> ListBookmarkConflicts(const Records& records) {
++  std::map<Id, Bookmark> bookmarks;
++  for (Bookmark& bookmark : ListBookmarks(records)) {
++    bookmarks.emplace(bookmark.id, std::move(bookmark));
++  }
++  std::vector<BookmarkConflict> result;
++  const auto add_move = [&](const Bookmark& bookmark, const Id& folder,
++                            const Stamp& stamp) {
++    if (folder == bookmark.folder) {
++      return;
++    }
++    BookmarkConflict conflict;
++    conflict.bookmark = bookmark;
++    conflict.kind = BookmarkConflict::Kind::kFolder;
++    conflict.stamp = stamp;
++    conflict.other = GetText(records, folder, BookmarkField::kTitle);
++    conflict.folder_title =
++        GetText(records, bookmark.folder, BookmarkField::kTitle);
++    conflict.other_folder = folder;
++    for (Id id = folder; !IsPermanentFolder(id);) {
++      const auto found = bookmarks.find(id);
++      if (id == bookmark.id || found == bookmarks.end() ||
++          !found->second.is_folder) {
++        conflict.can_use_other = false;
++        break;
++      }
++      id = found->second.folder;
++    }
++    result.push_back(std::move(conflict));
++  };
++
++  for (const Records::Conflict& lost : records.Conflicts()) {
++    const auto found = bookmarks.find(lost.record);
++    if (found == bookmarks.end()) {
++      continue;
++    }
++    BookmarkConflict conflict;
++    conflict.bookmark = found->second;
++    conflict.stamp = lost.stamp;
++    if (!lost.field) {
++      conflict.kind = BookmarkConflict::Kind::kDeleted;
++    } else if (*lost.field == std::to_underlying(BookmarkField::kTitle)) {
++      conflict.other = ToText(lost.value);
++    } else if (*lost.field == std::to_underlying(BookmarkField::kAddress)) {
++      conflict.kind = BookmarkConflict::Kind::kAddress;
++      conflict.other = ToText(lost.value);
++    } else if (*lost.field == std::to_underlying(BookmarkField::kPlace)) {
++      if (const auto place = ReadPlace(lost.value)) {
++        add_move(found->second, place->folder, lost.stamp);
++      }
++      continue;
++    } else {
++      continue;
++    }
++    result.push_back(std::move(conflict));
++  }
++  for (const Id& id : ReadBookmarks(records).undone_moves) {
++    const auto found = bookmarks.find(id);
++    if (found != bookmarks.end()) {
++      add_move(
++          found->second, GetPlace(records, id)->folder,
++          *records.GetStamp(id, std::to_underlying(BookmarkField::kPlace)));
++    }
++  }
++  std::ranges::sort(result, std::ranges::greater(), &BookmarkConflict::stamp);
++  return result;
++}
++
+ BookmarkEditor::BookmarkEditor(Records& records) : records_(records) {
+   ReadTree();
+ }
+@@ -401,6 +478,57 @@ void BookmarkEditor::Restore(const Id& id, uint64_t unix_milliseconds) {
+   }
+ }
+ 
++void BookmarkEditor::Settle(const Id& id,
++                            const Stamp& stamp,
++                            bool use_other,
++                            uint64_t unix_milliseconds) {
++  const auto conflicts = ListBookmarkConflicts(*records_);
++  const auto conflict =
++      std::ranges::find_if(conflicts, [&](const BookmarkConflict& next) {
++        return next.bookmark.id == id && next.stamp == stamp;
++      });
++  if (conflict == conflicts.end() || (use_other && !conflict->can_use_other)) {
++    return;
++  }
++  const auto settle = [&](BookmarkField field, Records::Value value) {
++    records_->Settle(id, std::to_underlying(field), std::move(value),
++                     unix_milliseconds);
++  };
++  switch (conflict->kind) {
++    case BookmarkConflict::Kind::kTitle:
++      settle(BookmarkField::kTitle,
++             base::ToVector(base::as_byte_span(
++                 use_other ? conflict->other : conflict->bookmark.title)));
++      break;
++    case BookmarkConflict::Kind::kAddress:
++      settle(BookmarkField::kAddress,
++             base::ToVector(base::as_byte_span(
++                 use_other ? conflict->other : conflict->bookmark.address)));
++      break;
++    case BookmarkConflict::Kind::kDeleted:
++      if (use_other) {
++        Delete(id, unix_milliseconds);
++      } else {
++        records_->Restore(id, unix_milliseconds);
++      }
++      break;
++    case BookmarkConflict::Kind::kFolder: {
++      BookmarkPlace place;
++      place.previous = conflict->bookmark.folder;
++      place.folder = use_other ? conflict->other_folder : place.previous;
++      place.position = PositionOf(id);
++      if (use_other) {
++        const auto& ids = tree_.folders[place.folder];
++        place.position = PositionBetween(
++            ids.empty() ? std::vector<uint8_t>() : PositionOf(ids.back()), {});
++      }
++      settle(BookmarkField::kPlace, WritePlace(place));
++      ReadTree();
++      break;
++    }
++  }
++}
++
+ void BookmarkEditor::Place(const Id& id,
+                            const Id& folder,
+                            size_t index,
+diff --git a/components/stainless_sync/bookmarks.h b/components/stainless_sync/bookmarks.h
+index 05749d15f914506511ebddb57288eebcd513a878..791ad8b1cdf5273710b70e4caf83c701b20b2cb3 100644
+--- a/components/stainless_sync/bookmarks.h
++++ b/components/stainless_sync/bookmarks.h
+@@ -115,6 +115,42 @@ struct DeletedBookmark {
+ // deleted together with its folder is not in it.
+ std::vector<DeletedBookmark> ListDeletedBookmarks(const Records& records);
+ 
++// What several devices changed without knowing of each other, or what does not
++// go together. One change is used, and the user can take the other one.
++struct BookmarkConflict {
++  enum class Kind {
++    kTitle,
++    kAddress,
++    kFolder,
++    // The other device deleted it.
++    kDeleted,
++  };
++
++  BookmarkConflict();
++  BookmarkConflict(const BookmarkConflict&);
++  BookmarkConflict(BookmarkConflict&&);
++  BookmarkConflict& operator=(const BookmarkConflict&);
++  BookmarkConflict& operator=(BookmarkConflict&&);
++  ~BookmarkConflict();
++
++  // As it is now.
++  Bookmark bookmark;
++  Kind kind = Kind::kTitle;
++  // The change that is not used.
++  Stamp stamp;
++  // What it wrote: the title, the address, or the title of the folder.
++  std::string other;
++  // Only for kFolder.
++  std::string folder_title;
++  Id other_folder = {};
++  // False if the folder is gone, or in this one.
++  bool can_use_other = true;
++};
++
++// The last one first. Without places in the same folder, which are hard to tell
++// apart, but with moves that do not count.
++std::vector<BookmarkConflict> ListBookmarkConflicts(const Records& records);
++
+ // For changes on this device. It reads the tree only once.
+ class BookmarkEditor {
+  public:
+@@ -137,6 +173,12 @@ class BookmarkEditor {
+   // With all that was deleted together with a folder, and with the folders that
+   // it was in. Does nothing if the content is gone.
+   void Restore(const Id& id, uint64_t unix_milliseconds);
++  // Ends the conflict with this stamp, and all others of the same field. Does
++  // nothing if it is not there, or cannot be used.
++  void Settle(const Id& id,
++              const Stamp& stamp,
++              bool use_other,
++              uint64_t unix_milliseconds);
+ 
+  private:
+   void ReadTree();
+diff --git a/components/stainless_sync/bookmarks_unittest.cc b/components/stainless_sync/bookmarks_unittest.cc
+index 460f81c938080760faee647a45acf5d91d832a93..a5ecaa9e0a2e601a6e251e6c618c0a868a0ef863 100644
+--- a/components/stainless_sync/bookmarks_unittest.cc
++++ b/components/stainless_sync/bookmarks_unittest.cc
+@@ -246,6 +246,152 @@ TEST_F(StainlessSyncBookmarksTest, DeletingAFolderKeepsWhatWasMovedOut) {
+   EXPECT_EQ(In(a_, kY), Ids({kItem}));
+ }
+ 
++TEST_F(StainlessSyncBookmarksTest, SettlesConflicts) {
++  using Kind = BookmarkConflict::Kind;
++  const Bookmark item = {kItem, kBookmarkBar, false, "Item",
++                         "https://example.com/"};
++  const Bookmark folder = {kX, kBookmarkBar, true, "Folder", ""};
++  for (const bool use_other : {false, true}) {
++    for (const Kind kind :
++         {Kind::kTitle, Kind::kAddress, Kind::kFolder, Kind::kDeleted}) {
++      SCOPED_TRACE(testing::Message()
++                   << static_cast<int>(kind) << " " << use_other);
++      a_ = Records(kA);
++      b_ = Records(kB);
++      for (const Bookmark& bookmark : {folder, item}) {
++        ASSERT_TRUE(BookmarkEditor(a_).Put(bookmark, kNow));
++      }
++      Exchange();
++      Bookmark lost = item;
++      Bookmark used = item;
++      if (kind == Kind::kTitle) {
++        lost.title = "Lost";
++        used.title = "Used";
++      } else if (kind == Kind::kAddress) {
++        lost.address = "https://lost.example/";
++        used.address = "https://used.example/";
++      } else if (kind == Kind::kFolder) {
++        lost.folder = kX;
++        used.folder = kMobileBookmarks;
++      } else {
++        used.title = "Used";
++      }
++      if (kind == Kind::kDeleted) {
++        BookmarkEditor(a_).Delete(kItem, kNow + kDay);
++      } else {
++        ASSERT_TRUE(BookmarkEditor(a_).Put(lost, kNow + kDay));
++      }
++      ASSERT_TRUE(BookmarkEditor(b_).Put(used, kNow + 2 * kDay));
++      Exchange();
++
++      const auto conflicts = ListBookmarkConflicts(a_);
++      ASSERT_EQ(conflicts.size(), 1u);
++      const BookmarkConflict& conflict = conflicts[0];
++      EXPECT_EQ(conflict.kind, kind);
++      EXPECT_EQ(conflict.bookmark, used);
++      EXPECT_EQ(conflict.stamp.device, kA);
++      EXPECT_EQ(conflict.stamp.unix_milliseconds(), kNow + kDay);
++      EXPECT_TRUE(conflict.can_use_other);
++      if (kind == Kind::kTitle) {
++        EXPECT_EQ(conflict.other, "Lost");
++      } else if (kind == Kind::kAddress) {
++        EXPECT_EQ(conflict.other, "https://lost.example/");
++      } else if (kind == Kind::kFolder) {
++        EXPECT_EQ(conflict.other, "Folder");
++        EXPECT_EQ(conflict.folder_title, "");
++        EXPECT_EQ(conflict.other_folder, kX);
++      }
++
++      BookmarkEditor(b_).Settle(kItem, conflict.stamp, use_other,
++                                kNow + 3 * kDay);
++      Exchange();
++      EXPECT_TRUE(ListBookmarkConflicts(a_).empty());
++      EXPECT_TRUE(a_.Conflicts().empty());
++      EXPECT_EQ(a_.Has(kItem), !(use_other && kind == Kind::kDeleted));
++      if (a_.Has(kItem)) {
++        EXPECT_TRUE(
++            std::ranges::contains(ListBookmarks(a_), use_other ? lost : used));
++      }
++      // Another device may have done it before.
++      BookmarkEditor(a_).Settle(kItem, conflict.stamp, !use_other, kNow);
++      EXPECT_FALSE(a_.NextBatch());
++    }
++  }
++}
++
++TEST_F(StainlessSyncBookmarksTest, GoesOnAfterItSettled) {
++  const Bookmark folder = {kX, kBookmarkBar, true, "Folder", ""};
++  const Bookmark item = {kItem, kBookmarkBar, false, "Item",
++                         "https://example.com/"};
++  ASSERT_TRUE(BookmarkEditor(a_).Put(folder, kNow));
++  ASSERT_TRUE(BookmarkEditor(a_).Put(item, kNow));
++  Exchange();
++  Bookmark changed = item;
++  changed.folder = kX;
++  changed.title = "Lost";
++  ASSERT_TRUE(BookmarkEditor(a_).Put(changed, kNow + kDay));
++  changed.folder = kMobileBookmarks;
++  changed.title = "Used";
++  ASSERT_TRUE(BookmarkEditor(b_).Put(changed, kNow + 2 * kDay));
++  Exchange();
++
++  // The last one first.
++  const auto conflicts = ListBookmarkConflicts(a_);
++  ASSERT_EQ(conflicts.size(), 2u);
++  EXPECT_GT(conflicts[0].stamp, conflicts[1].stamp);
++  EXPECT_EQ(conflicts[0].kind, BookmarkConflict::Kind::kFolder);
++  EXPECT_EQ(conflicts[1].kind, BookmarkConflict::Kind::kTitle);
++
++  // The editor knows that the item is in the folder now.
++  BookmarkEditor editor(a_);
++  editor.Settle(kItem, conflicts[0].stamp, /*use_other=*/true, kNow + 3 * kDay);
++  editor.Delete(kX, kNow + 3 * kDay);
++  EXPECT_TRUE(ListBookmarks(a_).empty());
++}
++
++TEST_F(StainlessSyncBookmarksTest, ListsMovesThatDoNotCount) {
++  for (const Id& id : {kX, kY, kZ, kNew}) {
++    ASSERT_TRUE(
++        BookmarkEditor(a_).Put({id, kBookmarkBar, true, "Folder", ""}, kNow));
++  }
++  Exchange();
++  // In each other.
++  ASSERT_TRUE(
++      BookmarkEditor(a_).Put({kX, kY, true, "Folder", ""}, kNow + kDay));
++  ASSERT_TRUE(
++      BookmarkEditor(b_).Put({kY, kX, true, "Folder", ""}, kNow + 2 * kDay));
++  // Another order in the same folder.
++  Move(a_, kNew, kBookmarkBar, kNow + kDay);
++  Move(b_, kNew, kBookmarkBar, kNow + 2 * kDay);
++  Exchange();
++  EXPECT_EQ(a_.Conflicts().size(), 1u);
++  auto conflicts = ListBookmarkConflicts(a_);
++  ASSERT_EQ(conflicts.size(), 1u);
++  EXPECT_EQ(conflicts[0].bookmark.id, kY);
++  EXPECT_EQ(conflicts[0].other_folder, kX);
++  EXPECT_FALSE(conflicts[0].can_use_other);
++  const auto before = ListBookmarks(a_);
++  BookmarkEditor editor(a_);
++  editor.Settle(kY, conflicts[0].stamp, /*use_other=*/true, kNow);
++  EXPECT_FALSE(a_.NextBatch());
++  editor.Settle(kY, conflicts[0].stamp, /*use_other=*/false, kNow);
++  Exchange();
++  EXPECT_TRUE(ListBookmarkConflicts(b_).empty());
++  EXPECT_EQ(ListBookmarks(b_), before);
++
++  // Into a folder that is gone.
++  ASSERT_TRUE(
++      BookmarkEditor(a_).Put({kZ, kX, true, "Folder", ""}, kNow + 3 * kDay));
++  ASSERT_TRUE(BookmarkEditor(b_).Put({kZ, kOtherBookmarks, true, "Folder", ""},
++                                     kNow + 4 * kDay));
++  Exchange();
++  BookmarkEditor(a_).Delete(kY, kNow + 5 * kDay);
++  conflicts = ListBookmarkConflicts(a_);
++  ASSERT_EQ(conflicts.size(), 1u);
++  EXPECT_EQ(conflicts[0].bookmark.folder, kOtherBookmarks);
++  EXPECT_FALSE(conflicts[0].can_use_other);
++}
++
+ TEST_F(StainlessSyncBookmarksTest, RestoresWhatWasDeletedTogether) {
+   const Bookmark folder = {kX, kBookmarkBar, true, "Folder", ""};
+   const Bookmark inner = {kY, kX, true, "Inner", ""};
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index 8396291851c800da13ea9a0fb0251757ffde53e8..26853a5b8c26062e7a519c953e0896ccb1704b29 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -186,6 +186,45 @@ struct DeletedBookmark {
+   uint64 deleted_unix_milliseconds;
+ };
+ 
++enum BookmarkConflictKind {
++  kTitle,
++  kAddress,
++  kFolder,
++  // The other device deleted it.
++  kDeleted,
++};
++
++// Names the change that is not used.
++struct BookmarkConflictId {
++  Id bookmark;
++  Id device;
++  // No clock, only for the worker.
++  uint64 time;
++};
++
++struct BookmarkConflict {
++  BookmarkConflictId id;
++  BookmarkConflictKind kind;
++  // As it is now.
++  Bookmark bookmark;
++  // By the clock of the other device.
++  uint64 unix_milliseconds;
++  // What the other device wrote: the title, the address, or the title of the
++  // folder.
++  string other;
++  // Only for kFolder. The folders that every device has are without a title.
++  string folder_title;
++  Id other_folder;
++  // False if the other folder is gone, or in this one.
++  bool can_use_other;
++};
++
++struct SettledBookmarkConflict {
++  BookmarkConflictId id;
++  // Otherwise all stays as it is.
++  bool use_other;
++};
++
+ struct BookmarkMove {
+   Id id;
+   // In the same folder. Nothing for the start.
+@@ -201,6 +240,8 @@ union BookmarkChange {
+   // Brings back something of GetDeletedBookmarks(), with the others. Nothing
+   // happens if it is not there any more.
+   Id restored;
++  // Ends a conflict of GetBookmarkConflicts(), in the same way.
++  SettledBookmarkConflict settled;
+ };
+ 
+ // What this device knows, encrypted. The browser stores it before it does
+@@ -331,6 +372,9 @@ interface SyncWorker {
+   GetBookmarks() => result<array<Bookmark>, SyncError>;
+   // The last ones that can be brought back, the latest first.
+   GetDeletedBookmarks() => result<array<DeletedBookmark>, SyncError>;
++  // What several devices changed without knowing of each other. The latest
++  // first.
++  GetBookmarkConflicts() => result<array<BookmarkConflict>, SyncError>;
+   // Does all of them, or none if one is not possible.
+   ChangeBookmarks(array<BookmarkChange> changes, uint64 unix_milliseconds)
+       => result<SyncState, SyncError>;
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index e058d2be7ce77ea0dbb2355b5ab2d2b05eb12bae..9f02b79bd1804a6f36b2ea6b6f096c67c914252e 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -31,7 +31,20 @@ static_assert(static_cast<int>(Kind::kVault) ==
+               static_cast<int>(mojom::Kind::kVault));
+ 
+ // The page shows all of them at once.
+-constexpr size_t kMaxDeletedBookmarks = 500;
++constexpr size_t kMaxListed = 500;
++
++mojom::BookmarkConflictKind ToMojom(BookmarkConflict::Kind kind) {
++  switch (kind) {
++    case BookmarkConflict::Kind::kTitle:
++      return mojom::BookmarkConflictKind::kTitle;
++    case BookmarkConflict::Kind::kAddress:
++      return mojom::BookmarkConflictKind::kAddress;
++    case BookmarkConflict::Kind::kFolder:
++      return mojom::BookmarkConflictKind::kFolder;
++    case BookmarkConflict::Kind::kDeleted:
++      return mojom::BookmarkConflictKind::kDeleted;
++  }
++}
+ 
+ mojom::BookmarkPtr ToMojom(Bookmark bookmark) {
+   return mojom::Bookmark::New(bookmark.id, bookmark.folder, bookmark.is_folder,
+@@ -708,8 +721,8 @@ void SyncWorker::GetDeletedBookmarks(GetDeletedBookmarksCallback callback) {
+   }
+   std::vector<DeletedBookmark> list =
+       ListDeletedBookmarks(store_->records(Kind::kBookmarks));
+-  if (list.size() > kMaxDeletedBookmarks) {
+-    list.erase(list.begin() + kMaxDeletedBookmarks, list.end());
++  if (list.size() > kMaxListed) {
++    list.erase(list.begin() + kMaxListed, list.end());
+   }
+   std::vector<mojom::DeletedBookmarkPtr> result;
+   for (DeletedBookmark& item : list) {
+@@ -721,6 +734,29 @@ void SyncWorker::GetDeletedBookmarks(GetDeletedBookmarksCallback callback) {
+   std::move(callback).Run(std::move(result));
+ }
+ 
++void SyncWorker::GetBookmarkConflicts(GetBookmarkConflictsCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  std::vector<mojom::BookmarkConflictPtr> result;
++  for (BookmarkConflict& conflict :
++       ListBookmarkConflicts(store_->records(Kind::kBookmarks))) {
++    if (result.size() == kMaxListed) {
++      break;
++    }
++    const Stamp& stamp = conflict.stamp;
++    auto id = mojom::BookmarkConflictId::New(conflict.bookmark.id, stamp.device,
++                                             stamp.time);
++    result.push_back(mojom::BookmarkConflict::New(
++        std::move(id), ToMojom(conflict.kind),
++        ToMojom(std::move(conflict.bookmark)), stamp.unix_milliseconds(),
++        std::move(conflict.other), std::move(conflict.folder_title),
++        conflict.other_folder, conflict.can_use_other));
++  }
++  std::move(callback).Run(std::move(result));
++}
++
+ void SyncWorker::ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes,
+                                  uint64_t unix_milliseconds,
+                                  ChangeBookmarksCallback callback) {
+@@ -753,6 +789,13 @@ void SyncWorker::ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes,
+         case mojom::BookmarkChange::Tag::kRestored:
+           editor.Restore(change->get_restored(), unix_milliseconds);
+           break;
++        case mojom::BookmarkChange::Tag::kSettled: {
++          const auto& settled = change->get_settled();
++          editor.Settle(settled->id->bookmark,
++                        {settled->id->time, settled->id->device},
++                        settled->use_other, unix_milliseconds);
++          break;
++        }
+       }
+       if (!ok) {
+         std::move(callback).Run(base::unexpected(SyncError::kNotAllowed));
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index fa995c77378ef538865be5694546af5d72f1d058..5c2390ed6cf0e1d02d3d28cc35afa9ee68c05ef5 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -96,6 +96,7 @@ class SyncWorker : public mojom::SyncWorker {
+                      SetDeviceNameCallback callback) override;
+   void GetBookmarks(GetBookmarksCallback callback) override;
+   void GetDeletedBookmarks(GetDeletedBookmarksCallback callback) override;
++  void GetBookmarkConflicts(GetBookmarkConflictsCallback callback) override;
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes,
+                        uint64_t unix_milliseconds,
+                        ChangeBookmarksCallback callback) override;
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index da4bf432ff9f8bc1cb2a5dd3f5b6c40bf0005fd7..e399f3fb47d5377cf383034ea0d9dd05423e39be 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -634,6 +634,39 @@ TEST_F(StainlessSyncWorkerBookmarksTest, RestoresDeletedBookmarks) {
+   EXPECT_EQ(a_.Titles(), Titles({"500"}));
+ }
+ 
++TEST_F(StainlessSyncWorkerBookmarksTest, SettlesConflicts) {
++  using List = std::vector<mojom::BookmarkConflictPtr>;
++  const auto conflicts = [](BookmarkDevice& device) {
++    auto list = Get<List>([&](auto callback) {
++      device.worker().GetBookmarkConflicts(std::move(callback));
++    });
++    EXPECT_TRUE(list.has_value());
++    return *std::move(list);
++  };
++  ASSERT_FALSE(a_.Put({7}, "One"));
++  ASSERT_TRUE(b_.Read(a_.Send()).has_value());
++  EXPECT_TRUE(conflicts(a_).empty());
++  ASSERT_FALSE(a_.Put({7}, "From a"));
++  ASSERT_FALSE(b_.Put({7}, "From b"));
++  const auto from_a = a_.Send();
++  ASSERT_TRUE(a_.Read(b_.Send()).has_value());
++  ASSERT_TRUE(b_.Read(from_a).has_value());
++
++  const List list = conflicts(a_);
++  ASSERT_EQ(list.size(), 1u);
++  EXPECT_EQ(list[0]->kind, mojom::BookmarkConflictKind::kTitle);
++  EXPECT_EQ(list[0]->unix_milliseconds, kNow * 1000);
++  EXPECT_EQ(Titles({list[0]->bookmark->title}), a_.Titles());
++  EXPECT_NE(list[0]->other, list[0]->bookmark->title);
++  std::vector<mojom::BookmarkChangePtr> changes;
++  changes.push_back(mojom::BookmarkChange::NewSettled(
++      mojom::SettledBookmarkConflict::New(list[0]->id.Clone(), true)));
++  ASSERT_FALSE(a_.Change(std::move(changes)));
++  ASSERT_TRUE(b_.Read(a_.Send()).has_value());
++  EXPECT_TRUE(conflicts(b_).empty());
++  EXPECT_EQ(b_.Titles(), Titles({list[0]->other}));
++}
++
+ TEST_F(StainlessSyncWorkerBookmarksTest, GoesOnAfterARestart) {
+   ASSERT_FALSE(a_.Put({7}, "One"));
+   const auto next = Get<mojom::NextBatchPtr>(
