@@ -7,7 +7,7 @@ The vault is an encrypted store of its own in your profile. You open it with Tou
 a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
 
 Open it with **Vault** in the app menu or the [command palette](build-macos.md#browser-command-palette), or go to
-`chrome://vault`. **Lock Vault** is in the same places. Neither has a shortcut until you
+`stainless://vault` (up to preview.18: `chrome://vault`). **Lock Vault** is in the same places. Neither has a shortcut until you
 [set one](keymaps.md).
 
 ## Create it
@@ -288,7 +288,7 @@ and each import and export. It never records which item you used.
 
 ## In Incognito
 
-Incognito windows do not use the vault. To change that, open `chrome://vault` in a normal window, unlock it and turn on
+Incognito windows do not use the vault. To change that, open `stainless://vault` in a normal window, unlock it and turn on
 **Fill in Incognito windows too**. Incognito windows of this profile can then fill its passwords, one-time codes, cards
 and addresses, and sign in with its passkeys.
 

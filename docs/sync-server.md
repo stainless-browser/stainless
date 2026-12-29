@@ -47,8 +47,8 @@ stainless-sync --device ~/sync-b receive bookmarks
 this computer does not know, add `--certificate FILE.pem`. When you are done, delete the two folders and
 run `cargo uninstall stainless-sync-client`.
 
-Stainless built from the source can connect too: open `chrome://sync` and enter the address and an invitation. For
-another device, choose **Add a device** there, and enter the code on `chrome://sync` of the other one. Only bookmarks
+Stainless built from the source can connect too: open `stainless://sync` and enter the address and an invitation. For
+another device, choose **Add a device** there, and enter the code on `stainless://sync` of the other one. Only bookmarks
 sync yet. The command-line client can join too, but it sends texts that are not bookmarks, so use a group of its own for it.
 
 ## Settings
