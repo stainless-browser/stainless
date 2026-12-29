@@ -1,0 +1,1718 @@
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+index f2233eeb156d601e61d72c5e77463fbd8ba8dcc9..8e1ab2c90d2326f41fa3864d28f65d0701431a18 100644
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -473,6 +473,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_search:core",
+       "//chrome/browser/stainless_resources",
+       "//chrome/browser/stainless_site_compatibility",
++      "//chrome/browser/stainless_sync:settings",
+       "//chrome/browser/stainless_threats:prefs",
+       "//chrome/browser/stainless_updates:core",
+       "//chrome/browser/stainless_vault:core",
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 364b89760003f7e99b23875ac296fa29beed26da..61a680dc2d0dd2be7da784b64d4fcbe2fe9ecf13 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -527,6 +527,7 @@
+ #include "chrome/browser/stainless_site_compatibility/site_compatibility.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
++#include "chrome/browser/stainless_sync/settings_bridge.h"
+ #include "chrome/browser/stainless_vault/vault_service.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/browser/stainless_updates/whats_new_state.h"
+@@ -2168,6 +2169,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   stainless_blocker::RegisterProfilePrefs(registry);
+   stainless_local::RegisterProfilePrefs(registry);
+   stainless_search::RegisterProfilePrefs(registry);
++  stainless_sync::RegisterSettingsBridgePrefs(*registry);
+   stainless_vault::RegisterVaultPrefs(registry);
+   stainless::RegisterSiteCompatibilityProfilePrefs(registry);
+ #endif
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index badb52d177a0464fbd88349ba17baa6582ce286d..5f41b3aa88b7c88c9713e5fc561656d837cc3b8d 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -219,6 +219,7 @@
+ #include "chrome/browser/stainless_local/local_models.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+ #include "chrome/browser/stainless_sync/bookmark_bridge_factory.h"
++#include "chrome/browser/stainless_sync/settings_bridge_factory.h"
+ #include "chrome/browser/stainless_sync/sync_service_factory.h"
+ #include "chrome/browser/stainless_vault/ssh_agent_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+@@ -1391,6 +1392,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+   stainless_blocker::GetCustomRulesFactory();
+   stainless_audit::EnsureProfilePrivacyAuditFactory();
+   stainless_sync::BookmarkBridgeFactory::GetInstance();
++  stainless_sync::SettingsBridgeFactory::GetInstance();
+   stainless_sync::SyncServiceFactory::GetInstance();
+   stainless_vault::SshAgentServiceFactory::GetInstance();
+   stainless_vault::VaultServiceFactory::GetInstance();
+diff --git a/chrome/browser/stainless_settings/BUILD.gn b/chrome/browser/stainless_settings/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a4e7c062a0b7778f2ab8a65393cbd19bec4d366
+--- /dev/null
++++ b/chrome/browser/stainless_settings/BUILD.gn
+@@ -0,0 +1,19 @@
++# Copyright 2026 Synctune Open
++
++source_set("stainless_settings") {
++  sources = [
++    "transferable_settings.cc",
++    "transferable_settings.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    "//chrome/app:branded_strings",
++    "//chrome/browser/stainless_threats:prefs",
++    "//chrome/common:constants",
++    "//components/bookmarks/common",
++    "//components/content_settings/core/common",
++    "//components/password_manager/core/common",
++    "//components/prefs",
++    "//components/spellcheck/browser",
++  ]
++}
+diff --git a/chrome/browser/stainless_settings/transferable_settings.cc b/chrome/browser/stainless_settings/transferable_settings.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..59fed214f70d3f6dbefcaca824ba16efb862e339
+--- /dev/null
++++ b/chrome/browser/stainless_settings/transferable_settings.cc
+@@ -0,0 +1,231 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_settings/transferable_settings.h"
++
++#include <algorithm>
++#include <array>
++
++#include "base/no_destructor.h"
++#include "base/notreached.h"
++#include "chrome/browser/stainless_threats/threat_protection_prefs.h"
++#include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "chrome/grit/branded_strings.h"
++#include "components/bookmarks/common/bookmark_pref_names.h"
++#include "components/content_settings/core/common/pref_names.h"
++#include "components/password_manager/core/common/password_manager_pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "components/spellcheck/browser/pref_names.h"
++
++namespace stainless {
++
++namespace {
++
++// session.restore_on_startup: SessionStartupPref's persisted values.
++std::vector<SettingChoice> StartupChoices() {
++  return {
++      {"new_tab", 5, IDS_STAINLESS_SETTINGS_STARTUP_NEW_TAB},
++      {"continue", 1, IDS_STAINLESS_SETTINGS_STARTUP_CONTINUE},
++      {"specific_pages", 4, IDS_STAINLESS_SETTINGS_STARTUP_SPECIFIC},
++      {"continue_and_specific_pages", 6,
++       IDS_STAINLESS_SETTINGS_STARTUP_CONTINUE_AND_SPECIFIC},
++  };
++}
++
++// content_settings::CookieControlsMode.
++std::vector<SettingChoice> CookieChoices() {
++  return {
++      {"default", 0, IDS_STAINLESS_SETTINGS_COOKIES_DEFAULT},
++      {"block_third_party_in_incognito", 2,
++       IDS_STAINLESS_SETTINGS_COOKIES_INCOGNITO},
++      {"block_third_party", 1, IDS_STAINLESS_SETTINGS_COOKIES_BLOCK},
++  };
++}
++
++std::vector<SettingChoice> MemoryLimitChoices() {
++  return {
++      {"off", 0, IDS_STAINLESS_RESOURCE_LIMIT_OFF},
++      {"512_mb", 512, IDS_STAINLESS_RESOURCE_LIMIT_512},
++      {"1_gb", 1024, IDS_STAINLESS_RESOURCE_LIMIT_1024},
++      {"2_gb", 2048, IDS_STAINLESS_RESOURCE_LIMIT_2048},
++      {"4_gb", 4096, IDS_STAINLESS_RESOURCE_LIMIT_4096},
++  };
++}
++
++std::vector<SettingChoice> TabSleepChoices() {
++  return {
++      {"never", 0, IDS_STAINLESS_TAB_SLEEP_NEVER},
++      {"5_minutes", 5, IDS_STAINLESS_TAB_SLEEP_5},
++      {"15_minutes", 15, IDS_STAINLESS_TAB_SLEEP_15},
++      {"30_minutes", 30, IDS_STAINLESS_TAB_SLEEP_30},
++      {"1_hour", 60, IDS_STAINLESS_TAB_SLEEP_60},
++      {"2_hours", 120, IDS_STAINLESS_TAB_SLEEP_120},
++      {"4_hours", 240, IDS_STAINLESS_TAB_SLEEP_240},
++  };
++}
++
++}  // namespace
++
++TransferableSetting::TransferableSetting(const char* id,
++                                         const char* pref,
++                                         SettingStore store,
++                                         SettingKind kind,
++                                         bool syncs,
++                                         int label,
++                                         std::vector<SettingChoice> choices,
++                                         int min,
++                                         int max)
++    : id(id),
++      pref(pref),
++      store(store),
++      kind(kind),
++      syncs(syncs),
++      label(label),
++      choices(std::move(choices)),
++      min(min),
++      max(max) {}
++
++TransferableSetting::TransferableSetting(const TransferableSetting&) = default;
++
++TransferableSetting::~TransferableSetting() = default;
++
++// The complete allowlist. URLs, paths, accounts, credentials, keys, site
++// lists and browsing data are deliberately absent.
++//
++// Protections do not sync, because one device that was taken over could turn
++// them off everywhere. Neither do settings of all profiles, because one profile
++// must not change the others.
++base::span<const TransferableSetting> TransferableSettings() {
++  static const base::NoDestructor<std::array<TransferableSetting, 15>> specs(
++      std::array<TransferableSetting, 15>{{
++          {"restore_on_startup", prefs::kRestoreOnStartup,
++           SettingStore::kProfile, SettingKind::kChoice, /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_RESTORE_ON_STARTUP, StartupChoices()},
++          {"lazy_tab_restoration", prefs::kStainlessLazyTabRestoration,
++           SettingStore::kProfile, SettingKind::kBool, /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_LAZY_RESTORE},
++          {"show_home_button", prefs::kShowHomeButton, SettingStore::kProfile,
++           SettingKind::kBool, /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_HOME_BUTTON},
++          {"show_bookmarks_bar", bookmarks::prefs::kShowBookmarkBar,
++           SettingStore::kProfile, SettingKind::kBool, /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_BOOKMARKS_BAR},
++          {"warn_before_quitting", prefs::kConfirmToQuitEnabled,
++           SettingStore::kLocalState, SettingKind::kBool, /*syncs=*/false,
++           IDS_STAINLESS_SETTINGS_CONFIRM_QUIT},
++          {"ask_where_to_save_downloads", prefs::kPromptForDownload,
++           SettingStore::kProfile, SettingKind::kBool, /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_DOWNLOAD_PROMPT},
++          {"spell_check", spellcheck::prefs::kSpellCheckEnable,
++           SettingStore::kProfile, SettingKind::kBool, /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_SPELL_CHECK},
++          {"default_font_size",
++           prefs::kWebKitDefaultFontSize,
++           SettingStore::kProfile,
++           SettingKind::kRange,
++           /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_FONT_SIZE,
++           {},
++           9,
++           72},
++          {"minimum_font_size",
++           prefs::kWebKitMinimumFontSize,
++           SettingStore::kProfile,
++           SettingKind::kRange,
++           /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_MINIMUM_FONT_SIZE,
++           {},
++           0,
++           24},
++          {"cookie_controls", prefs::kCookieControlsMode,
++           SettingStore::kProfile, SettingKind::kChoice, /*syncs=*/false,
++           IDS_STAINLESS_SETTINGS_COOKIES, CookieChoices()},
++          {"do_not_track", prefs::kEnableDoNotTrack, SettingStore::kProfile,
++           SettingKind::kBool, /*syncs=*/false,
++           IDS_STAINLESS_SETTINGS_DO_NOT_TRACK},
++          {"password_breach_checks",
++           password_manager::prefs::kPasswordLeakDetectionEnabled,
++           SettingStore::kProfile, SettingKind::kBool, /*syncs=*/false,
++           IDS_STAINLESS_SETTINGS_BREACH_CHECKS},
++          {"threat_lists", stainless_threats::kThreatProtectionEnabled,
++           SettingStore::kLocalState, SettingKind::kBool, /*syncs=*/false,
++           IDS_STAINLESS_SETTINGS_THREAT_LISTS},
++          {"background_tab_memory_limit",
++           prefs::kStainlessBackgroundTabMemoryLimit, SettingStore::kProfile,
++           SettingKind::kChoice, /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_MEMORY_LIMIT, MemoryLimitChoices()},
++          {"tab_sleep", prefs::kStainlessTabSleepMinutes,
++           SettingStore::kProfile, SettingKind::kChoice, /*syncs=*/true,
++           IDS_STAINLESS_SETTINGS_TAB_SLEEP, TabSleepChoices()},
++      }});
++  return *specs;
++}
++
++std::optional<base::Value> GetTransferValue(const TransferableSetting& setting,
++                                            const PrefService& prefs) {
++  const base::Value& value = prefs.GetValue(setting.pref);
++  switch (setting.kind) {
++    case SettingKind::kBool:
++      if (value.is_bool()) {
++        return base::Value(value.GetBool());
++      }
++      break;
++    case SettingKind::kChoice:
++      if (value.is_int()) {
++        for (const SettingChoice& choice : setting.choices) {
++          if (choice.value == value.GetInt()) {
++            return base::Value(choice.name);
++          }
++        }
++      }
++      break;
++    case SettingKind::kRange:
++      if (value.is_int() && value.GetInt() >= setting.min &&
++          value.GetInt() <= setting.max) {
++        return base::Value(value.GetInt());
++      }
++      break;
++  }
++  return std::nullopt;
++}
++
++bool IsTransferValue(const TransferableSetting& setting,
++                     const base::Value& value) {
++  switch (setting.kind) {
++    case SettingKind::kBool:
++      return value.is_bool();
++    case SettingKind::kChoice:
++      return value.is_string() &&
++             std::ranges::any_of(setting.choices,
++                                 [&](const SettingChoice& choice) {
++                                   return value.GetString() == choice.name;
++                                 });
++    case SettingKind::kRange:
++      return value.is_int() && value.GetInt() >= setting.min &&
++             value.GetInt() <= setting.max;
++  }
++  NOTREACHED();
++}
++
++void SetTransferValue(const TransferableSetting& setting,
++                      PrefService& prefs,
++                      const base::Value& value) {
++  switch (setting.kind) {
++    case SettingKind::kBool:
++      prefs.SetBoolean(setting.pref, value.GetBool());
++      return;
++    case SettingKind::kChoice:
++      for (const SettingChoice& choice : setting.choices) {
++        if (value.GetString() == choice.name) {
++          prefs.SetInteger(setting.pref, choice.value);
++          return;
++        }
++      }
++      NOTREACHED();
++    case SettingKind::kRange:
++      prefs.SetInteger(setting.pref, value.GetInt());
++      return;
++  }
++}
++
++}  // namespace stainless
+diff --git a/chrome/browser/stainless_settings/transferable_settings.h b/chrome/browser/stainless_settings/transferable_settings.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6eabc0dbec293dd407751acae5011ea9c9f0a43
+--- /dev/null
++++ b/chrome/browser/stainless_settings/transferable_settings.h
+@@ -0,0 +1,66 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SETTINGS_TRANSFERABLE_SETTINGS_H_
++#define CHROME_BROWSER_STAINLESS_SETTINGS_TRANSFERABLE_SETTINGS_H_
++
++#include <optional>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/values.h"
++
++class PrefService;
++
++namespace stainless {
++
++enum class SettingStore { kProfile, kLocalState };
++enum class SettingKind { kBool, kChoice, kRange };
++
++struct SettingChoice {
++  const char* name;
++  int value;
++  int label;
++};
++
++// A setting that a file or sync can carry to another browser. There it is a
++// boolean, the name of a choice or an integer.
++struct TransferableSetting {
++  TransferableSetting(const char* id,
++                      const char* pref,
++                      SettingStore store,
++                      SettingKind kind,
++                      bool syncs,
++                      int label,
++                      std::vector<SettingChoice> choices = {},
++                      int min = 0,
++                      int max = 0);
++  TransferableSetting(const TransferableSetting&);
++  ~TransferableSetting();
++
++  const char* id;
++  const char* pref;
++  SettingStore store;
++  SettingKind kind;
++  bool syncs;
++  int label;
++  std::vector<SettingChoice> choices;
++  int min;
++  int max;
++};
++
++// In display order.
++base::span<const TransferableSetting> TransferableSettings();
++
++// The effective value, or nullopt if it is outside of what can be carried.
++std::optional<base::Value> GetTransferValue(const TransferableSetting& setting,
++                                            const PrefService& prefs);
++bool IsTransferValue(const TransferableSetting& setting,
++                     const base::Value& value);
++// The value has to be valid.
++void SetTransferValue(const TransferableSetting& setting,
++                      PrefService& prefs,
++                      const base::Value& value);
++
++}  // namespace stainless
++
++#endif  // CHROME_BROWSER_STAINLESS_SETTINGS_TRANSFERABLE_SETTINGS_H_
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index a87e968771358b18d4d1b2122e88cd09f3bbf33d..94238f19b7db665231cd227e600778827a054609 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -95,16 +95,34 @@ source_set("bookmarks") {
+   ]
+ }
+ 
++source_set("settings") {
++  sources = [
++    "settings_bridge.cc",
++    "settings_bridge.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//components/keyed_service/core",
++    "//components/prefs",
++    "//components/stainless_sync/public/mojom",
++  ]
++  deps = [ "//chrome/browser/stainless_settings" ]
++}
++
+ source_set("stainless_sync") {
+   sources = [
+     "bookmark_bridge_factory.cc",
+     "bookmark_bridge_factory.h",
++    "settings_bridge_factory.cc",
++    "settings_bridge_factory.h",
+     "sync_platform.cc",
+     "sync_service_factory.cc",
+     "sync_service_factory.h",
+   ]
+   public_deps = [
+     ":core",
++    ":settings",
+     "//base",
+     "//chrome/browser/profiles:profile",
+   ]
+@@ -141,6 +159,7 @@ source_set("unit_tests") {
+   testonly = true
+   sources = [
+     "bookmark_bridge_unittest.cc",
++    "settings_bridge_unittest.cc",
+     "sync_engine_unittest.cc",
+     "sync_file_unittest.cc",
+     "sync_pairing_unittest.cc",
+@@ -154,10 +173,14 @@ source_set("unit_tests") {
+     ":core",
+     ":engine",
+     ":server",
++    ":settings",
+     "//base/test:test_support",
++    "//chrome/browser/stainless_settings",
+     "//components/bookmarks/browser",
+     "//components/bookmarks/common",
+     "//components/bookmarks/test",
++    "//components/prefs",
++    "//components/prefs:test_support",
+     "//components/stainless_sync",
+     "//components/stainless_sync:test_support",
+     "//components/stainless_sync:worker",
+diff --git a/chrome/browser/stainless_sync/DEPS b/chrome/browser/stainless_sync/DEPS
+index d5c4fbcc6c77b8d68178af4244f276c773156cf6..12cfa6b3936582cbc103ceabd4b97daaa5aed30d 100644
+--- a/chrome/browser/stainless_sync/DEPS
++++ b/chrome/browser/stainless_sync/DEPS
+@@ -1,6 +1,7 @@
+ include_rules = [
+   "+components/bookmarks",
+   "+components/device_reauth",
++  "+components/prefs",
+   "+components/stainless_sync",
+   "+components/stainless_vault/enclave",
+   "+components/stainless_vault/recovery_key_check.h",
+diff --git a/chrome/browser/stainless_sync/settings_bridge.cc b/chrome/browser/stainless_sync/settings_bridge.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ab7913b1e2227e7fa75fc00c66dfe242fcfcbbf
+--- /dev/null
++++ b/chrome/browser/stainless_sync/settings_bridge.cc
+@@ -0,0 +1,236 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/settings_bridge.h"
++
++#include <string_view>
++#include <utility>
++
++#include "base/auto_reset.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_settings/transferable_settings.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++
++namespace stainless_sync {
++
++namespace {
++
++using stainless::SettingKind;
++using stainless::TransferableSetting;
++
++constexpr char kAgreedPref[] = "stainless.sync.agreed_settings";
++constexpr char kOriginKey[] = "origin";
++constexpr char kCountKey[] = "count";
++constexpr char kValuesKey[] = "values";
++constexpr std::string_view kTrue = "true";
++constexpr std::string_view kFalse = "false";
++// The worker refused changes because it had read others in between.
++constexpr base::TimeDelta kRetryDelay = base::Seconds(5);
++
++std::string ToText(const base::Value& value) {
++  if (value.is_bool()) {
++    return std::string(value.GetBool() ? kTrue : kFalse);
++  }
++  return value.is_int() ? base::NumberToString(value.GetInt())
++                        : value.GetString();
++}
++
++// The sandboxed worker read this from another device, so it can be anything.
++std::optional<base::Value> ToValue(const TransferableSetting& setting,
++                                   const std::string& text) {
++  base::Value value;
++  switch (setting.kind) {
++    case SettingKind::kBool:
++      if (text == kTrue || text == kFalse) {
++        value = base::Value(text == kTrue);
++      }
++      break;
++    case SettingKind::kChoice:
++      value = base::Value(text);
++      break;
++    case SettingKind::kRange:
++      if (int number; base::StringToInt(text, &number)) {
++        value = base::Value(number);
++      }
++      break;
++  }
++  if (!stainless::IsTransferValue(setting, value) || ToText(value) != text) {
++    return std::nullopt;
++  }
++  return value;
++}
++
++}  // namespace
++
++void RegisterSettingsBridgePrefs(PrefRegistrySimple& registry) {
++  registry.RegisterDictionaryPref(kAgreedPref);
++}
++
++SettingsBridge::SettingsBridge(SyncedData& synced, PrefService& prefs)
++    : synced_(synced), prefs_(prefs) {
++  observation_.Observe(&synced);
++  registrar_.Init(&prefs);
++  for (const TransferableSetting& setting : stainless::TransferableSettings()) {
++    if (setting.syncs) {
++      registrar_.Add(setting.pref,
++                     base::BindRepeating(&SettingsBridge::OnPrefChanged,
++                                         base::Unretained(this)));
++    }
++  }
++  ForgetAgreed();
++}
++
++SettingsBridge::~SettingsBridge() = default;
++
++void SettingsBridge::Shutdown() {
++  timer_.Stop();
++  registrar_.Reset();
++  observation_.Reset();
++}
++
++void SettingsBridge::OnSyncChanged() {
++  if (!synced_->TakesChanges()) {
++    // Changes on their way may be lost. The next worker sends a new list.
++    list_.reset();
++    sent_.reset();
++  }
++  ForgetAgreed();
++}
++
++void SettingsBridge::OnSyncedSettings(
++    const std::vector<mojom::SettingPtr>& settings) {
++  list_.emplace();
++  for (const auto& setting : settings) {
++    list_->emplace(setting->name, setting->value);
++  }
++  if (!timer_.IsRunning()) {
++    Compare();
++  }
++}
++
++void SettingsBridge::OnSettingsRefused() {
++  LOG(WARNING) << "Sync: the worker refused changes of settings. They are "
++                  "compared again.";
++  sent_.reset();
++  CompareAfter(kRetryDelay);
++}
++
++void SettingsBridge::OnPrefChanged() {
++  if (!is_applying_) {
++    CompareAfter(kDelay);
++  }
++}
++
++void SettingsBridge::CompareAfter(base::TimeDelta delay) {
++  if (!synced_->IsOff()) {
++    timer_.Start(FROM_HERE, delay, this, &SettingsBridge::Compare);
++  }
++}
++
++void SettingsBridge::Compare() {
++  // It goes on with the next list. After changes were sent, that one comes when
++  // they are saved.
++  if (!list_) {
++    return;
++  }
++  Values agreed = sent_ ? *sent_ : LoadAgreed();
++  std::vector<mojom::SettingPtr> changes;
++  std::vector<std::pair<const TransferableSetting*, const std::string*>> news;
++  for (const TransferableSetting& setting : stainless::TransferableSettings()) {
++    if (!setting.syncs || !prefs_->IsUserModifiablePreference(setting.pref)) {
++      continue;
++    }
++    const auto value = stainless::GetTransferValue(setting, *prefs_);
++    if (!value) {
++      continue;
++    }
++    const std::string local = ToText(*value);
++    const auto known = agreed.find(setting.id);
++    const auto synced = list_->find(setting.id);
++    const bool is_synced = synced != list_->end();
++    // A browser that joins takes what the group has. It only adds what the user
++    // set here, not the defaults.
++    const bool changed_here =
++        known != agreed.end()
++            ? known->second != local
++            : !is_synced &&
++                  !prefs_->FindPreference(setting.pref)->IsDefaultValue();
++    if (!is_synced || synced->second != local) {
++      if (changed_here) {
++        changes.push_back(mojom::Setting::New(setting.id, local));
++      } else if (is_synced) {
++        news.emplace_back(&setting, &synced->second);
++      }
++    }
++    agreed.insert_or_assign(setting.id, local);
++  }
++  if (!changes.empty()) {
++    sent_ = std::move(agreed);
++    // It is too old now.
++    list_.reset();
++    synced_->ChangeSettings(std::move(changes));
++    return;
++  }
++  sent_.reset();
++  const base::AutoReset<bool> applying(&is_applying_, true);
++  for (const auto& [setting, text] : news) {
++    const auto value = ToValue(*setting, *text);
++    if (!value) {
++      LOG(WARNING) << "Sync: this browser does not know the new value of "
++                   << setting->id;
++      continue;
++    }
++    stainless::SetTransferValue(*setting, *prefs_, *value);
++    agreed.insert_or_assign(setting->id, *text);
++  }
++  SaveAgreed(agreed);
++}
++
++SettingsBridge::Values SettingsBridge::LoadAgreed() const {
++  const base::DictValue& stored = prefs_->GetDict(kAgreedPref);
++  const std::string* origin = stored.FindString(kOriginKey);
++  const std::string* count = stored.FindString(kCountKey);
++  const base::DictValue* values = stored.FindDict(kValuesKey);
++  StateMark mark;
++  if (!origin || !base::HexStringToSpan(*origin, mark.origin) || !count ||
++      !base::StringToUint64(*count, &mark.count) || !values ||
++      !synced_->state_mark().Follows(mark)) {
++    return {};
++  }
++  Values agreed;
++  for (const auto [name, value] : *values) {
++    if (value.is_string()) {
++      agreed.emplace(name, value.GetString());
++    }
++  }
++  return agreed;
++}
++
++void SettingsBridge::SaveAgreed(const Values& agreed) {
++  // An older mark is as good, and most new states have nothing to do with
++  // settings.
++  if (LoadAgreed() == agreed) {
++    return;
++  }
++  base::DictValue values;
++  for (const auto& [name, value] : agreed) {
++    values.Set(name, value);
++  }
++  const StateMark& mark = synced_->state_mark();
++  prefs_->SetDict(kAgreedPref,
++                  base::DictValue()
++                      .Set(kOriginKey, base::HexEncodeLower(mark.origin))
++                      .Set(kCountKey, base::NumberToString(mark.count))
++                      .Set(kValuesKey, std::move(values)));
++}
++
++void SettingsBridge::ForgetAgreed() {
++  if (synced_->IsOff()) {
++    prefs_->ClearPref(kAgreedPref);
++  }
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/settings_bridge.h b/chrome/browser/stainless_sync/settings_bridge.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..82288e98f2e705a9c221188481a49dbf1d87832e
+--- /dev/null
++++ b/chrome/browser/stainless_sync/settings_bridge.h
+@@ -0,0 +1,79 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SETTINGS_BRIDGE_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SETTINGS_BRIDGE_H_
++
++#include <functional>
++#include <map>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ref.h"
++#include "base/scoped_observation.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/stainless_sync/synced_data.h"
++#include "components/keyed_service/core/keyed_service.h"
++#include "components/prefs/pref_change_registrar.h"
++
++class PrefRegistrySimple;
++class PrefService;
++
++namespace stainless_sync {
++
++void RegisterSettingsBridgePrefs(PrefRegistrySimple& registry);
++
++// Keeps the settings of a profile that sync and those of its sync worker the
++// same. Like BookmarkBridge, it compares both sides with what they had when
++// they last agreed.
++class SettingsBridge : public KeyedService, public SyncedData::Observer {
++ public:
++  // To send changes that belong together at once.
++  static constexpr base::TimeDelta kDelay = base::Seconds(1);
++
++  SettingsBridge(SyncedData& synced, PrefService& prefs);
++  SettingsBridge(const SettingsBridge&) = delete;
++  SettingsBridge& operator=(const SettingsBridge&) = delete;
++  ~SettingsBridge() override;
++
++  // KeyedService:
++  void Shutdown() override;
++
++  // SyncedData::Observer:
++  void OnSyncChanged() override;
++  void OnSyncedSettings(
++      const std::vector<mojom::SettingPtr>& settings) override;
++  void OnSettingsRefused() override;
++
++ private:
++  // Values by name, as the worker has them.
++  using Values = std::map<std::string, std::string, std::less<>>;
++
++  void OnPrefChanged();
++  void CompareAfter(base::TimeDelta delay);
++  void Compare();
++
++  // What both sides had, if the worker still knows of it.
++  Values LoadAgreed() const;
++  void SaveAgreed(const Values& agreed);
++  void ForgetAgreed();
++
++  const raw_ref<SyncedData> synced_;
++  const raw_ref<PrefService> prefs_;
++
++  // The last list of the worker, as long as it runs.
++  std::optional<Values> list_;
++  // What the browser had when it sent changes that the worker has not saved
++  // yet.
++  std::optional<Values> sent_;
++  bool is_applying_ = false;
++  base::OneShotTimer timer_;
++
++  PrefChangeRegistrar registrar_;
++  base::ScopedObservation<SyncedData, SyncedData::Observer> observation_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SETTINGS_BRIDGE_H_
+diff --git a/chrome/browser/stainless_sync/settings_bridge_factory.cc b/chrome/browser/stainless_sync/settings_bridge_factory.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6b1cd2c08655949cf078eed78f36aabff923c7f
+--- /dev/null
++++ b/chrome/browser/stainless_sync/settings_bridge_factory.cc
+@@ -0,0 +1,47 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/settings_bridge_factory.h"
++
++#include <memory>
++
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_sync/settings_bridge.h"
++#include "chrome/browser/stainless_sync/sync_service.h"
++#include "chrome/browser/stainless_sync/sync_service_factory.h"
++
++namespace stainless_sync {
++
++// static
++SettingsBridgeFactory* SettingsBridgeFactory::GetInstance() {
++  static base::NoDestructor<SettingsBridgeFactory> factory;
++  return factory.get();
++}
++
++SettingsBridgeFactory::SettingsBridgeFactory()
++    : ProfileKeyedServiceFactory("StainlessSettingsBridge",
++                                 ProfileSelections::BuildForRegularProfile()) {
++  DependsOn(SyncServiceFactory::GetInstance());
++}
++
++SettingsBridgeFactory::~SettingsBridgeFactory() = default;
++
++std::unique_ptr<KeyedService>
++SettingsBridgeFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  Profile* profile = Profile::FromBrowserContext(context);
++  auto* synced = SyncServiceFactory::GetForProfile(profile);
++  return synced
++             ? std::make_unique<SettingsBridge>(*synced, *profile->GetPrefs())
++             : nullptr;
++}
++
++bool SettingsBridgeFactory::ServiceIsCreatedWithBrowserContext() const {
++  return true;
++}
++
++// Like the service.
++bool SettingsBridgeFactory::ServiceIsNULLWhileTesting() const {
++  return true;
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/settings_bridge_factory.h b/chrome/browser/stainless_sync/settings_bridge_factory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdef2f897089e4d38af955dae310dc9b3756a27e
+--- /dev/null
++++ b/chrome/browser/stainless_sync/settings_bridge_factory.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SETTINGS_BRIDGE_FACTORY_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SETTINGS_BRIDGE_FACTORY_H_
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++namespace stainless_sync {
++
++// Starts with the profile. Incognito and Guest never sync.
++class SettingsBridgeFactory final : public ProfileKeyedServiceFactory {
++ public:
++  static SettingsBridgeFactory* GetInstance();
++
++ private:
++  friend base::NoDestructor<SettingsBridgeFactory>;
++
++  SettingsBridgeFactory();
++  ~SettingsBridgeFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++  bool ServiceIsCreatedWithBrowserContext() const override;
++  bool ServiceIsNULLWhileTesting() const override;
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SETTINGS_BRIDGE_FACTORY_H_
+diff --git a/chrome/browser/stainless_sync/settings_bridge_unittest.cc b/chrome/browser/stainless_sync/settings_bridge_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7590d1c6abf760245d5dd32c57184e3ad7e7e93a
+--- /dev/null
++++ b/chrome/browser/stainless_sync/settings_bridge_unittest.cc
+@@ -0,0 +1,450 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/settings_bridge.h"
++
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/observer_list.h"
++#include "base/test/task_environment.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_settings/transferable_settings.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/testing_pref_service.h"
++#include "components/stainless_sync/records.h"
++#include "components/stainless_sync/settings.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using Values = std::map<std::string, std::string>;
++
++constexpr uint64_t kNow = 1800000000000;
++constexpr char kAgreedPref[] = "stainless.sync.agreed_settings";
++
++struct SentBatch {
++  Id author;
++  std::vector<uint8_t> content;
++};
++
++const stainless::TransferableSetting& Find(std::string_view id) {
++  for (const auto& setting : stainless::TransferableSettings()) {
++    if (setting.id == id) {
++      return setting;
++    }
++  }
++  NOTREACHED();
++}
++
++// A browser with a worker that keeps its settings in memory.
++class Device : public SyncedData {
++ public:
++  explicit Device(uint8_t id) : id_({id}), records_(id_) {
++    RegisterSettingsBridgePrefs(*prefs_.registry());
++    for (const auto& setting : stainless::TransferableSettings()) {
++      if (setting.kind == stainless::SettingKind::kBool) {
++        prefs_.registry()->RegisterBooleanPref(setting.pref, true);
++      } else {
++        prefs_.registry()->RegisterIntegerPref(
++            setting.pref,
++            setting.choices.empty() ? 16 : setting.choices[0].value);
++      }
++    }
++    StartBridge();
++  }
++  ~Device() override { StopBridge(); }
++
++  void StartBridge() {
++    bridge_ = std::make_unique<SettingsBridge>(*this, prefs_);
++  }
++  // As if the browser ended. Changes that the worker did not save are lost.
++  void StopBridge() {
++    changes_.clear();
++    bridge_->Shutdown();
++    bridge_.reset();
++  }
++  void SetRunning(bool running) {
++    is_running_ = running;
++    changes_.clear();
++    observers_.Notify(&Observer::OnSyncChanged);
++  }
++  void TurnOff() {
++    is_off_ = true;
++    SetRunning(false);
++  }
++  void StartWithNothing(uint8_t origin) {
++    records_ = Records(id_);
++    read_ = 0;
++    mark_ = {{origin}, 0};
++  }
++
++  // What the engine does.
++  void Work() {
++    while (is_running_ && !changes_.empty()) {
++      const auto changes = std::exchange(changes_, {});
++      if (has_unlisted_news_) {
++        ++refused_;
++        observers_.Notify(&Observer::OnSettingsRefused);
++      } else {
++        for (const auto& change : changes) {
++          PutSetting(records_, {change->name, change->value}, kNow);
++          sent_names_.insert(change->name);
++        }
++        ++mark_.count;
++      }
++      List();
++    }
++  }
++  void List() {
++    if (!changes_.empty()) {
++      Work();
++      return;
++    }
++    has_unlisted_news_ = false;
++    std::vector<mojom::SettingPtr> list;
++    for (const Setting& setting : ListSettings(records_)) {
++      list.push_back(mojom::Setting::New(setting.name, setting.value));
++    }
++    observers_.Notify(&Observer::OnSyncedSettings, list);
++  }
++  void Read(const std::vector<SentBatch>& server) {
++    for (; read_ < server.size(); ++read_) {
++      ASSERT_TRUE(
++          records_.ApplyBatch(server[read_].author, server[read_].content)
++              .has_value());
++      has_unlisted_news_ = true;
++      ++mark_.count;
++    }
++  }
++  void Send(std::vector<SentBatch>& server) {
++    Read(server);
++    while (const auto batch = records_.NextBatch()) {
++      server.push_back({id_, batch->content});
++      records_.MarkSent(*batch);
++      ++read_;
++    }
++    ++mark_.count;
++  }
++
++  void Set(std::string_view id, base::Value value) {
++    stainless::SetTransferValue(Find(id), prefs_, value);
++  }
++  base::Value Get(std::string_view id) {
++    return *stainless::GetTransferValue(Find(id), prefs_);
++  }
++  void Reset(std::string_view id) { prefs_.ClearPref(Find(id).pref); }
++  void Manage(std::string_view id, bool value) {
++    prefs_.SetManagedPref(Find(id).pref, base::Value(value));
++  }
++  void StopManaging(std::string_view id) {
++    prefs_.RemoveManagedPref(Find(id).pref);
++  }
++
++  // Those of the worker.
++  Values Synced() const {
++    Values values;
++    for (const Setting& setting : ListSettings(records_)) {
++      values[setting.name] = setting.value;
++    }
++    return values;
++  }
++
++  // SyncedData:
++  void AddObserver(Observer* observer) override {
++    observers_.AddObserver(observer);
++  }
++  void RemoveObserver(Observer* observer) override {
++    observers_.RemoveObserver(observer);
++  }
++  bool IsOff() const override { return is_off_; }
++  bool TakesChanges() const override { return is_running_; }
++  const StateMark& state_mark() const override { return mark_; }
++  void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr>) override {}
++  void ChangeSettings(std::vector<mojom::SettingPtr> settings) override {
++    ASSERT_TRUE(is_running_);
++    std::ranges::move(settings, std::back_inserter(changes_));
++  }
++
++  TestingPrefServiceSimple& prefs() { return prefs_; }
++  Records& records() { return records_; }
++  int refused() const { return refused_; }
++  const std::set<std::string>& sent_names() const { return sent_names_; }
++
++ private:
++  const Id id_;
++  Records records_;
++  StateMark mark_ = {{1}, 0};
++  size_t read_ = 0;
++  bool is_running_ = true;
++  bool is_off_ = false;
++  bool has_unlisted_news_ = true;
++  int refused_ = 0;
++  std::vector<mojom::SettingPtr> changes_;
++  std::set<std::string> sent_names_;
++  base::ObserverList<Observer> observers_;
++  TestingPrefServiceSimple prefs_;
++  std::unique_ptr<SettingsBridge> bridge_;
++};
++
++class StainlessSettingsBridgeTest : public testing::Test {
++ protected:
++  void Wait() {
++    environment_.FastForwardBy(SettingsBridge::kDelay);
++    a_.Work();
++    b_.Work();
++  }
++  // Until all know everything.
++  void Sync() {
++    for (int i = 0; i < 3; ++i) {
++      for (Device* device : {&a_, &b_}) {
++        device->Send(server_);
++        device->List();
++        device->Work();
++      }
++      environment_.FastForwardBy(base::Seconds(10));
++    }
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  std::vector<SentBatch> server_;
++  Device a_{0xa};
++  Device b_{0xb};
++};
++
++TEST_F(StainlessSettingsBridgeTest, SyncsEachKind) {
++  Sync();
++  // Nobody set anything.
++  EXPECT_EQ(a_.Synced(), Values());
++  a_.Set("spell_check", base::Value(false));
++  a_.Set("tab_sleep", base::Value("1_hour"));
++  b_.Set("default_font_size", base::Value(20));
++  Wait();
++  Sync();
++  for (Device* device : {&a_, &b_}) {
++    EXPECT_EQ(device->Synced(), Values({{"default_font_size", "20"},
++                                        {"spell_check", "false"},
++                                        {"tab_sleep", "1_hour"}}));
++    EXPECT_EQ(device->Get("spell_check"), base::Value(false));
++    EXPECT_EQ(device->Get("tab_sleep"), base::Value("1_hour"));
++    EXPECT_EQ(device->Get("default_font_size"), base::Value(20));
++  }
++  // Also back to the default.
++  b_.Reset("spell_check");
++  Wait();
++  Sync();
++  EXPECT_EQ(a_.Get("spell_check"), base::Value(true));
++  // Nobody sent back what it got.
++  EXPECT_EQ(a_.sent_names(),
++            std::set<std::string>({"spell_check", "tab_sleep"}));
++  EXPECT_EQ(b_.sent_names(),
++            std::set<std::string>({"default_font_size", "spell_check"}));
++}
++
++TEST_F(StainlessSettingsBridgeTest, NeverSyncsProtections) {
++  const std::set<std::string> never = {"cookie_controls", "do_not_track",
++                                       "password_breach_checks", "threat_lists",
++                                       "warn_before_quitting"};
++  std::set<std::string> found;
++  Sync();
++  for (const auto& setting : stainless::TransferableSettings()) {
++    if (!setting.syncs) {
++      found.insert(setting.id);
++    }
++  }
++  EXPECT_EQ(found, never);
++  a_.Set("do_not_track", base::Value(false));
++  Wait();
++  // Another device cannot change them either.
++  PutSetting(a_.records(), {"threat_lists", "false"}, kNow);
++  Sync();
++  EXPECT_EQ(b_.Synced(), Values({{"threat_lists", "false"}}));
++  EXPECT_EQ(b_.Get("threat_lists"), base::Value(true));
++  EXPECT_EQ(b_.Get("do_not_track"), base::Value(true));
++}
++
++TEST_F(StainlessSettingsBridgeTest, TakesTheSettingsOfTheGroupWhenJoining) {
++  a_.Set("spell_check", base::Value(false));
++  a_.Set("show_home_button", base::Value(false));
++  a_.Send(server_);
++  a_.List();
++  a_.Work();
++  // Before it joined. The home button has the default here.
++  b_.SetRunning(false);
++  b_.Set("spell_check", base::Value(true));
++  b_.Set("tab_sleep", base::Value("5_minutes"));
++  Wait();
++  b_.SetRunning(true);
++  Sync();
++  for (Device* device : {&a_, &b_}) {
++    EXPECT_EQ(device->Get("spell_check"), base::Value(false));
++    EXPECT_EQ(device->Get("show_home_button"), base::Value(false));
++    EXPECT_EQ(device->Get("tab_sleep"), base::Value("5_minutes"));
++  }
++  EXPECT_EQ(b_.sent_names(), std::set<std::string>({"tab_sleep"}));
++}
++
++TEST_F(StainlessSettingsBridgeTest, FindsChangesAfterARestart) {
++  a_.Set("spell_check", base::Value(false));
++  Wait();
++  Sync();
++  a_.StopBridge();
++  a_.Set("spell_check", base::Value(true));
++  b_.Set("tab_sleep", base::Value("1_hour"));
++  Wait();
++  b_.Send(server_);
++  a_.StartBridge();
++  Sync();
++  EXPECT_EQ(b_.Get("spell_check"), base::Value(true));
++  EXPECT_EQ(a_.Get("tab_sleep"), base::Value("1_hour"));
++
++  // The browser ends before the worker saved it.
++  a_.Set("tab_sleep", base::Value("never"));
++  environment_.FastForwardBy(SettingsBridge::kDelay);
++  a_.StopBridge();
++  a_.StartBridge();
++  Sync();
++  EXPECT_EQ(b_.Get("tab_sleep"), base::Value("never"));
++}
++
++TEST_F(StainlessSettingsBridgeTest, TakesTheGroupsAfterTheWorkerLostItsState) {
++  a_.Set("spell_check", base::Value(false));
++  Wait();
++  Sync();
++  a_.SetRunning(false);
++  a_.StartWithNothing(2);
++  b_.Set("spell_check", base::Value(true));
++  Wait();
++  b_.Send(server_);
++  a_.SetRunning(true);
++  Sync();
++  EXPECT_EQ(a_.Get("spell_check"), base::Value(true));
++  EXPECT_EQ(b_.Get("spell_check"), base::Value(true));
++
++  // It never sent this.
++  a_.Set("tab_sleep", base::Value("1_hour"));
++  Wait();
++  a_.SetRunning(false);
++  a_.StartWithNothing(3);
++  a_.SetRunning(true);
++  Sync();
++  EXPECT_EQ(b_.Get("tab_sleep"), base::Value("1_hour"));
++}
++
++TEST_F(StainlessSettingsBridgeTest, ComparesAgainAfterARefusal) {
++  Sync();
++  b_.Set("tab_sleep", base::Value("1_hour"));
++  Wait();
++  b_.Send(server_);
++  a_.Set("spell_check", base::Value(false));
++  a_.Read(server_);
++  Wait();
++  EXPECT_EQ(a_.refused(), 1);
++  Sync();
++  EXPECT_EQ(a_.Get("tab_sleep"), base::Value("1_hour"));
++  EXPECT_EQ(b_.Get("spell_check"), base::Value(false));
++}
++
++TEST_F(StainlessSettingsBridgeTest, KeepsAChangeMadeWhileAnotherIsSaved) {
++  Sync();
++  a_.Set("tab_sleep", base::Value("1_hour"));
++  environment_.FastForwardBy(SettingsBridge::kDelay);
++  a_.Set("tab_sleep", base::Value("2_hours"));
++  a_.Work();
++  EXPECT_EQ(a_.Get("tab_sleep"), base::Value("2_hours"));
++  Wait();
++  Sync();
++  EXPECT_EQ(b_.Get("tab_sleep"), base::Value("2_hours"));
++
++  // Back to what both sides had before.
++  a_.Set("tab_sleep", base::Value("never"));
++  environment_.FastForwardBy(SettingsBridge::kDelay);
++  a_.Set("tab_sleep", base::Value("2_hours"));
++  a_.Work();
++  Wait();
++  Sync();
++  EXPECT_EQ(a_.Get("tab_sleep"), base::Value("2_hours"));
++  EXPECT_EQ(b_.Get("tab_sleep"), base::Value("2_hours"));
++}
++
++TEST_F(StainlessSettingsBridgeTest, TakesOneChangeAfterAnother) {
++  Sync();
++  for (const char* value : {"1_hour", "2_hours", "5_minutes"}) {
++    b_.Set("tab_sleep", base::Value(value));
++    Wait();
++    b_.Send(server_);
++    a_.Read(server_);
++    a_.List();
++    EXPECT_EQ(a_.Get("tab_sleep"), base::Value(value));
++  }
++  Wait();
++  EXPECT_TRUE(a_.sent_names().empty());
++}
++
++TEST_F(StainlessSettingsBridgeTest, LeavesManagedSettingsAlone) {
++  a_.Set("spell_check", base::Value(false));
++  Wait();
++  Sync();
++  b_.Manage("spell_check", true);
++  b_.Manage("show_home_button", false);
++  a_.Set("show_home_button", base::Value(true));
++  Wait();
++  Sync();
++  EXPECT_EQ(b_.Get("spell_check"), base::Value(true));
++  EXPECT_EQ(a_.Get("spell_check"), base::Value(false));
++  EXPECT_TRUE(b_.sent_names().empty());
++  // Then what the user had set counts again.
++  b_.StopManaging("spell_check");
++  a_.Set("spell_check", base::Value(true));
++  Wait();
++  Sync();
++  EXPECT_EQ(b_.Get("spell_check"), base::Value(true));
++  EXPECT_TRUE(b_.sent_names().empty());
++}
++
++TEST_F(StainlessSettingsBridgeTest, DoesNotApplyWhatItDoesNotKnow) {
++  Sync();
++  for (const auto& [name, value] : Values({{"tab_sleep", "3_days"},
++                                           {"spell_check", "1"},
++                                           {"default_font_size", "+20"},
++                                           {"minimum_font_size", "500"},
++                                           {"of_a_newer_version", "x"}})) {
++    PutSetting(a_.records(), {name, value}, kNow);
++  }
++  b_.Read(server_);
++  a_.Send(server_);
++  b_.Read(server_);
++  b_.List();
++  b_.Work();
++  EXPECT_EQ(b_.Get("tab_sleep"), base::Value("never"));
++  EXPECT_EQ(b_.Get("spell_check"), base::Value(true));
++  EXPECT_EQ(b_.Get("default_font_size"), base::Value(16));
++  EXPECT_EQ(b_.Get("minimum_font_size"), base::Value(16));
++  // It does not undo them either, until the user changes one.
++  EXPECT_TRUE(b_.sent_names().empty());
++  b_.Set("tab_sleep", base::Value("1_hour"));
++  Wait();
++  EXPECT_EQ(b_.sent_names(), std::set<std::string>({"tab_sleep"}));
++  EXPECT_EQ(b_.Synced().at("of_a_newer_version"), "x");
++}
++
++TEST_F(StainlessSettingsBridgeTest, ForgetsWhatItAgreedOnWhenTurnedOff) {
++  a_.Set("spell_check", base::Value(false));
++  Wait();
++  Sync();
++  EXPECT_FALSE(a_.prefs().GetDict(kAgreedPref).empty());
++  a_.TurnOff();
++  EXPECT_TRUE(a_.prefs().GetDict(kAgreedPref).empty());
++  EXPECT_EQ(a_.Get("spell_check"), base::Value(false));
++  a_.Set("spell_check", base::Value(true));
++  Wait();
++  EXPECT_EQ(b_.Get("spell_check"), base::Value(false));
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/chrome/browser/ui/views/BUILD.gn b/chrome/browser/ui/views/BUILD.gn
+index b6d21af81d91dbd8094a52833ea12d0e0d250297..73657a27ff3eda763047fd97389899f02cb61d0d 100644
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -197,6 +197,7 @@ source_set("browser_commands_views") {
+       "//chrome/browser/ui:singleton_tabs",
+       "//chrome/browser/ui/dialogs:browser_dialogs",
+       "//chrome/browser/ui/window_metadata",
++      "//chrome/browser/stainless_settings",
+       "//chrome/browser/stainless_threats:prefs",
+       "//chrome/browser/ui/actions:actions_headers",
+       "//chrome/browser/ui/cocoa",
+diff --git a/chrome/browser/ui/views/stainless_settings_transfer.cc b/chrome/browser/ui/views/stainless_settings_transfer.cc
+index ed2aaeebdb41c4f476d9285616b904d8a441ae04..2849f280bc9a5250fff8135a8e1018fa3c83125a 100644
+--- a/chrome/browser/ui/views/stainless_settings_transfer.cc
++++ b/chrome/browser/ui/views/stainless_settings_transfer.cc
+@@ -5,7 +5,6 @@
+ #include <sys/stat.h>
+ 
+ #include <algorithm>
+-#include <array>
+ #include <map>
+ #include <optional>
+ #include <set>
+@@ -14,137 +13,25 @@
+ 
+ #include "base/files/file_util.h"
+ #include "base/files/important_file_writer.h"
+-#include "base/notreached.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+-#include "base/no_destructor.h"
++#include "base/notreached.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+-#include "chrome/browser/stainless_threats/threat_protection_prefs.h"
++#include "chrome/browser/stainless_settings/transferable_settings.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+-#include "chrome/common/pref_names.h"
+-#include "chrome/common/stainless_pref_names.h"
+ #include "chrome/common/stainless_switches.h"
+ #include "chrome/grit/branded_strings.h"
+-#include "components/bookmarks/common/bookmark_pref_names.h"
+-#include "components/content_settings/core/common/pref_names.h"
+-#include "components/password_manager/core/common/password_manager_pref_names.h"
+ #include "components/prefs/pref_service.h"
+-#include "components/spellcheck/browser/pref_names.h"
+ #include "ui/base/l10n/l10n_util.h"
+ 
+ namespace stainless {
+ 
+ namespace {
+ 
+-enum class Store { kProfile, kLocalState };
+-enum class Kind { kBool, kChoice, kRange };
+-
+-struct Choice {
+-  const char* name;
+-  int value;
+-  int label;
+-};
+-
+-struct Spec {
+-  const char* id;
+-  const char* pref;
+-  Store store;
+-  Kind kind;
+-  int label;
+-  std::vector<Choice> choices = {};
+-  int min = 0;
+-  int max = 0;
+-};
+-
+-// session.restore_on_startup: SessionStartupPref's persisted values.
+-std::vector<Choice> StartupChoices() {
+-  return {
+-      {"new_tab", 5, IDS_STAINLESS_SETTINGS_STARTUP_NEW_TAB},
+-      {"continue", 1, IDS_STAINLESS_SETTINGS_STARTUP_CONTINUE},
+-      {"specific_pages", 4, IDS_STAINLESS_SETTINGS_STARTUP_SPECIFIC},
+-      {"continue_and_specific_pages", 6,
+-       IDS_STAINLESS_SETTINGS_STARTUP_CONTINUE_AND_SPECIFIC},
+-  };
+-}
+-
+-// content_settings::CookieControlsMode.
+-std::vector<Choice> CookieChoices() {
+-  return {
+-      {"default", 0, IDS_STAINLESS_SETTINGS_COOKIES_DEFAULT},
+-      {"block_third_party_in_incognito", 2,
+-       IDS_STAINLESS_SETTINGS_COOKIES_INCOGNITO},
+-      {"block_third_party", 1, IDS_STAINLESS_SETTINGS_COOKIES_BLOCK},
+-  };
+-}
+-
+-std::vector<Choice> MemoryLimitChoices() {
+-  return {
+-      {"off", 0, IDS_STAINLESS_RESOURCE_LIMIT_OFF},
+-      {"512_mb", 512, IDS_STAINLESS_RESOURCE_LIMIT_512},
+-      {"1_gb", 1024, IDS_STAINLESS_RESOURCE_LIMIT_1024},
+-      {"2_gb", 2048, IDS_STAINLESS_RESOURCE_LIMIT_2048},
+-      {"4_gb", 4096, IDS_STAINLESS_RESOURCE_LIMIT_4096},
+-  };
+-}
+-
+-std::vector<Choice> TabSleepChoices() {
+-  return {
+-      {"never", 0, IDS_STAINLESS_TAB_SLEEP_NEVER},
+-      {"5_minutes", 5, IDS_STAINLESS_TAB_SLEEP_5},
+-      {"15_minutes", 15, IDS_STAINLESS_TAB_SLEEP_15},
+-      {"30_minutes", 30, IDS_STAINLESS_TAB_SLEEP_30},
+-      {"1_hour", 60, IDS_STAINLESS_TAB_SLEEP_60},
+-      {"2_hours", 120, IDS_STAINLESS_TAB_SLEEP_120},
+-      {"4_hours", 240, IDS_STAINLESS_TAB_SLEEP_240},
+-  };
+-}
+-
+-// The complete allowlist. URLs, paths, accounts, credentials, keys, site
+-// lists and browsing data are deliberately absent.
+-const std::array<Spec, 15>& Specs() {
+-  static const base::NoDestructor<std::array<Spec, 15>> specs(
+-      std::array<Spec, 15>{{
+-      {"restore_on_startup", prefs::kRestoreOnStartup, Store::kProfile,
+-       Kind::kChoice, IDS_STAINLESS_SETTINGS_RESTORE_ON_STARTUP,
+-       StartupChoices()},
+-      {"lazy_tab_restoration", prefs::kStainlessLazyTabRestoration,
+-       Store::kProfile, Kind::kBool, IDS_STAINLESS_SETTINGS_LAZY_RESTORE},
+-      {"show_home_button", prefs::kShowHomeButton, Store::kProfile,
+-       Kind::kBool, IDS_STAINLESS_SETTINGS_HOME_BUTTON},
+-      {"show_bookmarks_bar", bookmarks::prefs::kShowBookmarkBar,
+-       Store::kProfile, Kind::kBool, IDS_STAINLESS_SETTINGS_BOOKMARKS_BAR},
+-      {"warn_before_quitting", prefs::kConfirmToQuitEnabled,
+-       Store::kLocalState, Kind::kBool, IDS_STAINLESS_SETTINGS_CONFIRM_QUIT},
+-      {"ask_where_to_save_downloads", prefs::kPromptForDownload,
+-       Store::kProfile, Kind::kBool, IDS_STAINLESS_SETTINGS_DOWNLOAD_PROMPT},
+-      {"spell_check", spellcheck::prefs::kSpellCheckEnable, Store::kProfile,
+-       Kind::kBool, IDS_STAINLESS_SETTINGS_SPELL_CHECK},
+-      {"default_font_size", prefs::kWebKitDefaultFontSize, Store::kProfile,
+-       Kind::kRange, IDS_STAINLESS_SETTINGS_FONT_SIZE, {}, 9, 72},
+-      {"minimum_font_size", prefs::kWebKitMinimumFontSize, Store::kProfile,
+-       Kind::kRange, IDS_STAINLESS_SETTINGS_MINIMUM_FONT_SIZE, {}, 0, 24},
+-      {"cookie_controls", prefs::kCookieControlsMode, Store::kProfile,
+-       Kind::kChoice, IDS_STAINLESS_SETTINGS_COOKIES, CookieChoices()},
+-      {"do_not_track", prefs::kEnableDoNotTrack, Store::kProfile, Kind::kBool,
+-       IDS_STAINLESS_SETTINGS_DO_NOT_TRACK},
+-      {"password_breach_checks",
+-       password_manager::prefs::kPasswordLeakDetectionEnabled,
+-       Store::kProfile, Kind::kBool, IDS_STAINLESS_SETTINGS_BREACH_CHECKS},
+-      {"threat_lists", stainless_threats::kThreatProtectionEnabled,
+-       Store::kLocalState, Kind::kBool, IDS_STAINLESS_SETTINGS_THREAT_LISTS},
+-      {"background_tab_memory_limit", prefs::kStainlessBackgroundTabMemoryLimit,
+-       Store::kProfile, Kind::kChoice, IDS_STAINLESS_SETTINGS_MEMORY_LIMIT,
+-       MemoryLimitChoices()},
+-      {"tab_sleep", prefs::kStainlessTabSleepMinutes, Store::kProfile,
+-       Kind::kChoice, IDS_STAINLESS_SETTINGS_TAB_SLEEP, TabSleepChoices()},
+-      }});
+-  return *specs;
+-}
+-
+-const Spec* FindSpec(std::string_view id) {
+-  for (const Spec& spec : Specs()) {
++const TransferableSetting* FindSpec(std::string_view id) {
++  for (const TransferableSetting& spec : TransferableSettings()) {
+     if (id == spec.id) {
+       return &spec;
+     }
+@@ -157,83 +44,19 @@ std::u16string Error(int message_id) {
+ }
+ 
+ std::u16string SettingError(int message_id, std::string_view id) {
+-  const Spec* spec = FindSpec(id);
++  const TransferableSetting* spec = FindSpec(id);
+   return l10n_util::GetStringFUTF16(
+       message_id, spec ? l10n_util::GetStringUTF16(spec->label)
+                        : std::u16string(id.begin(), id.end()));
+ }
+ 
+-PrefService* PrefsFor(const Spec& spec, Profile* profile) {
+-  if (spec.store == Store::kLocalState) {
++PrefService* PrefsFor(const TransferableSetting& spec, Profile* profile) {
++  if (spec.store == SettingStore::kLocalState) {
+     return g_browser_process ? g_browser_process->local_state() : nullptr;
+   }
+   return profile ? profile->GetPrefs() : nullptr;
+ }
+ 
+-// The transfer representation of the current effective value, or nullopt when
+-// the stored value is outside what version 1 can express.
+-std::optional<base::Value> Current(const Spec& spec, PrefService& prefs) {
+-  const base::Value& value = prefs.GetValue(spec.pref);
+-  switch (spec.kind) {
+-    case Kind::kBool:
+-      if (value.is_bool()) {
+-        return base::Value(value.GetBool());
+-      }
+-      break;
+-    case Kind::kChoice:
+-      if (value.is_int()) {
+-        for (const Choice& choice : spec.choices) {
+-          if (choice.value == value.GetInt()) {
+-            return base::Value(choice.name);
+-          }
+-        }
+-      }
+-      break;
+-    case Kind::kRange:
+-      if (value.is_int() && value.GetInt() >= spec.min &&
+-          value.GetInt() <= spec.max) {
+-        return base::Value(value.GetInt());
+-      }
+-      break;
+-  }
+-  return std::nullopt;
+-}
+-
+-bool Valid(const Spec& spec, const base::Value& value) {
+-  switch (spec.kind) {
+-    case Kind::kBool:
+-      return value.is_bool();
+-    case Kind::kChoice:
+-      return value.is_string() &&
+-             std::ranges::any_of(spec.choices, [&](const Choice& choice) {
+-               return value.GetString() == choice.name;
+-             });
+-    case Kind::kRange:
+-      return value.is_int() && value.GetInt() >= spec.min &&
+-             value.GetInt() <= spec.max;
+-  }
+-  NOTREACHED();
+-}
+-
+-void Set(const Spec& spec, PrefService& prefs, const base::Value& value) {
+-  switch (spec.kind) {
+-    case Kind::kBool:
+-      prefs.SetBoolean(spec.pref, value.GetBool());
+-      return;
+-    case Kind::kChoice:
+-      for (const Choice& choice : spec.choices) {
+-        if (value.GetString() == choice.name) {
+-          prefs.SetInteger(spec.pref, choice.value);
+-          return;
+-        }
+-      }
+-      NOTREACHED();
+-    case Kind::kRange:
+-      prefs.SetInteger(spec.pref, value.GetInt());
+-      return;
+-  }
+-}
+-
+ }  // namespace
+ 
+ SettingsTransferRow::SettingsTransferRow() = default;
+@@ -263,35 +86,35 @@ size_t SettingsTransferPreview::ChangeCount() const {
+ 
+ std::vector<std::string> SettingsTransferIds() {
+   std::vector<std::string> ids;
+-  for (const Spec& spec : Specs()) {
++  for (const TransferableSetting& spec : TransferableSettings()) {
+     ids.push_back(spec.id);
+   }
+   return ids;
+ }
+ 
+ std::u16string SettingsTransferLabel(std::string_view id) {
+-  const Spec* spec = FindSpec(id);
++  const TransferableSetting* spec = FindSpec(id);
+   return spec ? l10n_util::GetStringUTF16(spec->label) : std::u16string();
+ }
+ 
+ std::u16string SettingsTransferValueLabel(std::string_view id,
+                                           const base::Value& value) {
+-  const Spec* spec = FindSpec(id);
+-  if (!spec || !Valid(*spec, value)) {
++  const TransferableSetting* spec = FindSpec(id);
++  if (!spec || !IsTransferValue(*spec, value)) {
+     return std::u16string();
+   }
+   switch (spec->kind) {
+-    case Kind::kBool:
++    case SettingKind::kBool:
+       return Error(value.GetBool() ? IDS_STAINLESS_SETTINGS_ON
+                                    : IDS_STAINLESS_SETTINGS_OFF);
+-    case Kind::kChoice:
+-      for (const Choice& choice : spec->choices) {
++    case SettingKind::kChoice:
++      for (const SettingChoice& choice : spec->choices) {
+         if (value.GetString() == choice.name) {
+           return Error(choice.label);
+         }
+       }
+       return std::u16string();
+-    case Kind::kRange:
++    case SettingKind::kRange:
+       return base::NumberToString16(value.GetInt());
+   }
+   NOTREACHED();
+@@ -312,15 +135,16 @@ std::u16string SettingsImportUnavailableReason(Profile* profile) {
+ 
+ SettingsTransferData ExportSettings(Profile* profile) {
+   base::ListValue settings;
+-  for (const Spec& spec : Specs()) {
++  for (const TransferableSetting& spec : TransferableSettings()) {
+     PrefService* prefs = PrefsFor(spec, profile);
+     std::optional<base::Value> value =
+-        prefs ? Current(spec, *prefs) : std::nullopt;
++        prefs ? GetTransferValue(spec, *prefs) : std::nullopt;
+     if (!value) {
+       return base::unexpected(
+           SettingError(IDS_STAINLESS_SETTINGS_EXPORT_UNSUPPORTED, spec.id));
+     }
+-    settings.Append(base::ListValue().Append(spec.id).Append(std::move(*value)));
++    settings.Append(
++        base::ListValue().Append(spec.id).Append(std::move(*value)));
+   }
+   base::ListValue root;
+   root.Append(kSettingsTransferFormat);
+@@ -356,7 +180,7 @@ base::expected<SettingsTransferPreview, std::u16string> PreviewSettings(
+     return base::unexpected(Error(IDS_STAINLESS_SETTINGS_UNSUPPORTED_VERSION));
+   }
+   const base::ListValue& records = (*root)[2].GetList();
+-  if (records.empty() || records.size() > Specs().size()) {
++  if (records.empty() || records.size() > TransferableSettings().size()) {
+     return base::unexpected(Error(IDS_STAINLESS_SETTINGS_INVALID));
+   }
+   std::map<std::string, base::Value> proposed;
+@@ -366,12 +190,11 @@ base::expected<SettingsTransferPreview, std::u16string> PreviewSettings(
+       return base::unexpected(Error(IDS_STAINLESS_SETTINGS_INVALID));
+     }
+     const std::string& id = record.GetList()[0].GetString();
+-    const Spec* spec = FindSpec(id);
++    const TransferableSetting* spec = FindSpec(id);
+     if (!spec) {
+-      return base::unexpected(
+-          SettingError(IDS_STAINLESS_SETTINGS_UNKNOWN, id));
++      return base::unexpected(SettingError(IDS_STAINLESS_SETTINGS_UNKNOWN, id));
+     }
+-    if (!Valid(*spec, record.GetList()[1])) {
++    if (!IsTransferValue(*spec, record.GetList()[1])) {
+       return base::unexpected(
+           SettingError(IDS_STAINLESS_SETTINGS_INVALID_VALUE, id));
+     }
+@@ -382,14 +205,14 @@ base::expected<SettingsTransferPreview, std::u16string> PreviewSettings(
+   }
+   SettingsTransferPreview preview;
+   preview.owner = browser->GetWeakPtr();
+-  for (const Spec& spec : Specs()) {
++  for (const TransferableSetting& spec : TransferableSettings()) {
+     auto it = proposed.find(spec.id);
+     if (it == proposed.end()) {
+       continue;
+     }
+     PrefService* prefs = PrefsFor(spec, profile);
+     std::optional<base::Value> current =
+-        prefs ? Current(spec, *prefs) : std::nullopt;
++        prefs ? GetTransferValue(spec, *prefs) : std::nullopt;
+     if (!current) {
+       return base::unexpected(
+           SettingError(IDS_STAINLESS_SETTINGS_EXPORT_UNSUPPORTED, spec.id));
+@@ -417,12 +240,12 @@ std::u16string ApplySettings(const SettingsTransferPreview& preview) {
+   // Recheck everything before the first write so that a stale or locked
+   // setting rejects the whole import.
+   for (const SettingsTransferRow& row : preview.rows) {
+-    const Spec* spec = FindSpec(row.id);
++    const TransferableSetting* spec = FindSpec(row.id);
+     PrefService* prefs = spec ? PrefsFor(*spec, profile) : nullptr;
+     if (!prefs) {
+       return Error(IDS_STAINLESS_SETTINGS_UNAVAILABLE);
+     }
+-    std::optional<base::Value> current = Current(*spec, *prefs);
++    std::optional<base::Value> current = GetTransferValue(*spec, *prefs);
+     if (!current || *current != row.current) {
+       return Error(IDS_STAINLESS_SETTINGS_STALE);
+     }
+@@ -432,8 +255,8 @@ std::u16string ApplySettings(const SettingsTransferPreview& preview) {
+   }
+   for (const SettingsTransferRow& row : preview.rows) {
+     if (row.Changes()) {
+-      const Spec& spec = *FindSpec(row.id);
+-      Set(spec, *PrefsFor(spec, profile), row.proposed);
++      const TransferableSetting& spec = *FindSpec(row.id);
++      SetTransferValue(spec, *PrefsFor(spec, profile), row.proposed);
+     }
+   }
+   return std::u16string();

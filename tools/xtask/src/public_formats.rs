@@ -181,22 +181,21 @@ fn settings_schema_lists_the_browsers_settings_and_values() {
     let mut settings = BTreeSet::new();
     let mut choices = BTreeSet::new();
     let mut ranges = BTreeMap::new();
-    let mut last = String::new();
-    for line in patched_lines("stainless_settings_transfer.cc") {
-        if let Some((name, rest)) = line
-            .strip_prefix("{\"")
-            .and_then(|line| line.split_once('"'))
-        {
-            let rest = rest.trim_start_matches([',', ' ']);
-            if rest.starts_with(|first: char| first.is_ascii_digit()) {
-                choices.insert(name.to_owned());
-            } else {
-                name.clone_into(&mut last);
-                settings.insert(name.to_owned());
-            }
+    let source = patched_lines("transferable_settings.cc").join(" ");
+    for (name, rest) in source
+        .split("{\"")
+        .skip(1)
+        .filter_map(|entry| entry.split_once('"'))
+    {
+        let rest = rest.trim_start_matches([',', ' ']);
+        if rest.starts_with(|first: char| first.is_ascii_digit()) {
+            choices.insert(name.to_owned());
+            continue;
         }
-        if let Some((_, range)) = line.split_once("{}, ") {
-            ranges.insert(last.clone(), range.trim_end_matches("},").to_owned());
+        settings.insert(name.to_owned());
+        if let Some((_, range)) = rest.split_once("{}, ") {
+            let (range, _) = range.split_once('}').unwrap();
+            ranges.insert(name.to_owned(), range.to_owned());
         }
     }
 

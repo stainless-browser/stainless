@@ -1662,6 +1662,38 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         Some("http://127.0.0.1:1/second-synced"),
     )?;
     until("a new bookmark on the server", &|| Ok(batches()? > before))?;
+    let before = batches()?;
+    let set_font_size = |size: u32| -> Result<()> {
+        driver.post(
+            session,
+            "/url",
+            json!({"url": "chrome://settings/appearance"}),
+        )?;
+        let saved = driver.post(
+            session,
+            "/execute/async",
+            json!({
+                "script": r#"
+                    const [size, done] = arguments;
+                    chrome.settingsPrivate.setPref('webkit.webprefs.default_font_size', size)
+                        .then(done, error => done(String(error)));
+                "#,
+                "args": [size]
+            }),
+        )?;
+        ensure!(saved == true, "The font size was not saved: {saved}");
+        Ok(())
+    };
+    set_font_size(17)?;
+    until("a setting on the server", &|| Ok(batches()? > before))?;
+    let agreed_font_size = || -> Result<Value> {
+        let file: Value = serde_json::from_slice(&fs::read(profile.join("Default/Preferences"))?)?;
+        Ok(file["stainless"]["sync"]["agreed_settings"]["values"]["default_font_size"].clone())
+    };
+    until("the settings that both sides have", &|| {
+        Ok(agreed_font_size()? == "17")
+    })?;
+    set_font_size(16)?;
     driver.post(session, "/url", json!({"url": "chrome://sync/"}))?;
     driver.post(session, "/refresh", json!({}))?;
     run(
@@ -1678,6 +1710,9 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
     until("its process to end", &|| Ok(workers()? == 0))?;
     // The bookmarks stay.
     until("the bookmarks without sync", &|| stored(false))?;
+    until("the settings without sync", &|| {
+        Ok(agreed_font_size()?.is_null())
+    })?;
 
     // Now as the second device. Adding one from the page needs Touch ID.
     let mut first = Device::create(

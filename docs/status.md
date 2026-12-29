@@ -195,7 +195,7 @@ Open for the current source:
   Keychain keys, and saved passwords and cookies in the browser after a restore, best on another Mac.
 - [Sync](sync-design.md) from the browser through a proxy, with a firewall rule for the server, or to a public domain with
   a real certificate. The headless smoke connects `chrome://sync` to a real server on the same Mac, without a proxy or HTTPS,
-  and checks that bookmarks reach it encrypted, and that a deleted one can be restored. It also joins the group of the command-line client. Two real browsers never synced
+  and checks that bookmarks and a setting reach it encrypted, and that a deleted bookmark can be restored. It also joins the group of the command-line client. Two real browsers never synced
   with each other: tests connect two bookmark models with the real merging code. **Add a device** and **Remove** ask for Touch ID, so
   they need a person, as does the question before many deletions. The smoke shows **Conflicts** made-up data, because only two browsers can make a real one.
 
