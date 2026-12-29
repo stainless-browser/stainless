@@ -173,6 +173,9 @@ index of all items and their versions.
   secret for that, the shared keys, and which change of each item it merged last. It is sealed with another key from the
   vault key. An older version of Stainless leaves the table alone. If that version makes a new vault key, the row cannot
   be read any more, and the vault works without sharing until another one lets it in again.
+- `VaultBridge` in the browser process merges an open vault with sync, a second after one of them changes. It only sees
+  ciphertext. Sync saves first and the vault's file second, so a merge can stop anywhere. If others deleted more than 50
+  items, or more than a quarter and at least 10, it waits for the user's answer. Nothing in the app starts sharing yet.
 - An unknown format or a damaged header is refused, never repaired or reset. A damaged item is reported and
   the others stay usable.
 - Backups and update snapshots copy the file as it is. On another Mac the enclave slot does not work,

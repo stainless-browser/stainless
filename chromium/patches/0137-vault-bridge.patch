@@ -1,0 +1,1499 @@
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index 5f41b3aa88b7c88c9713e5fc561656d837cc3b8d..d6ba453b926531948d9736b1ee2a02160bec2ca5 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -221,6 +221,7 @@
+ #include "chrome/browser/stainless_sync/bookmark_bridge_factory.h"
+ #include "chrome/browser/stainless_sync/settings_bridge_factory.h"
+ #include "chrome/browser/stainless_sync/sync_service_factory.h"
++#include "chrome/browser/stainless_sync/vault_bridge_factory.h"
+ #include "chrome/browser/stainless_vault/ssh_agent_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
+ #endif
+@@ -1394,6 +1395,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+   stainless_sync::BookmarkBridgeFactory::GetInstance();
+   stainless_sync::SettingsBridgeFactory::GetInstance();
+   stainless_sync::SyncServiceFactory::GetInstance();
++  stainless_sync::VaultBridgeFactory::GetInstance();
+   stainless_vault::SshAgentServiceFactory::GetInstance();
+   stainless_vault::VaultServiceFactory::GetInstance();
+   stainless_local::EnsureLocalModelsFactory();
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index 0daf8dbed340b312b0326f95ab2c11cfcd668ac0..9cbbf673ddfc8867caa28a256fd01b24d69a5714 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -118,6 +118,22 @@ source_set("settings") {
+   ]
+ }
+ 
++source_set("vault") {
++  sources = [
++    "vault_bridge.cc",
++    "vault_bridge.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//chrome/browser/stainless_vault:core",
++    "//components/keyed_service/core",
++    "//components/stainless_sync/public/mojom",
++    "//components/stainless_vault/public/mojom",
++  ]
++  deps = [ "//components/stainless_sync" ]
++}
++
+ source_set("stainless_sync") {
+   sources = [
+     "bookmark_bridge_factory.cc",
+@@ -129,6 +145,8 @@ source_set("stainless_sync") {
+     "sync_platform.cc",
+     "sync_service_factory.cc",
+     "sync_service_factory.h",
++    "vault_bridge_factory.cc",
++    "vault_bridge_factory.h",
+   ]
+   public_deps = [
+     ":core",
+@@ -138,7 +156,9 @@ source_set("stainless_sync") {
+   ]
+   deps = [
+     ":bookmarks",
++    ":vault",
+     "//chrome/browser/bookmarks",
++    "//chrome/browser/stainless_vault:factory",
+     "//chrome/browser/ui:stainless_browser_actions",
+     "//chrome/browser/ui/cocoa",
+     "//components/prefs",
+@@ -183,6 +203,7 @@ source_set("unit_tests") {
+     "sync_service_unittest.cc",
+     "test_platform.cc",
+     "test_platform.h",
++    "vault_bridge_unittest.cc",
+   ]
+   deps = [
+     ":bookmarks",
+@@ -190,8 +211,10 @@ source_set("unit_tests") {
+     ":engine",
+     ":server",
+     ":settings",
++    ":vault",
+     "//base/test:test_support",
+     "//chrome/browser/stainless_settings",
++    "//chrome/browser/stainless_vault:test_support",
+     "//chrome/browser/ui:stainless_browser_actions",
+     "//components/bookmarks/browser",
+     "//components/bookmarks/common",
+diff --git a/chrome/browser/stainless_sync/DEPS b/chrome/browser/stainless_sync/DEPS
+index 12cfa6b3936582cbc103ceabd4b97daaa5aed30d..9f3c32f477485cc9e5b8f77735634ec6ba818120 100644
+--- a/chrome/browser/stainless_sync/DEPS
++++ b/chrome/browser/stainless_sync/DEPS
+@@ -4,6 +4,7 @@ include_rules = [
+   "+components/prefs",
+   "+components/stainless_sync",
+   "+components/stainless_vault/enclave",
++  "+components/stainless_vault/public/mojom",
+   "+components/stainless_vault/recovery_key_check.h",
+   "+components/sync_device_info/local_device_info_util.h",
+   "+mojo/core/test",
+diff --git a/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+index c761729610616aa4a9060b5c8851edb88b9e30bf..66720208901dba7cce572f85f766f9641ee34c8e 100644
+--- a/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+@@ -195,6 +195,17 @@ class Device : public SyncedData {
+   }
+ 
+   void ChangeSettings(std::vector<mojom::SettingPtr> settings) override {}
++  void GetVault(
++      base::OnceCallback<void(mojom::VaultDataPtr)> callback) override {
++    std::move(callback).Run(nullptr);
++  }
++  void ChangeVault(
++      std::vector<mojom::VaultItemChangePtr> items,
++      std::vector<mojom::NewVaultKeyRecordPtr> keys,
++      base::OnceCallback<void(std::optional<std::vector<mojom::StampPtr>>)>
++          callback) override {
++    std::move(callback).Run(std::nullopt);
++  }
+   const Records& records() const { return records_; }
+ 
+   int sent_ = 0;
+diff --git a/chrome/browser/stainless_sync/settings_bridge_unittest.cc b/chrome/browser/stainless_sync/settings_bridge_unittest.cc
+index 8ce8e1ce07dc0fdc1334dcff408c23c125358236..4b7e139dce8f88259e717a0d87b31794fe6236f7 100644
+--- a/chrome/browser/stainless_sync/settings_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/settings_bridge_unittest.cc
+@@ -199,6 +199,17 @@ class Device : public SyncedData {
+   bool TakesChanges() const override { return is_running_; }
+   const StateMark& state_mark() const override { return mark_; }
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr>) override {}
++  void GetVault(
++      base::OnceCallback<void(mojom::VaultDataPtr)> callback) override {
++    std::move(callback).Run(nullptr);
++  }
++  void ChangeVault(
++      std::vector<mojom::VaultItemChangePtr> items,
++      std::vector<mojom::NewVaultKeyRecordPtr> keys,
++      base::OnceCallback<void(std::optional<std::vector<mojom::StampPtr>>)>
++          callback) override {
++    std::move(callback).Run(std::nullopt);
++  }
+   void ChangeSettings(std::vector<mojom::SettingPtr> settings) override {
+     ASSERT_TRUE(is_running_);
+     std::ranges::move(settings, std::back_inserter(changes_));
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index bc934114c63e06ccf4bbfe6a71ffc0f83c9a4e74..26a82892f61567061c682ab40d2692e97e8318d7 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -86,6 +86,25 @@ void SyncEngine::ChangeSettings(std::vector<mojom::SettingPtr> settings) {
+   Next();
+ }
+ 
++void SyncEngine::GetVault(VaultCallback callback) {
++  auto on_vault = OrEmpty(std::move(callback));
++  if (worker_ && !has_more_) {
++    worker_->GetVault(std::move(on_vault));
++  }
++}
++
++void SyncEngine::ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
++                             std::vector<mojom::NewVaultKeyRecordPtr> keys,
++                             VaultChangedCallback callback) {
++  callback = mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback),
++                                                         std::nullopt);
++  if (worker_) {
++    vault_changes_.emplace_back(std::move(items), std::move(keys),
++                                std::move(callback));
++    Next();
++  }
++}
++
+ void SyncEngine::AnswerDeletions(bool accept) {
+   if (status_ != Status::kAsking || busy_) {
+     return;
+@@ -225,6 +244,11 @@ void SyncEngine::Next() {
+       return;
+     }
+   }
++  // Each says which versions the vault has seen, so nothing is undone.
++  if (!vault_changes_.empty()) {
++    ApplyVaultChange();
++    return;
++  }
+   if (must_list_ && !has_more_) {
+     ListAll();
+     return;
+@@ -522,6 +546,40 @@ void SyncEngine::ApplySettings() {
+       base::BindOnce(&SyncEngine::SaveThenDone, base::Unretained(this)));
+ }
+ 
++void SyncEngine::ApplyVaultChange() {
++  busy_ = true;
++  VaultChange change = std::move(vault_changes_.front());
++  vault_changes_.erase(vault_changes_.begin());
++  worker_->ChangeVault(
++      std::move(change.items), std::move(change.keys), UnixMilliseconds(),
++      base::BindOnce(&SyncEngine::OnVaultChangeApplied, base::Unretained(this),
++                     std::move(change.callback)));
++}
++
++void SyncEngine::OnVaultChangeApplied(
++    VaultChangedCallback callback,
++    base::expected<mojom::ChangedVaultPtr, SyncError> changed) {
++  if (!changed.has_value()) {
++    if (changed.error() == SyncError::kNotAllowed) {
++      std::move(callback).Run(std::nullopt);
++      Done();
++    } else {
++      OnWorkerError(changed.error());
++    }
++    return;
++  }
++  SendSoon();
++  Save(std::move((*changed)->state),
++       base::BindOnce(
++           [](SyncEngine* engine, VaultChangedCallback callback,
++              std::vector<mojom::StampPtr> stamps) {
++             std::move(callback).Run(std::move(stamps));
++             engine->Done();
++           },
++           base::Unretained(this), std::move(callback),
++           std::move((*changed)->stamps)));
++}
++
+ void SyncEngine::SendSoon() {
+   // The client has to know when they are saved.
+   must_list_ = true;
+@@ -569,6 +627,7 @@ void SyncEngine::OnSettingsListed(
+   if (settings_.empty()) {
+     must_list_ = false;
+     client_->OnSettings(*std::move(list));
++    client_->OnVaultNews();
+   }
+   Done();
+ }
+@@ -868,6 +927,7 @@ void SyncEngine::Stop(Status status) {
+     std::move(std::exchange(removal_, std::nullopt)->callback).Run(false);
+   }
+   pairing_.reset();
++  vault_changes_.clear();
+   worker_.reset();
+   server_.reset();
+   SetStatus(status);
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index f6a099de8cc8d29d81080ea4275346004f79cbee..f34badf5ada781ea867a5c2d8f442f2c5259f49b 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -75,6 +75,8 @@ class SyncEngine {
+     // values that fit the format, but nothing else is checked.
+     virtual void OnSettings(std::vector<mojom::SettingPtr> settings) = 0;
+     virtual void OnSettingsRefused() = 0;
++    // GetVault() may have something new.
++    virtual void OnVaultNews() = 0;
+     virtual void OnStatusChanged() = 0;
+     virtual void OnPairingChanged() = 0;
+ 
+@@ -110,6 +112,18 @@ class SyncEngine {
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes);
+   // The same, based on the last OnSettings().
+   void ChangeSettings(std::vector<mojom::SettingPtr> settings);
++  // What the group has of the vault. Null if that is not complete, or if it
++  // does not work now.
++  using VaultCallback = base::OnceCallback<void(mojom::VaultDataPtr)>;
++  void GetVault(VaultCallback callback);
++  // Runs the callback once the change is saved, with the stamps of `items`. See
++  // SyncWorker.ChangeVault(). Without a value the change may be lost, and the
++  // vault has to be compared again.
++  using VaultStamps = std::optional<std::vector<mojom::StampPtr>>;
++  using VaultChangedCallback = base::OnceCallback<void(VaultStamps)>;
++  void ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
++                   std::vector<mojom::NewVaultKeyRecordPtr> keys,
++                   VaultChangedCallback callback);
+   void AnswerDeletions(bool accept);
+ 
+   // Names this device once it read everything. If it has a name, only with
+@@ -205,6 +219,10 @@ class SyncEngine {
+   void OnChangesApplied(std::vector<mojom::BookmarkChangePtr> changes,
+                         StateResult state);
+   void ApplySettings();
++  void ApplyVaultChange();
++  void OnVaultChangeApplied(
++      VaultChangedCallback callback,
++      base::expected<mojom::ChangedVaultPtr, mojom::SyncError> changed);
+   // Sends what was changed here after a moment.
+   void SendSoon();
+   void ListAll();
+@@ -293,6 +311,12 @@ class SyncEngine {
+   // Not in the worker yet.
+   std::vector<mojom::BookmarkChangePtr> changes_;
+   std::vector<mojom::SettingPtr> settings_;
++  struct VaultChange {
++    std::vector<mojom::VaultItemChangePtr> items;
++    std::vector<mojom::NewVaultKeyRecordPtr> keys;
++    VaultChangedCallback callback;
++  };
++  std::vector<VaultChange> vault_changes_;
+   struct NewName {
+     std::string text;
+     bool replace;
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+index f0927e9078e2341d4f690e1476317460362b5efd..816ee4f99e163578de9a75913172bf353137961a 100644
+--- a/chrome/browser/stainless_sync/sync_engine_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -150,6 +150,28 @@ class Device : public SyncEngine::Client {
+     changed.push_back(mojom::Setting::New(name, value));
+     engine->ChangeSettings(std::move(changed));
+   }
++  // `sealed` stands for an item that only a vault can read.
++  void ChangeItem(const Id& id,
++                  Bytes sealed,
++                  SyncEngine::VaultChangedCallback callback) {
++    std::vector<mojom::VaultItemChangePtr> items;
++    items.push_back(
++        mojom::VaultItemChange::New(id, std::move(sealed), nullptr, nullptr));
++    engine->ChangeVault(std::move(items), {}, std::move(callback));
++  }
++  // Empty if the engine cannot tell.
++  std::map<Id, Bytes> Items() {
++    base::test::TestFuture<mojom::VaultDataPtr> future;
++    engine->GetVault(future.GetCallback());
++    const auto data = future.Take();
++    std::map<Id, Bytes> items;
++    if (data) {
++      for (const auto& item : data->items) {
++        items[item->id] = item->sealed.value_or(Bytes());
++      }
++    }
++    return items;
++  }
+   void Change(mojom::BookmarkChangePtr change) {
+     std::vector<mojom::BookmarkChangePtr> changes;
+     changes.push_back(std::move(change));
+@@ -321,6 +343,7 @@ class Device : public SyncEngine::Client {
+     }
+   }
+   void OnSettingsRefused() override { ++refused_settings; }
++  void OnVaultNews() override { ++vault_news; }
+   void OnStatusChanged() override {
+     was_up_to_date |= status() == Status::kUpToDate;
+   }
+@@ -359,6 +382,7 @@ class Device : public SyncEngine::Client {
+   Titles titles;
+   std::map<std::string, std::string> settings;
+   int refused_settings = 0;
++  int vault_news = 0;
+   int lists = 0;
+   size_t members = 0;
+   size_t refused = 0;
+@@ -1009,6 +1033,96 @@ TEST_F(StainlessSyncEngineTest, SyncsSettings) {
+   EXPECT_EQ(a_.refused_settings, 0);
+ }
+ 
++TEST_F(StainlessSyncEngineTest, SyncsTheVault) {
++  using Items = std::map<Id, Bytes>;
++  Start();
++  b_.vault_news = 0;
++  base::test::TestFuture<SyncEngine::VaultStamps> first;
++  a_.ChangeItem({7}, {1, 2}, first.GetCallback());
++  // At the same time as other changes.
++  a_.Change(Put({7}, "One"));
++  Run(base::Seconds(3));
++  ASSERT_TRUE(first.Get());
++  ASSERT_EQ(first.Get()->size(), 1u);
++  EXPECT_EQ((*first.Get())[0]->device, a_.keys.id());
++  EXPECT_EQ(b_.vault_news, 1);
++  EXPECT_EQ(b_.Items(), (Items{{{7}, {1, 2}}}));
++  EXPECT_EQ(b_.titles, Titles({"One"}));
++
++  // Without the server, and after a restart.
++  a_.is_online = false;
++  base::test::TestFuture<SyncEngine::VaultStamps> second;
++  a_.ChangeItem({8}, {3}, second.GetCallback());
++  Run(base::Seconds(1));
++  EXPECT_TRUE(second.Get());
++  a_.End();
++  a_.Start();
++  Run(base::Seconds(1));
++  EXPECT_EQ(a_.Items().size(), 2u);
++  a_.is_online = true;
++  Run(base::Minutes(2));
++  EXPECT_EQ(b_.Items(), (Items{{{7}, {1, 2}}, {{8}, {3}}}));
++
++  // Without news there is nothing to tell.
++  a_.vault_news = 0;
++  Run(base::Minutes(5));
++  EXPECT_EQ(a_.vault_news, 0);
++}
++
++// A vault only changes its file once sync has its version.
++TEST_F(StainlessSyncEngineTest, SaysWhetherAChangeOfTheVaultIsSaved) {
++  Start();
++  base::test::TestFuture<SyncEngine::VaultStamps> refused;
++  a_.ChangeItem({7}, Bytes(kMaxValueSize + 1), refused.GetCallback());
++  Run(base::Seconds(3));
++  EXPECT_FALSE(refused.Get());
++  EXPECT_EQ(a_.status(), Status::kUpToDate);
++
++  a_.can_save = false;
++  base::test::TestFuture<SyncEngine::VaultStamps> unsaved;
++  base::test::TestFuture<SyncEngine::VaultStamps> waiting;
++  a_.ChangeItem({7}, {1}, unsaved.GetCallback());
++  a_.ChangeItem({8}, {1}, waiting.GetCallback());
++  Run(base::Seconds(3));
++  EXPECT_EQ(a_.status(), Status::kCannotSave);
++  EXPECT_FALSE(unsaved.Get());
++  EXPECT_FALSE(waiting.Get());
++  EXPECT_TRUE(server_.batches.empty());
++
++  // After the end.
++  base::test::TestFuture<SyncEngine::VaultStamps> late;
++  a_.ChangeItem({7}, {1}, late.GetCallback());
++  EXPECT_FALSE(late.Get());
++  EXPECT_TRUE(a_.Items().empty());
++
++  b_.worker.reset();
++  base::test::TestFuture<SyncEngine::VaultStamps> gone;
++  b_.ChangeItem({7}, {1}, gone.GetCallback());
++  EXPECT_FALSE(gone.Get());
++}
++
++// Half of the items would look like deletions, or like none at all.
++TEST_F(StainlessSyncEngineTest, WaitsForTheWholeVault) {
++  Start();
++  for (uint8_t i = 1; i <= 5; ++i) {
++    a_.ChangeItem({i}, {i}, base::DoNothing());
++    Run(base::Seconds(3));
++  }
++  b_.End();
++  b_.state.reset();
++  b_.vault_news = 0;
++  server_.page_size = 1;
++  b_.Start();
++  environment_.RunUntilIdle();
++  for (int i = 0; i < 30 && b_.vault_news == 0; ++i) {
++    EXPECT_TRUE(b_.Items().empty());
++    b_.Answer();
++    environment_.RunUntilIdle();
++  }
++  EXPECT_EQ(b_.vault_news, 1);
++  EXPECT_EQ(b_.Items().size(), 5u);
++}
++
+ TEST_F(StainlessSyncEngineTest, SettlesConflictsOfSettings) {
+   Start();
+   Run(base::Seconds(10));
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index d4a6f40b7b7ec7d47ee8a986ec319ee0021895b3..7b0aa531eac4e675124700ac2ad3a7642b06304e 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -107,6 +107,25 @@ void SyncService::ChangeSettings(std::vector<mojom::SettingPtr> settings) {
+   engine_->ChangeSettings(std::move(settings));
+ }
+ 
++void SyncService::GetVault(SyncEngine::VaultCallback callback) {
++  if (engine_) {
++    engine_->GetVault(std::move(callback));
++  } else {
++    std::move(callback).Run(nullptr);
++  }
++}
++
++void SyncService::ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
++                              std::vector<mojom::NewVaultKeyRecordPtr> keys,
++                              SyncEngine::VaultChangedCallback callback) {
++  if (engine_) {
++    engine_->ChangeVault(std::move(items), std::move(keys),
++                         std::move(callback));
++  } else {
++    std::move(callback).Run(std::nullopt);
++  }
++}
++
+ void SyncService::AnswerDeletions(bool accept) {
+   CHECK(engine_);
+   engine_->AnswerDeletions(accept);
+@@ -447,6 +466,10 @@ void SyncService::OnSettingsRefused() {
+   observers_.Notify(&Observer::OnSettingsRefused);
+ }
+ 
++void SyncService::OnVaultNews() {
++  observers_.Notify(&Observer::OnSyncedVaultNews);
++}
++
+ void SyncService::OnPairingChanged() {
+   observers_.Notify(&Observer::OnSyncChanged);
+ }
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index aa89b0b5cecd8628e621e672550e633887c114d4..241f0c6907fb5152cb63e16318114a91d069c29e 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -66,6 +66,10 @@ class SyncService
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes) override;
+ 
+   void ChangeSettings(std::vector<mojom::SettingPtr> settings) override;
++  void GetVault(SyncEngine::VaultCallback callback) override;
++  void ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
++                   std::vector<mojom::NewVaultKeyRecordPtr> keys,
++                   SyncEngine::VaultChangedCallback callback) override;
+ 
+   SyncState state() const { return state_; }
+   // Only while it is on.
+@@ -142,6 +146,7 @@ class SyncService
+   void OnChangesRefused(std::vector<mojom::BookmarkChangePtr> changes) override;
+   void OnSettings(std::vector<mojom::SettingPtr> settings) override;
+   void OnSettingsRefused() override;
++  void OnVaultNews() override;
+   void OnStatusChanged() override;
+   void OnPairingChanged() override;
+   void AllowOneEntry() override;
+diff --git a/chrome/browser/stainless_sync/synced_data.h b/chrome/browser/stainless_sync/synced_data.h
+index 75c93eefce3498ab58abc0fb193d438cd509f885..c6ffe85c20711ece65af99b2fbbfd73f1d5ad2b4 100644
+--- a/chrome/browser/stainless_sync/synced_data.h
++++ b/chrome/browser/stainless_sync/synced_data.h
+@@ -3,8 +3,10 @@
+ #ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNCED_DATA_H_
+ #define CHROME_BROWSER_STAINLESS_SYNC_SYNCED_DATA_H_
+ 
++#include <optional>
+ #include <vector>
+ 
++#include "base/functional/callback.h"
+ #include "base/observer_list_types.h"
+ #include "chrome/browser/stainless_sync/state_mark.h"
+ #include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
+@@ -26,6 +28,7 @@ class SyncedData {
+     virtual void OnSyncedSettings(
+         const std::vector<mojom::SettingPtr>& settings) {}
+     virtual void OnSettingsRefused() {}
++    virtual void OnSyncedVaultNews() {}
+   };
+ 
+   virtual void AddObserver(Observer* observer) = 0;
+@@ -42,6 +45,14 @@ class SyncedData {
+       std::vector<mojom::BookmarkChangePtr> changes) = 0;
+   // The same with OnSyncedSettings().
+   virtual void ChangeSettings(std::vector<mojom::SettingPtr> settings) = 0;
++  // See SyncEngine. Both also run the callback without an engine.
++  virtual void GetVault(
++      base::OnceCallback<void(mojom::VaultDataPtr)> callback) = 0;
++  virtual void ChangeVault(
++      std::vector<mojom::VaultItemChangePtr> items,
++      std::vector<mojom::NewVaultKeyRecordPtr> keys,
++      base::OnceCallback<void(std::optional<std::vector<mojom::StampPtr>>)>
++          callback) = 0;
+ 
+  protected:
+   virtual ~SyncedData() = default;
+diff --git a/chrome/browser/stainless_sync/vault_bridge.cc b/chrome/browser/stainless_sync/vault_bridge.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a000df576d0b618513fad3b04af70c54f0bb8cf4
+--- /dev/null
++++ b/chrome/browser/stainless_sync/vault_bridge.cc
+@@ -0,0 +1,189 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/vault_bridge.h"
++
++#include <utility>
++
++#include "base/containers/to_vector.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "components/stainless_sync/records.h"
++
++namespace stainless_sync {
++
++namespace {
++
++namespace vault = stainless_vault::mojom;
++
++using stainless_vault::VaultResult;
++using stainless_vault::VaultState;
++
++constexpr base::TimeDelta kRetryDelay = base::Seconds(5);
++
++vault::ItemStampPtr ToVault(const mojom::StampPtr& stamp) {
++  return stamp
++             ? vault::ItemStamp::New(stamp->time, base::ToVector(stamp->device))
++             : nullptr;
++}
++
++mojom::StampPtr ToSync(const vault::ItemStampPtr& stamp) {
++  if (!stamp) {
++    return nullptr;
++  }
++  auto result = mojom::Stamp::New();
++  result->time = stamp->time;
++  base::span(result->device).copy_from(stamp->device);
++  return result;
++}
++
++}  // namespace
++
++VaultBridge::VaultBridge(SyncedData& synced,
++                         stainless_vault::VaultService& vault)
++    : synced_(synced), vault_(vault) {
++  sync_observation_.Observe(&synced);
++  vault_observation_.Observe(&vault);
++}
++
++VaultBridge::~VaultBridge() = default;
++
++void VaultBridge::Shutdown() {
++  timer_.Stop();
++  weak_factory_.InvalidateWeakPtrs();
++  sync_observation_.Reset();
++  vault_observation_.Reset();
++}
++
++void VaultBridge::AnswerDeletions(bool accept) {
++  if (!deleted_items_) {
++    return;
++  }
++  answered_ = *std::exchange(deleted_items_, std::nullopt);
++  keeps_deleted_ = !accept;
++  Merge();
++}
++
++void VaultBridge::OnSyncChanged() {
++  if (synced_->IsOff()) {
++    deleted_items_.reset();
++  }
++}
++
++void VaultBridge::OnSyncedVaultNews() {
++  MergeAfter(kDelay);
++}
++
++void VaultBridge::OnVaultChanged() {
++  if (vault_->state() != VaultState::kUnlocked) {
++    // The next merge asks again.
++    deleted_items_.reset();
++    answered_ = 0;
++    return;
++  }
++  MergeAfter(kDelay);
++}
++
++void VaultBridge::MergeAfter(base::TimeDelta delay) {
++  if (!synced_->IsOff()) {
++    timer_.Start(FROM_HERE, delay, this, &VaultBridge::Merge);
++  }
++}
++
++void VaultBridge::Merge() {
++  if (is_merging_) {
++    merges_again_ = true;
++    return;
++  }
++  // Both tell when that changes.
++  if (vault_->state() != VaultState::kUnlocked || !synced_->TakesChanges()) {
++    return;
++  }
++  is_merging_ = true;
++  synced_->GetVault(
++      base::BindOnce(&VaultBridge::OnSyncedItems, weak_factory_.GetWeakPtr()));
++}
++
++void VaultBridge::OnSyncedItems(mojom::VaultDataPtr data) {
++  if (!data) {
++    // News follow once sync has everything.
++    Done();
++    return;
++  }
++  std::vector<vault::SyncedItemPtr> items;
++  items.reserve(data->items.size());
++  for (mojom::VaultItemPtr& item : data->items) {
++    items.push_back(vault::SyncedItem::New(item->id, std::move(item->sealed),
++                                           ToVault(item->stamp)));
++  }
++  vault_->StartMerge(
++      std::move(items),
++      base::BindOnce(&VaultBridge::OnMergeStarted, weak_factory_.GetWeakPtr()));
++}
++
++void VaultBridge::OnMergeStarted(vault::StartedMergePtr merge) {
++  deleted_items_.reset();
++  if (merge && !merge->unreadable.empty()) {
++    LOG(WARNING) << "Sync: this vault cannot read " << merge->unreadable.size()
++                 << " items of others";
++  }
++  if (!merge || !merge->has_changes) {
++    Done();
++    return;
++  }
++  const size_t deleted = merge->remove.size();
++  if (IsLargeDeletion(deleted, merge->item_count) && deleted > answered_) {
++    deleted_items_ = deleted;
++    Done();
++    return;
++  }
++  if (merge->send.empty()) {
++    OnSent(std::vector<mojom::StampPtr>());
++    return;
++  }
++  std::vector<mojom::VaultItemChangePtr> changes;
++  changes.reserve(merge->send.size());
++  for (vault::SyncedItemChangePtr& item : merge->send) {
++    changes.push_back(
++        mojom::VaultItemChange::New(item->id, std::move(item->sealed),
++                                    ToSync(item->seen), ToSync(item->other)));
++  }
++  synced_->ChangeVault(
++      std::move(changes), {},
++      base::BindOnce(&VaultBridge::OnSent, weak_factory_.GetWeakPtr()));
++}
++
++void VaultBridge::OnSent(std::optional<std::vector<mojom::StampPtr>> stamps) {
++  if (!stamps) {
++    LOG(WARNING) << "Sync could not save changes of the vault. They are "
++                    "compared again.";
++    MergeAfter(kRetryDelay);
++    Done();
++    return;
++  }
++  // An answer is only for deletions that the user was asked about.
++  const bool keep_removed = answered_ > 0 && keeps_deleted_;
++  vault_->FinishMerge(
++      base::ToVector(*stamps, &ToVault), keep_removed,
++      base::BindOnce(&VaultBridge::OnMerged, weak_factory_.GetWeakPtr()));
++}
++
++void VaultBridge::OnMerged(VaultResult result) {
++  if (result == VaultResult::kOk) {
++    answered_ = 0;
++  } else {
++    // It is locked, or its recovery key is being replaced.
++    LOG(WARNING) << "Sync: the vault could not take changes. They are compared "
++                    "again.";
++    MergeAfter(kRetryDelay);
++  }
++  Done();
++}
++
++void VaultBridge::Done() {
++  is_merging_ = false;
++  if (std::exchange(merges_again_, false) && !timer_.IsRunning()) {
++    MergeAfter(kDelay);
++  }
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/vault_bridge.h b/chrome/browser/stainless_sync/vault_bridge.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe0fb7f2d71c6695bf3ca918e313e54ba8422379
+--- /dev/null
++++ b/chrome/browser/stainless_sync/vault_bridge.h
+@@ -0,0 +1,87 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_VAULT_BRIDGE_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_VAULT_BRIDGE_H_
++
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/stainless_sync/synced_data.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "components/keyed_service/core/keyed_service.h"
++
++namespace stainless_sync {
++
++// Merges the items of an open vault with those that sync has, each time one of
++// them changes. Both sides are encrypted here. It does nothing for a vault that
++// does not share its items.
++//
++// First sync saves what is new in the vault, and then the vault what is new in
++// sync. If the browser ends in between, the next merge finds both versions.
++class VaultBridge : public KeyedService,
++                    public SyncedData::Observer,
++                    public stainless_vault::VaultService::Observer {
++ public:
++  // To send changes that belong together at once.
++  static constexpr base::TimeDelta kDelay = base::Seconds(1);
++
++  VaultBridge(SyncedData& synced, stainless_vault::VaultService& vault);
++  VaultBridge(const VaultBridge&) = delete;
++  VaultBridge& operator=(const VaultBridge&) = delete;
++  ~VaultBridge() override;
++
++  // Other devices deleted so many items that the user has to agree. Nothing is
++  // merged until then.
++  std::optional<size_t> deleted_items() const { return deleted_items_; }
++  // Without `accept` the items stay, and the other devices get them back.
++  void AnswerDeletions(bool accept);
++
++  // KeyedService:
++  void Shutdown() override;
++
++  // SyncedData::Observer:
++  void OnSyncChanged() override;
++  void OnSyncedVaultNews() override;
++
++  // stainless_vault::VaultService::Observer:
++  void OnVaultChanged() override;
++
++ private:
++  void MergeAfter(base::TimeDelta delay);
++  void Merge();
++  void OnSyncedItems(mojom::VaultDataPtr data);
++  void OnMergeStarted(stainless_vault::mojom::StartedMergePtr merge);
++  void OnSent(std::optional<std::vector<mojom::StampPtr>> stamps);
++  void OnMerged(stainless_vault::VaultResult result);
++  // Ends a merge.
++  void Done();
++
++  const raw_ref<SyncedData> synced_;
++  const raw_ref<stainless_vault::VaultService> vault_;
++
++  bool is_merging_ = false;
++  // Something changed during a merge.
++  bool merges_again_ = false;
++  std::optional<size_t> deleted_items_;
++  // To how many deletions the user gave an answer.
++  size_t answered_ = 0;
++  bool keeps_deleted_ = false;
++  base::OneShotTimer timer_;
++
++  base::ScopedObservation<SyncedData, SyncedData::Observer> sync_observation_{
++      this};
++  base::ScopedObservation<stainless_vault::VaultService,
++                          stainless_vault::VaultService::Observer>
++      vault_observation_{this};
++  base::WeakPtrFactory<VaultBridge> weak_factory_{this};
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_VAULT_BRIDGE_H_
+diff --git a/chrome/browser/stainless_sync/vault_bridge_factory.cc b/chrome/browser/stainless_sync/vault_bridge_factory.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..489032af34c488097b5696a7f7d77dc9218943a1
+--- /dev/null
++++ b/chrome/browser/stainless_sync/vault_bridge_factory.cc
+@@ -0,0 +1,50 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/vault_bridge_factory.h"
++
++#include <memory>
++
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_sync/sync_service.h"
++#include "chrome/browser/stainless_sync/sync_service_factory.h"
++#include "chrome/browser/stainless_sync/vault_bridge.h"
++#include "chrome/browser/stainless_vault/vault_service.h"
++#include "chrome/browser/stainless_vault/vault_service_factory.h"
++
++namespace stainless_sync {
++
++// static
++VaultBridgeFactory* VaultBridgeFactory::GetInstance() {
++  static base::NoDestructor<VaultBridgeFactory> factory;
++  return factory.get();
++}
++
++VaultBridgeFactory::VaultBridgeFactory()
++    : ProfileKeyedServiceFactory("StainlessVaultBridge",
++                                 ProfileSelections::BuildForRegularProfile()) {
++  DependsOn(SyncServiceFactory::GetInstance());
++  DependsOn(stainless_vault::VaultServiceFactory::GetInstance());
++}
++
++VaultBridgeFactory::~VaultBridgeFactory() = default;
++
++std::unique_ptr<KeyedService>
++VaultBridgeFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  Profile* profile = Profile::FromBrowserContext(context);
++  auto* synced = SyncServiceFactory::GetForProfile(profile);
++  auto* vault = stainless_vault::VaultServiceFactory::GetForProfile(profile);
++  return synced && vault ? std::make_unique<VaultBridge>(*synced, *vault)
++                         : nullptr;
++}
++
++bool VaultBridgeFactory::ServiceIsCreatedWithBrowserContext() const {
++  return true;
++}
++
++// Like the service.
++bool VaultBridgeFactory::ServiceIsNULLWhileTesting() const {
++  return true;
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/vault_bridge_factory.h b/chrome/browser/stainless_sync/vault_bridge_factory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc9513a1435cc000f8967db39e3cef1070aaf419
+--- /dev/null
++++ b/chrome/browser/stainless_sync/vault_bridge_factory.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_VAULT_BRIDGE_FACTORY_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_VAULT_BRIDGE_FACTORY_H_
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++namespace stainless_sync {
++
++// Starts with the profile. Incognito and Guest never sync.
++class VaultBridgeFactory final : public ProfileKeyedServiceFactory {
++ public:
++  static VaultBridgeFactory* GetInstance();
++
++ private:
++  friend base::NoDestructor<VaultBridgeFactory>;
++
++  VaultBridgeFactory();
++  ~VaultBridgeFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++  bool ServiceIsCreatedWithBrowserContext() const override;
++  bool ServiceIsNULLWhileTesting() const override;
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_VAULT_BRIDGE_FACTORY_H_
+diff --git a/chrome/browser/stainless_sync/vault_bridge_unittest.cc b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b29370e3b415c9c107554fd9494b0df6707b8bc1
+--- /dev/null
++++ b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+@@ -0,0 +1,418 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/vault_bridge.h"
++
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/observer_list.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/test/bind.h"
++#include "base/test/test_future.h"
++#include "chrome/browser/stainless_vault/vault_service_test_base.h"
++#include "components/stainless_sync/records.h"
++#include "components/stainless_sync/vault_items.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using stainless_vault::ItemId;
++using stainless_vault::VaultResult;
++using stainless_vault::VaultState;
++
++mojom::StampPtr ToMojom(const Stamp& stamp) {
++  return mojom::Stamp::New(stamp.time, stamp.device);
++}
++
++std::optional<Stamp> FromMojom(const mojom::StampPtr& stamp) {
++  return stamp ? std::optional(
++                     Stamp{.time = stamp->time, .device = stamp->device})
++               : std::nullopt;
++}
++
++// The records of this device, without a worker or a server.
++class FakeSync : public SyncedData {
++ public:
++  void AddObserver(Observer* observer) override {
++    observers_.AddObserver(observer);
++  }
++  void RemoveObserver(Observer* observer) override {
++    observers_.RemoveObserver(observer);
++  }
++  bool IsOff() const override { return is_off; }
++  bool TakesChanges() const override { return is_running; }
++  const StateMark& state_mark() const override { return mark_; }
++  void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr>) override {}
++  void ChangeSettings(std::vector<mojom::SettingPtr>) override {}
++
++  void GetVault(
++      base::OnceCallback<void(mojom::VaultDataPtr)> callback) override {
++    ++reads;
++    if (!is_complete) {
++      std::move(callback).Run(nullptr);
++      return;
++    }
++    auto data = mojom::VaultData::New();
++    for (VaultItem& item : ListVaultItems(records)) {
++      data->items.push_back(mojom::VaultItem::New(
++          item.id, std::move(item.sealed), ToMojom(item.stamp)));
++    }
++    if (std::exchange(is_slow, false)) {
++      waiting = base::BindOnce(std::move(callback), std::move(data));
++      return;
++    }
++    std::move(callback).Run(std::move(data));
++  }
++
++  void ChangeVault(
++      std::vector<mojom::VaultItemChangePtr> items,
++      std::vector<mojom::NewVaultKeyRecordPtr> keys,
++      base::OnceCallback<void(std::optional<std::vector<mojom::StampPtr>>)>
++          callback) override {
++    if (on_change) {
++      std::move(on_change).Run();
++    }
++    if (!can_save) {
++      std::move(callback).Run(std::nullopt);
++      return;
++    }
++    ++changes;
++    std::vector<mojom::StampPtr> stamps;
++    for (const auto& item : items) {
++      VaultItemChange change;
++      change.id = item->id;
++      change.sealed = item->sealed;
++      change.seen = FromMojom(item->seen);
++      change.other = FromMojom(item->other);
++      const auto stamp = ChangeVaultItem(records, std::move(change), 1000);
++      stamps.push_back(stamp ? ToMojom(*stamp) : nullptr);
++    }
++    std::move(callback).Run(std::move(stamps));
++    TellNews();
++  }
++
++  void TellNews() { observers_.Notify(&Observer::OnSyncedVaultNews); }
++
++  // As if another device had done it.
++  void SetByOther(const Id& id, std::vector<uint8_t> sealed) {
++    Exchange(
++        [&](Records& other) { other.Set(id, 1, std::move(sealed), 2000); });
++  }
++  void DeleteByOther(const std::vector<Id>& ids) {
++    Exchange([&](Records& other) {
++      for (const Id& id : ids) {
++        other.Delete(id, 2000);
++      }
++    });
++  }
++
++  std::vector<uint8_t> Sealed(const Id& id) const {
++    return *records.Get(id, 1);
++  }
++
++  Records records{Id{1}};
++  bool is_off = false;
++  bool is_running = true;
++  bool is_complete = true;
++  bool can_save = true;
++  int reads = 0;
++  int changes = 0;
++  // The next answer of GetVault() only comes when `waiting` runs.
++  bool is_slow = false;
++  base::OnceClosure waiting;
++  // Runs before the next change is saved.
++  base::OnceClosure on_change;
++
++ private:
++  void Exchange(base::FunctionRef<void(Records&)> change) {
++    while (const auto batch = records.NextBatch()) {
++      ASSERT_TRUE(other_.ApplyBatch(Id{1}, batch->content).has_value());
++      records.MarkSent(*batch);
++    }
++    change(other_);
++    while (const auto batch = other_.NextBatch()) {
++      ASSERT_TRUE(records.ApplyBatch(Id{2}, batch->content).has_value());
++      other_.MarkSent(*batch);
++    }
++    TellNews();
++  }
++
++  Records other_{Id{2}};
++  StateMark mark_;
++  base::ObserverList<Observer> observers_;
++};
++
++class StainlessSyncVaultBridgeTest
++    : public stainless_vault::StainlessVaultServiceTest {
++ protected:
++  void SetUp() override {
++    StainlessVaultServiceTest::SetUp();
++    MakeVault();
++    bridge_ = std::make_unique<VaultBridge>(sync_, *service_);
++  }
++  void TearDown() override {
++    bridge_->Shutdown();
++    bridge_.reset();
++  }
++
++  void Share() {
++    base::test::TestFuture<VaultResult> shared;
++    service_->StartSharing(shared.GetCallback());
++    ASSERT_EQ(shared.Get(), VaultResult::kOk);
++    Wait();
++  }
++
++  void Wait(base::TimeDelta time = base::Seconds(4)) {
++    environment_.FastForwardBy(time);
++    environment_.RunUntilIdle();
++  }
++
++  // By title.
++  std::map<std::string, ItemId> Items() {
++    std::map<std::string, ItemId> items;
++    for (const auto& item : List()) {
++      items[item->title] = item->id;
++    }
++    return items;
++  }
++
++  std::string Text(const std::string& title) {
++    return Reveal(Items().at(title)).second;
++  }
++
++  VaultResult Edit(const ItemId& id,
++                   const std::string& title,
++                   const std::string& text) {
++    auto content = stainless_vault::mojom::ItemContent::New();
++    content->kind = stainless_vault::mojom::ItemKind::kNote;
++    content->title = title;
++    content->fields[stainless_vault::mojom::Field::kNote] = text;
++    base::test::TestFuture<VaultResult> result;
++    service_->Put(id, std::move(content), result.GetCallback());
++    return result.Get();
++  }
++
++  // Restarts the browser with an unlocked vault.
++  void Restart() {
++    bridge_->Shutdown();
++    bridge_.reset();
++    Start();
++    bridge_ = std::make_unique<VaultBridge>(sync_, *service_);
++  }
++
++  FakeSync sync_;
++  std::unique_ptr<VaultBridge> bridge_;
++};
++
++TEST_F(StainlessSyncVaultBridgeTest, DoesNothingUnlessTheVaultShares) {
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(sync_.changes, 0);
++  Share();
++  EXPECT_EQ(sync_.records.List().size(), 1u);
++}
++
++TEST_F(StainlessSyncVaultBridgeTest, SendsAndTakesChanges) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  const ItemId id = Items().at("Synthetic");
++  const std::vector<uint8_t> first = sync_.Sealed(id);
++  EXPECT_EQ(Edit(id, "Synthetic", "two"), VaultResult::kOk);
++  Wait();
++  EXPECT_NE(sync_.Sealed(id), first);
++  EXPECT_EQ(sync_.changes, 2);
++
++  // Another device goes back to the first version.
++  sync_.SetByOther(id, first);
++  Wait();
++  EXPECT_EQ(Text("Synthetic"), "one");
++  // That is no change of this vault.
++  EXPECT_EQ(sync_.changes, 2);
++  EXPECT_TRUE(sync_.records.Conflicts().empty());
++
++  EXPECT_EQ(SaveNote("Another", "one"), VaultResult::kOk);
++  Wait();
++  sync_.DeleteByOther({id});
++  Wait();
++  EXPECT_FALSE(Items().contains("Synthetic"));
++  // The file has it too, and there is nothing left to do.
++  sync_.changes = 0;
++  Restart();
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(Items().size(), 1u);
++  EXPECT_EQ(sync_.changes, 0);
++  sync_.reads = 0;
++  Wait(base::Minutes(10));
++  EXPECT_EQ(sync_.reads, 0);
++}
++
++TEST_F(StainlessSyncVaultBridgeTest, MergesOnceTheVaultIsOpen) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  const ItemId id = Items().at("Synthetic");
++  service_->Lock();
++  sync_.DeleteByOther({id});
++  Wait();
++  EXPECT_EQ(sync_.changes, 1);
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  Wait();
++  EXPECT_TRUE(Items().empty());
++}
++
++TEST_F(StainlessSyncVaultBridgeTest, WaitsForSync) {
++  sync_.is_complete = false;
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(sync_.changes, 0);
++  sync_.is_complete = true;
++  sync_.TellNews();
++  Wait();
++  EXPECT_EQ(sync_.changes, 1);
++
++  // It tries again by itself.
++  sync_.can_save = false;
++  EXPECT_EQ(SaveNote("Second", "two"), VaultResult::kOk);
++  Wait();
++  sync_.can_save = true;
++  Wait(base::Seconds(10));
++  EXPECT_EQ(sync_.records.List().size(), 2u);
++
++  sync_.is_off = true;
++  sync_.reads = 0;
++  EXPECT_EQ(SaveNote("Third", "three"), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(sync_.reads, 0);
++}
++
++TEST_F(StainlessSyncVaultBridgeTest, GoesOnWhenItIsLockedDuringAMerge) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  sync_.on_change = base::BindOnce(&stainless_vault::VaultService::Lock,
++                                   base::Unretained(service_.get()));
++  Wait();
++  EXPECT_EQ(service_->state(), VaultState::kLocked);
++  EXPECT_EQ(sync_.changes, 1);
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  Wait();
++  // Sync had it already, so nothing is sent again.
++  EXPECT_EQ(sync_.changes, 1);
++  EXPECT_TRUE(sync_.records.Conflicts().empty());
++  sync_.DeleteByOther({Items().at("Synthetic")});
++  Wait();
++  EXPECT_TRUE(Items().empty());
++}
++
++TEST_F(StainlessSyncVaultBridgeTest, SeesChangesDuringAMerge) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  sync_.on_change = base::BindLambdaForTesting([&] {
++    service_->Put(
++        std::nullopt,
++        [] {
++          auto content = stainless_vault::mojom::ItemContent::New();
++          content->kind = stainless_vault::mojom::ItemKind::kNote;
++          content->title = "Second";
++          content->fields[stainless_vault::mojom::Field::kNote] = "two";
++          return content;
++        }(),
++        base::DoNothing());
++  });
++  Wait();
++  EXPECT_EQ(sync_.records.List().size(), 2u);
++}
++
++// What sync says can be too old when it comes.
++TEST_F(StainlessSyncVaultBridgeTest, SeesChangesWhileSyncIsSlow) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  sync_.is_slow = true;
++  sync_.TellNews();
++  Wait();
++  ASSERT_TRUE(sync_.waiting);
++  sync_.reads = 0;
++  sync_.DeleteByOther({Items().at("Synthetic")});
++  Wait();
++  // One merge at a time.
++  EXPECT_EQ(sync_.reads, 0);
++  std::move(sync_.waiting).Run();
++  Wait();
++  EXPECT_TRUE(Items().empty());
++}
++
++// A new recovery key is in the worker before the file has it. A merge must not
++// write anything in between.
++TEST_F(StainlessSyncVaultBridgeTest, WaitsForANewRecoveryKey) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  stainless_vault::VaultService::SlotChanges slots;
++  slots.new_recovery_key = stainless_vault::mojom::RecoveryKind::kOneKey;
++  const auto setup = Change(slots);
++  ASSERT_EQ(service_->state(), VaultState::kConfirmingRecoveryKey);
++  sync_.DeleteByOther({sync_.records.List()[0]});
++  Wait();
++  // The old key still opens the file.
++  service_->Lock();
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  Wait();
++  EXPECT_TRUE(Items().empty());
++}
++
++TEST_F(StainlessSyncVaultBridgeTest, AsksBeforeManyAreDeleted) {
++  Share();
++  for (int i = 0; i < 12; ++i) {
++    EXPECT_EQ(SaveNote("Note " + base::NumberToString(i), "text"),
++              VaultResult::kOk);
++  }
++  Wait();
++  EXPECT_FALSE(bridge_->deleted_items());
++  std::vector<Id> ids = sync_.records.List();
++  ASSERT_EQ(ids.size(), 12u);
++  const Id last = ids.back();
++  ids.pop_back();
++  sync_.DeleteByOther(ids);
++  Wait();
++  EXPECT_EQ(bridge_->deleted_items(), 11u);
++  EXPECT_EQ(Items().size(), 12u);
++  // It asks again after a lock.
++  service_->Lock();
++  EXPECT_FALSE(bridge_->deleted_items());
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(bridge_->deleted_items(), 11u);
++
++  // They come back for all.
++  bridge_->AnswerDeletions(/*accept=*/false);
++  Wait();
++  EXPECT_FALSE(bridge_->deleted_items());
++  EXPECT_EQ(Items().size(), 12u);
++  EXPECT_EQ(sync_.records.List().size(), 12u);
++
++  // The answer was only for those. One more than the user knew of asks again.
++  sync_.DeleteByOther(ids);
++  Wait();
++  EXPECT_EQ(bridge_->deleted_items(), 11u);
++  sync_.DeleteByOther({last});
++  bridge_->AnswerDeletions(/*accept=*/true);
++  Wait();
++  EXPECT_EQ(bridge_->deleted_items(), 12u);
++  EXPECT_EQ(Items().size(), 12u);
++  bridge_->AnswerDeletions(/*accept=*/true);
++  Wait();
++  EXPECT_FALSE(bridge_->deleted_items());
++  EXPECT_TRUE(Items().empty());
++  EXPECT_TRUE(sync_.records.List().empty());
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 9b79befe651fee1e3010c563d514691c9a378745..ef35389da2593ac0be0b364edd5878915decab60 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -1061,6 +1061,41 @@ void VaultService::ReadCardToFill(const ItemId& id,
+        std::move(callback));
+ }
+ 
++void VaultService::StartSharing(ResultCallback callback) {
++  if (busy_ || state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  OnUsed();
++  worker_->StartSharing(base::BindOnce(&VaultService::OnChange,
++                                       session_factory_.GetWeakPtr(),
++                                       AlwaysRun(std::move(callback))));
++}
++
++void VaultService::StartMerge(std::vector<mojom::SyncedItemPtr> items,
++                              MergeCallback callback) {
++  if (busy_ || state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  worker_->StartMerge(std::move(items),
++                      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++                          std::move(callback), nullptr));
++}
++
++void VaultService::FinishMerge(std::vector<mojom::ItemStampPtr> stamps,
++                               bool keep_removed,
++                               ResultCallback callback) {
++  if (busy_ || state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  worker_->FinishMerge(
++      std::move(stamps), keep_removed,
++      base::BindOnce(&VaultService::OnChange, session_factory_.GetWeakPtr(),
++                     AlwaysRun(std::move(callback))));
++}
++
+ void VaultService::ListClientCertificates(
+     base::OnceCallback<void(std::vector<mojom::ClientCertificateInfoPtr>)>
+         callback) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 534e8e24683672d65e15685929c564b289d737fe..668713a4ddb181f6810b7989202a4a5d0dcd93e4 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -345,6 +345,17 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+               bool write,
+               ImportCallback callback);
+ 
++  // Makes the first shared key, so that other vaults of the user can get it.
++  void StartSharing(ResultCallback callback);
++  // See VaultWorker. Neither counts as use. The first one runs its callback
++  // with null if the vault does not share its items, or not now.
++  using MergeCallback = base::OnceCallback<void(mojom::StartedMergePtr)>;
++  void StartMerge(std::vector<mojom::SyncedItemPtr> items,
++                  MergeCallback callback);
++  void FinishMerge(std::vector<mojom::ItemStampPtr> stamps,
++                   bool keep_removed,
++                   ResultCallback callback);
++
+   void ListClientCertificates(
+       base::OnceCallback<void(std::vector<mojom::ClientCertificateInfoPtr>)>
+           callback);
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index 36a59ec0744a78e365302edc527ff8a85d2cc958..955d447eec46b263e8c6e59005815831883379e0 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -364,8 +364,7 @@ void Records::Expire(uint64_t now) {
+ }
+ 
+ bool Records::DeletesMuch(const Records& before) const {
+-  const size_t deleted = CountDeleted(before);
+-  return deleted > 50 || (deleted >= 10 && deleted * 4 > before.List().size());
++  return IsLargeDeletion(CountDeleted(before), before.List().size());
+ }
+ 
+ size_t Records::CountDeleted(const Records& before) const {
+@@ -853,4 +852,8 @@ void Records::KeepContent(const std::map<Id, Fields>& lost) {
+   }
+ }
+ 
++bool IsLargeDeletion(size_t deleted, size_t all) {
++  return deleted > 50 || (deleted >= 10 && deleted * 4 > all);
++}
++
+ }  // namespace stainless_sync
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index 1260098a1e31e28386cb1905f839a527e0fe98af..a37817f52952764f11543e528cea2f6cd187fcae 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -129,8 +129,8 @@ class Records {
+   // Only call it if the clock agrees with the server's.
+   void Expire(uint64_t unix_milliseconds);
+ 
+-  // Whether so many records of `before` are deleted here that the user should
+-  // be asked first: more than 50, or more than a quarter and at least 10.
++  // Whether IsLargeDeletion() for the records of `before` that are deleted
++  // here.
+   bool DeletesMuch(const Records& before) const;
+   size_t CountDeleted(const Records& before) const;
+   // For a no: brings back all that `before` had, also if the content is gone.
+@@ -202,6 +202,10 @@ class Records {
+   std::map<Stamp, uint64_t> known_since_;
+ };
+ 
++// Whether the user should be asked first: more than 50, or more than a quarter
++// and at least 10.
++bool IsLargeDeletion(size_t deleted, size_t all);
++
+ }  // namespace stainless_sync
+ 
+ #endif  // COMPONENTS_STAINLESS_SYNC_RECORDS_H_
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index 87827d1397917a056e774b454c44e18a9e5b2d88..a9b77039a1ddaf83165b7eb8cc0750bd40d44a3d 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -208,6 +208,8 @@ struct StartedMerge {
+   array<SyncedItemChange> send;
+   // Items that other devices deleted. FinishMerge() removes them.
+   array<ItemId> remove;
++  // All that the vault has now.
++  uint32 item_count;
+   // Whether FinishMerge() has anything to do.
+   bool has_changes;
+   // Only on this Mac, or too large.
+diff --git a/components/stainless_vault/worker/vault_worker_merge.cc b/components/stainless_vault/worker/vault_worker_merge.cc
+index 1d9cd37ab8848833fb4fa483a35b478e87e96bda..fe60048d93817404e72e611ca818c8b1ee1980ba 100644
+--- a/components/stainless_vault/worker/vault_worker_merge.cc
++++ b/components/stainless_vault/worker/vault_worker_merge.cc
+@@ -11,6 +11,7 @@
+ 
+ #include "base/containers/span.h"
+ #include "base/containers/to_vector.h"
++#include "base/numerics/safe_conversions.h"
+ #include "components/stainless_vault/worker/passkey.h"
+ #include "components/stainless_vault/worker/vault_worker.h"
+ #include "crypto/hash.h"
+@@ -243,6 +244,7 @@ mojom::StartedMergePtr VaultWorker::DoStartMerge(
+       }
+     }
+   }
++  result->item_count = base::checked_cast<uint32_t>(index_.size());
+   result->has_changes = !merge.sent.empty() || !merge.taken.empty() ||
+                         !merge.removed.empty() || !merge.forgotten.empty() ||
+                         !merge.equal.empty();
