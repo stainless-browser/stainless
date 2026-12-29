@@ -326,6 +326,9 @@ the group that was never let in cannot replace the key. Two vaults can make a ke
 vaults then keep both, and use the one with the higher ID. An approval only counts if it is sealed with the last key, so a
 vault that left has to ask again.
 
+**With all devices lost,** a new vault opens field 3 of a lost one with the recovery key of that vault. The approval has to
+be for exactly that vault.
+
 A vault that left still has the old keys, so it could make vouchers. It cannot send them once its device is out of the
 group. A device that only turned vault sync off stays in the group: whoever controls it could give the others a key of
 their own. Remove a device from the group if you do not trust it.

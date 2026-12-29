@@ -185,6 +185,9 @@ index of all items and their versions.
   another Mac, for example from a backup, keeps its own.
 - The row also lists the vaults that may have the last shared key. If one of them leaves, its device is removed, or this
   vault's recovery key is replaced, the worker makes the next key. It is in this file before others get it.
+- If all other devices are lost, a waiting vault takes the shared keys with the recovery key of any vault that shared
+  before. The page offers that only when no other device is in the group, because a device of the group could write keys
+  of its own for a lost vault. The next check finds that the lost vaults are gone, and makes a new key.
 - **Known gaps:** if two vaults turn sharing on for the first time at the same moment, each has a key of its own, and one
   of them has to turn it off and on again. If two Macs have copies of one vault and only one gets a new recovery key,
   both write their record again and again while they are open.
