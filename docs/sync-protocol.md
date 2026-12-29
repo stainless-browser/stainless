@@ -300,7 +300,8 @@ The records of the vault have one field each. In field 1 is the sealed content o
 2 is for the public keys of a vault, with the vault's ID, and field 3 for a wrapped shared key. What is in fields 2 and 3 is
 not decided yet. A device whose vault was changed names the
 write that the vault merged last as the one it saw, so later writes of others stay as conflicts. If the other version
-was changed later, the device writes its own first and then that one again.
+was changed later, the device writes its own first and then that one again. It writes nothing if sync has a newer version
+than the one the vault compared.
 
 An entry of that list is the vault ID, the public key of its key pair and the one of its recovery slot, 80 bytes in all.
 Entries are sorted by vault ID, and each vault is there once.

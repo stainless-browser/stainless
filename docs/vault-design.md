@@ -84,6 +84,7 @@ network service cannot get it.
 | `List()` | Titles, user names and sites, without secrets |
 | `Put(item)`, `Remove(item)`, `ReplaceSlots(…)` | Ciphertext to write |
 | `StartSharing()`, `LoadSharing(row)` | Ciphertext to write; whether the row could be read. For sync, not used yet |
+| `StartMerge(items)`, `FinishMerge(stamps, keep)` | Ciphertext for sync, and which items to remove or cannot move; ciphertext to write. For sync, not used yet |
 | `FindPasswords(origin)`, `GetHandle(item, field, action)` | Handles |
 | `Use(handle, action, origin)` | Only what the action needs |
 | `ImportFile(file, passphrase, write)` | What is in a CSV, CXF or exported file, without secrets, and ciphertext to write |
