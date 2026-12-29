@@ -1694,6 +1694,30 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         Ok(agreed_font_size()? == "17")
     })?;
     set_font_size(16)?;
+    driver.post(session, "/url", json!({"url": "stainless://vault/"}))?;
+    let vault = run(
+        "with the vault",
+        &r#"
+        await until(() => state() === 'locked');
+        $('unlock-passphrase-text').value = PASSPHRASE;
+        submit('unlock-passphrase');
+        await until(() => state() === 'unlocked' && document.body.dataset.sharing === 'off');
+        $('sharing').open = true;
+        // The yes needs Touch ID.
+        $('share').click();
+        await until(() => status().includes('could not confirm'));
+        const result = {state: document.body.dataset.sharing, off: $('stop-sharing').hidden,
+            questions: [...document.querySelectorAll('.question')].filter(question => !question.hidden).length};
+        $('lock').click();
+        await until(() => state() === 'locked');
+        return result;
+    "#
+        .replace("PASSPHRASE", &json!(VAULT_PASSPHRASE).to_string()),
+    )?;
+    ensure!(
+        vault == json!({"state": "off", "off": true, "questions": 0}),
+        "The vault synced without a yes: {vault}"
+    );
     driver.post(session, "/url", json!({"url": "stainless://sync/"}))?;
     driver.post(session, "/refresh", json!({}))?;
     run(
@@ -2231,12 +2255,12 @@ fn check_vault(
         await until(() => status().includes('could not confirm'));
         $('lock').click();
         await until(() => state() === 'locked');
-        return {titles, lockAfter: $('lock-after').value, inIncognito};
+        return {titles, lockAfter: $('lock-after').value, inIncognito, cannotSync: $('sharing').hidden};
     "#,
     )?;
     ensure!(
         unlocked
-            == json!({"titles": ["From a file", "Synthetic card", "Synthetic certificate", "Synthetic home", "Synthetic passkey", "Synthetic server", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60", "inIncognito": false}),
+            == json!({"titles": ["From a file", "Synthetic card", "Synthetic certificate", "Synthetic home", "Synthetic passkey", "Synthetic server", "Synthetic token", VAULT_TITLE, "vault.example.test"], "lockAfter": "60", "inIncognito": false, "cannotSync": true}),
         "The vault lost an item or a setting: {unlocked}"
     );
     Ok(())

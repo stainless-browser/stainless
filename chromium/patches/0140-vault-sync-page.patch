@@ -1,0 +1,448 @@
+diff --git a/chrome/browser/stainless_sync/vault_bridge_factory.cc b/chrome/browser/stainless_sync/vault_bridge_factory.cc
+index 489032af34c488097b5696a7f7d77dc9218943a1..a04076627c024cddfb0c34a9e70e902dbb80e5f3 100644
+--- a/chrome/browser/stainless_sync/vault_bridge_factory.cc
++++ b/chrome/browser/stainless_sync/vault_bridge_factory.cc
+@@ -19,6 +19,12 @@ VaultBridgeFactory* VaultBridgeFactory::GetInstance() {
+   return factory.get();
+ }
+ 
++// static
++VaultBridge* VaultBridgeFactory::GetForProfile(Profile* profile) {
++  return static_cast<VaultBridge*>(
++      GetInstance()->GetServiceForBrowserContext(profile, /*create=*/true));
++}
++
+ VaultBridgeFactory::VaultBridgeFactory()
+     : ProfileKeyedServiceFactory("StainlessVaultBridge",
+                                  ProfileSelections::BuildForRegularProfile()) {
+diff --git a/chrome/browser/stainless_sync/vault_bridge_factory.h b/chrome/browser/stainless_sync/vault_bridge_factory.h
+index cc9513a1435cc000f8967db39e3cef1070aaf419..04b7f4e139ed60fcfaee4fff3fa9e7446b547fbc 100644
+--- a/chrome/browser/stainless_sync/vault_bridge_factory.h
++++ b/chrome/browser/stainless_sync/vault_bridge_factory.h
+@@ -6,12 +6,18 @@
+ #include "base/no_destructor.h"
+ #include "chrome/browser/profiles/profile_keyed_service_factory.h"
+ 
++class Profile;
++
+ namespace stainless_sync {
+ 
++class VaultBridge;
++
+ // Starts with the profile. Incognito and Guest never sync.
+ class VaultBridgeFactory final : public ProfileKeyedServiceFactory {
+  public:
+   static VaultBridgeFactory* GetInstance();
++  // Null for profiles that never sync.
++  static VaultBridge* GetForProfile(Profile* profile);
+ 
+  private:
+   friend base::NoDestructor<VaultBridgeFactory>;
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index 10b9227275c92f3682bd303159bdca5499b4ba48..c63f15ed4cff3d5d3cb8b348f0238c3d28e07c9b 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -209,8 +209,12 @@ source_set("stainless_vault") {
+   ]
+   deps = [
+     "//chrome/browser/password_manager/factories",
++    "//chrome/browser/stainless_sync",
++    "//chrome/browser/stainless_sync:core",
++    "//chrome/browser/stainless_sync:vault",
+     "//components/password_manager/core/common",
+     "//components/prefs",
++    "//components/stainless_sync/public/mojom",
+     "//components/stainless_vault/public/cpp",
+     "//content/public/common",
+     "//services/network/public/cpp",
+diff --git a/chrome/browser/stainless_vault/DEPS b/chrome/browser/stainless_vault/DEPS
+index e552690944df267ac82e66269f769ae016e6097d..67591e25fa52400fb8bf1deb8aae0430a4e8f7f8 100644
+--- a/chrome/browser/stainless_vault/DEPS
++++ b/chrome/browser/stainless_vault/DEPS
+@@ -3,6 +3,7 @@ include_rules = [
+   "+components/autofill/core/browser",
+   "+components/autofill/core/common",
+   "+components/password_manager/core/browser",
++  "+components/stainless_sync/public/mojom",
+   "+components/stainless_vault",
+   "+components/sync/model",
+   "+components/device_event_log",
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index c625cfe61af0f6df4dacba0fae9719fe1767aa22..175044881cee0a2345b85bf5ce2f8f5db685c59a 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -96,6 +96,27 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ </section>
+ 
+ <section data-state="unlocked" hidden>
++  <div id="accept" class="question" hidden>
++    <h2 id="accept-question"></h2>
++    <p>It could then read everything in this vault. Only go on if you let this
++    Mac in there yourself, just now.</p>
++    <p id="accept-same-name" hidden>More than one of your devices has this name.
++    Give them different names on the page <b>stainless://sync</b> first.</p>
++    <button id="accept-now" type="button">Share with it</button>
++    <button id="stop-waiting" type="button">Turn vault sync off</button>
++  </div>
++  <div id="vaults" class="question" hidden>
++    <h2>Another device asks to share this vault</h2>
++    <p>It could then read everything in it, and add its own items. Only go on if
++    you turned vault sync on there yourself. That device asks you too.</p>
++    <ul id="vault-list"></ul>
++  </div>
++  <div id="vault-deletions" class="question" hidden>
++    <h2 id="vault-deletions-question"></h2>
++    <p>Vault sync waits for your answer.</p>
++    <button id="delete-here" type="button">Delete them here too</button>
++    <button id="keep-items" type="button">Keep them on all devices</button>
++  </div>
+   <p><button id="lock" type="button">Lock vault</button>
+   <button id="new-password" type="button">New password</button>
+   <button id="new-token" type="button">New API token</button>
+@@ -240,6 +261,18 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   <p id="fill-incognito-help">Nothing is filled before you choose it, and
+   Incognito never saves to the vault. A site you sign in to knows it is you, also
+   in Incognito.</p>
++  <details id="sharing" hidden>
++    <summary>Sync this vault</summary>
++    <p>Your devices then have the same items. Only vaults that you let in can read
++    them, not the server and not every device that syncs. Each Mac keeps its own
++    vault with its own recovery key. Passkeys that are only on this Mac and very
++    large items stay here.</p>
++    <p id="sharing-state"></p>
++    <button id="share" type="button">Turn on</button>
++    <button id="stop-sharing" type="button">Turn off</button>
++    <p id="stop-sharing-note">Turning it off keeps all items on this Mac and on
++    the others.</p>
++  </details>
+   <details id="check">
+     <summary>Check passwords</summary>
+     <p>This finds passwords of the vault that are easy to guess, used for more
+@@ -408,6 +441,8 @@ li span { flex: 1; overflow-wrap: anywhere; }
+ li small { opacity: .8; }
+ li button { margin: 0; }
+ details { margin-top: 2rem; }
++.question { border: 2px solid; border-radius: .5rem; padding: 0 1rem 1rem;
++  margin-bottom: 1rem; }
+ )CSS";
+ 
+ constexpr char kScript[] = R"JS(
+@@ -859,6 +894,49 @@ function renderItem(item) {
+           item.title));
+ }
+ 
++const sharingStates = {
++  unknown: 'Sync is not ready. Try again when this Mac is online.',
++  off: 'It is off.',
++  waiting: 'Open the vault on a Mac that already syncs it, and agree there. ' +
++      'Until then nothing of this vault is sent.',
++  on: 'It is on.',
++};
++
++function sameNameNote(device) {
++  return device.sameName ? 'More than one device has this name' : '';
++}
++
++async function updateSharing() {
++  const sharing = await sendWithPromise('getSharing');
++  document.body.dataset.sharing = sharing.state;
++  const {letInBy, waiting = [], deleted = 0} = sharing;
++  $('sharing').hidden = sharing.state === 'no_sync';
++  $('sharing-state').textContent = sharingStates[sharing.state] || '';
++  $('share').hidden = sharing.state !== 'off';
++  const isOn = ['waiting', 'on'].includes(sharing.state);
++  $('stop-sharing').hidden = !isOn;
++  $('stop-sharing-note').hidden = !isOn;
++
++  $('accept').hidden = !letInBy;
++  if (letInBy) {
++    $('accept-question').textContent = `Share this vault with ${letInBy.name}?`;
++    $('accept-same-name').hidden = !letInBy.sameName;
++    $('accept-now').dataset.vault = letInBy.vault;
++    $('accept-now').dataset.device = letInBy.device;
++  }
++  $('vaults').hidden = waiting.length === 0;
++  $('vault-list').replaceChildren(...waiting.map(device => row(
++      device.vault, device.name, sameNameNote(device),
++      button('Let in', device.name, async () => {
++        if (await ask('letVaultIn', device.vault, device.device)) {
++          say('Now agree on ' + device.name + ' too.');
++        }
++      }))));
++  $('vault-deletions').hidden = deleted === 0;
++  $('vault-deletions-question').textContent = 'Other devices deleted ' +
++      deleted + ' items of this vault. Delete them here too?';
++}
++
+ function render(state) {
+   const changed = document.body.dataset.state !== state.state;
+   for (const section of document.querySelectorAll('section')) {
+@@ -900,7 +978,9 @@ function render(state) {
+ }
+ 
+ async function update() {
+-  render(await sendWithPromise('getState'));
++  const state = await sendWithPromise('getState');
++  render(state);
++  if (state.state === 'unlocked') await updateSharing();
+ }
+ 
+ function onSubmit(form, action) {
+@@ -986,6 +1066,15 @@ $('ssh-agent-on').addEventListener('change', async () => {
+   await ask('setSshAgent', $('ssh-agent-on').checked);
+   await update();
+ });
++$('share').addEventListener('click', () => ask('setSharing', true));
++$('stop-sharing').addEventListener('click', () => ask('setSharing', false));
++$('stop-waiting').addEventListener('click', () => ask('setSharing', false));
++$('accept-now').addEventListener('click', async () => {
++  const {vault, device} = $('accept-now').dataset;
++  if (await ask('acceptDevice', vault, device)) say('This vault syncs now.');
++});
++$('delete-here').addEventListener('click', () => ask('answerDeletions', true));
++$('keep-items').addEventListener('click', () => ask('answerDeletions', false));
+ $('lock-after').addEventListener('change',
+     () => ask('setLockAfter', Number($('lock-after').value)));
+ $('fill-incognito').addEventListener('change',
+@@ -1167,6 +1256,7 @@ onSubmit('delete-form', async () => {
+   if (await ask('deleteVault')) say('The vault is deleted.');
+ });
+ addWebUiListener('vault-changed', update);
++addWebUiListener('sharing-changed', updateSharing);
+ update();
+ )JS";
+ 
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 02b9ef217618fb35a87a11cbc87781966946d9b4..00fd8531c6e4f06e1eef55cff6e799838ce5fb63 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -21,6 +21,10 @@
+ #include "base/values.h"
+ #include "chrome/browser/password_manager/factories/profile_password_store_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_sync/sync_service.h"
++#include "chrome/browser/stainless_sync/sync_service_factory.h"
++#include "chrome/browser/stainless_sync/vault_bridge.h"
++#include "chrome/browser/stainless_sync/vault_bridge_factory.h"
+ #include "chrome/browser/stainless_vault/chromium_passwords.h"
+ #include "chrome/browser/stainless_vault/ssh_agent_service.h"
+ #include "chrome/browser/stainless_vault/ssh_agent_service_factory.h"
+@@ -193,7 +197,8 @@ std::optional<ItemId> ParseId(std::string_view text) {
+ }
+ 
+ class VaultHandler final : public content::WebUIMessageHandler,
+-                           public VaultService::Observer {
++                           public VaultService::Observer,
++                           public stainless_sync::VaultBridge::Observer {
+  public:
+   VaultHandler() = default;
+   ~VaultHandler() override { AbandonSetup(); }
+@@ -226,24 +231,38 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("setLockAfter", 2, &VaultHandler::SetLockAfter);
+     Register("setFillIncognito", 2, &VaultHandler::SetFillIncognito);
+     Register("setSshAgent", 2, &VaultHandler::SetSshAgent);
++    Register("getSharing", 1, &VaultHandler::GetSharing);
++    Register("setSharing", 2, &VaultHandler::SetSharing);
++    Register("letVaultIn", 3, &VaultHandler::LetVaultIn);
++    Register("acceptDevice", 3, &VaultHandler::AcceptDevice);
++    Register("answerDeletions", 2, &VaultHandler::AnswerDeletions);
+   }
+ 
+   void OnJavascriptAllowed() override {
+     if (VaultService* vault = service()) {
+       observation_.Observe(vault);
+     }
++    if (stainless_sync::VaultBridge* bridge = this->bridge()) {
++      sharing_observation_.Observe(bridge);
++    }
+   }
+ 
+   void OnJavascriptDisallowed() override {
+     AbandonSetup();
+     password_check_.reset();
+     observation_.Reset();
++    sharing_observation_.Reset();
+     weak_.InvalidateWeakPtrs();
+   }
+ 
+   // VaultService::Observer:
+   void OnVaultChanged() override { FireWebUIListener("vault-changed"); }
+ 
++  // stainless_sync::VaultBridge::Observer:
++  void OnVaultSharingChanged() override {
++    FireWebUIListener("sharing-changed");
++  }
++
+  private:
+   using Method = void (VaultHandler::*)(VaultService&,
+                                         const base::Value& callback,
+@@ -843,6 +862,159 @@ class VaultHandler final : public content::WebUIMessageHandler,
+             failed ? VaultResult::kFailed : VaultResult::kOk);
+   }
+ 
++  void GetSharing(VaultService&,
++                  const base::Value& callback,
++                  const base::ListValue&) {
++    stainless_sync::SyncService* sync = this->sync();
++    if (!sync || !bridge()) {
++      SendSharing(callback.Clone(), {});
++      return;
++    }
++    sync->GetDevices(base::BindOnce(&VaultHandler::SendSharing,
++                                    weak_.GetWeakPtr(), callback.Clone()));
++  }
++
++  void SendSharing(base::Value callback,
++                   std::vector<stainless_sync::mojom::DeviceInfoPtr> devices) {
++    using Sharing = stainless_sync::VaultBridge::Sharing;
++    const stainless_sync::VaultBridge* bridge = this->bridge();
++    if (!bridge || sync()->IsOff()) {
++      ResolveJavascriptCallback(callback,
++                                base::DictValue().Set("state", "no_sync"));
++      return;
++    }
++    const auto describe = [&](const stainless_sync::SharingDevice& device) {
++      const std::string name = NameOf(device.device, devices);
++      return base::DictValue()
++          .Set("vault", base::HexEncode(device.vault_id))
++          .Set("device", base::HexEncode(device.device))
++          .Set("name", name)
++          .Set("sameName",
++               std::ranges::count_if(devices, [&](const auto& other) {
++                 return NameOf(other->id, devices) == name;
++               }) > 1);
++    };
++    base::ListValue waiting;
++    for (const stainless_sync::SharingDevice& device : bridge->waiting()) {
++      waiting.Append(describe(device));
++    }
++    const char* state = "unknown";
++    switch (bridge->sharing()) {
++      case Sharing::kUnknown:
++        break;
++      case Sharing::kOff:
++        state = "off";
++        break;
++      case Sharing::kWaiting:
++        state = "waiting";
++        break;
++      case Sharing::kOn:
++        state = "on";
++        break;
++    }
++    auto reply =
++        base::DictValue()
++            .Set("state", state)
++            .Set("waiting", std::move(waiting))
++            .Set("deleted",
++                 static_cast<int>(bridge->deleted_items().value_or(0)));
++    if (bridge->let_in_by()) {
++      reply.Set("letInBy", describe(*bridge->let_in_by()));
++    }
++    ResolveJavascriptCallback(callback, reply);
++  }
++
++  static std::string NameOf(
++      const stainless_sync::Id& id,
++      const std::vector<stainless_sync::mojom::DeviceInfoPtr>& devices) {
++    const auto device =
++        std::ranges::find(devices, id, &stainless_sync::mojom::DeviceInfo::id);
++    if (device == devices.end()) {
++      return "a device that was removed";
++    }
++    return (*device)->name.value_or("a device without a name");
++  }
++
++  void SetSharing(VaultService&,
++                  const base::Value& callback,
++                  const base::ListValue& args) {
++    if (!bridge()) {
++      Resolve(callback.Clone(), VaultResult::kNotNow);
++    } else if (args[1].GetBool()) {
++      bridge()->TurnOn(Reply(callback));
++    } else {
++      bridge()->TurnOff(Reply(callback));
++    }
++  }
++
++  void LetVaultIn(VaultService&,
++                  const base::Value& callback,
++                  const base::ListValue& args) {
++    AskAboutDevice(callback, args, &stainless_sync::VaultBridge::LetIn);
++  }
++
++  void AcceptDevice(VaultService&,
++                    const base::Value& callback,
++                    const base::ListValue& args) {
++    AskAboutDevice(callback, args, &stainless_sync::VaultBridge::Accept);
++  }
++
++  using DeviceQuestion = void (stainless_sync::VaultBridge::*)(
++      const stainless_sync::SharingDevice&,
++      const std::string& name,
++      VaultService::ResultCallback);
++
++  // The name in the question of macOS comes from sync, not from the page.
++  void AskAboutDevice(const base::Value& callback,
++                      const base::ListValue& args,
++                      DeviceQuestion question) {
++    const std::optional<ItemId> vault_id = ParseId(args[1].GetString());
++    const std::optional<ItemId> device = ParseId(args[2].GetString());
++    if (!vault_id || !device || !sync() || !bridge()) {
++      Resolve(callback.Clone(), VaultResult::kNotNow);
++      return;
++    }
++    sync()->GetDevices(base::BindOnce(
++        &VaultHandler::OnDevicesForQuestion, weak_.GetWeakPtr(),
++        callback.Clone(),
++        stainless_sync::SharingDevice{.vault_id = *vault_id, .device = *device},
++        question));
++  }
++
++  void OnDevicesForQuestion(
++      base::Value callback,
++      const stainless_sync::SharingDevice& device,
++      DeviceQuestion question,
++      std::vector<stainless_sync::mojom::DeviceInfoPtr> devices) {
++    // A device that was removed since gets nothing.
++    if (!std::ranges::contains(devices, device.device,
++                               &stainless_sync::mojom::DeviceInfo::id)) {
++      Resolve(std::move(callback), VaultResult::kNotNow);
++      return;
++    }
++    (bridge()->*question)(device, NameOf(device.device, devices),
++                          Reply(callback));
++  }
++
++  void AnswerDeletions(VaultService&,
++                       const base::Value& callback,
++                       const base::ListValue& args) {
++    if (bridge()) {
++      bridge()->AnswerDeletions(args[1].GetBool());
++    }
++    Resolve(callback.Clone(), VaultResult::kOk);
++  }
++
++  stainless_sync::SyncService* sync() {
++    return stainless_sync::SyncServiceFactory::GetForProfile(
++        Profile::FromWebUI(web_ui()));
++  }
++
++  stainless_sync::VaultBridge* bridge() {
++    return stainless_sync::VaultBridgeFactory::GetForProfile(
++        Profile::FromWebUI(web_ui()));
++  }
++
+   SshAgentService* ssh_agent() {
+     return SshAgentServiceFactory::GetForProfile(Profile::FromWebUI(web_ui()));
+   }
+@@ -853,6 +1025,9 @@ class VaultHandler final : public content::WebUIMessageHandler,
+   std::unique_ptr<VaultPasswordCheck> password_check_;
+   base::ScopedObservation<VaultService, VaultService::Observer> observation_{
+       this};
++  base::ScopedObservation<stainless_sync::VaultBridge,
++                          stainless_sync::VaultBridge::Observer>
++      sharing_observation_{this};
+   base::WeakPtrFactory<VaultHandler> weak_{this};
+ };
+ 

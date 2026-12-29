@@ -327,6 +327,7 @@ unlock it; click the field again afterwards.
 - Checkup in the password manager looks only at Chromium's own passwords, and the vault's check only at its own. A
   password that is in both is not reported as used twice.
 - One-time codes for a field inside a frame, or for a field that Stainless does not recognize, are copied by hand.
-- Sync between devices, and handles for agents. Both wait until Stainless has sync and agents.
+- Sync between devices. It is [being built](sync-design.md#the-vault), and needs a review of its own before a release.
+- Handles for agents. They wait until Stainless has agents.
 - Signing Stainless with an Apple Developer ID, which would make attacks by other programs on this Mac harder. To be
   decided before a stable release.
