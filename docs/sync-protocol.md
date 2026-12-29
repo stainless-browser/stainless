@@ -5,7 +5,7 @@ The bytes behind the [sync design](sync-design.md), for anyone who writes a clie
 [`tests/vectors.py`](../components/sync/tests/vectors.py) is a second implementation that makes the test vectors. The
 browser has a third one in C++, `components/stainless_sync` in the Chromium patches.
 
-Ready: all but the records of the vault, of which only the [keys and the items](#items-of-the-vault) are. Until a release syncs, all of this can change without a new version number.
+Ready: all but how a vault gets the shared key. Its [keys and items](#items-of-the-vault) are. Until a release syncs, all of this can change without a new version number.
 
 ## Building blocks
 
@@ -295,6 +295,10 @@ Only an open vault reads these. For all others they are bytes inside a record. W
 | --- | --- | --- |
 | An item, at most 60 KiB | `hkdf(shared key, "", "Stainless Vault sync 1 item")` | `"Stainless Vault sync 1 item"`, ID of the shared key, ID of the item |
 | The list of vaults that may get the next key, 1 to 64 | `hkdf(shared key, "", "Stainless Vault sync 1 vaults")` | `"Stainless Vault sync 1 vaults"`, ID of the shared key |
+
+An item is a record whose ID is the item's. Field 1 is the sealed content. A device whose vault was changed names the
+write that the vault merged last as the one it saw, so later writes of others stay as conflicts. If the other version
+was changed later, the device writes its own first and then that one again.
 
 An entry of that list is the vault ID, the public key of its key pair and the one of its recovery slot, 80 bytes in all.
 Entries are sorted by vault ID, and each vault is there once.

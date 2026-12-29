@@ -1,0 +1,816 @@
+diff --git a/components/stainless_sync/BUILD.gn b/components/stainless_sync/BUILD.gn
+index 18a6b6373eb9353e7dfdae84dec2fa34235c5ce7..65ed1656688c066c76d8cb9c7eaf22a59fd48201 100644
+--- a/components/stainless_sync/BUILD.gn
++++ b/components/stainless_sync/BUILD.gn
+@@ -31,6 +31,8 @@ source_set("stainless_sync") {
+     "sync_crypto.cc",
+     "sync_crypto.h",
+     "types.h",
++    "vault_items.cc",
++    "vault_items.h",
+   ]
+   public_deps = [
+     "//base",
+@@ -79,6 +81,7 @@ source_set("unit_tests") {
+     "stainless_sync_fuzz_unittest.cc",
+     "stainless_sync_unittest.cc",
+     "store_unittest.cc",
++    "vault_items_unittest.cc",
+     "worker/sync_worker_unittest.cc",
+   ]
+   data = [ "test_vectors.json" ]
+diff --git a/components/stainless_sync/DEPS b/components/stainless_sync/DEPS
+index b0a508dfe969742af20fca037fa6363905b070a8..9d34633c8aa2a1def08481d67ad65d157f3f89ac 100644
+--- a/components/stainless_sync/DEPS
++++ b/components/stainless_sync/DEPS
+@@ -9,5 +9,6 @@ include_rules = [
+ specific_include_rules = {
+   ".*_unittest\\.cc": [
+     "+components/stainless_vault/recovery_key.h",
++    "+components/stainless_vault/sync_merge.h",
+   ],
+ }
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index 1a223b172f0505dab80c4b93c0773a8b056617d6..cb0be61cf022188083ab0ee3728f2184e04cbc9a 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -144,6 +144,19 @@ void Records::Set(const Id& record,
+   Change(record, field, std::move(value), std::move(saw), unix_milliseconds);
+ }
+ 
++void Records::SetAfter(const Id& record,
++                       uint64_t field,
++                       Value value,
++                       const std::optional<Stamp>& seen,
++                       uint64_t unix_milliseconds) {
++  CHECK_NE(field, kExists);
++  std::set<Stamp> saw;
++  if (seen && records_[record][field].contains(*seen)) {
++    saw.insert(*seen);
++  }
++  Change(record, field, std::move(value), std::move(saw), unix_milliseconds);
++}
++
+ void Records::Settle(const Id& record,
+                      uint64_t field,
+                      Value value,
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index 0f69fc5ec21cfd9b133fd53ac7f51c4a443eda61..cd39f030cc0d32638228962803f8e861c547ae36 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -95,7 +95,14 @@ class Records {
+            uint64_t field,
+            Value value,
+            uint64_t unix_milliseconds);
+-  // The same, and settles all conflicts of the field.
++  // For a change that was made without knowing more than `seen`. All other
++  // writes of the field stay as conflicts. Always writes.
++  void SetAfter(const Id& record,
++                uint64_t field,
++                Value value,
++                const std::optional<Stamp>& seen,
++                uint64_t unix_milliseconds);
++  // Like Set(), and settles all conflicts of the field.
+   void Settle(const Id& record,
+               uint64_t field,
+               Value value,
+diff --git a/components/stainless_sync/vault_items.cc b/components/stainless_sync/vault_items.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..df9a0d6d56cbddc2e210671b41e364a0044a7485
+--- /dev/null
++++ b/components/stainless_sync/vault_items.cc
+@@ -0,0 +1,75 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/vault_items.h"
++
++#include <utility>
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr uint64_t kSealedField = 1;
++
++}  // namespace
++
++VaultItem::VaultItem() = default;
++VaultItem::VaultItem(const VaultItem&) = default;
++VaultItem::VaultItem(VaultItem&&) = default;
++VaultItem& VaultItem::operator=(const VaultItem&) = default;
++VaultItem& VaultItem::operator=(VaultItem&&) = default;
++VaultItem::~VaultItem() = default;
++bool VaultItem::operator==(const VaultItem&) const = default;
++
++VaultItemChange::VaultItemChange() = default;
++VaultItemChange::VaultItemChange(const VaultItemChange&) = default;
++VaultItemChange::VaultItemChange(VaultItemChange&&) = default;
++VaultItemChange& VaultItemChange::operator=(const VaultItemChange&) = default;
++VaultItemChange& VaultItemChange::operator=(VaultItemChange&&) = default;
++VaultItemChange::~VaultItemChange() = default;
++
++std::vector<VaultItem> ListVaultItems(const Records& records) {
++  std::vector<VaultItem> items;
++  for (const Id& id : records.List()) {
++    const Records::Value* sealed = records.Get(id, kSealedField);
++    if (!sealed) {
++      continue;
++    }
++    VaultItem& item = items.emplace_back();
++    item.id = id;
++    item.sealed = *sealed;
++    item.stamp = *records.GetStamp(id, kSealedField);
++  }
++  for (const auto& [id, stamp] : records.ListDeleted()) {
++    items.emplace_back().id = id;
++  }
++  return items;
++}
++
++std::optional<Stamp> ChangeVaultItem(Records& records,
++                                     VaultItemChange change,
++                                     uint64_t unix_milliseconds) {
++  const auto used = [&] {
++    return records.Has(change.id) ? records.GetStamp(change.id, kSealedField)
++                                  : std::nullopt;
++  };
++  const std::optional<Stamp> other = used();
++  if (!change.sealed) {
++    if (other && other == change.seen) {
++      records.Delete(change.id, unix_milliseconds);
++    }
++    return used();
++  }
++  std::optional<Records::Value> other_sealed;
++  if (change.use_other && other) {
++    other_sealed = *records.Get(change.id, kSealedField);
++  }
++  records.SetAfter(change.id, kSealedField, std::move(*change.sealed),
++                   change.seen, unix_milliseconds);
++  if (other_sealed) {
++    records.SetAfter(change.id, kSealedField, std::move(*other_sealed), other,
++                     unix_milliseconds);
++  }
++  return used();
++}
++
++}  // namespace stainless_sync
+diff --git a/components/stainless_sync/vault_items.h b/components/stainless_sync/vault_items.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..aaa55df8ff64373f6d9c3d38790d63a6f96b62da
+--- /dev/null
++++ b/components/stainless_sync/vault_items.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_SYNC_VAULT_ITEMS_H_
++#define COMPONENTS_STAINLESS_SYNC_VAULT_ITEMS_H_
++
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include "components/stainless_sync/records.h"
++#include "components/stainless_sync/types.h"
++
++namespace stainless_sync {
++
++// The items of the vault as records. Only an open vault can read their content.
++
++struct VaultItem {
++  VaultItem();
++  VaultItem(const VaultItem&);
++  VaultItem(VaultItem&&);
++  VaultItem& operator=(const VaultItem&);
++  VaultItem& operator=(VaultItem&&);
++  ~VaultItem();
++  bool operator==(const VaultItem&) const;
++
++  Id id = {};
++  // Nothing if it is deleted.
++  std::optional<std::vector<uint8_t>> sealed;
++  // When that content was written.
++  Stamp stamp;
++};
++
++// What a vault wants to change, from what it knew when it was merged last.
++struct VaultItemChange {
++  VaultItemChange();
++  VaultItemChange(const VaultItemChange&);
++  VaultItemChange(VaultItemChange&&);
++  VaultItemChange& operator=(const VaultItemChange&);
++  VaultItemChange& operator=(VaultItemChange&&);
++  ~VaultItemChange();
++
++  Id id = {};
++  // Nothing deletes the item.
++  std::optional<std::vector<uint8_t>> sealed;
++  // The write that the vault merged last. Later ones become conflicts, or are
++  // stronger than a deletion.
++  std::optional<Stamp> seen;
++  // The other version was changed later. It stays the one that is used, and
++  // `sealed` is listed as a conflict.
++  bool use_other = false;
++};
++
++std::vector<VaultItem> ListVaultItems(const Records& records);
++
++// Returns when the content that is used now was written. Returns nothing if the
++// item is deleted.
++std::optional<Stamp> ChangeVaultItem(Records& records,
++                                     VaultItemChange change,
++                                     uint64_t unix_milliseconds);
++
++}  // namespace stainless_sync
++
++#endif  // COMPONENTS_STAINLESS_SYNC_VAULT_ITEMS_H_
+diff --git a/components/stainless_sync/vault_items_unittest.cc b/components/stainless_sync/vault_items_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6fa21e6def16c77fcd38ca107ef5c6b617f58b8d
+--- /dev/null
++++ b/components/stainless_sync/vault_items_unittest.cc
+@@ -0,0 +1,391 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_sync/vault_items.h"
++
++#include <map>
++#include <random>
++#include <string>
++#include <string_view>
++
++#include "base/containers/span.h"
++#include "components/stainless_vault/sync_merge.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++using stainless_vault::ItemStamp;
++using stainless_vault::MergedItems;
++using stainless_vault::MergeStep;
++using stainless_vault::SyncedItem;
++
++constexpr Id kItem = {1};
++
++std::vector<uint8_t> Bytes(std::string_view text) {
++  return std::vector<uint8_t>(text.begin(), text.end());
++}
++
++ItemStamp ToItemStamp(const Stamp& stamp) {
++  return {.time = stamp.time, .device = stamp.device};
++}
++
++Stamp ToStamp(const ItemStamp& stamp) {
++  return {.time = stamp.time, .device = stamp.device};
++}
++
++// What the server keeps, in its order.
++using Log = std::vector<std::pair<Id, std::vector<uint8_t>>>;
++
++// A vault without encryption, and the records that sync has of it.
++struct Device {
++  struct Item {
++    uint64_t version = 0;
++    uint64_t modified = 0;
++    // The time comes first, so that both sides know it.
++    std::string content;
++  };
++
++  explicit Device(uint8_t number) : id({number}), records(id) {}
++
++  void Edit(const Id& item_id, std::string_view text, uint64_t now) {
++    Item& item = items[item_id];
++    // Versions go on after a deletion, as an index of the vault does not know
++    // the old one.
++    item.version = ++last_version;
++    item.modified = now;
++    item.content = std::to_string(now) + ":" + std::string(text);
++  }
++
++  void Sync(Log& log) {
++    for (; read < log.size(); ++read) {
++      if (log[read].first != id) {
++        ASSERT_TRUE(
++            records.ApplyBatch(log[read].first, log[read].second).has_value());
++      }
++    }
++    while (const auto batch = records.NextBatch()) {
++      log.emplace_back(id, batch->content);
++      records.MarkSent(*batch);
++    }
++    read = log.size();
++  }
++
++  void Send(const Id& item_id, bool use_other, uint64_t now) {
++    VaultItemChange change;
++    change.id = item_id;
++    change.use_other = use_other;
++    if (const auto known = merged.find(item_id); known != merged.end()) {
++      change.seen = ToStamp(known->second.stamp);
++    }
++    const auto item = items.find(item_id);
++    if (item != items.end()) {
++      change.sealed = Bytes(item->second.content);
++    }
++    const auto stamp = ChangeVaultItem(records, std::move(change), now);
++    if (item == items.end()) {
++      EXPECT_FALSE(stamp);
++      merged.erase(item_id);
++    } else {
++      ASSERT_TRUE(stamp);
++      merged[item_id] = {item->second.version, ToItemStamp(*stamp)};
++    }
++  }
++
++  void Take(const VaultItem& other) {
++    Item& item = items[other.id];
++    item.version = ++last_version;
++    item.content.assign(other.sealed->begin(), other.sealed->end());
++    item.modified = std::stoull(item.content);
++    merged[other.id] = {item.version, ToItemStamp(other.stamp)};
++  }
++
++  void Compare(const VaultItem& other, uint64_t now) {
++    Item& item = items[other.id];
++    const std::string theirs(other.sealed->begin(), other.sealed->end());
++    if (theirs == item.content) {
++      merged[other.id] = {item.version, ToItemStamp(other.stamp)};
++      return;
++    }
++    const std::string mine = item.content;
++    const bool use_other = std::stoull(theirs) >= item.modified;
++    Send(other.id, use_other, now);
++    if (use_other) {
++      const ItemStamp stamp = merged[other.id].stamp;
++      Take(other);
++      merged[other.id].stamp = stamp;
++    }
++    // Neither version is lost.
++    EXPECT_EQ(Used(other.id), use_other ? theirs : mine);
++    EXPECT_TRUE(IsConflict(other.id, use_other ? mine : theirs));
++  }
++
++  // Returns whether there was anything to do.
++  bool Merge(uint64_t now) {
++    std::map<Id, VaultItem> synced;
++    for (VaultItem& item : ListVaultItems(records)) {
++      synced[item.id] = std::move(item);
++    }
++    std::set<Id> ids;
++    for (const auto& [item_id, item] : synced) {
++      ids.insert(item_id);
++    }
++    for (const auto& [item_id, item] : items) {
++      ids.insert(item_id);
++    }
++    for (const auto& [item_id, item] : merged) {
++      ids.insert(item_id);
++    }
++    bool changed = false;
++    for (const Id& item_id : ids) {
++      const auto here = items.find(item_id);
++      const auto there = synced.find(item_id);
++      const auto known = merged.find(item_id);
++      const MergeStep step = NextMergeStep(
++          here == items.end() ? std::nullopt
++                              : std::make_optional(here->second.version),
++          there == synced.end()
++              ? std::nullopt
++              : std::make_optional(
++                    SyncedItem{.deleted = !there->second.sealed,
++                               .stamp = ToItemStamp(there->second.stamp)}),
++          known == merged.end() ? std::nullopt
++                                : std::make_optional(known->second));
++      changed |= step != MergeStep::kNothing;
++      switch (step) {
++        case MergeStep::kNothing:
++          break;
++        case MergeStep::kSend:
++        case MergeStep::kSendDeletion:
++          Send(item_id, false, now);
++          break;
++        case MergeStep::kTake:
++          Take(there->second);
++          break;
++        case MergeStep::kRemove:
++          items.erase(item_id);
++          merged.erase(item_id);
++          break;
++        case MergeStep::kCompare:
++          Compare(there->second, now);
++          break;
++        case MergeStep::kForget:
++          merged.erase(item_id);
++          break;
++      }
++    }
++    return changed;
++  }
++
++  std::string Used(const Id& item_id) const {
++    for (const VaultItem& item : ListVaultItems(records)) {
++      if (item.id == item_id && item.sealed) {
++        return std::string(item.sealed->begin(), item.sealed->end());
++      }
++    }
++    return "";
++  }
++
++  bool IsConflict(const Id& item_id, std::string_view content) const {
++    for (const Records::Conflict& conflict : records.Conflicts()) {
++      if (conflict.record == item_id && conflict.value == Bytes(content)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  std::map<Id, std::string> Contents() const {
++    std::map<Id, std::string> contents;
++    for (const auto& [item_id, item] : items) {
++      contents[item_id] = item.content;
++    }
++    return contents;
++  }
++
++  Id id;
++  Records records;
++  std::map<Id, Item> items;
++  MergedItems merged;
++  size_t read = 0;
++  uint64_t last_version = 0;
++};
++
++class StainlessSyncVaultItemsTest : public testing::Test {
++ protected:
++  // Until all have everything.
++  void SyncAll() {
++    for (int i = 0; i < 4; ++i) {
++      for (Device* device : {&a_, &b_}) {
++        device->Sync(log_);
++        device->Merge(100);
++        device->Sync(log_);
++      }
++    }
++    EXPECT_FALSE(a_.Merge(100));
++    EXPECT_FALSE(b_.Merge(100));
++    EXPECT_EQ(a_.Contents(), b_.Contents());
++  }
++
++  Device a_{1};
++  Device b_{2};
++  Log log_;
++};
++
++TEST_F(StainlessSyncVaultItemsTest, ChangesAndDeletionsReachTheOther) {
++  a_.Edit(kItem, "one", 1);
++  SyncAll();
++  EXPECT_EQ(b_.items[kItem].content, "1:one");
++  b_.Edit(kItem, "two", 2);
++  SyncAll();
++  EXPECT_EQ(a_.items[kItem].content, "2:two");
++  EXPECT_TRUE(a_.records.Conflicts().empty());
++  a_.items.erase(kItem);
++  SyncAll();
++  EXPECT_TRUE(b_.items.empty());
++  EXPECT_TRUE(a_.merged.empty());
++}
++
++TEST_F(StainlessSyncVaultItemsTest, TheLaterChangeIsUsedAndTheOtherListed) {
++  // Whoever merges first, and whoever changed it later.
++  for (const auto& [a_time, b_time] : {std::pair(10, 20), {40, 30}}) {
++    a_.Edit(kItem, "start", 1);
++    SyncAll();
++    a_.Edit(kItem, "a", a_time);
++    b_.Edit(kItem, "b", b_time);
++    SyncAll();
++    const std::string a = std::to_string(a_time) + ":a";
++    const std::string b = std::to_string(b_time) + ":b";
++    const bool a_is_later = a_time > b_time;
++    EXPECT_EQ(b_.items[kItem].content, a_is_later ? a : b);
++    EXPECT_TRUE(a_.IsConflict(kItem, a_is_later ? b : a));
++    EXPECT_TRUE(b_.IsConflict(kItem, a_is_later ? b : a));
++  }
++}
++
++TEST_F(StainlessSyncVaultItemsTest, TheUsedVersionIsNoConflictLater) {
++  a_.Edit(kItem, "start", 1);
++  SyncAll();
++  // The vault that merges last has the older change.
++  a_.Edit(kItem, "a", 20);
++  b_.Edit(kItem, "b", 10);
++  SyncAll();
++  a_.Edit(kItem, "c", 30);
++  SyncAll();
++  EXPECT_EQ(b_.items[kItem].content, "30:c");
++  // Only what was not used before stays listed.
++  ASSERT_EQ(b_.records.Conflicts().size(), 1u);
++  EXPECT_TRUE(b_.IsConflict(kItem, "10:b"));
++}
++
++TEST_F(StainlessSyncVaultItemsTest, AChangeIsStrongerThanADeletion) {
++  a_.Edit(kItem, "one", 1);
++  SyncAll();
++  // The deletion comes first, and then the change.
++  a_.items.erase(kItem);
++  b_.Edit(kItem, "two", 2);
++  SyncAll();
++  EXPECT_EQ(a_.items[kItem].content, "2:two");
++  // The other way round.
++  b_.items.erase(kItem);
++  a_.Edit(kItem, "three", 3);
++  SyncAll();
++  EXPECT_EQ(b_.items[kItem].content, "3:three");
++}
++
++// The records can get newer while the vault decides.
++TEST_F(StainlessSyncVaultItemsTest, DoesNotDeleteWhatTheVaultDidNotSee) {
++  a_.Edit(kItem, "one", 1);
++  SyncAll();
++  const auto seen = a_.records.GetStamp(kItem, 1);
++  b_.Edit(kItem, "two", 2);
++  b_.Merge(50);
++  b_.Sync(log_);
++  a_.Sync(log_);
++  VaultItemChange deletion;
++  deletion.id = kItem;
++  deletion.seen = seen;
++  EXPECT_TRUE(ChangeVaultItem(a_.records, deletion, 60));
++  EXPECT_EQ(a_.Used(kItem), "2:two");
++}
++
++// The browser can end after sync has the change and before the vault's file has
++// what was merged.
++TEST_F(StainlessSyncVaultItemsTest, SurvivesForgettingWhatWasMerged) {
++  a_.Edit(kItem, "one", 1);
++  SyncAll();
++  const MergedItems before = a_.merged;
++  a_.Edit(kItem, "two", 2);
++  a_.Merge(50);
++  a_.merged = before;
++  SyncAll();
++  EXPECT_EQ(b_.items[kItem].content, "2:two");
++  a_.merged.clear();
++  SyncAll();
++  EXPECT_TRUE(a_.records.Conflicts().empty());
++}
++
++TEST(StainlessSyncVaultConvergenceTest, AllVaultsEndWithTheSame) {
++  for (uint32_t seed = 0; seed < 300; ++seed) {
++    SCOPED_TRACE(seed);
++    std::mt19937 random(seed);
++    const auto pick = [&](uint32_t count) { return random() % count; };
++    std::vector<Device> devices;
++    for (uint8_t i = 1; i <= 3; ++i) {
++      devices.emplace_back(i);
++    }
++    Log log;
++    std::set<Id> deleted;
++    std::set<Id> made;
++    uint64_t now = 1000;
++    for (int i = 0; i < 120; ++i) {
++      now += pick(3);
++      Device& device = devices[pick(3)];
++      const Id item = {static_cast<uint8_t>(1 + pick(6))};
++      switch (pick(8)) {
++        case 0:
++        case 1:
++        case 2:
++          device.Edit(item, std::to_string(device.id[0]), now);
++          made.insert(item);
++          break;
++        case 3:
++          if (device.items.erase(item)) {
++            deleted.insert(item);
++          }
++          break;
++        case 4:
++        case 5:
++          device.Merge(now);
++          break;
++        default:
++          device.Sync(log);
++      }
++    }
++    // One round can make a conflict that the next one has to read.
++    for (int i = 0; i < 4; ++i) {
++      for (Device& device : devices) {
++        device.Sync(log);
++        device.Merge(++now);
++        device.Sync(log);
++      }
++    }
++    for (Device& device : devices) {
++      EXPECT_FALSE(device.Merge(now));
++      EXPECT_EQ(device.Contents(), devices[0].Contents());
++      EXPECT_EQ(device.records.WriteSnapshot(),
++                devices[0].records.WriteSnapshot());
++      for (const auto& [item_id, item] : device.items) {
++        EXPECT_EQ(device.Used(item_id), item.content);
++      }
++      for (const Id& item : made) {
++        EXPECT_TRUE(deleted.contains(item) || device.items.contains(item));
++      }
++    }
++    if (testing::Test::HasFailure()) {
++      return;
++    }
++  }
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index a65ebee1bc8a24cce06157138a3ef95b4565de91..f30c43ee3a379ba7020a106ba9c5ae32d1f6c658 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -19,6 +19,8 @@ source_set("stainless_vault") {
+     "shared_key.h",
+     "slot.cc",
+     "slot.h",
++    "sync_merge.cc",
++    "sync_merge.h",
+     "vault.cc",
+     "vault.h",
+   ]
+@@ -106,6 +108,7 @@ source_set("unit_tests") {
+     "recovery_key_unittest.cc",
+     "shared_key_unittest.cc",
+     "slot_unittest.cc",
++    "sync_merge_unittest.cc",
+     "vault_fuzz_unittest.cc",
+     "vault_store_unittest.cc",
+     "vault_unittest.cc",
+diff --git a/components/stainless_vault/sync_merge.cc b/components/stainless_vault/sync_merge.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..979edd2ce9b5397ac479ae19c6b1c1aa5ff1989a
+--- /dev/null
++++ b/components/stainless_vault/sync_merge.cc
+@@ -0,0 +1,29 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/sync_merge.h"
++
++namespace stainless_vault {
++
++MergeStep NextMergeStep(std::optional<uint64_t> version,
++                        const std::optional<SyncedItem>& synced,
++                        const std::optional<MergedItem>& merged) {
++  const bool is_synced = synced && !synced->deleted;
++  if (!version) {
++    if (!is_synced) {
++      return merged ? MergeStep::kForget : MergeStep::kNothing;
++    }
++    return merged && merged->stamp == synced->stamp ? MergeStep::kSendDeletion
++                                                    : MergeStep::kTake;
++  }
++  const bool changed_here = !merged || merged->version != *version;
++  if (!is_synced) {
++    return synced && !changed_here ? MergeStep::kRemove : MergeStep::kSend;
++  }
++  const bool changed_there = !merged || merged->stamp != synced->stamp;
++  if (changed_here) {
++    return changed_there ? MergeStep::kCompare : MergeStep::kSend;
++  }
++  return changed_there ? MergeStep::kTake : MergeStep::kNothing;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/sync_merge.h b/components/stainless_vault/sync_merge.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d1d645e235927196f43bb90f07396ed49c2d0a4
+--- /dev/null
++++ b/components/stainless_vault/sync_merge.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_SYNC_MERGE_H_
++#define COMPONENTS_STAINLESS_VAULT_SYNC_MERGE_H_
++
++#include <array>
++#include <compare>
++#include <cstdint>
++#include <map>
++#include <optional>
++
++#include "components/stainless_vault/vault.h"
++
++namespace stainless_vault {
++
++// How a vault and what sync has are brought together. A vault can be locked
++// while other devices change things, so it remembers what it merged last. From
++// that it knows on which side an item changed.
++
++// Which write of an item sync uses: when, and by which device.
++struct ItemStamp {
++  auto operator<=>(const ItemStamp&) const = default;
++
++  uint64_t time = 0;
++  std::array<uint8_t, 16> device = {};
++};
++
++struct MergedItem {
++  bool operator==(const MergedItem&) const = default;
++
++  // What the vault had then.
++  uint64_t version = 0;
++  // What sync had then.
++  ItemStamp stamp;
++};
++using MergedItems = std::map<ItemId, MergedItem>;
++
++// What sync has of an item now.
++struct SyncedItem {
++  bool deleted = false;
++  // Unless it is deleted.
++  ItemStamp stamp;
++};
++
++enum class MergeStep {
++  kNothing,
++  // Send the vault's version, or that it was deleted.
++  kSend,
++  kSendDeletion,
++  // Put the other version into the vault, or remove the item.
++  kTake,
++  kRemove,
++  // Both sides changed. If the content is the same, only remember it. Otherwise
++  // the version that was changed later is used, and the other one is listed as
++  // a conflict.
++  kCompare,
++  // The item is gone on both sides.
++  kForget,
++};
++
++// `version` is what the vault has now, or nothing if it does not have the item.
++//
++// When it is not clear what happened, the item stays: a change is stronger than
++// a deletion, and nothing is removed only because sync does not know it.
++MergeStep NextMergeStep(std::optional<uint64_t> version,
++                        const std::optional<SyncedItem>& synced,
++                        const std::optional<MergedItem>& merged);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_SYNC_MERGE_H_
+diff --git a/components/stainless_vault/sync_merge_unittest.cc b/components/stainless_vault/sync_merge_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5164289f341991084366d2db236aa97ef07d3430
+--- /dev/null
++++ b/components/stainless_vault/sync_merge_unittest.cc
+@@ -0,0 +1,54 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/sync_merge.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++// The simulation with several devices is in
++// components/stainless_sync/vault_items_unittest.cc.
++
++constexpr ItemStamp kOld = {.time = 5, .device = {1}};
++constexpr MergedItem kMerged = {.version = 3, .stamp = kOld};
++constexpr SyncedItem kSame = {.stamp = kOld};
++constexpr SyncedItem kDeleted = {.deleted = true};
++
++TEST(StainlessVaultSyncMergeTest, ItemsThatWereMerged) {
++  EXPECT_EQ(NextMergeStep(3, kSame, kMerged), MergeStep::kNothing);
++  EXPECT_EQ(NextMergeStep(4, kSame, kMerged), MergeStep::kSend);
++  EXPECT_EQ(NextMergeStep(std::nullopt, kSame, kMerged),
++            MergeStep::kSendDeletion);
++  EXPECT_EQ(NextMergeStep(3, kDeleted, kMerged), MergeStep::kRemove);
++  EXPECT_EQ(NextMergeStep(std::nullopt, kDeleted, kMerged), MergeStep::kForget);
++  // The same time, but by another device.
++  for (const ItemStamp& stamp :
++       {ItemStamp{.time = 6, .device = {1}}, {.time = 5, .device = {2}}}) {
++    const SyncedItem changed = {.stamp = stamp};
++    EXPECT_EQ(NextMergeStep(3, changed, kMerged), MergeStep::kTake);
++    EXPECT_EQ(NextMergeStep(4, changed, kMerged), MergeStep::kCompare);
++  }
++}
++
++TEST(StainlessVaultSyncMergeTest, AChangeIsStrongerThanADeletion) {
++  EXPECT_EQ(NextMergeStep(4, kDeleted, kMerged), MergeStep::kSend);
++  const SyncedItem changed = {.stamp = {.time = 6}};
++  EXPECT_EQ(NextMergeStep(std::nullopt, changed, kMerged), MergeStep::kTake);
++}
++
++// From a copy of the vault's file, or with a new group.
++TEST(StainlessVaultSyncMergeTest, KeepsWhatIsNotClear) {
++  EXPECT_EQ(NextMergeStep(3, std::nullopt, kMerged), MergeStep::kSend);
++  EXPECT_EQ(NextMergeStep(3, std::nullopt, std::nullopt), MergeStep::kSend);
++  EXPECT_EQ(NextMergeStep(3, kDeleted, std::nullopt), MergeStep::kSend);
++  EXPECT_EQ(NextMergeStep(3, kSame, std::nullopt), MergeStep::kCompare);
++  EXPECT_EQ(NextMergeStep(std::nullopt, kSame, std::nullopt), MergeStep::kTake);
++  EXPECT_EQ(NextMergeStep(std::nullopt, kDeleted, std::nullopt),
++            MergeStep::kNothing);
++  EXPECT_EQ(NextMergeStep(std::nullopt, std::nullopt, kMerged),
++            MergeStep::kForget);
++}
++
++}  // namespace
++}  // namespace stainless_vault
