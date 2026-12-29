@@ -276,9 +276,10 @@ and encrypted with AES-256-GCM. The ID of the item and of the key are authentica
   what changed here, what changed elsewhere, and what changed in both. This list is sealed and in the vault's file, in a
   table of its own that older versions leave alone.
 - If one item changed on two devices, the later version is used and the vault's page lists the other, for 90 days.
-  Nothing about it appears outside the vault.
+  Nothing about it appears outside the vault. The page offers the version in use, the other one, or both as two items.
+  Passkeys, SSH keys and client certificates cannot be there twice.
 - Deleting works as for [other data](#deleting), also the question before large deletions. Deleted items can be brought
-  back for 30 days, on the vault's page only.
+  back for 30 days, on the vault's page only. Until then sync keeps them, encrypted.
 - Passkeys that are only on one Mac do not move. Neither do items above 60 KiB. The page says which ones stay behind.
 
 The other devices of the group can see how many items there are, their rough sizes and when they change, also without
