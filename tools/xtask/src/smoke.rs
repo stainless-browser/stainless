@@ -1584,14 +1584,15 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         !file.exists(),
         "The group was saved before its recovery key was confirmed"
     );
-    run(
+    let recovery_key = run(
         "confirming the recovery key",
         r#"
         $('invitation').value = '0'.repeat(32);
         for (const input of $('groups').querySelectorAll('input')) input.value = 'UUUU';
         submit('confirm');
         await until(() => status().includes('does not match'));
-        const key = $('recovery-key').textContent.split('-');
+        const text = $('recovery-key').textContent;
+        const key = text.split('-');
         for (const field of $('groups').querySelectorAll('label')) {
             const [group] = field.textContent.match(/\d+/);
             field.querySelector('input').value = key[group - 1].toLowerCase();
@@ -1604,7 +1605,7 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         if ($('recovery-key').textContent || $('invitation').value) {
             throw new Error('The page kept the recovery key or the invitation');
         }
-        return {};
+        return {text};
     "#,
     )?;
     ensure!(
@@ -1720,16 +1721,19 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
     );
     driver.post(session, "/url", json!({"url": "stainless://sync/"}))?;
     driver.post(session, "/refresh", json!({}))?;
-    run(
-        "turning it off",
-        r#"
-        await until(() => document.body.dataset.engine === 'up_to_date');
-        await until(() => $('devices').textContent === 'It is the only device.');
-        $('turn-off-now').click();
-        await until(() => state() === 'off' && status() === 'Sync is off.');
-        return {};
-    "#,
-    )?;
+    let turn_off = || {
+        run(
+            "turning it off",
+            r#"
+            await until(() => document.body.dataset.engine === 'up_to_date');
+            await until(() => $('devices').textContent === 'It is the only device.');
+            $('turn-off-now').click();
+            await until(() => state() === 'off' && status() === 'Sync is off.');
+            return {};
+        "#,
+        )
+    };
+    turn_off()?;
     ensure!(!file.exists(), "Turning sync off left its file");
     until("its process to end", &|| Ok(workers()? == 0))?;
     // The bookmarks stay.
@@ -1737,6 +1741,50 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
     until("the settings without sync", &|| {
         Ok(agreed_font_size()?.is_null())
     })?;
+
+    let delete_bookmark = || -> Result<()> {
+        driver.post(session, "/url", json!({"url": "chrome://bookmarks/"}))?;
+        let deleted = driver.post(
+            session,
+            "/execute/async",
+            json!({
+                "script": r#"
+                    const [title, done] = arguments;
+                    chrome.bookmarks.search({title})
+                        .then(([node]) => chrome.bookmarks.remove(node.id))
+                        .then(() => done({}), error => done({error: String(error)}));
+                "#,
+                "args": [SYNCED_BOOKMARK]
+            }),
+        )?;
+        ensure!(deleted["error"].is_null(), "Cannot delete it: {deleted}");
+        Ok(())
+    };
+
+    // As if this were a new Mac, and the one that made the group were lost.
+    delete_bookmark()?;
+    driver.post(session, "/url", json!({"url": "stainless://sync/"}))?;
+    run(
+        "bringing the group back",
+        &r#"
+        $('recover-server').value = address;
+        $('recover-name').value = 'Synthetic Mac';
+        $('recover-key').value = KEY.slice(1);
+        submit('recover');
+        await until(() => state() === 'off' && status().includes('recovery key has a typing mistake'));
+        $('recover-key').value = KEY.toLowerCase();
+        submit('recover');
+        await until(() => status().includes('Your synced data is back'));
+        await until(() => document.body.dataset.engine === 'up_to_date');
+        if ($('recover-key').value) throw new Error('The page kept the recovery key');
+        const devices = $('device-list').children;
+        await until(() => devices.length === 1 && devices[0].innerText.startsWith('Synthetic Mac (this Mac)'));
+        return {};
+    "#
+        .replace("KEY", &recovery_key["text"].to_string()),
+    )?;
+    until("the bookmark from the server", &|| stored(true))?;
+    turn_off()?;
 
     // Now as the second device. Adding one from the page needs Touch ID.
     let mut first = Device::create(
@@ -1795,21 +1843,7 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         Ok(batches()? > before)
     })?;
     until("the bookmarks after joining", &|| stored(true))?;
-    driver.post(session, "/url", json!({"url": "chrome://bookmarks/"}))?;
-    let deleted = driver.post(
-        session,
-        "/execute/async",
-        json!({
-            "script": r#"
-                const [title, done] = arguments;
-                chrome.bookmarks.search({title})
-                    .then(([node]) => chrome.bookmarks.remove(node.id))
-                    .then(() => done({}), error => done({error: String(error)}));
-            "#,
-            "args": [SYNCED_BOOKMARK]
-        }),
-    )?;
-    ensure!(deleted["error"].is_null(), "Cannot delete it: {deleted}");
+    delete_bookmark()?;
     driver.post(session, "/url", json!({"url": "stainless://sync/"}))?;
     // It is sent after 10 seconds, in which the user can undo it.
     run(
