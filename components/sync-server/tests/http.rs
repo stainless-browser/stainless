@@ -7,10 +7,11 @@ use stainless_sync::{
     Opened, Page, PairingCode, Position, Progress, RecoveryKey, Request, Sealed, SecretKeys,
     decode_list, to_hex,
 };
-use stainless_sync_server::{Dashboard, Limits, Settings, Store, serve, unix_seconds};
+use stainless_sync_server::{Dashboard, Limits, Settings, Store, is_postgres, serve, unix_seconds};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const PASSWORD: &str = "a synthetic password";
@@ -22,19 +23,52 @@ fn new_keys() -> SecretKeys {
     SecretKeys::from_device_secret(&secret).unwrap()
 }
 
+/// Set it to the address of an empty PostgreSQL to run the tests with it instead of SQLite.
+const POSTGRES: &str = "STAINLESS_SYNC_TEST_POSTGRES";
+
+fn postgres_client(address: &str) -> postgres::Client {
+    postgres::Client::connect(address, postgres::NoTls).unwrap()
+}
+
+/// Each server has a database of its own. They stay until PostgreSQL is thrown away.
+fn new_postgres_database() -> Option<String> {
+    let address = std::env::var(POSTGRES).ok()?;
+    let mut random = [0; 8];
+    aws_lc_rs::rand::fill(&mut random).unwrap();
+    let name = format!("sync_{}", to_hex(&random));
+    postgres_client(&address)
+        .batch_execute(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    Some(format!("{address}/{name}"))
+}
+
 struct Server {
     url: String,
     dashboard: String,
+    database: String,
     folder: tempfile::TempDir,
 }
 
 impl Server {
     /// Runs until the test process ends.
     fn start(limits: Limits) -> Self {
+        match new_postgres_database() {
+            Some(database) => Self::start_with(limits, tempfile::tempdir().unwrap(), database),
+            None => Self::start_with_file(limits),
+        }
+    }
+
+    fn start_with_file(limits: Limits) -> Self {
         let folder = tempfile::tempdir().unwrap();
+        let database = folder.path().join("sync.db").to_str().unwrap().into();
+        Self::start_with(limits, folder, database)
+    }
+
+    fn start_with(limits: Limits, folder: tempfile::TempDir, database: String) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let store = Store::open(&folder.path().join("sync.db")).unwrap();
+        let mut store = Store::connect(&database).unwrap();
+        store.lock_for_server().unwrap();
         let settings = Settings {
             url: url.clone(),
             limits,
@@ -46,6 +80,7 @@ impl Server {
         Self {
             url,
             dashboard,
+            database,
             folder,
         }
     }
@@ -72,12 +107,27 @@ impl Server {
         answer.text().unwrap()
     }
 
-    fn database(&self) -> PathBuf {
-        self.folder.path().join("sync.db")
+    /// Everything that the database has, also what SQLite has not moved to the main file.
+    fn stored(&self) -> Vec<u8> {
+        if !is_postgres(&self.database) {
+            return std::fs::read_dir(self.folder.path())
+                .unwrap()
+                .flat_map(|file| std::fs::read(file.unwrap().path()).unwrap())
+                .collect();
+        }
+        let mut stored = Vec::new();
+        let mut client = postgres_client(&self.database);
+        let tables = "SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'";
+        for table in client.query(tables, &[]).unwrap() {
+            let copy = format!("COPY {} TO STDOUT (FORMAT binary)", table.get::<_, &str>(0));
+            let mut rows = client.copy_out(&copy).unwrap();
+            rows.read_to_end(&mut stored).unwrap();
+        }
+        stored
     }
 
     fn invite(&self, now: u64) -> String {
-        Store::open(&self.database()).unwrap().invite(now).unwrap()
+        Store::connect(&self.database).unwrap().invite(now).unwrap()
     }
 
     fn create(&self, invitation: &str, entry: &Entry) -> StatusCode {
@@ -256,14 +306,6 @@ impl Device {
     }
 }
 
-/// All bytes of the database, also those that SQLite has not moved to the main file.
-fn files(folder: &Path) -> Vec<u8> {
-    std::fs::read_dir(folder)
-        .unwrap()
-        .flat_map(|file| std::fs::read(file.unwrap().path()).unwrap())
-        .collect()
-}
-
 fn contains(bytes: &[u8], part: &[u8]) -> bool {
     bytes.windows(part.len()).any(|window| window == part)
 }
@@ -287,7 +329,7 @@ fn two_devices_sync_and_the_server_learns_nothing() {
     assert_eq!(second.receive(), Vec::<Vec<u8>>::new());
     assert_eq!(first.receive(), expected);
 
-    let stored = files(server.folder.path());
+    let stored = server.stored();
     assert!(contains(&stored, &first.keys.id()));
     assert!(!contains(&stored, MARKER));
     assert!(!contains(&stored, b"synthetic"));
@@ -559,20 +601,24 @@ fn a_deleted_group_leaves_nothing() {
     let status = device.snapshot(Kind::Bookmarks, &[(&device, 1)]);
     assert_eq!(status, StatusCode::NO_CONTENT);
     let id = *device.group.id();
-    assert!(contains(&files(server.folder.path()), &id));
+    assert!(contains(&server.stored(), &id));
     let status = device
         .request(Method::DELETE, "/v1/group", Vec::new())
         .status();
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(device.get("/v1/entries").status(), StatusCode::UNAUTHORIZED);
-    assert!(!contains(&files(server.folder.path()), &id));
+    assert!(!contains(&server.stored(), &id));
 }
 
 #[test]
 fn the_database_is_private_and_not_from_a_newer_server() {
     use std::os::unix::fs::PermissionsExt;
-    let server = Server::start(Limits::default());
-    let mode = server.database().metadata().unwrap().permissions().mode();
+    let server = Server::start_with_file(Limits::default());
+    let mode = Path::new(&server.database)
+        .metadata()
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o600);
 
     let folder = tempfile::tempdir().unwrap();
@@ -774,7 +820,7 @@ fn a_blocked_device_waits_until_it_is_allowed_again() {
 
 #[test]
 fn a_downloaded_backup_works_on_another_server() {
-    let server = Server::start(Limits::default());
+    let server = Server::start_with_file(Limits::default());
     let mut device = server.device();
     // More than one part of the download.
     for _ in 0..5 {
@@ -828,4 +874,43 @@ fn a_database_of_the_first_server_still_works() {
         assert!(store.group_of(&[0; 16]).is_err());
         store.set_blocked(&[0; 16], false).unwrap();
     }
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL in STAINLESS_SYNC_TEST_POSTGRES"]
+fn postgres_serves_one_server_and_may_restart() {
+    let server = Server::start_with(
+        Limits::default(),
+        tempfile::tempdir().unwrap(),
+        new_postgres_database().unwrap(),
+    );
+    let is_taken = || {
+        let mut other = Store::connect(&server.database).unwrap();
+        let error = other.lock_for_server().unwrap_err();
+        error.to_string().contains("Another sync server")
+    };
+    assert!(is_taken());
+    let mut device = server.device();
+    device.send(Kind::Bookmarks, b"before");
+
+    let mut client = postgres_client(&server.database);
+    let ended = client
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            &[],
+        )
+        .unwrap();
+    assert!(ended > 0);
+    // The first request can be the one that notices it.
+    let batch = device.next_batch(Kind::Bookmarks, b"after");
+    let sent = (0..5).any(|_| {
+        std::thread::sleep(Duration::from_millis(200));
+        device.post("/v1/batches", batch.clone()) == StatusCode::NO_CONTENT
+    });
+    assert!(sent);
+    assert!(is_taken());
+    assert!(server.page().contains("pg_dump"));
+    let backup = server.dashboard(Method::POST, "/backup");
+    assert_eq!(backup.status(), StatusCode::NOT_FOUND);
 }

@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use stainless_sync_server::{Dashboard, Limits, Settings, Store, back_up, serve, unix_seconds};
+use stainless_sync_server::{
+    Dashboard, Limits, Settings, Store, back_up, is_postgres, serve, unix_seconds,
+};
 use std::fs::OpenOptions;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::OpenOptionsExt;
@@ -11,9 +13,16 @@ use url::Url;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// The database file. It is created if it does not exist.
-    #[arg(long, env = "STAINLESS_SYNC_DATABASE", default_value = "sync.db")]
-    database: PathBuf,
+    /// The database file, which is created if it does not exist, or the address of a PostgreSQL
+    /// database, such as postgres://user:password@host/name?sslmode=require. Prefer the environment
+    /// for a password, because other users of the computer can see arguments.
+    #[arg(
+        long,
+        env = "STAINLESS_SYNC_DATABASE",
+        hide_env_values = true,
+        default_value = "sync.db"
+    )]
+    database: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -130,13 +139,20 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Invite => {
-            let invitation = Store::open(&cli.database)?.invite(unix_seconds())?;
+            let invitation = Store::connect(&cli.database)?.invite(unix_seconds())?;
             println!("{invitation}");
         }
-        Command::Backup { file } => copy_to(&cli.database, &file)?,
+        Command::Backup { file } => {
+            ensure!(
+                !is_postgres(&cli.database),
+                "Back up a PostgreSQL database with pg_dump"
+            );
+            copy_to(Path::new(&cli.database), &file)?;
+        }
         Command::Serve(options) => {
             let settings = options.settings()?;
-            let store = Store::open(&cli.database)?;
+            let mut store = Store::connect(&cli.database)?;
+            store.lock_for_server()?;
             let listener = listen(options.listen)?;
             let dashboard = options.dashboard()?;
             println!("Listening on {} for {}", options.listen, settings.url);

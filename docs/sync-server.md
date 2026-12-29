@@ -1,6 +1,6 @@
 # Sync server
 
-*The app syncs only bookmarks yet, and no release has it. This is for trying it.*
+*The app syncs bookmarks, ten settings and shortcuts, and no release has it. This is for trying it.*
 
 The server keeps the encrypted data of your devices and passes it on. It cannot read it, reset a key or add a device. The
 [sync design](sync-design.md) explains why, and the [protocol](sync-protocol.md#requests) has the requests.
@@ -48,8 +48,8 @@ this computer does not know, add `--certificate FILE.pem`. When you are done, de
 run `cargo uninstall stainless-sync-client`.
 
 Stainless built from the source can connect too: open `stainless://sync` and enter the address and an invitation. For
-another device, choose **Add a device** there, and enter the code on `stainless://sync` of the other one. Only bookmarks
-sync yet. The command-line client can join too, but it sends texts that are not bookmarks, so use a group of its own for it.
+another device, choose **Add a device** there, and enter the code on `stainless://sync` of the other one. Bookmarks,
+ten settings and keyboard shortcuts sync. The command-line client can join too, but it sends texts that are not bookmarks, so use a group of its own for it.
 
 ## Settings
 
@@ -102,6 +102,29 @@ docker compose cp server:/data/backup.db .
 ```
 
 The next backup needs another name, because it never replaces a file.
+
+## PostgreSQL
+
+The server keeps its data in one SQLite file, which is enough for many people. PostgreSQL is for those who run one anyway.
+Decide before you start: nothing moves data from one to the other.
+
+With Docker, a second file adds a PostgreSQL that only the server reaches:
+
+```sh
+echo "STAINLESS_SYNC_POSTGRES_PASSWORD=$(openssl rand -hex 16)" >> .env
+echo "COMPOSE_FILE=compose.yaml:compose.postgres.yaml" >> .env
+docker compose up -d --build
+```
+
+For your own PostgreSQL, set `STAINLESS_SYNC_DATABASE` to its address, such as
+`postgres://user:password@host/name?sslmode=require`. Without `sslmode=require`, the connection is not encrypted if
+PostgreSQL does not offer it. Its certificate must be one that the server's computer trusts. Give the server a database of
+its own.
+
+- **Back up** with `docker compose exec database pg_dump --username postgres postgres > backup.sql`. The dashboard and
+  `backup` are for SQLite only.
+- **One server** can use a database. A second one stops with an error.
+- **Deleted data** stays in the files of PostgreSQL until it cleans up. SQLite overwrites it at once.
 
 ## Without Docker
 

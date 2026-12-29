@@ -88,9 +88,13 @@ impl Server {
         work: impl FnOnce(&mut Store, &Settings) -> Answer<T> + Send + 'static,
     ) -> Answer<T> {
         let server = Arc::clone(self);
-        web::block(move || work(&mut lock(&server.store), &server.settings))
-            .await
-            .map_err(|_| anyhow!("The server is stopping"))?
+        web::block(move || {
+            let mut store = lock(&server.store);
+            store.reconnect()?;
+            work(&mut store, &server.settings)
+        })
+        .await
+        .map_err(|_| anyhow!("The server is stopping"))?
     }
 
     fn count_request(&self, group: &Id) -> Answer<()> {

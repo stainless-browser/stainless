@@ -3,13 +3,15 @@
 //! the requests.
 
 mod dashboard;
+mod database;
 mod mailbox;
 mod server;
 mod store;
 
 pub use dashboard::Dashboard;
+pub use database::back_up;
 pub use server::{Limits, Settings, serve};
-pub use store::{Refusal, Store, back_up};
+pub use store::{Refusal, Store, is_postgres};
 
 pub fn unix_seconds() -> u64 {
     std::time::SystemTime::now()
