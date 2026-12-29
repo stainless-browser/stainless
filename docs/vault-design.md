@@ -84,6 +84,8 @@ network service cannot get it.
 | `List()` | Titles, user names and sites, without secrets |
 | `Put(item)`, `Remove(item)`, `ReplaceSlots(…)` | Ciphertext to write |
 | `StartSharing()`, `LoadSharing(row)` | Ciphertext to write; whether the row could be read. For sync, not used yet |
+| `AskForKeys()`, `StopSharing()`, `AcceptKeys(keys)` | Ciphertext to write. For sync, not used yet |
+| `CheckSharing(vaults, keys)`, `LetVaultIn(vault)` | Public keys and wrapped keys for sync, and which vaults wait. For sync, not used yet |
 | `StartMerge(items)`, `FinishMerge(stamps, keep)` | Ciphertext for sync, and which items to remove or cannot move; ciphertext to write. For sync, not used yet |
 | `FindPasswords(origin)`, `GetHandle(item, field, action)` | Handles |
 | `Use(handle, action, origin)` | Only what the action needs |
@@ -176,6 +178,8 @@ index of all items and their versions.
 - `VaultBridge` in the browser process merges an open vault with sync, a second after one of them changes. It only sees
   ciphertext. Sync saves first and the vault's file second, so a merge can stop anywhere. If others deleted more than 50
   items, or more than a quarter and at least 10, it waits for the user's answer. Nothing in the app starts sharing yet.
+- A vault gets the shared keys from another one, after the user agreed on both devices. The worker compares what sync has
+  about all vaults with its own, and says what to write and which vaults wait. The browser only moves the bytes.
 - An unknown format or a damaged header is refused, never repaired or reset. A damaged item is reported and
   the others stay usable.
 - Backups and update snapshots copy the file as it is. On another Mac the enclave slot does not work,

@@ -5,7 +5,7 @@ The bytes behind the [sync design](sync-design.md), for anyone who writes a clie
 [`tests/vectors.py`](../components/sync/tests/vectors.py) is a second implementation that makes the test vectors. The
 browser has a third one in C++, `components/stainless_sync` in the Chromium patches.
 
-Ready: all but how a vault gets the shared key. Its [keys and items](#items-of-the-vault) are. Until a release syncs, all of this can change without a new version number.
+Ready: all but new shared keys after a removal. Until a release syncs, all of this can change without a new version number.
 
 ## Building blocks
 
@@ -297,8 +297,22 @@ Only an open vault reads these. For all others they are bytes inside a record. W
 | The list of vaults that may get the next key, 1 to 64 | `hkdf(shared key, "", "Stainless Vault sync 1 vaults")` | `"Stainless Vault sync 1 vaults"`, ID of the shared key |
 
 The records of the vault have one field each. In field 1 is the sealed content of an item, whose ID the record has. Field
-2 is for the public keys of a vault, with the vault's ID, and field 3 for a wrapped shared key. What is in fields 2 and 3 is
-not decided yet. A device whose vault was changed names the
+2 has the public keys of a vault, and field 3 all shared keys for it. Both have the vault's ID.
+
+| Field | Content |
+| --- | --- |
+| 2 | The byte 1, the public key of the vault's key pair, and the one of its recovery slot. 65 bytes |
+| 3 | The byte 1, the number of keys in one byte, the keys, and the approval. The key for new items is the last one |
+
+A key in field 3 is its ID, the key wrapped for the vault, and wrapped for its recovery slot, 176 bytes. The approval is a
+list of vaults with only this one, sealed with the last key. So a vault with that key knows that another one let this
+vault in.
+
+Any device of the group can write both fields, and wrap a key of its own. A vault that waits cannot tell such a key from
+the right one, and would encrypt its items for that device. So both sides name the device whose signature is on the
+record, and the user agrees to it on both.
+
+A device whose vault was changed names the
 write that the vault merged last as the one it saw, so later writes of others stay as conflicts. If the other version
 was changed later, the device writes its own first and then that one again. It writes nothing if sync has a newer version
 than the one the vault compared.

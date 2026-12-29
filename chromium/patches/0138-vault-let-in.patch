@@ -1,0 +1,996 @@
+diff --git a/components/stainless_sync/vault_items.h b/components/stainless_sync/vault_items.h
+index 1f5d0816bc47e26511c1b8fa298837a42be34239..cfbec82d154ef628660c52efeec0231bc680bb34 100644
+--- a/components/stainless_sync/vault_items.h
++++ b/components/stainless_sync/vault_items.h
+@@ -66,7 +66,7 @@ enum class VaultKeyField : uint64_t {
+   // The public keys of a vault that takes part, or wants to. The ID of the
+   // record is the vault's.
+   kVault = 2,
+-  // A shared key for one vault.
++  // All shared keys, for the vault whose ID the record has.
+   kWrappedKey = 3,
+ };
+ 
+diff --git a/components/stainless_sync/vault_merge_unittest.cc b/components/stainless_sync/vault_merge_unittest.cc
+index 0431440e05257412ff0b124ef1f4ac90a270c773..84bdbb0018343089097a68a7ac6ad01181006e51 100644
+--- a/components/stainless_sync/vault_merge_unittest.cc
++++ b/components/stainless_sync/vault_merge_unittest.cc
+@@ -187,6 +187,82 @@ class Device {
+     return true;
+   }
+ 
++  // Whether the vault changed.
++  bool StartSharing() {
++    base::test::TestFuture<vault::ChangePtr> future;
++    remote_->StartSharing(future.GetCallback());
++    return WriteIfChanged(future.Take());
++  }
++  bool AskForKeys() {
++    base::test::TestFuture<vault::ChangePtr> future;
++    remote_->AskForKeys(future.GetCallback());
++    return WriteIfChanged(future.Take());
++  }
++  bool StopSharing() {
++    base::test::TestFuture<vault::ChangePtr> future;
++    remote_->StopSharing(future.GetCallback());
++    return WriteIfChanged(future.Take());
++  }
++  bool AcceptKeys(const std::vector<uint8_t>& keys) {
++    base::test::TestFuture<vault::ChangePtr> future;
++    remote_->AcceptKeys(keys, future.GetCallback());
++    return WriteIfChanged(future.Take());
++  }
++
++  // Writes what sync should have about this vault, like the browser.
++  vault::SharingStatusPtr CheckSharing() {
++    const auto list = [&](VaultKeyField field) {
++      std::vector<vault::SharingRecordPtr> result;
++      for (const VaultKeyRecord& record : ListVaultKeyRecords(records, field)) {
++        result.push_back(vault::SharingRecord::New(record.id, record.value));
++      }
++      return result;
++    };
++    base::test::TestFuture<vault::SharingStatusPtr> future;
++    remote_->CheckSharing(list(VaultKeyField::kVault),
++                          list(VaultKeyField::kWrappedKey),
++                          future.GetCallback());
++    auto status = future.Take();
++    if (status && status->own_vault) {
++      SetKeyRecord(VaultKeyField::kVault, vault_id(), *status->own_vault);
++    }
++    if (status && status->own_keys) {
++      SetKeyRecord(VaultKeyField::kWrappedKey, vault_id(), *status->own_keys);
++    }
++    return status;
++  }
++
++  bool LetIn(const VaultKeyRecord& record) {
++    base::test::TestFuture<const std::optional<std::vector<uint8_t>>&> future;
++    remote_->LetVaultIn(vault::SharingRecord::New(record.id, record.value),
++                        future.GetCallback());
++    if (!future.Get()) {
++      return false;
++    }
++    SetKeyRecord(VaultKeyField::kWrappedKey, record.id, *future.Get());
++    return true;
++  }
++
++  std::optional<VaultKeyRecord> FindKeyRecord(VaultKeyField field,
++                                              const Id& vault_id) {
++    for (VaultKeyRecord& record : ListVaultKeyRecords(records, field)) {
++      if (record.id == vault_id) {
++        return std::move(record);
++      }
++    }
++    return std::nullopt;
++  }
++  void SetKeyRecord(VaultKeyField field,
++                    const Id& vault_id,
++                    std::vector<uint8_t> value) {
++    records.Set(vault_id, static_cast<uint64_t>(field), std::move(value),
++                Now());
++  }
++
++  Id vault_id() const {
++    return stainless_vault::ParseHeader(header_)->vault_id;
++  }
++
+   std::map<ItemId, std::string> Contents() {
+     base::test::TestFuture<std::vector<vault::ItemSummaryPtr>> list;
+     remote_->List(list.GetCallback());
+@@ -262,10 +338,20 @@ class Device {
+     return values.Get()->at(vault::Field::kNote);
+   }
+ 
++  bool WriteIfChanged(vault::ChangePtr change) {
++    if (change) {
++      Write(*change);
++    }
++    return !!change;
++  }
++
+   void Write(const vault::Change& change) {
+     index_ = change.index;
+     if (change.sharing) {
+       sharing_ = change.sharing;
++      if (sharing_->empty()) {
++        sharing_.reset();
++      }
+     }
+     for (const ItemId& item : change.remove) {
+       EXPECT_EQ(rows_.erase(item), 1u);
+@@ -671,5 +757,182 @@ TEST_F(StainlessSyncVaultMergeTest, EndsWithTheSame) {
+   }
+ }
+ 
++class StainlessSyncVaultSharingTest : public StainlessSyncVaultMergeTest {
++ protected:
++  void SetUp() override {}
++
++  void Exchange() {
++    Tick();
++    for (int i = 0; i < 2; ++i) {
++      a_.Sync(log_);
++      b_.Sync(log_);
++      c_.Sync(log_);
++    }
++  }
++
++  // Until B's request is at A.
++  void StartAndAsk() {
++    ASSERT_TRUE(a_.StartSharing());
++    ASSERT_TRUE(a_.CheckSharing()->own_keys);
++    ASSERT_TRUE(b_.AskForKeys());
++    ASSERT_TRUE(b_.CheckSharing()->own_vault);
++    Exchange();
++  }
++  VaultKeyRecord Request() {
++    return *a_.FindKeyRecord(VaultKeyField::kVault, b_.vault_id());
++  }
++  VaultKeyRecord KeysForB() {
++    return *b_.FindKeyRecord(VaultKeyField::kWrappedKey, b_.vault_id());
++  }
++
++  // In the group, but not let into the vault.
++  Device c_{3};
++};
++
++TEST_F(StainlessSyncVaultSharingTest, LetsAnotherVaultIn) {
++  EXPECT_FALSE(a_.CheckSharing());
++  a_.Put(std::nullopt, Note("first", "one"));
++  b_.Put(std::nullopt, Note("second", "two"));
++  StartAndAsk();
++  EXPECT_FALSE(a_.StartSharing());
++  EXPECT_FALSE(a_.AskForKeys());
++  EXPECT_FALSE(b_.AskForKeys());
++
++  // B waits, also after a restart, and sends nothing.
++  b_.Restart();
++  auto waiting = b_.CheckSharing();
++  EXPECT_FALSE(waiting->has_keys);
++  EXPECT_FALSE(waiting->can_accept);
++  EXPECT_FALSE(waiting->own_vault);
++  EXPECT_FALSE(waiting->own_keys);
++  EXPECT_FALSE(b_.StartMerge());
++  EXPECT_FALSE(
++      b_.LetIn(*a_.FindKeyRecord(VaultKeyField::kVault, a_.vault_id())));
++
++  auto asked = a_.CheckSharing();
++  EXPECT_TRUE(asked->has_keys);
++  EXPECT_FALSE(asked->own_vault);
++  EXPECT_FALSE(asked->own_keys);
++  EXPECT_THAT(asked->waiting, ElementsAre(b_.vault_id()));
++  EXPECT_EQ(Request().device, b_.id);
++  EXPECT_FALSE(
++      a_.LetIn(*a_.FindKeyRecord(VaultKeyField::kVault, a_.vault_id())));
++  ASSERT_TRUE(a_.LetIn(Request()));
++  EXPECT_THAT(a_.CheckSharing()->waiting, IsEmpty());
++  Exchange();
++
++  EXPECT_TRUE(b_.CheckSharing()->can_accept);
++  EXPECT_EQ(KeysForB().device, a_.id);
++  ASSERT_TRUE(b_.AcceptKeys(KeysForB().value));
++  EXPECT_FALSE(b_.AcceptKeys(KeysForB().value));
++  b_.Restart();
++  const auto done = b_.CheckSharing();
++  EXPECT_TRUE(done->has_keys);
++  EXPECT_FALSE(done->can_accept);
++  EXPECT_FALSE(done->own_keys);
++  EXPECT_THAT(done->waiting, IsEmpty());
++  SyncAll();
++  EXPECT_THAT(a_.Texts(), UnorderedElementsAre("first:one", "second:two"));
++
++  // Now B can let others in too.
++  ASSERT_TRUE(c_.AskForKeys());
++  c_.CheckSharing();
++  Exchange();
++  EXPECT_THAT(b_.CheckSharing()->waiting, ElementsAre(c_.vault_id()));
++  ASSERT_TRUE(
++      b_.LetIn(*b_.FindKeyRecord(VaultKeyField::kVault, c_.vault_id())));
++  Exchange();
++  EXPECT_THAT(a_.CheckSharing()->waiting, IsEmpty());
++  EXPECT_TRUE(c_.CheckSharing()->can_accept);
++}
++
++// Such a device can write any record. It cannot approve itself or another one,
++// and the user sees who wrote what.
++TEST_F(StainlessSyncVaultSharingTest, KeepsOtherDevicesOfTheGroupOut) {
++  StartAndAsk();
++  ASSERT_TRUE(c_.StartSharing());
++  c_.CheckSharing();
++  // It approves itself with a key of its own, and B with that key too.
++  ASSERT_TRUE(
++      c_.LetIn(*c_.FindKeyRecord(VaultKeyField::kVault, b_.vault_id())));
++  Exchange();
++  EXPECT_THAT(a_.CheckSharing()->waiting,
++              UnorderedElementsAre(b_.vault_id(), c_.vault_id()));
++  // B cannot know that this is not A's key, so it names the device.
++  EXPECT_TRUE(b_.CheckSharing()->can_accept);
++  EXPECT_EQ(KeysForB().device, c_.id);
++
++  // It puts its own public keys in B's record. A shows its name then.
++  c_.SetKeyRecord(
++      VaultKeyField::kVault, b_.vault_id(),
++      c_.FindKeyRecord(VaultKeyField::kVault, c_.vault_id())->value);
++  const VaultKeyRecord request = Request();
++  Exchange();
++  EXPECT_EQ(Request().device, c_.id);
++  // What the user agreed to before is still for B only.
++  ASSERT_TRUE(a_.LetIn(request));
++  EXPECT_THAT(a_.CheckSharing()->waiting,
++              UnorderedElementsAre(b_.vault_id(), c_.vault_id()));
++  Exchange();
++  EXPECT_FALSE(c_.AcceptKeys(KeysForB().value));
++  // B writes its own again.
++  EXPECT_TRUE(b_.CheckSharing()->own_vault);
++  Exchange();
++  EXPECT_THAT(a_.CheckSharing()->waiting, ElementsAre(c_.vault_id()));
++  EXPECT_EQ(KeysForB().device, a_.id);
++  EXPECT_TRUE(b_.AcceptKeys(KeysForB().value));
++
++  // Keys that are not for this vault, or not keys.
++  EXPECT_FALSE(c_.LetIn({}));
++  c_.SetKeyRecord(VaultKeyField::kVault, {9}, {1, 2, 3});
++  c_.SetKeyRecord(VaultKeyField::kWrappedKey, a_.vault_id(), {1, 2, 3});
++  Exchange();
++  const auto status = a_.CheckSharing();
++  EXPECT_TRUE(status->has_keys);
++  EXPECT_TRUE(status->own_keys);
++  EXPECT_THAT(status->waiting, ElementsAre(c_.vault_id()));
++  // Keys that are for B.
++  Exchange();
++  c_.SetKeyRecord(VaultKeyField::kWrappedKey, a_.vault_id(), KeysForB().value);
++  Exchange();
++  EXPECT_TRUE(a_.CheckSharing()->own_keys);
++  EXPECT_FALSE(a_.CheckSharing()->own_keys);
++}
++
++TEST_F(StainlessSyncVaultSharingTest, StopsAndAsksAgain) {
++  a_.Put(std::nullopt, Note("first", "one"));
++  StartAndAsk();
++  ASSERT_TRUE(a_.LetIn(Request()));
++  Exchange();
++  ASSERT_TRUE(b_.AcceptKeys(KeysForB().value));
++  SyncAll();
++
++  EXPECT_TRUE(b_.StopSharing());
++  EXPECT_FALSE(b_.StopSharing());
++  EXPECT_FALSE(b_.CheckSharing());
++  EXPECT_FALSE(b_.StartMerge());
++  b_.Restart();
++  EXPECT_FALSE(b_.CheckSharing());
++  // All items stay.
++  EXPECT_THAT(b_.Texts(), ElementsAre("first:one"));
++
++  // It needs a new approval.
++  ASSERT_TRUE(b_.AskForKeys());
++  EXPECT_TRUE(b_.CheckSharing()->own_vault);
++  EXPECT_FALSE(b_.CheckSharing()->can_accept);
++  Exchange();
++  EXPECT_THAT(a_.CheckSharing()->waiting, ElementsAre(b_.vault_id()));
++  ASSERT_TRUE(a_.LetIn(Request()));
++  Exchange();
++  ASSERT_TRUE(b_.AcceptKeys(KeysForB().value));
++  SyncAll();
++  EXPECT_THAT(b_.Texts(), ElementsAre("first:one"));
++
++  // Nobody else is there: a vault that waits can start by itself.
++  ASSERT_TRUE(c_.AskForKeys());
++  EXPECT_TRUE(c_.StartSharing());
++  EXPECT_TRUE(c_.CheckSharing()->has_keys);
++}
++
+ }  // namespace
+ }  // namespace stainless_sync
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index 323fd4ffce9de06199197450dba5e6e3e0c9cd28..e25a8c68977b43cc82e5c12de4cc22c315125757 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -19,6 +19,8 @@ source_set("stainless_vault") {
+     "shared_key.h",
+     "sharing.cc",
+     "sharing.h",
++    "sharing_records.cc",
++    "sharing_records.h",
+     "slot.cc",
+     "slot.h",
+     "sync_merge.cc",
+@@ -81,6 +83,7 @@ source_set("worker") {
+     "worker/vault_worker.cc",
+     "worker/vault_worker.h",
+     "worker/vault_worker_merge.cc",
++    "worker/vault_worker_sharing.cc",
+   ]
+   public_deps = [
+     ":stainless_vault",
+@@ -110,6 +113,7 @@ source_set("unit_tests") {
+     "recovery_key_check_unittest.cc",
+     "recovery_key_unittest.cc",
+     "shared_key_unittest.cc",
++    "sharing_records_unittest.cc",
+     "sharing_unittest.cc",
+     "slot_unittest.cc",
+     "sync_merge_unittest.cc",
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index a9b77039a1ddaf83165b7eb8cc0750bd40d44a3d..8c777bef9efcfb7ba541208bc789654726d57bdb 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -175,13 +175,32 @@ struct WrappedKey {
+ struct Change {
+   array<uint8>? header;
+   array<uint8> index;
+-  // Only if it changed.
++  // Only if it changed. Empty deletes it.
+   array<uint8>? sharing;
+   array<SealedItem> put;
+   array<ItemId> remove;
+   array<WrappedKey> wrapped_keys;
+ };
+ 
++// What sync has about a vault, under the vault's ID. See sharing_records.h.
++struct SharingRecord {
++  ItemId id;
++  array<uint8> value;
++};
++
++struct SharingStatus {
++  // Without them this vault still waits for another one.
++  bool has_keys;
++  // Without keys: another vault let this one in, if the user agrees. See
++  // AcceptKeys().
++  bool can_accept;
++  // What sync should have about this vault, if it has something else.
++  array<uint8>? own_vault;
++  array<uint8>? own_keys;
++  // With keys: vaults that ask for them, or whose public keys changed.
++  array<ItemId> waiting;
++};
++
+ // Which write of an item sync uses: when, and by which device.
+ struct ItemStamp {
+   uint64 time;
+@@ -440,6 +459,21 @@ interface VaultWorker {
+   // Makes the first shared key, to share the items with other vaults of the
+   // user. Returns nothing if the vault does that already.
+   StartSharing() => (Change? change);
++  // The same without a key: the vault waits until another one lets it in.
++  AskForKeys() => (Change? change);
++  // Forgets the shared keys and what was merged. All items stay.
++  StopSharing() => (Change? change);
++  // Compares what sync has about all vaults with this one. Returns nothing if
++  // the vault does not share.
++  CheckSharing(array<SharingRecord> vaults, array<SharingRecord> keys)
++      => (SharingStatus? status);
++  // Wraps all shared keys for another vault. Only after the user agreed to
++  // exactly this record, because any device of the group can write one.
++  LetVaultIn(SharingRecord vault) => (array<uint8>? keys);
++  // Uses the keys that another vault wrapped for this one. Any device of the
++  // group can do that, and could then read all items. So only after the user
++  // agreed to the device that wrote exactly these.
++  AcceptKeys(array<uint8> keys) => (Change? change);
+ 
+   // Brings the vault and sync together, given all items that sync has. Changes
+   // nothing yet: first sync has to store what is in `send`, so that no version
+diff --git a/components/stainless_vault/sharing_records.cc b/components/stainless_vault/sharing_records.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b817da565acc51ad8d44c8934d95420940783d3c
+--- /dev/null
++++ b/components/stainless_vault/sharing_records.cc
+@@ -0,0 +1,127 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/sharing_records.h"
++
++#include <set>
++#include <utility>
++
++#include "base/check_op.h"
++#include "base/containers/extend.h"
++#include "base/containers/span_reader.h"
++#include "base/containers/to_vector.h"
++#include "components/stainless_vault/sharing.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr uint8_t kFormat = 1;
++// The public key of the sender, the shared key and the tag.
++constexpr size_t kWrappedSize = 32 + SecretKey::kSize + 16;
++
++}  // namespace
++
++std::vector<uint8_t> EncodeSharingVault(const SharingVault& vault) {
++  std::vector<uint8_t> out = {kFormat};
++  base::Extend(out, vault.public_key);
++  base::Extend(out, vault.recovery_public_key);
++  return out;
++}
++
++std::optional<SharingVault> DecodeSharingVault(
++    const VaultId& vault_id,
++    base::span<const uint8_t> bytes) {
++  base::SpanReader reader(bytes);
++  SharingVault vault = {.vault_id = vault_id};
++  uint8_t format;
++  if (!reader.ReadU8BigEndian(format) || format != kFormat ||
++      !reader.ReadCopy(vault.public_key) ||
++      !reader.ReadCopy(vault.recovery_public_key) || reader.remaining() != 0) {
++    return std::nullopt;
++  }
++  return vault;
++}
++
++SharedKeysForVault::SharedKeysForVault() = default;
++SharedKeysForVault::SharedKeysForVault(SharedKeysForVault&&) = default;
++SharedKeysForVault& SharedKeysForVault::operator=(SharedKeysForVault&&) =
++    default;
++SharedKeysForVault::~SharedKeysForVault() = default;
++
++// The format, the number of keys, each with its ID and wrapped twice, and the
++// approval.
++std::optional<std::vector<uint8_t>> WrapKeysForVault(
++    base::span<const SharedKey> keys,
++    const SharingVault& vault) {
++  if (keys.empty() || keys.size() > kMaxSharedKeys) {
++    return std::nullopt;
++  }
++  std::vector<uint8_t> out = {kFormat, static_cast<uint8_t>(keys.size())};
++  for (const SharedKey& key : keys) {
++    const std::optional<WrappedSharedKey> wrapped = key.Wrap(vault);
++    if (!wrapped) {
++      return std::nullopt;
++    }
++    CHECK_EQ(wrapped->for_vault.size(), kWrappedSize);
++    CHECK_EQ(wrapped->for_recovery_key.size(), kWrappedSize);
++    base::Extend(out, wrapped->id);
++    base::Extend(out, wrapped->for_vault);
++    base::Extend(out, wrapped->for_recovery_key);
++  }
++  base::Extend(out, *keys.back().SealVaults({vault}));
++  return out;
++}
++
++std::optional<SharedKeysForVault> DecodeKeysForVault(
++    base::span<const uint8_t> bytes) {
++  base::SpanReader reader(bytes);
++  uint8_t format;
++  uint8_t count;
++  if (!reader.ReadU8BigEndian(format) || format != kFormat ||
++      !reader.ReadU8BigEndian(count) || count == 0) {
++    return std::nullopt;
++  }
++  SharedKeysForVault result;
++  std::set<SharedKeyId> ids;
++  for (size_t i = 0; i < count; ++i) {
++    WrappedSharedKey& key = result.keys.emplace_back();
++    const auto read_id = reader.ReadCopy(key.id);
++    const auto for_vault = reader.Read<kWrappedSize>();
++    const auto for_recovery_key = reader.Read<kWrappedSize>();
++    if (!read_id || !for_vault || !for_recovery_key ||
++        !ids.insert(key.id).second) {
++      return std::nullopt;
++    }
++    key.for_vault = base::ToVector(*for_vault);
++    key.for_recovery_key = base::ToVector(*for_recovery_key);
++  }
++  result.approval = base::ToVector(reader.remaining_span());
++  return result;
++}
++
++bool IsApproved(const SharedKeysForVault& keys,
++                const SharedKey& key,
++                const SharingVault& vault) {
++  return key.OpenVaults(keys.approval) == std::vector<SharingVault>{vault};
++}
++
++std::optional<std::vector<SharedKey>> UnwrapKeysForVault(
++    const SharedKeysForVault& keys,
++    const SharingVault& vault,
++    const SecretKey& secret) {
++  std::vector<SharedKey> result;
++  for (const WrappedSharedKey& wrapped : keys.keys) {
++    std::optional<SharedKey> key =
++        SharedKey::Unwrap(vault.vault_id, secret, wrapped);
++    if (!key) {
++      return std::nullopt;
++    }
++    result.push_back(*std::move(key));
++  }
++  if (result.empty() || !IsApproved(keys, result.back(), vault)) {
++    return std::nullopt;
++  }
++  return result;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/sharing_records.h b/components/stainless_vault/sharing_records.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..74cab3be72f63b3d2fdd384abf8fff247a263383
+--- /dev/null
++++ b/components/stainless_vault/sharing_records.h
+@@ -0,0 +1,60 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_SHARING_RECORDS_H_
++#define COMPONENTS_STAINLESS_VAULT_SHARING_RECORDS_H_
++
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_vault/shared_key.h"
++
++namespace stainless_vault {
++
++// What sync has for each vault, under the vault's ID. docs/sync-protocol.md has
++// the bytes. Any device of the group can write these, so nothing in them is
++// trusted without a check.
++
++// The public keys of a vault that takes part, or asks to.
++std::vector<uint8_t> EncodeSharingVault(const SharingVault& vault);
++std::optional<SharingVault> DecodeSharingVault(const VaultId& vault_id,
++                                               base::span<const uint8_t> bytes);
++
++// All shared keys for one vault, the one for new items last.
++struct SharedKeysForVault {
++  SharedKeysForVault();
++  SharedKeysForVault(SharedKeysForVault&&);
++  SharedKeysForVault& operator=(SharedKeysForVault&&);
++  ~SharedKeysForVault();
++
++  std::vector<WrappedSharedKey> keys;
++  // From SharedKey::SealVaults() of the last key, with only this vault. Shows
++  // others that a vault with the key let it in.
++  std::vector<uint8_t> approval;
++};
++
++// Returns nothing without keys, for more than kMaxSharedKeys, or if a public
++// key of the vault is not valid.
++std::optional<std::vector<uint8_t>> WrapKeysForVault(
++    base::span<const SharedKey> keys,
++    const SharingVault& vault);
++std::optional<SharedKeysForVault> DecodeKeysForVault(
++    base::span<const uint8_t> bytes);
++
++// Whether a vault that has `key` let exactly this vault in.
++bool IsApproved(const SharedKeysForVault& keys,
++                const SharedKey& key,
++                const SharingVault& vault);
++
++// The keys of `keys`, for the vault with this secret. Returns nothing if one of
++// them is not for it, or it is not approved with the last one. This does not
++// show who made them: see VaultWorker.AcceptKeys().
++std::optional<std::vector<SharedKey>> UnwrapKeysForVault(
++    const SharedKeysForVault& keys,
++    const SharingVault& vault,
++    const SecretKey& secret);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_SHARING_RECORDS_H_
+diff --git a/components/stainless_vault/sharing_records_unittest.cc b/components/stainless_vault/sharing_records_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c1880c00f5ac22464a8f60df616bf0fb783e8b3
+--- /dev/null
++++ b/components/stainless_vault/sharing_records_unittest.cc
+@@ -0,0 +1,120 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/sharing_records.h"
++
++#include "components/stainless_vault/sharing.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr VaultId kVault = {1};
++
++struct TestVault {
++  explicit TestVault(const VaultId& id = kVault)
++      : vault(
++            *MakeSharingVault(id, secret, MakeRecoverySlotKey(id, recovery))) {}
++
++  SecretKey secret = SecretKey::Random();
++  SecretKey recovery = SecretKey::Random();
++  SharingVault vault;
++};
++
++std::vector<SharedKey> Keys(size_t count) {
++  std::vector<SharedKey> keys;
++  for (size_t i = 0; i < count; ++i) {
++    keys.push_back(SharedKey::Random());
++  }
++  return keys;
++}
++
++TEST(StainlessVaultSharingRecordsTest, KeepsTheKeysOfAVault) {
++  const TestVault test;
++  std::vector<uint8_t> bytes = EncodeSharingVault(test.vault);
++  EXPECT_EQ(bytes.size(), 65u);
++  EXPECT_EQ(DecodeSharingVault(kVault, bytes), test.vault);
++  EXPECT_NE(DecodeSharingVault({2}, bytes), test.vault);
++  EXPECT_FALSE(DecodeSharingVault(kVault, base::span(bytes).first(64u)));
++  bytes.push_back(0);
++  EXPECT_FALSE(DecodeSharingVault(kVault, bytes));
++  bytes.pop_back();
++  bytes[0] = 2;
++  EXPECT_FALSE(DecodeSharingVault(kVault, bytes));
++  EXPECT_FALSE(DecodeSharingVault(kVault, {}));
++}
++
++TEST(StainlessVaultSharingRecordsTest, WrapsAllKeys) {
++  const TestVault test;
++  const std::vector<SharedKey> keys = Keys(3);
++  const auto bytes = WrapKeysForVault(keys, test.vault);
++  ASSERT_TRUE(bytes);
++  const auto read = DecodeKeysForVault(*bytes);
++  ASSERT_TRUE(read);
++  const auto unwrapped = UnwrapKeysForVault(*read, test.vault, test.secret);
++  ASSERT_TRUE(unwrapped);
++  ASSERT_EQ(unwrapped->size(), 3u);
++  for (size_t i = 0; i < 3; ++i) {
++    EXPECT_EQ((*unwrapped)[i].id(), keys[i].id());
++    EXPECT_EQ(
++        SharedKey::UnwrapWithRecoveryKey(kVault, test.recovery, read->keys[i])
++            ->id(),
++        keys[i].id());
++  }
++
++  EXPECT_FALSE(UnwrapKeysForVault(*read, test.vault, SecretKey::Random()));
++  EXPECT_FALSE(UnwrapKeysForVault(*read, TestVault().vault, test.secret));
++  // Only a vault with the last key can approve.
++  EXPECT_TRUE(IsApproved(*read, keys[2], test.vault));
++  EXPECT_FALSE(IsApproved(*read, keys[1], test.vault));
++  EXPECT_FALSE(IsApproved(*read, keys[2], TestVault().vault));
++
++  EXPECT_FALSE(WrapKeysForVault({}, test.vault));
++  SharingVault invalid = test.vault;
++  invalid.public_key = {};
++  EXPECT_FALSE(WrapKeysForVault(keys, invalid));
++}
++
++TEST(StainlessVaultSharingRecordsTest, FitsInARecord) {
++  const TestVault test;
++  const auto most = WrapKeysForVault(Keys(kMaxSharedKeys), test.vault);
++  ASSERT_TRUE(most);
++  EXPECT_LE(most->size(), 64u * 1024);
++  EXPECT_TRUE(DecodeKeysForVault(*most));
++  EXPECT_FALSE(WrapKeysForVault(Keys(kMaxSharedKeys + 1), test.vault));
++}
++
++TEST(StainlessVaultSharingRecordsTest, RefusesAnythingElse) {
++  const TestVault test;
++  const std::vector<SharedKey> keys = Keys(2);
++  const std::vector<uint8_t> bytes = *WrapKeysForVault(keys, test.vault);
++  // The approval can be any bytes until it is checked.
++  constexpr size_t kKeySize = 16 + 2 * 80;
++  constexpr size_t kApproval = 2 + 2 * kKeySize;
++  for (size_t size = 0; size < bytes.size(); ++size) {
++    const auto read = DecodeKeysForVault(base::span(bytes).first(size));
++    EXPECT_EQ(read.has_value(), size >= kApproval) << size;
++    EXPECT_FALSE(read && UnwrapKeysForVault(*read, test.vault, test.secret));
++  }
++  for (size_t place : {size_t{2}, 2 + kKeySize - 100, bytes.size() - 1}) {
++    std::vector<uint8_t> changed = bytes;
++    changed[place] ^= 1;
++    const auto read = DecodeKeysForVault(changed);
++    EXPECT_FALSE(read && UnwrapKeysForVault(*read, test.vault, test.secret))
++        << place;
++  }
++  std::vector<uint8_t> changed = bytes;
++  changed[0] = 2;
++  EXPECT_FALSE(DecodeKeysForVault(changed));
++  changed = bytes;
++  changed[1] = 0;
++  EXPECT_FALSE(DecodeKeysForVault(changed));
++  // The same key twice.
++  changed = bytes;
++  base::span(changed)
++      .subspan(2 + kKeySize, kKeySize)
++      .copy_from(base::span(bytes).subspan(size_t{2}, kKeySize));
++  EXPECT_FALSE(DecodeKeysForVault(changed));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/vault_store.cc b/components/stainless_vault/vault_store.cc
+index af7ea94c06404b3b939febadd077831fa3b62848..d251e63c349dafe639fee72e5f6b1e17974fbfb8 100644
+--- a/components/stainless_vault/vault_store.cc
++++ b/components/stainless_vault/vault_store.cc
+@@ -190,14 +190,16 @@ bool VaultStore::WriteRows(const Change& change) {
+     return false;
+   }
+   if (change.sharing) {
+-    if (!db_.Execute(kSharingSchema)) {
++    if (!db_.Execute(kSharingSchema) || !db_.Execute("DELETE FROM sharing")) {
+       return false;
+     }
+-    sql::Statement sharing(db_.GetUniqueStatement(
+-        "INSERT OR REPLACE INTO sharing(id,data)VALUES(1,?)"));
+-    sharing.BindBlob(0, base::span(*change.sharing));
+-    if (!sharing.Run()) {
+-      return false;
++    if (!change.sharing->empty()) {
++      sql::Statement sharing(
++          db_.GetUniqueStatement("INSERT INTO sharing(id,data)VALUES(1,?)"));
++      sharing.BindBlob(0, base::span(*change.sharing));
++      if (!sharing.Run()) {
++        return false;
++      }
+     }
+   }
+   for (const auto& [id, wrapped_key] : change.wrapped_keys) {
+diff --git a/components/stainless_vault/vault_store.h b/components/stainless_vault/vault_store.h
+index c9d063cb202d706061edb5490c56c5f0f7621697..be07a927eefb24aa13bf99e986ba79832d31038d 100644
+--- a/components/stainless_vault/vault_store.h
++++ b/components/stainless_vault/vault_store.h
+@@ -50,6 +50,7 @@ class VaultStore {
+ 
+     std::optional<std::vector<uint8_t>> header;
+     std::vector<uint8_t> index;
++    // Empty deletes it.
+     std::optional<std::vector<uint8_t>> sharing;
+     std::vector<SealedItem> put;
+     std::vector<ItemId> remove;
+diff --git a/components/stainless_vault/vault_store_unittest.cc b/components/stainless_vault/vault_store_unittest.cc
+index 80d8417d76b63090780f563165b8662fe8ca8720..c08b07f7bb723d622315d437ee1ec64aafc2145c 100644
+--- a/components/stainless_vault/vault_store_unittest.cc
++++ b/components/stainless_vault/vault_store_unittest.cc
+@@ -179,6 +179,11 @@ TEST_F(StainlessVaultStoreTest, KeepsWhatIsForSharing) {
+   change.remove = {kItem};
+   EXPECT_FALSE(store->Write(change));
+   EXPECT_EQ(store->Read()->sharing, (std::vector<uint8_t>{2, 3}));
++
++  change.sharing.emplace();
++  change.remove.clear();
++  EXPECT_TRUE(store->Write(change));
++  EXPECT_EQ(store->Read()->sharing, std::nullopt);
+ }
+ 
+ TEST_F(StainlessVaultStoreTest, TheFileHoldsNoPlaintext) {
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index fdaac0e5ad22655aff66ede90689c868d1534e38..83a1721939e870278c96ff8261ae44a74df412ba 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -881,19 +881,6 @@ mojom::ReplacedSlotsPtr VaultWorker::DoReplaceSlots(
+   return result;
+ }
+ 
+-void VaultWorker::StartSharing(StartSharingCallback callback) {
+-  if (!loaded_ || sharing_) {
+-    std::move(callback).Run(nullptr);
+-    return;
+-  }
+-  sharing_.emplace(SecretKey::Random());
+-  sharing_->keys.push_back(SharedKey::Random());
+-  auto change = mojom::Change::New();
+-  change->index = vault_->SealIndex(index_);
+-  change->sharing = vault_->SealSharing(EncodeSharing(*sharing_));
+-  std::move(callback).Run(std::move(change));
+-}
+-
+ void VaultWorker::FindPasswords(const url::Origin& origin,
+                                 FindPasswordsCallback callback) {
+   std::vector<mojom::MatchPtr> matches;
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 7d5c2b9866965fce2508fa2a1521b93c50f56c8b..9fbe89f20059326da2379bbd16135d7f1eb62b65 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -71,6 +71,15 @@ class VaultWorker : public mojom::VaultWorker {
+                     mojom::NewEnclaveKeyPtr enclave,
+                     ReplaceSlotsCallback callback) override;
+   void StartSharing(StartSharingCallback callback) override;
++  void AskForKeys(AskForKeysCallback callback) override;
++  void StopSharing(StopSharingCallback callback) override;
++  void CheckSharing(std::vector<mojom::SharingRecordPtr> vaults,
++                    std::vector<mojom::SharingRecordPtr> keys,
++                    CheckSharingCallback callback) override;
++  void LetVaultIn(mojom::SharingRecordPtr vault,
++                  LetVaultInCallback callback) override;
++  void AcceptKeys(const std::vector<uint8_t>& keys,
++                  AcceptKeysCallback callback) override;
+   void StartMerge(std::vector<mojom::SyncedItemPtr> items,
+                   StartMergeCallback callback) override;
+   void FinishMerge(std::vector<mojom::ItemStampPtr> stamps,
+@@ -161,6 +170,11 @@ class VaultWorker : public mojom::VaultWorker {
+     MergedItems equal;
+   };
+ 
++  // Only while there is `sharing_`.
++  SharingVault OwnSharingVault() const;
++  // What to write after `sharing_` changed.
++  mojom::ChangePtr WriteSharing() const;
++
+   mojom::StartedMergePtr DoStartMerge(std::vector<mojom::SyncedItemPtr> items);
+   mojom::ChangePtr DoFinishMerge(const std::vector<mojom::ItemStampPtr>& stamps,
+                                  bool keep_removed);
+diff --git a/components/stainless_vault/worker/vault_worker_merge.cc b/components/stainless_vault/worker/vault_worker_merge.cc
+index fe60048d93817404e72e611ca818c8b1ee1980ba..6febfbb0e51c64332d14627a37d1315cd1aa663a 100644
+--- a/components/stainless_vault/worker/vault_worker_merge.cc
++++ b/components/stainless_vault/worker/vault_worker_merge.cc
+@@ -339,8 +339,9 @@ mojom::ChangePtr VaultWorker::DoFinishMerge(
+   for (const ItemId& id : merge_->forgotten) {
+     merged.erase(id);
+   }
+-  change->index = vault_->SealIndex(index_);
+-  change->sharing = vault_->SealSharing(EncodeSharing(*sharing_));
++  mojom::ChangePtr written = WriteSharing();
++  change->index = std::move(written->index);
++  change->sharing = std::move(written->sharing);
+   return change;
+ }
+ 
+diff --git a/components/stainless_vault/worker/vault_worker_sharing.cc b/components/stainless_vault/worker/vault_worker_sharing.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..21a0d5c9266eb45105ff4467e6a81801fa77914a
+--- /dev/null
++++ b/components/stainless_vault/worker/vault_worker_sharing.cc
+@@ -0,0 +1,145 @@
++// Copyright 2026 Synctune Open
++
++// How a vault gets the shared key, and lets others have it.
++
++#include <algorithm>
++#include <map>
++#include <utility>
++
++#include "base/logging.h"
++#include "components/stainless_vault/sharing_records.h"
++#include "components/stainless_vault/worker/vault_worker.h"
++
++namespace stainless_vault {
++
++SharingVault VaultWorker::OwnSharingVault() const {
++  const std::vector<SlotKey> slots = vault_->slot_keys();
++  // Every vault has a recovery slot.
++  return *MakeSharingVault(
++      vault_id_, sharing_->secret,
++      *std::ranges::find(slots, SlotType::kRecovery, &SlotKey::type));
++}
++
++mojom::ChangePtr VaultWorker::WriteSharing() const {
++  auto change = mojom::Change::New();
++  change->index = vault_->SealIndex(index_);
++  // Nothing in it deletes the row.
++  change->sharing = sharing_ ? vault_->SealSharing(EncodeSharing(*sharing_))
++                             : std::vector<uint8_t>();
++  return change;
++}
++
++void VaultWorker::StartSharing(StartSharingCallback callback) {
++  if (!loaded_ || (sharing_ && !sharing_->keys.empty())) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  if (!sharing_) {
++    sharing_.emplace(SecretKey::Random());
++  }
++  sharing_->keys.push_back(SharedKey::Random());
++  std::move(callback).Run(WriteSharing());
++}
++
++void VaultWorker::AskForKeys(AskForKeysCallback callback) {
++  if (!loaded_ || sharing_) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  sharing_.emplace(SecretKey::Random());
++  std::move(callback).Run(WriteSharing());
++}
++
++void VaultWorker::StopSharing(StopSharingCallback callback) {
++  if (!loaded_ || !sharing_) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  sharing_.reset();
++  merge_.reset();
++  std::move(callback).Run(WriteSharing());
++}
++
++void VaultWorker::CheckSharing(std::vector<mojom::SharingRecordPtr> vaults,
++                               std::vector<mojom::SharingRecordPtr> keys,
++                               CheckSharingCallback callback) {
++  if (!loaded_ || !sharing_) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  std::map<VaultId, SharedKeysForVault> let_in;
++  for (const auto& record : keys) {
++    if (auto decoded = DecodeKeysForVault(record->value)) {
++      let_in.emplace(record->id, *std::move(decoded));
++    }
++  }
++  const SharingVault own = OwnSharingVault();
++  auto status = mojom::SharingStatus::New();
++  status->has_keys = !sharing_->keys.empty();
++
++  bool knows_own = false;
++  for (const auto& record : vaults) {
++    const auto vault = DecodeSharingVault(record->id, record->value);
++    if (record->id == vault_id_) {
++      knows_own = vault == own;
++      continue;
++    }
++    if (!vault || !status->has_keys) {
++      continue;
++    }
++    const auto it = let_in.find(record->id);
++    if (it == let_in.end() ||
++        !IsApproved(it->second, sharing_->keys.back(), *vault)) {
++      status->waiting.push_back(record->id);
++    }
++  }
++  if (!knows_own) {
++    status->own_vault = EncodeSharingVault(own);
++  }
++
++  const auto it = let_in.find(vault_id_);
++  const auto own_keys =
++      it == let_in.end()
++          ? std::nullopt
++          : UnwrapKeysForVault(it->second, own, sharing_->secret);
++  if (!status->has_keys) {
++    status->can_accept = own_keys.has_value();
++  } else if (!own_keys || !std::ranges::equal(*own_keys, sharing_->keys, {},
++                                              &SharedKey::id, &SharedKey::id)) {
++    // For the recovery key of this vault.
++    status->own_keys = WrapKeysForVault(sharing_->keys, own);
++    if (!status->own_keys) {
++      LOG(ERROR) << "Cannot wrap the shared keys for this vault";
++    }
++  }
++  std::move(callback).Run(std::move(status));
++}
++
++void VaultWorker::LetVaultIn(mojom::SharingRecordPtr vault,
++                             LetVaultInCallback callback) {
++  const auto decoded = DecodeSharingVault(vault->id, vault->value);
++  if (!loaded_ || !sharing_ || !decoded || vault->id == vault_id_) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  std::move(callback).Run(WrapKeysForVault(sharing_->keys, *decoded));
++}
++
++void VaultWorker::AcceptKeys(const std::vector<uint8_t>& keys,
++                             AcceptKeysCallback callback) {
++  const auto decoded = DecodeKeysForVault(keys);
++  if (!loaded_ || !sharing_ || !sharing_->keys.empty() || !decoded) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  auto unwrapped =
++      UnwrapKeysForVault(*decoded, OwnSharingVault(), sharing_->secret);
++  if (!unwrapped) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  sharing_->keys = *std::move(unwrapped);
++  std::move(callback).Run(WriteSharing());
++}
++
++}  // namespace stainless_vault
