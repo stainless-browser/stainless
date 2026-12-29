@@ -218,7 +218,7 @@ number N or higher, at the latest after S seconds and never after more than 50.
 - 409: the device first has to fetch what is new
 - 413: too large
 - 429: too many requests
-- 507: the storage is full. A snapshot can make room
+- 507: the storage is full. A snapshot can make room, but only from a device that has nothing left to send
 
 ### Who may ask
 

@@ -1,0 +1,393 @@
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index bd11fc035758b4da3d6d571f24e9fd5cc512f8b2..05dfbf89b3f88e43619485a5ea471b7137934ff6 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -520,8 +520,13 @@ void SyncEngine::OnNextBatch(
+   }
+   if (!(*next)->batch) {
+     may_have_to_send_ = false;
++    const std::optional<mojom::Kind> kind = (*next)->state->needs_snapshot;
++    const bool make_snapshot = std::exchange(has_sent_, false) && kind;
+     Save(std::move((*next)->state),
+-         base::BindOnce(&SyncEngine::Done, base::Unretained(this)));
++         make_snapshot
++             ? base::BindOnce(&SyncEngine::MakeSnapshot, base::Unretained(this),
++                              *kind)
++             : base::BindOnce(&SyncEngine::Done, base::Unretained(this)));
+     return;
+   }
+   // If the app ends after this, the same batch goes out again.
+@@ -541,6 +546,7 @@ void SyncEngine::SendBatch(mojom::SealedBatchPtr batch) {
+ void SyncEngine::OnSent(uint64_t number, ServerResult reply) {
+   if (reply.has_value()) {
+     failures_ = 0;
++    has_sent_ = true;
+     worker_->MarkSent(number, base::BindOnce(&SyncEngine::SaveThenDone,
+                                              base::Unretained(this)));
+   } else if (reply.error() == ServerError::kOutdated) {
+@@ -553,6 +559,24 @@ void SyncEngine::OnSent(uint64_t number, ServerResult reply) {
+   }
+ }
+ 
++void SyncEngine::MakeSnapshot(mojom::Kind kind) {
++  worker_->MakeSnapshot(kind, base::BindOnce(&SyncEngine::OnSnapshotMade,
++                                             base::Unretained(this)));
++}
++
++void SyncEngine::OnSnapshotMade(
++    base::expected<mojo_base::BigBuffer, SyncError> snapshot) {
++  if (!snapshot.has_value()) {
++    OnWorkerError(snapshot.error());
++    return;
++  }
++  const base::span<const uint8_t> sealed = *snapshot;
++  server_->SendSnapshot(
++      {sealed.begin(), sealed.end()},
++      base::BindOnce([](SyncEngine* engine, ServerResult) { engine->Done(); },
++                     base::Unretained(this)));
++}
++
+ void SyncEngine::Save(mojom::SyncStatePtr state, base::OnceClosure next) {
+   position_ = state->server_position;
+   client_->SaveState(
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index ccd1fbab43846518683334188b02269f847f48dc..ed303ae425ec14a06b8636676304a5417c50efc5 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -195,6 +195,11 @@ class SyncEngine {
+   void OnNextBatch(base::expected<mojom::NextBatchPtr, mojom::SyncError> next);
+   void SendBatch(mojom::SealedBatchPtr batch);
+   void OnSent(uint64_t number, ServerResult reply);
++  // Replaces the batches on the server. If that fails, nothing is lost, and a
++  // later batch leads to the next try.
++  void MakeSnapshot(mojom::Kind kind);
++  void OnSnapshotMade(
++      base::expected<mojo_base::BigBuffer, mojom::SyncError> snapshot);
+ 
+   // Stores the state, then runs `next`.
+   void Save(mojom::SyncStatePtr state, base::OnceClosure next);
+@@ -243,6 +248,9 @@ class SyncEngine {
+   // or when the server refused a batch because there is something new.
+   bool must_read_ = true;
+   bool may_have_to_send_ = true;
++  // Since the last look at the space on the server. The device that fills it
++  // also makes the snapshot, and not all of them at once.
++  bool has_sent_ = false;
+   // The server refused the last batch.
+   bool was_refused_ = false;
+   // Nothing while the clock of this Mac is wrong.
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+index 0e35ea449048ca1b9a470c3512231abdaee29071..eeb26d76c626d70ccb4005557d64825ddbfb9a83 100644
+--- a/chrome/browser/stainless_sync/sync_engine_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -55,6 +55,8 @@ struct FakeServer {
+   // For the next batches.
+   int refuse_batches = 0;
+   int lose_answers = 0;
++  bool refuses_snapshots = false;
++  int sent_snapshots = 0;
+   bool never_waits = false;
+   base::TimeDelta clock_error;
+ };
+@@ -193,6 +195,18 @@ class Device : public SyncEngine::Client {
+         } else {
+           Reply(request.url, {}, net::HTTP_NO_CONTENT);
+         }
++      } else if (path == "/v1/snapshots") {
++        ++server_->sent_snapshots;
++        if (server_->refuses_snapshots) {
++          Reply(request.url, {}, net::HTTP_CONFLICT);
++        } else {
++          // It has all of them, because only one device sends in these tests.
++          server_->batches.clear();
++          server_->snapshots.clear();
++          server_->snapshots[server_->last_position] =
++              ToVector(base::as_byte_span(network::GetUploadData(request)));
++          Reply(request.url, {}, net::HTTP_NO_CONTENT);
++        }
+       } else {
+         uint64_t id = 0;
+         EXPECT_TRUE(base::RemovePrefix(path, "/v1/snapshots/") &&
+@@ -512,6 +526,45 @@ TEST_F(StainlessSyncEngineTest, ReadsSnapshots) {
+   EXPECT_EQ(b_.titles, Titles({"One", "Two"}));
+ }
+ 
++TEST_F(StainlessSyncEngineTest, ReplacesManyBatchesWithASnapshot) {
++  Start();
++  const auto change = [&](int count) {
++    for (int i = 0; i < count; ++i) {
++      a_.Change(Put({7}, std::string(60000, static_cast<char>('a' + i % 26))));
++      Run(base::Seconds(3));
++    }
++    a_.Change(Put({7}, "Last"));
++    Run(base::Seconds(3));
++    EXPECT_EQ(a_.status(), Status::kUpToDate);
++    EXPECT_EQ(b_.titles, Titles({"Last"}));
++  };
++  b_.Change(Put({7}, "First"));
++  Run(base::Seconds(3));
++  change(17);
++  EXPECT_EQ(server_.sent_snapshots, 0);
++  EXPECT_EQ(server_.batches.size(), 19u);
++  // Only one of the devices makes it.
++  change(5);
++  EXPECT_EQ(server_.sent_snapshots, 1);
++  EXPECT_LE(server_.batches.size(), 6u);
++
++  // From the snapshot.
++  b_.End();
++  b_.state.reset();
++  b_.titles.clear();
++  b_.Start();
++  Run(base::Seconds(1));
++  EXPECT_EQ(b_.titles, Titles({"Last"}));
++
++  // One that takes no snapshot is not asked with each batch.
++  // The other device sent something before, but not what fills it.
++  server_.refuses_snapshots = true;
++  b_.Change(Put({7}, "First"));
++  Run(base::Seconds(3));
++  change(25);
++  EXPECT_EQ(server_.sent_snapshots, 2);
++}
++
+ TEST_F(StainlessSyncEngineTest, AsksBeforeManyAreDeleted) {
+   Start();
+   for (const bool accept : {false, true}) {
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index f2d5c0da10a5091766a2e074183d855535b83af9..27cb7a9abf8d9bae6e161539685d4aa13a34d74b 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -184,6 +184,9 @@ struct SyncState {
+   mojo_base.mojom.BigBuffer sealed;
+   // Where to go on reading.
+   uint64 server_position;
++  // Its batches take so much space on the server that MakeSnapshot() is worth
++  // it.
++  Kind? needs_snapshot;
+ };
+ 
+ struct SealedBatch {
+@@ -302,7 +305,8 @@ interface SyncWorker {
+   // is new and ask again.
+   GetNextBatch() => result<NextBatch, SyncError>;
+   MarkSent(uint64 number) => result<SyncState, SyncError>;
+-  // Everything of a kind. Only once all was sent.
++  // Everything of a kind. Only once all was sent. SyncState does not ask for it
++  // again soon, whether or not the server takes it.
+   MakeSnapshot(Kind kind) => result<mojo_base.mojom.BigBuffer, SyncError>;
+ 
+   // Drops what is too old to keep. Only call it if the clock agrees with the
+diff --git a/components/stainless_sync/store.cc b/components/stainless_sync/store.cc
+index a3b7d4b9a552e0feef6634a10b8efd6a7d915c6d..20cdb2587c3e062bb66e39e17839087c6da1cd7f 100644
+--- a/components/stainless_sync/store.cc
++++ b/components/stainless_sync/store.cc
+@@ -21,6 +21,11 @@ constexpr std::string_view kStateLabel = "Stainless sync state 1";
+ constexpr std::array kRecordKinds = {Kind::kDevices, Kind::kBookmarks,
+                                      Kind::kSettings};
+ 
++// Smaller ones are not worth a snapshot.
++constexpr uint64_t kSmallestSnapshotSize = 1024 * 1024;
++// What encrypting and signing a batch adds.
++constexpr uint64_t kBatchOverhead = 256;
++
+ }  // namespace
+ 
+ Store::Pending::Pending() = default;
+@@ -36,6 +41,7 @@ bool Store::HasRecords(Kind kind) {
+ Store::Store(const Id& device) : device_(device) {
+   for (const Kind kind : kRecordKinds) {
+     records_.emplace(kind, Records(device));
++    sizes_.emplace(kind, Sizes());
+   }
+ }
+ Store::Store(Store&&) = default;
+@@ -92,6 +98,12 @@ Result<void> Store::Apply(const OpenedData& data) {
+     return applied;
+   }
+   progress_.Advance(data);
++  Sizes& sizes = sizes_.at(*data.kind);
++  if (position.is_snapshot()) {
++    sizes = {.snapshot = data.content->size()};
++  } else {
++    sizes.batches += data.content->size() + kBatchOverhead;
++  }
+   last_number_ = std::max(last_number_, own_number);
+   return base::ok();
+ }
+@@ -122,21 +134,33 @@ void Store::MarkSent(uint64_t number) {
+   }
+   records_.at(pending_->kind).MarkSent(pending_->batch);
+   progress_.Set(pending_->kind, device_, number);
++  sizes_.at(pending_->kind).batches +=
++      pending_->batch.content.size() + kBatchOverhead;
+   last_number_ = number;
+   pending_.reset();
+ }
+ 
+-std::optional<Store::Outgoing> Store::Snapshot(Kind kind) const {
++std::optional<Store::Outgoing> Store::Snapshot(Kind kind) {
+   const Records& records = records_.at(kind);
+   auto covers = progress_.AppliedBy(kind);
+   auto content = records.WriteSnapshot();
+   if (covers.empty() || !content || (pending_ && pending_->kind == kind)) {
+     return std::nullopt;
+   }
++  sizes_.at(kind) = {.snapshot = content->size()};
+   return Outgoing{kind, Position::Snapshot(std::move(covers)),
+                   *std::move(content)};
+ }
+ 
++std::optional<Kind> Store::NeedsSnapshot() const {
++  for (const auto& [kind, sizes] : sizes_) {
++    if (sizes.batches > std::max(kSmallestSnapshotSize, sizes.snapshot)) {
++      return kind;
++    }
++  }
++  return std::nullopt;
++}
++
+ void Store::Expire(uint64_t unix_milliseconds) {
+   for (auto& [kind, records] : records_) {
+     records.Expire(unix_milliseconds);
+@@ -158,8 +182,10 @@ std::vector<uint8_t> Store::Save() const {
+   writer.Number(last_number_);
+   writer.Array(records_.size());
+   for (const auto& [kind, records] : records_) {
+-    writer.Array(3);
++    writer.Array(5);
+     writer.Number(std::to_underlying(kind));
++    writer.Number(sizes_.at(kind).snapshot);
++    writer.Number(sizes_.at(kind).batches);
+     writer.Bytes(records.Save());
+     const auto applied = progress_.AppliedBy(kind);
+     writer.Array(applied.size());
+@@ -210,8 +236,11 @@ Result<Store> Store::Load(const Id& device, base::span<const uint8_t> bytes) {
+   };
+   size_t kinds = 0;
+   for (uint64_t left = reader.Array(); left > 0 && reader.ok() && ok; --left) {
+-    reader.ArrayOf(3);
++    reader.ArrayOf(5);
+     const Kind kind = read_kind();
++    Sizes& sizes = store.sizes_.at(kind);
++    sizes.snapshot = reader.Number();
++    sizes.batches = reader.Number();
+     auto records = Records::Load(device, reader.Bytes());
+     if (!records.has_value()) {
+       return base::unexpected(records.error());
+diff --git a/components/stainless_sync/store.h b/components/stainless_sync/store.h
+index 84a474cd8e938e8ea136ef170e4f726cb18db2aa..11b29d129cc0ad502d86d4455292be6c038bb733 100644
+--- a/components/stainless_sync/store.h
++++ b/components/stainless_sync/store.h
+@@ -60,7 +60,11 @@ class Store {
+ 
+   // Everything of a kind, to replace all batches so far. Nothing while there
+   // are changes to send, or if nobody sent anything.
+-  std::optional<Outgoing> Snapshot(Kind kind) const;
++  std::optional<Outgoing> Snapshot(Kind kind);
++  // A kind whose batches on the server take more space than its last snapshot.
++  // Snapshot() starts to count again, so a server that does not take the
++  // snapshot is not asked with each batch.
++  std::optional<Kind> NeedsSnapshot() const;
+ 
+   // See Records::Expire().
+   void Expire(uint64_t unix_milliseconds);
+@@ -79,6 +83,12 @@ class Store {
+     Records::Batch batch;
+   };
+ 
++  // On the server, roughly.
++  struct Sizes {
++    uint64_t snapshot = 0;
++    uint64_t batches = 0;
++  };
++
+   bool HasChanges() const;
+ 
+   Id device_;
+@@ -86,6 +96,7 @@ class Store {
+   // Of all batches of this device that the server took.
+   uint64_t last_number_ = 0;
+   std::map<Kind, Records> records_;
++  std::map<Kind, Sizes> sizes_;
+   Progress progress_;
+   // Its number is the next one.
+   std::optional<Pending> pending_;
+diff --git a/components/stainless_sync/store_unittest.cc b/components/stainless_sync/store_unittest.cc
+index ae027ce1f6409e9c376cead2d01301925bc8e990..8f97fc261ae28f368cfe5eac4dbc1e31ac4f28f2 100644
+--- a/components/stainless_sync/store_unittest.cc
++++ b/components/stainless_sync/store_unittest.cc
+@@ -153,6 +153,55 @@ TEST_F(StainlessSyncStoreTest, SendsWhatItDropsBeforeASnapshot) {
+   EXPECT_TRUE(a_.Snapshot(Kind::kBookmarks));
+ }
+ 
++TEST_F(StainlessSyncStoreTest, KnowsWhenASnapshotSavesSpace) {
++  constexpr size_t kSize = 60000;
++  // Returns how many changes it took.
++  const auto fill = [&](Store& store) {
++    int count = 0;
++    while (!store.NeedsSnapshot()) {
++      Set(store, std::string(kSize, static_cast<char>('a' + ++count % 26)));
++      Send(kA, store);
++      if (count > 100) {
++        break;
++      }
++    }
++    return count;
++  };
++  Set(a_, "one");
++  Send(kA, a_);
++  EXPECT_FALSE(a_.NeedsSnapshot());
++  // 1 MiB.
++  EXPECT_EQ(fill(a_), 18);
++  EXPECT_EQ(a_.NeedsSnapshot(), Kind::kBookmarks);
++  // Reading them counts too, and so does what was stored.
++  ASSERT_TRUE(server_.Read(b_).has_value());
++  EXPECT_EQ(b_.NeedsSnapshot(), Kind::kBookmarks);
++  Store restored = Restart(kB, b_);
++  EXPECT_EQ(restored.NeedsSnapshot(), Kind::kBookmarks);
++
++  // Nothing while there is something to send, and then it still needs one.
++  Set(a_, "two");
++  EXPECT_FALSE(a_.Snapshot(Kind::kBookmarks));
++  EXPECT_TRUE(a_.NeedsSnapshot());
++  Send(kA, a_);
++  const auto small = a_.Snapshot(Kind::kBookmarks);
++  ASSERT_TRUE(small);
++  server_.TakeSnapshot(kA, *small);
++  EXPECT_FALSE(a_.NeedsSnapshot());
++  ASSERT_TRUE(server_.Read(b_).has_value());
++  EXPECT_FALSE(b_.NeedsSnapshot());
++
++  // With a snapshot of 2 MB, it waits for more than that.
++  for (uint8_t i = 0; i < 40; ++i) {
++    a_.records(Kind::kBookmarks)
++        .Set({i, 9}, 1, V(std::string(kSize, 'x')), kNow);
++  }
++  Send(kA, a_);
++  ASSERT_TRUE(a_.Snapshot(Kind::kBookmarks));
++  Store large = Restart(kA, a_);
++  EXPECT_EQ(fill(large), 40);
++}
++
+ TEST_F(StainlessSyncStoreTest, NoticesThatTheServerTookIt) {
+   // The answer of the server is lost, and it has the batch or a snapshot.
+   for (const bool snapshot : {false, true}) {
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 0c3347b9fc08b5a2bee13f27a5069121bd5b101f..b735860d646877e0ca8f2250a8a8e86c14bcddec 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -749,8 +749,11 @@ base::expected<mojom::SyncStatePtr, SyncError> SyncWorker::SaveState() const {
+   if (!sealed.has_value()) {
+     return Failed(sealed.error());
+   }
+-  return mojom::SyncState::New(mojo_base::BigBuffer(*sealed),
+-                               store_->server_position());
++  const auto needs_snapshot = store_->NeedsSnapshot();
++  return mojom::SyncState::New(
++      mojo_base::BigBuffer(*sealed), store_->server_position(),
++      needs_snapshot ? std::optional(static_cast<mojom::Kind>(*needs_snapshot))
++                     : std::nullopt);
+ }
+ 
+ void SyncWorker::Sign(std::vector<uint8_t> message, SignCallback callback) {

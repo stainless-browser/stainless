@@ -202,7 +202,7 @@ Sync should stay small, on the server and on each device. These are the defaults
 | What | Limit |
 | --- | --- |
 | Everything of one group on the server | 50 MB. The administrator can change it |
-| Batches since the last snapshot | A device writes a new snapshot once they are larger than the last one, and at least 1 MB. The server then deletes them |
+| Batches since the last snapshot | The device that sends writes a new snapshot once they are larger than the last one, and at least 1 MB. The server then deletes them. If it does not take the snapshot, the next try comes after as many batches again |
 | Deletion marks | Without content after 30 days, about 100 bytes each. 180 days |
 | Conflicts | Only the field that lost, not the whole record. 90 days, at most 500 |
 
@@ -327,8 +327,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
 5. Setup, pairing, **Devices** and bookmarks. The state of a device, bookmarks in the
    worker, the browser's requests to the server, the engine that decides when to send and read, and the file and
    service of a profile, which can also make a new group, are *in the source*. `chrome://sync` makes a group and turns
-   sync off, adds and joins devices, and asks before large deletions. The browser's bookmarks sync. Still missing are the list of
-   devices, removing one and snapshots, so no menu links to the page
+   sync off, adds and joins devices, and asks before large deletions. The browser's bookmarks sync. Snapshots keep the server small. Still missing
+   are the list of devices and removing one, so no menu links to the page
 6. Settings, **Conflicts** and **Recently deleted**
 7. PostgreSQL and the dashboard
 8. The vault
