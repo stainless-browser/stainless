@@ -1,0 +1,705 @@
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index 94238f19b7db665231cd227e600778827a054609..2407b3750247ea2fafef83a1b481ada1de5d2229 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -99,6 +99,8 @@ source_set("settings") {
+   sources = [
+     "settings_bridge.cc",
+     "settings_bridge.h",
++    "shortcut_text.cc",
++    "shortcut_text.h",
+   ]
+   public_deps = [
+     ":core",
+@@ -107,13 +109,18 @@ source_set("settings") {
+     "//components/prefs",
+     "//components/stainless_sync/public/mojom",
+   ]
+-  deps = [ "//chrome/browser/stainless_settings" ]
++  deps = [
++    "//chrome/browser/stainless_settings",
++    "//chrome/browser/ui:stainless_browser_actions",
++  ]
+ }
+ 
+ source_set("stainless_sync") {
+   sources = [
+     "bookmark_bridge_factory.cc",
+     "bookmark_bridge_factory.h",
++    "profile_shortcuts.cc",
++    "profile_shortcuts.h",
+     "settings_bridge_factory.cc",
+     "settings_bridge_factory.h",
+     "sync_platform.cc",
+@@ -129,6 +136,9 @@ source_set("stainless_sync") {
+   deps = [
+     ":bookmarks",
+     "//chrome/browser/bookmarks",
++    "//chrome/browser/ui:stainless_browser_actions",
++    "//chrome/browser/ui/cocoa",
++    "//components/prefs",
+     "//components/sync_device_info",
+     "//content/public/browser",
+     "//services/network/public/cpp",
+@@ -160,6 +170,7 @@ source_set("unit_tests") {
+   sources = [
+     "bookmark_bridge_unittest.cc",
+     "settings_bridge_unittest.cc",
++    "shortcut_text_unittest.cc",
+     "sync_engine_unittest.cc",
+     "sync_file_unittest.cc",
+     "sync_pairing_unittest.cc",
+@@ -176,6 +187,7 @@ source_set("unit_tests") {
+     ":settings",
+     "//base/test:test_support",
+     "//chrome/browser/stainless_settings",
++    "//chrome/browser/ui:stainless_browser_actions",
+     "//components/bookmarks/browser",
+     "//components/bookmarks/common",
+     "//components/bookmarks/test",
+diff --git a/chrome/browser/stainless_sync/profile_shortcuts.cc b/chrome/browser/stainless_sync/profile_shortcuts.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e105ee8e6a302ff50734c51683a42b6de5c2c4ac
+--- /dev/null
++++ b/chrome/browser/stainless_sync/profile_shortcuts.cc
+@@ -0,0 +1,65 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/profile_shortcuts.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/memory/raw_ref.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/cocoa/stainless_shortcuts_mac.h"
++#include "chrome/browser/ui/stainless_browser_actions.h"
++#include "components/prefs/pref_service.h"
++
++namespace stainless_sync {
++
++namespace {
++
++class ProfileShortcuts : public ShortcutStore {
++ public:
++  explicit ProfileShortcuts(Profile& profile) : profile_(profile) {}
++
++  std::optional<base::DictValue> Read() override {
++    if (!stainless::ShortcutEditingError(&*profile_).empty() ||
++        !stainless::ReadShortcutOverrides(&*profile_).has_value()) {
++      return std::nullopt;
++    }
++    return Stored().Clone();
++  }
++
++  // The same checks as for a file that the user imports.
++  bool Write(const base::DictValue& shortcuts) override {
++    stainless::ShortcutOverrides overrides;
++    for (const auto [name, shortcut] : shortcuts) {
++      const auto action =
++          std::ranges::find(stainless::kShortcutActions, name,
++                            &stainless::BrowserAction::pref_key);
++      if (action == stainless::kShortcutActions.end()) {
++        return false;
++      }
++      const auto accelerator = stainless::ParseShortcutBinding(
++          action->command_id, shortcut.GetDict());
++      if (!accelerator.has_value()) {
++        return false;
++      }
++      overrides.emplace(action->command_id, *accelerator);
++    }
++    return stainless::ReplaceShortcuts(&*profile_, overrides, Stored()).empty();
++  }
++
++ private:
++  const base::DictValue& Stored() {
++    return profile_->GetPrefs()->GetDict(stainless::kKeyboardShortcutsPref);
++  }
++
++  const raw_ref<Profile> profile_;
++};
++
++}  // namespace
++
++std::unique_ptr<ShortcutStore> CreateProfileShortcuts(Profile& profile) {
++  return std::make_unique<ProfileShortcuts>(profile);
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/profile_shortcuts.h b/chrome/browser/stainless_sync/profile_shortcuts.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bd8b9fbc03490165711e129fe777560f0ec2c1a
+--- /dev/null
++++ b/chrome/browser/stainless_sync/profile_shortcuts.h
+@@ -0,0 +1,18 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_PROFILE_SHORTCUTS_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_PROFILE_SHORTCUTS_H_
++
++#include <memory>
++
++#include "chrome/browser/stainless_sync/settings_bridge.h"
++
++class Profile;
++
++namespace stainless_sync {
++
++std::unique_ptr<ShortcutStore> CreateProfileShortcuts(Profile& profile);
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_PROFILE_SHORTCUTS_H_
+diff --git a/chrome/browser/stainless_sync/settings_bridge.cc b/chrome/browser/stainless_sync/settings_bridge.cc
+index 8ab7913b1e2227e7fa75fc00c66dfe242fcfcbbf..f63ff8d33b359d8dce4b76494d53b3aba2651553 100644
+--- a/chrome/browser/stainless_sync/settings_bridge.cc
++++ b/chrome/browser/stainless_sync/settings_bridge.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "chrome/browser/stainless_sync/settings_bridge.h"
+ 
++#include <functional>
+ #include <string_view>
+ #include <utility>
+ 
+@@ -11,6 +12,8 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/values.h"
+ #include "chrome/browser/stainless_settings/transferable_settings.h"
++#include "chrome/browser/stainless_sync/shortcut_text.h"
++#include "chrome/browser/ui/stainless_browser_actions.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/pref_service.h"
+ 
+@@ -25,6 +28,7 @@ constexpr char kAgreedPref[] = "stainless.sync.agreed_settings";
+ constexpr char kOriginKey[] = "origin";
+ constexpr char kCountKey[] = "count";
+ constexpr char kValuesKey[] = "values";
++constexpr char kShortcutsName[] = "keyboard_shortcuts";
+ constexpr std::string_view kTrue = "true";
+ constexpr std::string_view kFalse = "false";
+ // The worker refused changes because it had read others in between.
+@@ -63,21 +67,34 @@ std::optional<base::Value> ToValue(const TransferableSetting& setting,
+   return value;
+ }
+ 
++bool SetValue(const TransferableSetting& setting,
++              PrefService& prefs,
++              const std::string& text) {
++  const auto value = ToValue(setting, text);
++  if (value) {
++    stainless::SetTransferValue(setting, prefs, *value);
++  }
++  return value.has_value();
++}
++
+ }  // namespace
+ 
+ void RegisterSettingsBridgePrefs(PrefRegistrySimple& registry) {
+   registry.RegisterDictionaryPref(kAgreedPref);
+ }
+ 
+-SettingsBridge::SettingsBridge(SyncedData& synced, PrefService& prefs)
+-    : synced_(synced), prefs_(prefs) {
++SettingsBridge::SettingsBridge(SyncedData& synced,
++                               PrefService& prefs,
++                               std::unique_ptr<ShortcutStore> shortcuts)
++    : synced_(synced), prefs_(prefs), shortcuts_(std::move(shortcuts)) {
+   observation_.Observe(&synced);
+   registrar_.Init(&prefs);
++  const auto on_change = base::BindRepeating(&SettingsBridge::OnPrefChanged,
++                                             base::Unretained(this));
++  registrar_.Add(stainless::kKeyboardShortcutsPref, on_change);
+   for (const TransferableSetting& setting : stainless::TransferableSettings()) {
+     if (setting.syncs) {
+-      registrar_.Add(setting.pref,
+-                     base::BindRepeating(&SettingsBridge::OnPrefChanged,
+-                                         base::Unretained(this)));
++      registrar_.Add(setting.pref, on_change);
+     }
+   }
+   ForgetAgreed();
+@@ -118,6 +135,34 @@ void SettingsBridge::OnSettingsRefused() {
+   CompareAfter(kRetryDelay);
+ }
+ 
++std::vector<SettingsBridge::LocalSetting> SettingsBridge::ReadSettings() {
++  std::vector<LocalSetting> settings;
++  for (const TransferableSetting& setting : stainless::TransferableSettings()) {
++    if (!setting.syncs || !prefs_->IsUserModifiablePreference(setting.pref)) {
++      continue;
++    }
++    if (const auto value = stainless::GetTransferValue(setting, *prefs_)) {
++      settings.emplace_back(
++          setting.id, ToText(*value),
++          prefs_->FindPreference(setting.pref)->IsDefaultValue(),
++          base::BindOnce(&SetValue, std::cref(setting), std::ref(*prefs_)));
++    }
++  }
++  const auto shortcuts = shortcuts_->Read();
++  if (const auto text =
++          shortcuts ? ShortcutsToText(*shortcuts) : std::nullopt) {
++    settings.emplace_back(kShortcutsName, *text, *text == kDefaultShortcuts,
++                          base::BindOnce(&SettingsBridge::WriteShortcuts,
++                                         base::Unretained(this)));
++  }
++  return settings;
++}
++
++bool SettingsBridge::WriteShortcuts(const std::string& text) {
++  const auto shortcuts = ShortcutsFromText(text);
++  return shortcuts && shortcuts_->Write(*shortcuts);
++}
++
+ void SettingsBridge::OnPrefChanged() {
+   if (!is_applying_) {
+     CompareAfter(kDelay);
+@@ -138,34 +183,25 @@ void SettingsBridge::Compare() {
+   }
+   Values agreed = sent_ ? *sent_ : LoadAgreed();
+   std::vector<mojom::SettingPtr> changes;
+-  std::vector<std::pair<const TransferableSetting*, const std::string*>> news;
+-  for (const TransferableSetting& setting : stainless::TransferableSettings()) {
+-    if (!setting.syncs || !prefs_->IsUserModifiablePreference(setting.pref)) {
+-      continue;
+-    }
+-    const auto value = stainless::GetTransferValue(setting, *prefs_);
+-    if (!value) {
+-      continue;
+-    }
+-    const std::string local = ToText(*value);
+-    const auto known = agreed.find(setting.id);
+-    const auto synced = list_->find(setting.id);
++  std::vector<std::pair<LocalSetting, const std::string*>> news;
++  for (LocalSetting& local : ReadSettings()) {
++    const auto known = agreed.find(local.name);
++    const auto synced = list_->find(local.name);
+     const bool is_synced = synced != list_->end();
+     // A browser that joins takes what the group has. It only adds what the user
+     // set here, not the defaults.
+-    const bool changed_here =
+-        known != agreed.end()
+-            ? known->second != local
+-            : !is_synced &&
+-                  !prefs_->FindPreference(setting.pref)->IsDefaultValue();
+-    if (!is_synced || synced->second != local) {
+-      if (changed_here) {
+-        changes.push_back(mojom::Setting::New(setting.id, local));
+-      } else if (is_synced) {
+-        news.emplace_back(&setting, &synced->second);
+-      }
++    const bool changed_here = known != agreed.end()
++                                  ? known->second != local.value
++                                  : !is_synced && !local.is_default;
++    agreed.insert_or_assign(local.name, local.value);
++    if (is_synced && synced->second == local.value) {
++      continue;
++    }
++    if (changed_here) {
++      changes.push_back(mojom::Setting::New(local.name, local.value));
++    } else if (is_synced) {
++      news.emplace_back(std::move(local), &synced->second);
+     }
+-    agreed.insert_or_assign(setting.id, local);
+   }
+   if (!changes.empty()) {
+     sent_ = std::move(agreed);
+@@ -176,15 +212,13 @@ void SettingsBridge::Compare() {
+   }
+   sent_.reset();
+   const base::AutoReset<bool> applying(&is_applying_, true);
+-  for (const auto& [setting, text] : news) {
+-    const auto value = ToValue(*setting, *text);
+-    if (!value) {
+-      LOG(WARNING) << "Sync: this browser does not know the new value of "
+-                   << setting->id;
+-      continue;
++  for (auto& [local, value] : news) {
++    if (std::move(local.set).Run(*value)) {
++      agreed.insert_or_assign(local.name, *value);
++    } else {
++      LOG(WARNING) << "Sync: this browser cannot use the new value of "
++                   << local.name;
+     }
+-    stainless::SetTransferValue(*setting, *prefs_, *value);
+-    agreed.insert_or_assign(setting->id, *text);
+   }
+   SaveAgreed(agreed);
+ }
+diff --git a/chrome/browser/stainless_sync/settings_bridge.h b/chrome/browser/stainless_sync/settings_bridge.h
+index 82288e98f2e705a9c221188481a49dbf1d87832e..149a2f8170d2559719efa2dc4dc3e2659991dbc2 100644
+--- a/chrome/browser/stainless_sync/settings_bridge.h
++++ b/chrome/browser/stainless_sync/settings_bridge.h
+@@ -5,14 +5,17 @@
+ 
+ #include <functional>
+ #include <map>
++#include <memory>
+ #include <optional>
+ #include <string>
+ #include <vector>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ref.h"
+ #include "base/scoped_observation.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
++#include "base/values.h"
+ #include "chrome/browser/stainless_sync/synced_data.h"
+ #include "components/keyed_service/core/keyed_service.h"
+ #include "components/prefs/pref_change_registrar.h"
+@@ -24,6 +27,16 @@ namespace stainless_sync {
+ 
+ void RegisterSettingsBridgePrefs(PrefRegistrySimple& registry);
+ 
++// The keyboard shortcuts of a profile, in the form of kKeyboardShortcutsPref.
++class ShortcutStore {
++ public:
++  virtual ~ShortcutStore() = default;
++  // Nothing if they are damaged, or if the user cannot change them now.
++  virtual std::optional<base::DictValue> Read() = 0;
++  // Returns false, and changes nothing, if this Mac cannot have all of them.
++  virtual bool Write(const base::DictValue& shortcuts) = 0;
++};
++
+ // Keeps the settings of a profile that sync and those of its sync worker the
+ // same. Like BookmarkBridge, it compares both sides with what they had when
+ // they last agreed.
+@@ -32,7 +45,9 @@ class SettingsBridge : public KeyedService, public SyncedData::Observer {
+   // To send changes that belong together at once.
+   static constexpr base::TimeDelta kDelay = base::Seconds(1);
+ 
+-  SettingsBridge(SyncedData& synced, PrefService& prefs);
++  SettingsBridge(SyncedData& synced,
++                 PrefService& prefs,
++                 std::unique_ptr<ShortcutStore> shortcuts);
+   SettingsBridge(const SettingsBridge&) = delete;
+   SettingsBridge& operator=(const SettingsBridge&) = delete;
+   ~SettingsBridge() override;
+@@ -50,6 +65,17 @@ class SettingsBridge : public KeyedService, public SyncedData::Observer {
+   // Values by name, as the worker has them.
+   using Values = std::map<std::string, std::string, std::less<>>;
+ 
++  // One that the user can change now.
++  struct LocalSetting {
++    std::string name;
++    std::string value;
++    bool is_default;
++    // Returns false if this browser cannot have the value.
++    base::OnceCallback<bool(const std::string&)> set;
++  };
++  std::vector<LocalSetting> ReadSettings();
++  bool WriteShortcuts(const std::string& text);
++
+   void OnPrefChanged();
+   void CompareAfter(base::TimeDelta delay);
+   void Compare();
+@@ -61,6 +87,7 @@ class SettingsBridge : public KeyedService, public SyncedData::Observer {
+ 
+   const raw_ref<SyncedData> synced_;
+   const raw_ref<PrefService> prefs_;
++  const std::unique_ptr<ShortcutStore> shortcuts_;
+ 
+   // The last list of the worker, as long as it runs.
+   std::optional<Values> list_;
+diff --git a/chrome/browser/stainless_sync/settings_bridge_factory.cc b/chrome/browser/stainless_sync/settings_bridge_factory.cc
+index c6b1cd2c08655949cf078eed78f36aabff923c7f..c802502887a2e6573a90b572b864e1547e911a73 100644
+--- a/chrome/browser/stainless_sync/settings_bridge_factory.cc
++++ b/chrome/browser/stainless_sync/settings_bridge_factory.cc
+@@ -5,6 +5,7 @@
+ #include <memory>
+ 
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_sync/profile_shortcuts.h"
+ #include "chrome/browser/stainless_sync/settings_bridge.h"
+ #include "chrome/browser/stainless_sync/sync_service.h"
+ #include "chrome/browser/stainless_sync/sync_service_factory.h"
+@@ -30,9 +31,10 @@ SettingsBridgeFactory::BuildServiceInstanceForBrowserContext(
+     content::BrowserContext* context) const {
+   Profile* profile = Profile::FromBrowserContext(context);
+   auto* synced = SyncServiceFactory::GetForProfile(profile);
+-  return synced
+-             ? std::make_unique<SettingsBridge>(*synced, *profile->GetPrefs())
+-             : nullptr;
++  return synced ? std::make_unique<SettingsBridge>(
++                      *synced, *profile->GetPrefs(),
++                      CreateProfileShortcuts(*profile))
++                : nullptr;
+ }
+ 
+ bool SettingsBridgeFactory::ServiceIsCreatedWithBrowserContext() const {
+diff --git a/chrome/browser/stainless_sync/settings_bridge_unittest.cc b/chrome/browser/stainless_sync/settings_bridge_unittest.cc
+index 7590d1c6abf760245d5dd32c57184e3ad7e7e93a..8ce8e1ce07dc0fdc1334dcff408c23c125358236 100644
+--- a/chrome/browser/stainless_sync/settings_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/settings_bridge_unittest.cc
+@@ -9,10 +9,12 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/memory/raw_ref.h"
+ #include "base/observer_list.h"
+ #include "base/test/task_environment.h"
+ #include "base/values.h"
+ #include "chrome/browser/stainless_settings/transferable_settings.h"
++#include "chrome/browser/ui/stainless_browser_actions.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/testing_pref_service.h"
+ #include "components/stainless_sync/records.h"
+@@ -41,11 +43,33 @@ const stainless::TransferableSetting& Find(std::string_view id) {
+   NOTREACHED();
+ }
+ 
++// Uses the pref, and has a limit.
++class FakeShortcuts : public ShortcutStore {
++ public:
++  explicit FakeShortcuts(TestingPrefServiceSimple& prefs) : prefs_(prefs) {}
++
++  std::optional<base::DictValue> Read() override {
++    return prefs_->GetDict(stainless::kKeyboardShortcutsPref).Clone();
++  }
++  bool Write(const base::DictValue& shortcuts) override {
++    if (shortcuts.FindDict("vault")) {
++      return false;
++    }
++    prefs_->SetDict(stainless::kKeyboardShortcutsPref, shortcuts.Clone());
++    return true;
++  }
++
++ private:
++  const raw_ref<TestingPrefServiceSimple> prefs_;
++};
++
+ // A browser with a worker that keeps its settings in memory.
+ class Device : public SyncedData {
+  public:
+   explicit Device(uint8_t id) : id_({id}), records_(id_) {
+     RegisterSettingsBridgePrefs(*prefs_.registry());
++    prefs_.registry()->RegisterDictionaryPref(
++        stainless::kKeyboardShortcutsPref);
+     for (const auto& setting : stainless::TransferableSettings()) {
+       if (setting.kind == stainless::SettingKind::kBool) {
+         prefs_.registry()->RegisterBooleanPref(setting.pref, true);
+@@ -60,7 +84,8 @@ class Device : public SyncedData {
+   ~Device() override { StopBridge(); }
+ 
+   void StartBridge() {
+-    bridge_ = std::make_unique<SettingsBridge>(*this, prefs_);
++    bridge_ = std::make_unique<SettingsBridge>(
++        *this, prefs_, std::make_unique<FakeShortcuts>(prefs_));
+   }
+   // As if the browser ended. Changes that the worker did not save are lost.
+   void StopBridge() {
+@@ -137,6 +162,15 @@ class Device : public SyncedData {
+   base::Value Get(std::string_view id) {
+     return *stainless::GetTransferValue(Find(id), prefs_);
+   }
++  void SetShortcut(const char* action, int key) {
++    auto shortcuts = Shortcuts().Clone();
++    shortcuts.Set(action,
++                  base::DictValue().Set("key", key).Set("modifiers", 16));
++    prefs_.SetDict(stainless::kKeyboardShortcutsPref, std::move(shortcuts));
++  }
++  const base::DictValue& Shortcuts() const {
++    return prefs_.GetDict(stainless::kKeyboardShortcutsPref);
++  }
+   void Reset(std::string_view id) { prefs_.ClearPref(Find(id).pref); }
+   void Manage(std::string_view id, bool value) {
+     prefs_.SetManagedPref(Find(id).pref, base::Value(value));
+@@ -433,6 +467,35 @@ TEST_F(StainlessSettingsBridgeTest, DoesNotApplyWhatItDoesNotKnow) {
+   EXPECT_EQ(b_.Synced().at("of_a_newer_version"), "x");
+ }
+ 
++TEST_F(StainlessSettingsBridgeTest, SyncsShortcuts) {
++  Sync();
++  a_.SetShortcut("find", 74);
++  a_.SetShortcut("history", 0);
++  Wait();
++  EXPECT_EQ(a_.Synced(),
++            Values({{"keyboard_shortcuts", "find:74:16 history:0:16"}}));
++  Sync();
++  EXPECT_EQ(b_.Shortcuts(), a_.Shortcuts());
++  // This Mac cannot have one of them, so it takes none.
++  b_.SetShortcut("vault", 75);
++  b_.SetShortcut("find", 76);
++  Wait();
++  Sync();
++  EXPECT_EQ(*a_.Shortcuts().FindIntByDottedPath("find.key"), 74);
++  // Nor does it send its own back.
++  for (Device* device : {&a_, &b_}) {
++    EXPECT_EQ(device->Synced(),
++              Values({{"keyboard_shortcuts",
++                       "find:76:16 history:0:16 vault:75:16"}}));
++  }
++
++  b_.prefs().SetDict(stainless::kKeyboardShortcutsPref, base::DictValue());
++  Wait();
++  Sync();
++  EXPECT_TRUE(a_.Shortcuts().empty());
++  EXPECT_EQ(b_.Synced(), Values({{"keyboard_shortcuts", "default"}}));
++}
++
+ TEST_F(StainlessSettingsBridgeTest, ForgetsWhatItAgreedOnWhenTurnedOff) {
+   a_.Set("spell_check", base::Value(false));
+   Wait();
+diff --git a/chrome/browser/stainless_sync/shortcut_text.cc b/chrome/browser/stainless_sync/shortcut_text.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b941b0863660c684816712dca30c2ddbd9c4cb5
+--- /dev/null
++++ b/chrome/browser/stainless_sync/shortcut_text.cc
+@@ -0,0 +1,70 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/shortcut_text.h"
++
++#include <vector>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "chrome/browser/ui/stainless_browser_actions.h"
++
++namespace stainless_sync {
++
++namespace {
++
++constexpr char kKey[] = "key";
++constexpr char kModifiers[] = "modifiers";
++
++}  // namespace
++
++std::optional<std::string> ShortcutsToText(const base::DictValue& shortcuts) {
++  if (shortcuts.empty()) {
++    return std::string(kDefaultShortcuts);
++  }
++  std::vector<std::string> parts;
++  // A dictionary is sorted.
++  for (const auto [action, shortcut] : shortcuts) {
++    const base::DictValue* binding = shortcut.GetIfDict();
++    const auto key = binding ? binding->FindInt(kKey) : std::nullopt;
++    const auto modifiers =
++        binding ? binding->FindInt(kModifiers) : std::nullopt;
++    if (!key || !modifiers) {
++      return std::nullopt;
++    }
++    parts.push_back(base::StrCat({action, ":", base::NumberToString(*key), ":",
++                                  base::NumberToString(*modifiers)}));
++  }
++  return base::JoinString(parts, " ");
++}
++
++std::optional<base::DictValue> ShortcutsFromText(std::string_view text) {
++  base::DictValue shortcuts;
++  if (text == kDefaultShortcuts) {
++    return shortcuts;
++  }
++  for (const std::string_view part : base::SplitStringPiece(
++           text, " ", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    const auto fields = base::SplitStringPiece(part, ":", base::KEEP_WHITESPACE,
++                                               base::SPLIT_WANT_ALL);
++    int key;
++    int modifiers;
++    if (fields.size() != 3 ||
++        !std::ranges::contains(stainless::kShortcutActions, fields[0],
++                               &stainless::BrowserAction::pref_key) ||
++        !base::StringToInt(fields[1], &key) ||
++        !base::StringToInt(fields[2], &modifiers)) {
++      return std::nullopt;
++    }
++    shortcuts.Set(fields[0],
++                  base::DictValue().Set(kKey, key).Set(kModifiers, modifiers));
++  }
++  // There is only one text for each set.
++  if (ShortcutsToText(shortcuts) != text) {
++    return std::nullopt;
++  }
++  return shortcuts;
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/shortcut_text.h b/chrome/browser/stainless_sync/shortcut_text.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..70f203c7c199cf2cadb23df64f5e5b6a71fa9dc6
+--- /dev/null
++++ b/chrome/browser/stainless_sync/shortcut_text.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SHORTCUT_TEXT_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SHORTCUT_TEXT_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/values.h"
++
++namespace stainless_sync {
++
++// All shortcuts of a profile are one setting, so that what another device sends
++// always fits together. The text has "action:key:modifiers" for each one that
++// is not the default, sorted and with spaces in between.
++inline constexpr std::string_view kDefaultShortcuts = "default";
++
++// `shortcuts` has the form of kKeyboardShortcutsPref. Nothing if it has not.
++std::optional<std::string> ShortcutsToText(const base::DictValue& shortcuts);
++// Checks only the form, and that the browser has these actions.
++std::optional<base::DictValue> ShortcutsFromText(std::string_view text);
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SHORTCUT_TEXT_H_
+diff --git a/chrome/browser/stainless_sync/shortcut_text_unittest.cc b/chrome/browser/stainless_sync/shortcut_text_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a0484968d34674940c2730bd17fcc9d80ea62ad
+--- /dev/null
++++ b/chrome/browser/stainless_sync/shortcut_text_unittest.cc
+@@ -0,0 +1,46 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/shortcut_text.h"
++
++#include "chrome/browser/ui/stainless_browser_actions.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++base::DictValue Binding(int key, int modifiers) {
++  return base::DictValue().Set("key", key).Set("modifiers", modifiers);
++}
++
++TEST(StainlessSyncShortcutTextTest, ReadsWhatItWrites) {
++  EXPECT_EQ(ShortcutsToText(base::DictValue()), "default");
++  EXPECT_EQ(ShortcutsFromText("default"), base::DictValue());
++  const base::DictValue shortcuts = base::DictValue()
++                                        .Set("vault", Binding(0, 0))
++                                        .Set("find", Binding(74, 20));
++  EXPECT_EQ(ShortcutsToText(shortcuts), "find:74:20 vault:0:0");
++  EXPECT_EQ(ShortcutsFromText("find:74:20 vault:0:0"), shortcuts);
++
++  // All fit in the value of a setting.
++  base::DictValue all;
++  for (const auto& action : stainless::kShortcutActions) {
++    all.Set(action.pref_key, Binding(255, 4096));
++  }
++  EXPECT_LE(ShortcutsToText(all)->size(), 1024u);
++}
++
++TEST(StainlessSyncShortcutTextTest, RefusesOtherForms) {
++  for (const char* text :
++       {"", " ", "find", "find:74", "find:74:20:1", "find:x:20", "find:74:",
++        "find:+74:20", "find:074:20", "find:74:20 ", "find:74:20  vault:0:0",
++        "vault:0:0 find:74:20", "find:74:20 find:75:20", "default find:74:20",
++        "of_a_newer_version:74:20", "find:99999999999:20"}) {
++    EXPECT_FALSE(ShortcutsFromText(text)) << text;
++  }
++  EXPECT_FALSE(ShortcutsToText(base::DictValue().Set("find", 1)));
++  EXPECT_FALSE(ShortcutsToText(
++      base::DictValue().Set("find", base::DictValue().Set("key", 1))));
++}
++
++}  // namespace
++}  // namespace stainless_sync
