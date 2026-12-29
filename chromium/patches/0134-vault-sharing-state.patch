@@ -1,0 +1,672 @@
+diff --git a/chrome/browser/stainless_vault/vault_file.cc b/chrome/browser/stainless_vault/vault_file.cc
+index 514b316c8c2cda25ddb0f93353d98b008844d3cd..1a61d925a9839e0bb2db5c1722a30f13f71f2f7a 100644
+--- a/chrome/browser/stainless_vault/vault_file.cc
++++ b/chrome/browser/stainless_vault/vault_file.cc
+@@ -52,6 +52,7 @@ bool VaultFile::Write(mojom::ChangePtr change) {
+   VaultStore::Change rows;
+   rows.header = std::move(change->header);
+   rows.index = std::move(change->index);
++  rows.sharing = std::move(change->sharing);
+   for (mojom::SealedItemPtr& item : change->put) {
+     SealedItem row;
+     row.id = item->id;
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 12e8c88373104a8d32fc683801bc21924e703b3a..9b79befe651fee1e3010c563d514691c9a378745 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -500,16 +500,25 @@ void VaultService::SendSecret(VaultStore::Contents contents,
+   worker_->Unlock(
+       std::move(secret), contents.header, contents.index,
+       base::BindOnce(&VaultService::OnUnlocked, session_factory_.GetWeakPtr(),
+-                     std::move(contents.items), std::move(callback)));
++                     std::move(contents.sharing), std::move(contents.items),
++                     std::move(callback)));
+ }
+ 
+-void VaultService::OnUnlocked(std::vector<SealedItem> items,
++void VaultService::OnUnlocked(std::optional<std::vector<uint8_t>> sharing,
++                              std::vector<SealedItem> items,
+                               ResultCallback callback,
+                               mojom::UnlockResult result) {
+   if (result != mojom::UnlockResult::kOk) {
+     FailUnlock(ToResult(result), std::move(callback));
+     return;
+   }
++  if (sharing) {
++    worker_->LoadSharing(*sharing, base::BindOnce([](bool ok) {
++      if (!ok) {
++        LOG(ERROR) << "Cannot read what the vault keeps for sync";
++      }
++    }));
++  }
+   std::vector<mojom::SealedItemPtr> message;
+   size_t bytes = 0;
+   for (SealedItem& item : items) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 60a7ecde7f4f1a38cba3b408a63cc3be7debf7a4..534e8e24683672d65e15685929c564b289d737fe 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -419,7 +419,8 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void SendSecret(VaultStore::Contents contents,
+                   mojom::SlotSecretPtr secret,
+                   ResultCallback callback);
+-  void OnUnlocked(std::vector<SealedItem> items,
++  void OnUnlocked(std::optional<std::vector<uint8_t>> sharing,
++                  std::vector<SealedItem> items,
+                   ResultCallback callback,
+                   mojom::UnlockResult result);
+   void OnLoaded(ResultCallback callback, const std::vector<ItemId>& damaged);
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index f30c43ee3a379ba7020a106ba9c5ae32d1f6c658..d4417d694b15544032870bca1a00862680a66298 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -17,6 +17,8 @@ source_set("stainless_vault") {
+     "secret.h",
+     "shared_key.cc",
+     "shared_key.h",
++    "sharing.cc",
++    "sharing.h",
+     "slot.cc",
+     "slot.h",
+     "sync_merge.cc",
+@@ -107,6 +109,7 @@ source_set("unit_tests") {
+     "recovery_key_check_unittest.cc",
+     "recovery_key_unittest.cc",
+     "shared_key_unittest.cc",
++    "sharing_unittest.cc",
+     "slot_unittest.cc",
+     "sync_merge_unittest.cc",
+     "vault_fuzz_unittest.cc",
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index 2607a2a7b71e29deede1ca9ce60f02d4c4c8fd4f..54e1623948216e9b9881962d3f950c77a0e622cb 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -175,6 +175,8 @@ struct WrappedKey {
+ struct Change {
+   array<uint8>? header;
+   array<uint8> index;
++  // Only if it changed.
++  array<uint8>? sharing;
+   array<SealedItem> put;
+   array<ItemId> remove;
+   array<WrappedKey> wrapped_keys;
+@@ -348,6 +350,10 @@ interface VaultWorker {
+   Unlock(SlotSecret secret, array<uint8> header, array<uint8> index)
+       => (UnlockResult result);
+ 
++  // After Unlock(), if the file has it: what a vault that shares its items keeps
++  // for that. If it cannot be read, the vault works without sharing.
++  LoadSharing(array<uint8> sharing) => (bool ok);
++
+   // After Unlock(): the stored items, in as many calls as needed. Then
+   // FinishLoading() returns the items that cannot be read because they are
+   // missing, changed or older than the index says. They stay in the file.
+@@ -394,6 +400,10 @@ interface VaultWorker {
+                NewPassphrase? passphrase,
+                NewEnclaveKey? enclave) => (ReplacedSlots? slots);
+ 
++  // Makes the first shared key, to share the items with other vaults of the
++  // user. Returns nothing if the vault does that already.
++  StartSharing() => (Change? change);
++
+   // Passwords for exactly this origin.
+   FindPasswords(url.mojom.Origin origin) => (array<Match> matches);
+ 
+diff --git a/components/stainless_vault/sharing.cc b/components/stainless_vault/sharing.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..85cca7124cded23d6fd871c7d37b04c843795ab7
+--- /dev/null
++++ b/components/stainless_vault/sharing.cc
+@@ -0,0 +1,90 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/sharing.h"
++
++#include <utility>
++
++#include "base/check_op.h"
++#include "base/containers/span_reader.h"
++#include "base/numerics/byte_conversions.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr uint8_t kFormat = 1;
++constexpr size_t kMergedSize =
++    sizeof(ItemId) + 2 * sizeof(uint64_t) + sizeof(ItemStamp::device);
++
++}  // namespace
++
++Sharing::Sharing(SecretKey secret) : secret(std::move(secret)) {}
++Sharing::Sharing(Sharing&&) = default;
++Sharing& Sharing::operator=(Sharing&&) = default;
++Sharing::~Sharing() = default;
++
++// The format, the secret, the number of keys and the keys. The rest is the
++// merged items: ID, version, time and device, sorted by ID.
++SecretBytes EncodeSharing(const Sharing& sharing) {
++  CHECK_LE(sharing.keys.size(), kMaxSharedKeys);
++  CHECK_LE(sharing.merged.size(), kMaxItems);
++  SecretBytes out;
++  // No copies stay behind in memory.
++  out.reserve(2 + SecretKey::kSize * (1 + sharing.keys.size()) +
++              kMergedSize * sharing.merged.size());
++  const auto append = [&out](base::span<const uint8_t> bytes) {
++    out.insert(out.end(), bytes.begin(), bytes.end());
++  };
++  out.push_back(kFormat);
++  append(sharing.secret.bytes());
++  out.push_back(static_cast<uint8_t>(sharing.keys.size()));
++  for (const SharedKey& key : sharing.keys) {
++    append(key.key().bytes());
++  }
++  for (const auto& [id, item] : sharing.merged) {
++    append(id);
++    append(base::U64ToBigEndian(item.version));
++    append(base::U64ToBigEndian(item.stamp.time));
++    append(item.stamp.device);
++  }
++  return out;
++}
++
++std::optional<Sharing> DecodeSharing(base::span<const uint8_t> bytes) {
++  base::SpanReader reader(bytes);
++  uint8_t format;
++  uint8_t key_count;
++  const auto read_format = reader.ReadU8BigEndian(format);
++  const auto secret = reader.Read<SecretKey::kSize>();
++  if (!read_format || format != kFormat || !secret ||
++      !reader.ReadU8BigEndian(key_count)) {
++    return std::nullopt;
++  }
++  Sharing sharing((SecretKey(*secret)));
++  for (size_t i = 0; i < key_count; ++i) {
++    const auto key = reader.Read<SecretKey::kSize>();
++    if (!key) {
++      return std::nullopt;
++    }
++    sharing.keys.emplace_back(SecretKey(*key));
++  }
++  if (reader.remaining() % kMergedSize != 0 ||
++      reader.remaining() / kMergedSize > kMaxItems) {
++    return std::nullopt;
++  }
++  while (reader.remaining() > 0) {
++    ItemId id;
++    MergedItem item;
++    // The size was checked.
++    CHECK(reader.ReadCopy(id) && reader.ReadU64BigEndian(item.version) &&
++          reader.ReadU64BigEndian(item.stamp.time) &&
++          reader.ReadCopy(item.stamp.device));
++    if (!sharing.merged.empty() && sharing.merged.rbegin()->first >= id) {
++      return std::nullopt;
++    }
++    sharing.merged.emplace_hint(sharing.merged.end(), id, item);
++  }
++  return sharing;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/sharing.h b/components/stainless_vault/sharing.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..23c486f552f06733de8a3deb49012386348a9dd5
+--- /dev/null
++++ b/components/stainless_vault/sharing.h
+@@ -0,0 +1,42 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_SHARING_H_
++#define COMPONENTS_STAINLESS_VAULT_SHARING_H_
++
++#include <optional>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_vault/secret.h"
++#include "components/stainless_vault/shared_key.h"
++#include "components/stainless_vault/sync_merge.h"
++
++namespace stainless_vault {
++
++// All shared keys that a vault ever had, so that it can read older items. More
++// than a removal of a device each month for twenty years.
++inline constexpr size_t kMaxSharedKeys = 255;
++
++// What a vault that shares its items keeps for that.
++struct Sharing {
++  explicit Sharing(SecretKey secret);
++  Sharing(Sharing&&);
++  Sharing& operator=(Sharing&&);
++  ~Sharing();
++
++  // See MakeSharingVault().
++  SecretKey secret;
++  // The last one is for new items. Empty until another vault lets this one in.
++  std::vector<SharedKey> keys;
++  MergedItems merged;
++};
++
++// To be sealed with Vault::SealSharing(). There can be at most kMaxSharedKeys
++// and kMaxItems.
++SecretBytes EncodeSharing(const Sharing& sharing);
++// Returns nothing if the bytes are not what EncodeSharing() returns.
++std::optional<Sharing> DecodeSharing(base::span<const uint8_t> bytes);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_SHARING_H_
+diff --git a/components/stainless_vault/sharing_unittest.cc b/components/stainless_vault/sharing_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cac0ca4dc05bd287fd1a3493476b369c50e0298
+--- /dev/null
++++ b/components/stainless_vault/sharing_unittest.cc
+@@ -0,0 +1,60 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/sharing.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++Sharing MakeSharing() {
++  Sharing sharing(SecretKey::Random());
++  sharing.keys.push_back(SharedKey::Random());
++  sharing.keys.push_back(SharedKey::Random());
++  sharing.merged = {
++      {{1}, {.version = 1, .stamp = {.time = 2, .device = {3}}}},
++      {{4}, {.version = UINT64_MAX, .stamp = {.time = 5, .device = {6}}}}};
++  return sharing;
++}
++
++TEST(StainlessVaultSharingTest, KeepsEverything) {
++  const Sharing sharing = MakeSharing();
++  const auto read = DecodeSharing(EncodeSharing(sharing));
++  ASSERT_TRUE(read);
++  EXPECT_EQ(read->secret.bytes(), sharing.secret.bytes());
++  ASSERT_EQ(read->keys.size(), 2u);
++  EXPECT_EQ(read->keys[0].id(), sharing.keys[0].id());
++  EXPECT_EQ(read->keys[1].id(), sharing.keys[1].id());
++  EXPECT_EQ(read->merged, sharing.merged);
++
++  const Sharing empty(SecretKey::Random());
++  const auto read_empty = DecodeSharing(EncodeSharing(empty));
++  ASSERT_TRUE(read_empty);
++  EXPECT_TRUE(read_empty->keys.empty());
++  EXPECT_TRUE(read_empty->merged.empty());
++}
++
++TEST(StainlessVaultSharingTest, RefusesAnythingElse) {
++  const SecretBytes bytes = EncodeSharing(MakeSharing());
++  constexpr size_t kItems = 2 + 3 * 32;
++  constexpr size_t kItemSize = 48;
++  ASSERT_EQ(bytes.size(), kItems + 2 * kItemSize);
++  for (size_t size = 0; size < bytes.size(); ++size) {
++    // Whole items can be missing. The seal around this finds that.
++    EXPECT_EQ(DecodeSharing(base::span(bytes).first(size)).has_value(),
++              size == kItems || size == kItems + kItemSize)
++        << size;
++  }
++  SecretBytes changed = bytes;
++  changed[0] = 2;
++  EXPECT_FALSE(DecodeSharing(changed));
++  // The same item twice, and a wrong order.
++  changed = bytes;
++  changed[kItems] = 4;
++  EXPECT_FALSE(DecodeSharing(changed));
++  changed[kItems] = 5;
++  EXPECT_FALSE(DecodeSharing(changed));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/vault.cc b/components/stainless_vault/vault.cc
+index db951709ef4eae9c68094f86a76e0b75084aefa9..ab99f0afc315c8bba6ebaca3555e52ccb89a9c34 100644
+--- a/components/stainless_vault/vault.cc
++++ b/components/stainless_vault/vault.cc
+@@ -26,6 +26,7 @@ constexpr std::string_view kItemWrapLabel = "Stainless Vault 1 item key";
+ constexpr std::string_view kItemLabel = "Stainless Vault 1 item";
+ constexpr std::string_view kIndexLabel = "Stainless Vault 1 index";
+ constexpr std::string_view kHeaderLabel = "Stainless Vault 1 header";
++constexpr std::string_view kSharingLabel = "Stainless Vault 1 sharing";
+ 
+ constexpr size_t kMacSize = crypto::hash::kSha256Size;
+ constexpr size_t kMaxHeaderSize = 16 * 1024;
+@@ -237,7 +238,8 @@ Vault::Vault(const VaultId& vault_id,
+       slots_(std::move(slots)),
+       item_wrapping_key_(DeriveKey(vault_key, vault_id, kItemWrapLabel)),
+       index_key_(DeriveKey(vault_key, vault_id, kIndexLabel)),
+-      header_key_(DeriveKey(vault_key, vault_id, kHeaderLabel)) {
++      header_key_(DeriveKey(vault_key, vault_id, kHeaderLabel)),
++      sharing_key_(DeriveKey(vault_key, vault_id, kSharingLabel)) {
+   const std::vector<uint8_t> body = EncodeHeader(vault_id_, slots_);
+   Append(header_, crypto::hmac::SignSha256(header_key_.bytes(), body));
+   Append(header_, body);
+@@ -388,6 +390,17 @@ std::optional<Index> Vault::OpenIndex(base::span<const uint8_t> data) const {
+   return index;
+ }
+ 
++std::vector<uint8_t> Vault::SealSharing(
++    base::span<const uint8_t> content) const {
++  return Seal(sharing_key_, Pad(content), vault_id_);
++}
++
++std::optional<SecretBytes> Vault::OpenSharing(
++    base::span<const uint8_t> data) const {
++  const auto padded = Open(sharing_key_, data, vault_id_);
++  return padded ? Unpad(*padded) : std::nullopt;
++}
++
+ std::optional<Vault::Rekeyed> Vault::Rekey(
+     base::span<const SlotKey> slots,
+     base::span<const SealedItem> items) const {
+diff --git a/components/stainless_vault/vault.h b/components/stainless_vault/vault.h
+index 3ad3b5cf1eb827df2dc366d863f1460b4eebe7cd..3d766e6a030dbdfe4a061249469b31f360f2ff41 100644
+--- a/components/stainless_vault/vault.h
++++ b/components/stainless_vault/vault.h
+@@ -95,6 +95,11 @@ class Vault {
+   std::vector<uint8_t> SealIndex(const Index& index) const;
+   std::optional<Index> OpenIndex(base::span<const uint8_t> data) const;
+ 
++  // For EncodeSharing(). Rekey() does not know it, so it has to be sealed
++  // again.
++  std::vector<uint8_t> SealSharing(base::span<const uint8_t> content) const;
++  std::optional<SecretBytes> OpenSharing(base::span<const uint8_t> data) const;
++
+   struct Rekeyed;
+   // Makes a new vault key for `slots` and wraps the keys of all items again.
+   // Every change of a slot goes through this, so that a removed secret stops
+@@ -119,6 +124,7 @@ class Vault {
+   SecretKey item_wrapping_key_;
+   SecretKey index_key_;
+   SecretKey header_key_;
++  SecretKey sharing_key_;
+   std::vector<uint8_t> header_;
+ };
+ 
+diff --git a/components/stainless_vault/vault_store.cc b/components/stainless_vault/vault_store.cc
+index 5b5dfb7c61c13c94e58d7615a1c15a2aa2480830..af7ea94c06404b3b939febadd077831fa3b62848 100644
+--- a/components/stainless_vault/vault_store.cc
++++ b/components/stainless_vault/vault_store.cc
+@@ -28,6 +28,13 @@ constexpr char kItemsSchema[] =
+     "wrapped_key BLOB NOT NULL,"
+     "data BLOB NOT NULL)WITHOUT ROWID";
+ 
++// Only in vaults that share their items. Older versions of Stainless do not
++// know it, and leave it alone.
++constexpr char kSharingSchema[] =
++    "CREATE TABLE IF NOT EXISTS sharing("
++    "id INTEGER PRIMARY KEY CHECK(id=1),"
++    "data BLOB NOT NULL)";
++
+ }  // namespace
+ 
+ VaultStore::Contents::Contents() = default;
+@@ -126,6 +133,15 @@ base::expected<VaultStore::Contents, VaultStore::Error> VaultStore::Read() {
+                                 : Error::kDamaged);
+   }
+ 
++  if (db_.DoesTableExist("sharing")) {
++    sql::Statement sharing(db_.GetUniqueStatement("SELECT data FROM sharing"));
++    if (sharing.Step()) {
++      contents.sharing = sharing.ColumnBlobAsVector(0);
++    } else if (!sharing.Succeeded()) {
++      return failed();
++    }
++  }
++
+   sql::Statement items(
+       db_.GetUniqueStatement("SELECT id,version,wrapped_key,data FROM items"));
+   while (items.Step()) {
+@@ -173,6 +189,17 @@ bool VaultStore::WriteRows(const Change& change) {
+   if (!changed_one_row(index)) {
+     return false;
+   }
++  if (change.sharing) {
++    if (!db_.Execute(kSharingSchema)) {
++      return false;
++    }
++    sql::Statement sharing(db_.GetUniqueStatement(
++        "INSERT OR REPLACE INTO sharing(id,data)VALUES(1,?)"));
++    sharing.BindBlob(0, base::span(*change.sharing));
++    if (!sharing.Run()) {
++      return false;
++    }
++  }
+   for (const auto& [id, wrapped_key] : change.wrapped_keys) {
+     sql::Statement update(db_.GetCachedStatement(
+         SQL_FROM_HERE, "UPDATE items SET wrapped_key=? WHERE id=?"));
+diff --git a/components/stainless_vault/vault_store.h b/components/stainless_vault/vault_store.h
+index 9e0a94558a1a331d84b3667f2f44285bb9e88732..c9d063cb202d706061edb5490c56c5f0f7621697 100644
+--- a/components/stainless_vault/vault_store.h
++++ b/components/stainless_vault/vault_store.h
+@@ -37,6 +37,8 @@ class VaultStore {
+ 
+     std::vector<uint8_t> header;
+     std::vector<uint8_t> index;
++    // If the vault shares its items.
++    std::optional<std::vector<uint8_t>> sharing;
+     std::vector<SealedItem> items;
+   };
+ 
+@@ -48,6 +50,7 @@ class VaultStore {
+ 
+     std::optional<std::vector<uint8_t>> header;
+     std::vector<uint8_t> index;
++    std::optional<std::vector<uint8_t>> sharing;
+     std::vector<SealedItem> put;
+     std::vector<ItemId> remove;
+     std::vector<std::pair<ItemId, std::vector<uint8_t>>> wrapped_keys;
+diff --git a/components/stainless_vault/vault_store_unittest.cc b/components/stainless_vault/vault_store_unittest.cc
+index df1865e034a0caa0381f02813de38e08a4bc5aea..80d8417d76b63090780f563165b8662fe8ca8720 100644
+--- a/components/stainless_vault/vault_store_unittest.cc
++++ b/components/stainless_vault/vault_store_unittest.cc
+@@ -157,6 +157,30 @@ TEST_F(StainlessVaultStoreTest, ReplacesTheRecoveryKey) {
+   EXPECT_EQ(std::string(content->begin(), content->end()), kContent);
+ }
+ 
++TEST_F(StainlessVaultStoreTest, KeepsWhatIsForSharing) {
++  auto store = Create();
++  ASSERT_TRUE(store);
++  EXPECT_EQ(store->Read()->sharing, std::nullopt);
++  VaultStore::Change change;
++  change.index = vault_.SealIndex({});
++  for (const std::vector<uint8_t>& sharing :
++       {std::vector<uint8_t>{1}, {2, 3}}) {
++    change.sharing = sharing;
++    ASSERT_TRUE(store->Write(change));
++    EXPECT_EQ(store->Read()->sharing, sharing);
++  }
++  // Other changes leave it.
++  change.sharing.reset();
++  ASSERT_TRUE(store->Write(change));
++  EXPECT_EQ(store->Read()->sharing, (std::vector<uint8_t>{2, 3}));
++
++  // Nothing of a change that fails is kept.
++  change.sharing = {4};
++  change.remove = {kItem};
++  EXPECT_FALSE(store->Write(change));
++  EXPECT_EQ(store->Read()->sharing, (std::vector<uint8_t>{2, 3}));
++}
++
+ TEST_F(StainlessVaultStoreTest, TheFileHoldsNoPlaintext) {
+   auto store = Create();
+   ASSERT_TRUE(store);
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index f712e2d2a1f99b216542fd43a3b141d69609df45..fdaac0e5ad22655aff66ede90689c868d1534e38 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -296,6 +296,16 @@ mojom::UnlockResult VaultWorker::DoUnlock(const mojom::SlotSecret& secret,
+   return mojom::UnlockResult::kOk;
+ }
+ 
++void VaultWorker::LoadSharing(const std::vector<uint8_t>& sharing,
++                              LoadSharingCallback callback) {
++  if (vault_ && !loaded_ && !sharing_) {
++    if (const auto content = vault_->OpenSharing(sharing)) {
++      sharing_ = DecodeSharing(*content);
++    }
++  }
++  std::move(callback).Run(sharing_.has_value());
++}
++
+ void VaultWorker::Load(std::vector<mojom::SealedItemPtr> items) {
+   if (!vault_ || loaded_) {
+     return;
+@@ -860,6 +870,9 @@ mojom::ReplacedSlotsPtr VaultWorker::DoReplaceSlots(
+   result->change = mojom::Change::New();
+   result->change->header = vault_->header();
+   result->change->index = vault_->SealIndex(index_);
++  if (sharing_) {
++    result->change->sharing = vault_->SealSharing(EncodeSharing(*sharing_));
++  }
+   for (auto& [id, wrapped_key] : rekeyed->wrapped_keys) {
+     entries_.at(id).sealed.wrapped_key = wrapped_key;
+     result->change->wrapped_keys.push_back(
+@@ -868,6 +881,19 @@ mojom::ReplacedSlotsPtr VaultWorker::DoReplaceSlots(
+   return result;
+ }
+ 
++void VaultWorker::StartSharing(StartSharingCallback callback) {
++  if (!loaded_ || sharing_) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  sharing_.emplace(SecretKey::Random());
++  sharing_->keys.push_back(SharedKey::Random());
++  auto change = mojom::Change::New();
++  change->index = vault_->SealIndex(index_);
++  change->sharing = vault_->SealSharing(EncodeSharing(*sharing_));
++  std::move(callback).Run(std::move(change));
++}
++
+ void VaultWorker::FindPasswords(const url::Origin& origin,
+                                 FindPasswordsCallback callback) {
+   std::vector<mojom::MatchPtr> matches;
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index 26bfab21f4714991b308a821c0aae9b3ce7d4faa..a3a803557f7bfa8938c00f5acb50930a0cd54ef7 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "components/stainless_vault/public/mojom/vault_worker.mojom.h"
++#include "components/stainless_vault/sharing.h"
+ #include "components/stainless_vault/vault.h"
+ #include "components/stainless_vault/worker/handle_table.h"
+ #include "components/stainless_vault/worker/item.h"
+@@ -38,6 +39,8 @@ class VaultWorker : public mojom::VaultWorker {
+               const std::vector<uint8_t>& header,
+               const std::vector<uint8_t>& index,
+               UnlockCallback callback) override;
++  void LoadSharing(const std::vector<uint8_t>& sharing,
++                   LoadSharingCallback callback) override;
+   void Load(std::vector<mojom::SealedItemPtr> items) override;
+   void FinishLoading(FinishLoadingCallback callback) override;
+   void List(ListCallback callback) override;
+@@ -67,6 +70,7 @@ class VaultWorker : public mojom::VaultWorker {
+                     mojom::NewPassphrasePtr passphrase,
+                     mojom::NewEnclaveKeyPtr enclave,
+                     ReplaceSlotsCallback callback) override;
++  void StartSharing(StartSharingCallback callback) override;
+   void FindPasswords(const url::Origin& origin,
+                      FindPasswordsCallback callback) override;
+   void CheckPasswords(CheckPasswordsCallback callback) override;
+@@ -147,6 +151,7 @@ class VaultWorker : public mojom::VaultWorker {
+   std::optional<Vault> vault_;
+   VaultId vault_id_ = {};
+   Index index_;
++  std::optional<Sharing> sharing_;
+   std::map<ItemId, Entry> entries_;
+   // Items whose row is in the file but cannot be read.
+   std::set<ItemId> unreadable_rows_;
+diff --git a/components/stainless_vault/worker/vault_worker_unittest.cc b/components/stainless_vault/worker/vault_worker_unittest.cc
+index 1cae47d80b86d0e8def65c22193701dac354d364..623ec494eab59714c238505e63d3cce06ff0f6a9 100644
+--- a/components/stainless_vault/worker/vault_worker_unittest.cc
++++ b/components/stainless_vault/worker/vault_worker_unittest.cc
+@@ -65,6 +65,9 @@ struct File {
+       header = *change.header;
+     }
+     index = change.index;
++    if (change.sharing) {
++      sharing = change.sharing;
++    }
+     for (const auto& key : change.wrapped_keys) {
+       items.at(key->id)->wrapped_key = key->wrapped_key;
+     }
+@@ -78,6 +81,7 @@ struct File {
+ 
+   std::vector<uint8_t> header;
+   std::vector<uint8_t> index;
++  std::optional<std::vector<uint8_t>> sharing;
+   std::map<ItemId, mojom::SealedItemPtr> items;
+ };
+ 
+@@ -100,6 +104,18 @@ struct Client {
+     return future.Get();
+   }
+ 
++  bool LoadSharing(const std::vector<uint8_t>& sharing) {
++    base::test::TestFuture<bool> future;
++    remote->LoadSharing(sharing, future.GetCallback());
++    return future.Get();
++  }
++
++  mojom::ChangePtr StartSharing() {
++    base::test::TestFuture<mojom::ChangePtr> future;
++    remote->StartSharing(future.GetCallback());
++    return future.Take();
++  }
++
+   // One call per item. Returns the damaged ones.
+   std::vector<ItemId> Load(const File& file) {
+     for (const auto& [id, item] : file.items) {
+@@ -439,6 +455,46 @@ TEST_F(StainlessVaultWorkerTest, ReplacesSlots) {
+   EXPECT_EQ(last.Reveal(id, Field::kNote), "changed");
+ }
+ 
++TEST_F(StainlessVaultWorkerTest, KeepsWhatIsForSharing) {
++  const auto started = client_.StartSharing();
++  ASSERT_TRUE(started && started->sharing);
++  file_.Apply(*started);
++  EXPECT_FALSE(client_.StartSharing());
++  // Other changes do not write it again.
++  const auto added = client_.Put(std::nullopt, Note("Synthetic", "a"));
++  EXPECT_FALSE(added->sharing);
++  file_.Apply(*added);
++
++  // A new vault key needs a new seal.
++  const std::vector<uint8_t> before = *file_.sharing;
++  const auto replaced = client_.ReplaceSlots(
++      std::nullopt, mojom::NewPassphrase::New(kPassphrase));
++  ASSERT_TRUE(replaced && replaced->change->sharing);
++  file_.Apply(*replaced->change);
++
++  Client client;
++  EXPECT_FALSE(client.LoadSharing(*file_.sharing));
++  EXPECT_FALSE(client.StartSharing());
++  ASSERT_EQ(client.Unlock(Recovery(), file_), UnlockResult::kOk);
++  EXPECT_FALSE(client.LoadSharing(before));
++  EXPECT_TRUE(client.LoadSharing(*file_.sharing));
++  client.Load(file_);
++  EXPECT_FALSE(client.StartSharing());
++}
++
++// Written by an older version that made a new vault key without knowing of it.
++TEST_F(StainlessVaultWorkerTest, WorksWithoutWhatIsForSharing) {
++  const ItemId id = Add(Note("Synthetic title", kSecret));
++  Client client;
++  ASSERT_EQ(client.Unlock(Recovery(), file_), UnlockResult::kOk);
++  EXPECT_FALSE(client.LoadSharing(std::vector<uint8_t>(300)));
++  EXPECT_TRUE(client.Load(file_).empty());
++  EXPECT_EQ(client.Reveal(id, Field::kNote), kSecret);
++  EXPECT_FALSE(
++      client.ReplaceSlots(mojom::RecoveryKind::kOneKey)->change->sharing);
++  EXPECT_TRUE(client.StartSharing());
++}
++
+ TEST_F(StainlessVaultWorkerTest, SplitsTheRecoveryKey) {
+   for (const auto& [kind, needed, count] :
+        {std::tuple(mojom::RecoveryKind::kTwoOfThreeParts, 2u, 3u),
