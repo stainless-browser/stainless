@@ -83,6 +83,7 @@ network service cannot get it.
 | `Import(items, write)` | What is new, already there or refused; ciphertext if it is written |
 | `List()` | Titles, user names and sites, without secrets |
 | `Put(item)`, `Remove(item)`, `ReplaceSlots(…)` | Ciphertext to write |
+| `StartSharing()`, `LoadSharing(row)` | Ciphertext to write; whether the row could be read. For sync, not used yet |
 | `FindPasswords(origin)`, `GetHandle(item, field, action)` | Handles |
 | `Use(handle, action, origin)` | Only what the action needs |
 | `ImportFile(file, passphrase, write)` | What is in a CSV, CXF or exported file, without secrets, and ciphertext to write |
@@ -167,6 +168,10 @@ index of all items and their versions.
   vault exists, the number of items, rough sizes (padded to 256 bytes) and when the file changed.
 - The index finds removed, swapped or older rows. An older copy of the **whole** file is valid and is **not**
   detected.
+- A vault that shares its items through [sync](sync-design.md#the-vault) has one more row, in a table of its own: its
+  secret for that, the shared keys, and which change of each item it merged last. It is sealed with another key from the
+  vault key. An older version of Stainless leaves the table alone. If that version makes a new vault key, the row cannot
+  be read any more, and the vault works without sharing until another one lets it in again.
 - An unknown format or a damaged header is refused, never repaired or reset. A damaged item is reported and
   the others stay usable.
 - Backups and update snapshots copy the file as it is. On another Mac the enclave slot does not work,
