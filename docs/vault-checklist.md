@@ -49,3 +49,16 @@ password, a recovery key or a screenshot that shows one.
 | --- | --- | --- |
 | 14 | Unlock the vault, then lock the screen and come back | The vault is locked |
 | 15 | Unlock it, then let the Mac sleep and wake it | The vault is locked |
+
+## Two Macs
+
+In builds after preview.18 that sync the vault. Use throwaway profiles with made-up items, and a
+[sync server](sync-server.md) of your own.
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 16 | Let two Macs sync with each other at `stainless://sync`, and make a vault with a few items on each | **Sync this vault** appears on both vault pages, turned off |
+| 17 | Turn it on on the first Mac, then on the second | One prompt each. The second says that it waits, and the first asks about it by name |
+| 18 | Choose **Let in** on the first Mac, then **Share with it** on the second | One prompt each, which names the other Mac. Then both vaults have the items of both, and identical ones only once |
+| 19 | Change an item on one Mac and delete another | Both changes arrive while the vaults are open |
+| 20 | Turn it off on one Mac | The items stay on both, and later changes no longer arrive |
