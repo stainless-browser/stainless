@@ -1,8 +1,9 @@
 //! Pages for the administrator, on a port of their own. They show sizes and random IDs, because
 //! the server knows no more. Every request needs the password.
 
+use crate::database::back_up;
 use crate::server::{Answer, Server, Shared, lock};
-use crate::store::{Overview, StoredDevice, StoredGroup, back_up};
+use crate::store::{Overview, StoredDevice, StoredGroup};
 use crate::{Refusal, unix_seconds};
 use actix_web::body::{BodyStream, MessageBody};
 use actix_web::dev::{Server as Running, ServiceRequest, ServiceResponse};
@@ -24,6 +25,7 @@ use std::fmt::Write;
 use std::fs::File;
 use std::io::Read;
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -217,8 +219,9 @@ fn back() -> HttpResponse {
 
 async fn download_backup(server: Shared) -> Answer<HttpResponse> {
     let database = server
-        .with_store(|store, _| Ok(store.path().to_owned()))
-        .await?;
+        .with_store(|store, _| Ok(store.path().map(Path::to_owned)))
+        .await?
+        .ok_or(Refusal::NotFound)?;
     // Nobody waits for the copy. The file has no name once it is open, so it goes away by itself.
     let (file, size) = web::block(move || {
         let folder = database
@@ -371,12 +374,18 @@ It works once, for 7 days, and is shown only now.</p>"#
     for group in &overview.groups {
         render_group(&mut html, group)?;
     }
-    write!(
-        html,
-        "<h2>Backup</h2>\n<p>A copy of the database. It is encrypted as on the server, and has no \
-         invitation codes.</p>\n<p>{}</p>\n</main>\n</body>\n</html>\n",
-        button("/backup", "Download a backup", ""),
-    )?;
+    html += "<h2>Backup</h2>\n";
+    if overview.is_file {
+        writeln!(
+            html,
+            "<p>A copy of the database. It is encrypted as on the server, and has no invitation \
+             codes.</p>\n<p>{}</p>",
+            button("/backup", "Download a backup", ""),
+        )?;
+    } else {
+        html += "<p>The database is in PostgreSQL. Back it up with <code>pg_dump</code>.</p>\n";
+    }
+    html += "</main>\n</body>\n</html>\n";
     Ok(html)
 }
 

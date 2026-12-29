@@ -412,7 +412,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
    reviewed the keys and the list of members
 6. Settings, **Conflicts** and **Recently deleted**. The last two are *in the source*, without a mark in the S menu, and
    so are settings with shortcuts
-7. The [dashboard](sync-server.md#dashboard) (*in the source*), then PostgreSQL
+7. The [dashboard](sync-server.md#dashboard) and [PostgreSQL](sync-server.md#postgresql) (*in the source*)
 8. The vault
 
 Before step 5 ships in a release, someone other than its author should review the keys and the list of members.
