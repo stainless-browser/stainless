@@ -86,6 +86,7 @@ network service cannot get it.
 | `StartSharing()`, `LoadSharing(row)` | Ciphertext to write; whether the row could be read. For sync |
 | `AskForKeys()`, `StopSharing()`, `AcceptKeys(keys)` | Ciphertext to write. For sync |
 | `CheckSharing(vaults, keys)`, `LetVaultIn(vault)` | Public keys and wrapped keys for sync, and which vaults wait. For sync |
+| `DescribeSynced(items)`, `AddSynced(item)` | What the lists show of other versions and deleted items; ciphertext to write. For sync |
 | `StartMerge(items)`, `FinishMerge(stamps, keep)` | Ciphertext for sync, and which items to remove or cannot move; ciphertext to write. For sync |
 | `FindPasswords(origin)`, `GetHandle(item, field, action)` | Handles |
 | `Use(handle, action, origin)` | Only what the action needs |
@@ -188,6 +189,9 @@ index of all items and their versions.
 - If all other devices are lost, a waiting vault takes the shared keys with the recovery key of any vault that shared
   before. The page offers that only when no other device is in the group, because a device of the group could write keys
   of its own for a lost vault. The next check finds that the lost vaults are gone, and makes a new key.
+- Other versions of an item and deleted items are only in sync's file, encrypted with the shared key. The vault's page
+  lists them while the vault is open: titles, user names and which fields differ, but no secrets. Choosing one version
+  leaves a third one listed. **Keep both** saves the other version in the vault before sync forgets it.
 - **Known gaps:** if two vaults turn sharing on for the first time at the same moment, each has a key of its own, and one
   of them has to turn it off and on again. If two Macs have copies of one vault and only one gets a new recovery key,
   both write their record again and again while they are open.

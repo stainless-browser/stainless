@@ -1,0 +1,2125 @@
+diff --git a/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+index 66720208901dba7cce572f85f766f9641ee34c8e..9ec1fbb8578afdd0930f565ce0d8e1eab9e0c893 100644
+--- a/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+@@ -206,6 +206,14 @@ class Device : public SyncedData {
+           callback) override {
+     std::move(callback).Run(std::nullopt);
+   }
++  void GetVaultHistory(
++      base::OnceCallback<void(mojom::VaultHistoryPtr)> callback) override {
++    std::move(callback).Run(nullptr);
++  }
++  void AnswerVault(mojom::VaultAnswerPtr,
++                   base::OnceCallback<void(bool)> callback) override {
++    std::move(callback).Run(false);
++  }
+   const Records& records() const { return records_; }
+ 
+   int sent_ = 0;
+diff --git a/chrome/browser/stainless_sync/settings_bridge_unittest.cc b/chrome/browser/stainless_sync/settings_bridge_unittest.cc
+index 4b7e139dce8f88259e717a0d87b31794fe6236f7..5c60b964f5f05d9d0d77ebe0fb038a744fd2e087 100644
+--- a/chrome/browser/stainless_sync/settings_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/settings_bridge_unittest.cc
+@@ -210,6 +210,14 @@ class Device : public SyncedData {
+           callback) override {
+     std::move(callback).Run(std::nullopt);
+   }
++  void GetVaultHistory(
++      base::OnceCallback<void(mojom::VaultHistoryPtr)> callback) override {
++    std::move(callback).Run(nullptr);
++  }
++  void AnswerVault(mojom::VaultAnswerPtr,
++                   base::OnceCallback<void(bool)> callback) override {
++    std::move(callback).Run(false);
++  }
+   void ChangeSettings(std::vector<mojom::SettingPtr> settings) override {
+     ASSERT_TRUE(is_running_);
+     std::ranges::move(settings, std::back_inserter(changes_));
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index 26a82892f61567061c682ab40d2692e97e8318d7..f5e91d025b3f2a103e3fb5a32284a196acb07490 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -99,12 +99,34 @@ void SyncEngine::ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
+   callback = mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback),
+                                                          std::nullopt);
+   if (worker_) {
+-    vault_changes_.emplace_back(std::move(items), std::move(keys),
++    vault_changes_.emplace_back(std::move(items), std::move(keys), nullptr,
+                                 std::move(callback));
+     Next();
+   }
+ }
+ 
++void SyncEngine::GetVaultHistory(VaultHistoryCallback callback) {
++  auto on_history = OrEmpty(std::move(callback));
++  if (worker_ && !has_more_) {
++    worker_->GetVaultHistory(std::move(on_history));
++  }
++}
++
++void SyncEngine::AnswerVault(mojom::VaultAnswerPtr answer,
++                             base::OnceCallback<void(bool)> callback) {
++  callback =
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback), false);
++  if (worker_) {
++    vault_changes_.emplace_back(std::vector<mojom::VaultItemChangePtr>(),
++                                std::vector<mojom::NewVaultKeyRecordPtr>(),
++                                std::move(answer),
++                                base::BindOnce([](VaultStamps stamps) {
++                                  return stamps.has_value();
++                                }).Then(std::move(callback)));
++    Next();
++  }
++}
++
+ void SyncEngine::AnswerDeletions(bool accept) {
+   if (status_ != Status::kAsking || busy_) {
+     return;
+@@ -550,6 +572,23 @@ void SyncEngine::ApplyVaultChange() {
+   busy_ = true;
+   VaultChange change = std::move(vault_changes_.front());
+   vault_changes_.erase(vault_changes_.begin());
++  if (change.answer) {
++    worker_->AnswerVault(
++        std::move(change.answer), UnixMilliseconds(),
++        base::BindOnce(
++            [](StateResult state)
++                -> base::expected<mojom::ChangedVaultPtr, SyncError> {
++              if (!state.has_value()) {
++                return base::unexpected(state.error());
++              }
++              return mojom::ChangedVault::New(*std::move(state),
++                                              std::vector<mojom::StampPtr>());
++            })
++            .Then(base::BindOnce(&SyncEngine::OnVaultChangeApplied,
++                                 base::Unretained(this),
++                                 std::move(change.callback))));
++    return;
++  }
+   worker_->ChangeVault(
+       std::move(change.items), std::move(change.keys), UnixMilliseconds(),
+       base::BindOnce(&SyncEngine::OnVaultChangeApplied, base::Unretained(this),
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index f34badf5ada781ea867a5c2d8f442f2c5259f49b..3b6cfb05b8d38938022a0bed340182c0073d5154 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -124,6 +124,11 @@ class SyncEngine {
+   void ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
+                    std::vector<mojom::NewVaultKeyRecordPtr> keys,
+                    VaultChangedCallback callback);
++  // The same for SyncWorker.GetVaultHistory() and AnswerVault().
++  using VaultHistoryCallback = base::OnceCallback<void(mojom::VaultHistoryPtr)>;
++  void GetVaultHistory(VaultHistoryCallback callback);
++  void AnswerVault(mojom::VaultAnswerPtr answer,
++                   base::OnceCallback<void(bool)> callback);
+   void AnswerDeletions(bool accept);
+ 
+   // Names this device once it read everything. If it has a name, only with
+@@ -314,6 +319,8 @@ class SyncEngine {
+   struct VaultChange {
+     std::vector<mojom::VaultItemChangePtr> items;
+     std::vector<mojom::NewVaultKeyRecordPtr> keys;
++    // If set, there is nothing else.
++    mojom::VaultAnswerPtr answer;
+     VaultChangedCallback callback;
+   };
+   std::vector<VaultChange> vault_changes_;
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+index 8628c3905f775601eef68cd584460d2775643dd1..ca4b687dd1fff144caf1e07c235ba183a270a600 100644
+--- a/chrome/browser/stainless_sync/sync_engine_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -1106,6 +1106,40 @@ TEST_F(StainlessSyncEngineTest, SaysWhetherAChangeOfTheVaultIsSaved) {
+   EXPECT_FALSE(gone.Get());
+ }
+ 
++TEST_F(StainlessSyncEngineTest, AnswersAboutTheVault) {
++  using Items = std::map<Id, Bytes>;
++  Start();
++  const auto history = [&] {
++    base::test::TestFuture<mojom::VaultHistoryPtr> future;
++    a_.engine->GetVaultHistory(future.GetCallback());
++    return future.Take();
++  };
++  const auto answer = [&](mojom::StampPtr conflict) {
++    base::test::TestFuture<bool> saved;
++    a_.engine->AnswerVault(
++        mojom::VaultAnswer::New(Id{7}, std::move(conflict), /*use_it=*/true),
++        saved.GetCallback());
++    Run(base::Seconds(3));
++    return saved.Get();
++  };
++  a_.ChangeItem({7}, {1}, base::DoNothing());
++  a_.ChangeItem({7}, {2}, base::DoNothing());
++  Run(base::Seconds(3));
++  auto now = history();
++  ASSERT_EQ(now->conflicts.size(), 1u);
++  EXPECT_TRUE(answer(now->conflicts[0]->stamp.Clone()));
++  EXPECT_TRUE(history()->conflicts.empty());
++  EXPECT_EQ(a_.Items(), (Items{{{7}, {1}}}));
++  // The other device gets it.
++  Run(base::Minutes(2));
++  EXPECT_EQ(b_.Items(), (Items{{{7}, {1}}}));
++
++  a_.can_save = false;
++  EXPECT_FALSE(answer(nullptr));
++  EXPECT_FALSE(history());
++  EXPECT_FALSE(answer(nullptr));
++}
++
+ // Half of the items would look like deletions, or like none at all.
+ TEST_F(StainlessSyncEngineTest, WaitsForTheWholeVault) {
+   Start();
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index b48b010cf4b1208f16c202382388e6ace888eb2d..ff04d471e1e3601ebe17ba1b2b117ed360c88175 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -127,6 +127,23 @@ void SyncService::ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
+   }
+ }
+ 
++void SyncService::GetVaultHistory(SyncEngine::VaultHistoryCallback callback) {
++  if (engine_) {
++    engine_->GetVaultHistory(std::move(callback));
++  } else {
++    std::move(callback).Run(nullptr);
++  }
++}
++
++void SyncService::AnswerVault(mojom::VaultAnswerPtr answer,
++                              base::OnceCallback<void(bool)> callback) {
++  if (engine_) {
++    engine_->AnswerVault(std::move(answer), std::move(callback));
++  } else {
++    std::move(callback).Run(false);
++  }
++}
++
+ void SyncService::AnswerDeletions(bool accept) {
+   CHECK(engine_);
+   engine_->AnswerDeletions(accept);
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index 79a10bca0af35370d74a09ffa55af41ece8c8c08..aab6348a1744ebf92e50120c4a21bc1617f751aa 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -72,6 +72,9 @@ class SyncService
+   void ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
+                    std::vector<mojom::NewVaultKeyRecordPtr> keys,
+                    SyncEngine::VaultChangedCallback callback) override;
++  void GetVaultHistory(SyncEngine::VaultHistoryCallback callback) override;
++  void AnswerVault(mojom::VaultAnswerPtr answer,
++                   base::OnceCallback<void(bool)> callback) override;
+ 
+   SyncState state() const { return state_; }
+   // Only while it is on.
+diff --git a/chrome/browser/stainless_sync/synced_data.h b/chrome/browser/stainless_sync/synced_data.h
+index c6ffe85c20711ece65af99b2fbbfd73f1d5ad2b4..62f11354ff8c1c823b62438e0693ba4c0e003dae 100644
+--- a/chrome/browser/stainless_sync/synced_data.h
++++ b/chrome/browser/stainless_sync/synced_data.h
+@@ -45,7 +45,7 @@ class SyncedData {
+       std::vector<mojom::BookmarkChangePtr> changes) = 0;
+   // The same with OnSyncedSettings().
+   virtual void ChangeSettings(std::vector<mojom::SettingPtr> settings) = 0;
+-  // See SyncEngine. Both also run the callback without an engine.
++  // See SyncEngine. All of them also run the callback without an engine.
+   virtual void GetVault(
+       base::OnceCallback<void(mojom::VaultDataPtr)> callback) = 0;
+   virtual void ChangeVault(
+@@ -53,6 +53,11 @@ class SyncedData {
+       std::vector<mojom::NewVaultKeyRecordPtr> keys,
+       base::OnceCallback<void(std::optional<std::vector<mojom::StampPtr>>)>
+           callback) = 0;
++  virtual void GetVaultHistory(
++      base::OnceCallback<void(mojom::VaultHistoryPtr)> callback) = 0;
++  // Runs the callback with whether it is saved.
++  virtual void AnswerVault(mojom::VaultAnswerPtr answer,
++                           base::OnceCallback<void(bool)> callback) = 0;
+ 
+  protected:
+   virtual ~SyncedData() = default;
+diff --git a/chrome/browser/stainless_sync/vault_bridge.cc b/chrome/browser/stainless_sync/vault_bridge.cc
+index 9254a83804d6ce1cdf366e7f190a699a66533fd3..bb8eb9b6698a7ea1d23af17a096d15738466ebc2 100644
+--- a/chrome/browser/stainless_sync/vault_bridge.cc
++++ b/chrome/browser/stainless_sync/vault_bridge.cc
+@@ -175,6 +175,8 @@ void VaultBridge::TurnOff(ResultCallback callback) {
+ void VaultBridge::SetSharing(Sharing sharing) {
+   sharing_ = sharing;
+   if (sharing != Sharing::kOn) {
++    left_behind_.clear();
++    unreadable_ = 0;
+     waiting_.clear();
+     requests_.clear();
+   }
+@@ -195,6 +197,149 @@ void VaultBridge::AnswerDeletions(bool accept) {
+   Merge();
+ }
+ 
++void VaultBridge::GetHistory(base::OnceCallback<void(History)> callback) {
++  if (sharing_ != Sharing::kOn) {
++    std::move(callback).Run({});
++    return;
++  }
++  synced_->GetVaultHistory(base::BindOnce(&VaultBridge::OnHistory,
++                                          weak_factory_.GetWeakPtr(),
++                                          std::move(callback)));
++}
++
++void VaultBridge::OnHistory(base::OnceCallback<void(History)> callback,
++                            mojom::VaultHistoryPtr history) {
++  if (!history) {
++    std::move(callback).Run({});
++    return;
++  }
++  std::vector<vault::SyncedItemPtr> items;
++  for (const auto* list : {&history->conflicts, &history->deleted}) {
++    for (const mojom::VaultItemPtr& item : *list) {
++      items.push_back(
++          vault::SyncedItem::New(item->id, item->sealed, ToVault(item->stamp)));
++    }
++  }
++  vault_->DescribeSynced(
++      std::move(items),
++      base::BindOnce(
++          [](base::OnceCallback<void(History)> callback,
++             mojom::VaultHistoryPtr history,
++             std::vector<vault::SyncedItemInfoPtr> infos) {
++            History result;
++            // It has none if the vault was locked.
++            if (infos.size() ==
++                history->conflicts.size() + history->deleted.size()) {
++              auto info = infos.begin();
++              const auto add = [&](std::vector<OtherVersion>& list,
++                                   const mojom::VaultItemPtr& item) {
++                list.push_back(
++                    {item->id,
++                     {.time = item->stamp->time, .device = item->stamp->device},
++                     std::move(*info)});
++              };
++              for (const mojom::VaultItemPtr& item : history->conflicts) {
++                // The same content that was encrypted twice is no conflict.
++                const bool is_same = *info && !(*info)->has_other_title &&
++                                     !(*info)->has_other_sites &&
++                                     (*info)->other_fields.empty();
++                const bool is_unreadable = item->sealed && !*info;
++                if (!is_same && !is_unreadable) {
++                  add(result.conflicts, item);
++                }
++                ++info;
++              }
++              for (const mojom::VaultItemPtr& item : history->deleted) {
++                if (*info) {
++                  add(result.deleted, item);
++                }
++                ++info;
++              }
++            }
++            std::move(callback).Run(std::move(result));
++          },
++          std::move(callback), std::move(history)));
++}
++
++void VaultBridge::Settle(const stainless_vault::ItemId& id,
++                         const Stamp& stamp,
++                         Choice choice,
++                         ResultCallback callback) {
++  if (sharing_ != Sharing::kOn) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  if (choice == Choice::kKeepBoth) {
++    synced_->GetVaultHistory(base::BindOnce(&VaultBridge::OnVersionToAdd,
++                                            weak_factory_.GetWeakPtr(), id,
++                                            stamp, std::move(callback)));
++    return;
++  }
++  Answer(
++      mojom::VaultAnswer::New(id, mojom::Stamp::New(stamp.time, stamp.device),
++                              /*use_it=*/choice == Choice::kUseOther),
++      std::move(callback));
++}
++
++void VaultBridge::OnVersionToAdd(const stainless_vault::ItemId& id,
++                                 const Stamp& stamp,
++                                 ResultCallback callback,
++                                 mojom::VaultHistoryPtr history) {
++  if (history) {
++    for (mojom::VaultItemPtr& item : history->conflicts) {
++      if (item->id != id || item->stamp->time != stamp.time ||
++          item->stamp->device != stamp.device || !item->sealed) {
++        continue;
++      }
++      // Sync only forgets it once the vault has it.
++      vault_->AddSynced(
++          vault::SyncedItem::New(id, std::move(item->sealed),
++                                 ToVault(item->stamp)),
++          base::BindOnce(
++              [](base::WeakPtr<VaultBridge> bridge,
++                 const stainless_vault::ItemId& id, const Stamp& stamp,
++                 ResultCallback callback, VaultResult result) {
++                if (result != VaultResult::kOk || !bridge) {
++                  std::move(callback).Run(result);
++                  return;
++                }
++                bridge->Settle(id, stamp, Choice::kKeepUsed,
++                               std::move(callback));
++              },
++              weak_factory_.GetWeakPtr(), id, stamp, std::move(callback)));
++      return;
++    }
++  }
++  std::move(callback).Run(VaultResult::kNotNow);
++}
++
++void VaultBridge::Restore(const stainless_vault::ItemId& id,
++                          ResultCallback callback) {
++  if (sharing_ != Sharing::kOn) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  Answer(mojom::VaultAnswer::New(id, nullptr, /*use_it=*/true),
++         std::move(callback));
++}
++
++void VaultBridge::Answer(mojom::VaultAnswerPtr answer,
++                         ResultCallback callback) {
++  synced_->AnswerVault(
++      std::move(answer),
++      base::BindOnce(
++          [](base::WeakPtr<VaultBridge> bridge, ResultCallback callback,
++             bool is_saved) {
++            if (is_saved && bridge) {
++              // Takes what is used now into the vault.
++              bridge->Merge();
++            }
++            std::move(callback).Run(is_saved ? VaultResult::kOk
++                                             : VaultResult::kFailed);
++          },
++          weak_factory_.GetWeakPtr(), std::move(callback)));
++}
++
+ void VaultBridge::OnSyncChanged() {
+   if (synced_->IsOff()) {
+     deleted_items_.reset();
+@@ -361,6 +506,10 @@ void VaultBridge::OnMergeStarted(vault::StartedMergePtr merge) {
+   if (std::exchange(deleted_items_, std::nullopt)) {
+     observers_.Notify(&Observer::OnVaultSharingChanged);
+   }
++  if (merge) {
++    left_behind_ = std::move(merge->left_behind);
++    unreadable_ = merge->unreadable.size();
++  }
+   if (merge && !merge->unreadable.empty()) {
+     LOG(WARNING) << "Sync: this vault cannot read " << merge->unreadable.size()
+                  << " items of others";
+@@ -370,6 +519,8 @@ void VaultBridge::OnMergeStarted(vault::StartedMergePtr merge) {
+     return;
+   }
+   if (!merge->has_changes) {
++    // Also after each merge that changed something, as another one follows.
++    observers_.Notify(&Observer::OnVaultSharingChanged);
+     Done();
+     return;
+   }
+diff --git a/chrome/browser/stainless_sync/vault_bridge.h b/chrome/browser/stainless_sync/vault_bridge.h
+index defe8e45d615093cfb7da5045ae80a7c3cb8219b..65ccc44c19b0f0d4fd25bda0a9efa5ec57fcb58f 100644
+--- a/chrome/browser/stainless_sync/vault_bridge.h
++++ b/chrome/browser/stainless_sync/vault_bridge.h
+@@ -19,6 +19,7 @@
+ #include "chrome/browser/stainless_sync/synced_data.h"
+ #include "chrome/browser/stainless_vault/vault_service.h"
+ #include "components/keyed_service/core/keyed_service.h"
++#include "components/stainless_sync/records.h"
+ #include "components/stainless_sync/types.h"
+ 
+ namespace stainless_sync {
+@@ -100,6 +101,41 @@ class VaultBridge : public KeyedService,
+   // Without `accept` the items stay, and the other devices get them back.
+   void AnswerDeletions(bool accept);
+ 
++  // What stays in this vault only, because it cannot move or is too large.
++  const std::vector<stainless_vault::ItemId>& left_behind() const {
++    return left_behind_;
++  }
++  // How many items of other vaults this one cannot read.
++  size_t unreadable() const { return unreadable_; }
++
++  // A version of an item that the vault does not use.
++  struct OtherVersion {
++    stainless_vault::ItemId id = {};
++    // Who changed or deleted it, and when.
++    Stamp stamp;
++    // Nothing if that device deleted the item, which was changed on another.
++    stainless_vault::mojom::SyncedItemInfoPtr info;
++  };
++  struct History {
++    // Of items that were changed on two devices.
++    std::vector<OtherVersion> conflicts;
++    // Deleted items that Restore() can bring back.
++    std::vector<OtherVersion> deleted;
++  };
++  // Both lists have the last one first, and are empty unless sharing() is kOn.
++  void GetHistory(base::OnceCallback<void(History)> callback);
++  enum class Choice {
++    kKeepUsed,
++    kUseOther,
++    // The other version becomes an item of its own.
++    kKeepBoth,
++  };
++  void Settle(const stainless_vault::ItemId& id,
++              const Stamp& stamp,
++              Choice choice,
++              ResultCallback callback);
++  void Restore(const stainless_vault::ItemId& id, ResultCallback callback);
++
+   // KeyedService:
+   void Shutdown() override;
+ 
+@@ -133,6 +169,14 @@ class VaultBridge : public KeyedService,
+                const std::optional<std::vector<uint8_t>>& keys);
+   void SetSharing(Sharing sharing);
+ 
++  void OnHistory(base::OnceCallback<void(History)> callback,
++                 mojom::VaultHistoryPtr history);
++  void OnVersionToAdd(const stainless_vault::ItemId& id,
++                      const Stamp& stamp,
++                      ResultCallback callback,
++                      mojom::VaultHistoryPtr history);
++  void Answer(mojom::VaultAnswerPtr answer, ResultCallback callback);
++
+   const raw_ref<SyncedData> synced_;
+   const raw_ref<stainless_vault::VaultService> vault_;
+ 
+@@ -146,6 +190,9 @@ class VaultBridge : public KeyedService,
+   std::vector<mojom::VaultKeyRecordPtr> lost_keys_;
+   base::ObserverList<Observer> observers_;
+ 
++  std::vector<stainless_vault::ItemId> left_behind_;
++  size_t unreadable_ = 0;
++
+   bool is_merging_ = false;
+   // Something changed during a merge.
+   bool merges_again_ = false;
+diff --git a/chrome/browser/stainless_sync/vault_bridge_unittest.cc b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+index c42babb9f83448db56dcc1c69477032d330f100c..c11e997a886af30d1e16e78d075f76668254c6ce 100644
+--- a/chrome/browser/stainless_sync/vault_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/vault_bridge_unittest.cc
+@@ -123,8 +123,64 @@ class FakeSync : public SyncedData {
+     TellNews();
+   }
+ 
++  void GetVaultHistory(
++      base::OnceCallback<void(mojom::VaultHistoryPtr)> callback) override {
++    if (!is_complete) {
++      std::move(callback).Run(nullptr);
++      return;
++    }
++    auto history = mojom::VaultHistory::New();
++    for (VaultConflict& item : ListVaultConflicts(records)) {
++      history->conflicts.push_back(mojom::VaultItem::New(
++          item.id, std::move(item.sealed), ToMojom(item.stamp)));
++    }
++    for (VaultItem& item : ListDeletedVaultItems(records)) {
++      history->deleted.push_back(mojom::VaultItem::New(
++          item.id, std::move(item.sealed), ToMojom(item.stamp)));
++    }
++    std::move(callback).Run(std::move(history));
++  }
++
++  void AnswerVault(mojom::VaultAnswerPtr answer,
++                   base::OnceCallback<void(bool)> callback) override {
++    if (!can_save) {
++      std::move(callback).Run(false);
++      return;
++    }
++    ++answers;
++    if (answer->conflict) {
++      SettleVaultConflict(records, answer->id, *FromMojom(answer->conflict),
++                          answer->use_it, 3000);
++    } else {
++      RestoreVaultItem(records, answer->id, 3000);
++    }
++    std::move(callback).Run(true);
++  }
++
++  // As if another device had changed the item without knowing the last change.
++  void SetByOtherAtOnce(const Id& id,
++                        std::vector<uint8_t> sealed,
++                        const std::optional<Stamp>& seen) {
++    Exchange([&](Records& other) {
++      other.SetAfter(id, 1, std::move(sealed), seen, 2000);
++    });
++  }
++
+   void TellNews() { observers_.Notify(&Observer::OnSyncedVaultNews); }
+ 
++  void Exchange(base::FunctionRef<void(Records&)> change = [](Records&) {}) {
++    while (const auto batch = records.NextBatch()) {
++      ASSERT_TRUE(other_.ApplyBatch(Id{1}, batch->content).has_value());
++      records.MarkSent(*batch);
++    }
++    change(other_);
++    while (const auto batch = other_.NextBatch()) {
++      ASSERT_TRUE(records.ApplyBatch(Id{2}, batch->content).has_value());
++      other_.MarkSent(*batch);
++    }
++    TellNews();
++  }
++
+   // As if another device had done it.
+   void SetByOther(const Id& id, std::vector<uint8_t> sealed) {
+     Exchange(
+@@ -138,6 +194,12 @@ class FakeSync : public SyncedData {
+     });
+   }
+ 
++  // It does not know of what was changed since the last exchange.
++  void DeleteByOtherAtOnce(const Id& id) {
++    other_.Delete(id, 2000);
++    Exchange();
++  }
++
+   void SetKeyByOther(VaultKeyField field,
+                      const Id& vault_id,
+                      std::vector<uint8_t> value) {
+@@ -178,6 +240,7 @@ class FakeSync : public SyncedData {
+   // Of items, and of keys.
+   int changes = 0;
+   int key_changes = 0;
++  int answers = 0;
+   bool is_only_device = false;
+   // Its device was removed from the group.
+   std::optional<Id> removed_vault;
+@@ -188,19 +251,6 @@ class FakeSync : public SyncedData {
+   base::OnceClosure on_change;
+ 
+  private:
+-  void Exchange(base::FunctionRef<void(Records&)> change) {
+-    while (const auto batch = records.NextBatch()) {
+-      ASSERT_TRUE(other_.ApplyBatch(Id{1}, batch->content).has_value());
+-      records.MarkSent(*batch);
+-    }
+-    change(other_);
+-    while (const auto batch = other_.NextBatch()) {
+-      ASSERT_TRUE(records.ApplyBatch(Id{2}, batch->content).has_value());
+-      other_.MarkSent(*batch);
+-    }
+-    TellNews();
+-  }
+-
+   Records other_{Id{2}};
+   StateMark mark_;
+   base::ObserverList<Observer> observers_;
+@@ -354,6 +404,260 @@ TEST_F(StainlessSyncVaultBridgeTest, WaitsForSync) {
+   EXPECT_EQ(sync_.reads, 0);
+ }
+ 
++class StainlessSyncVaultHistoryTest : public StainlessSyncVaultBridgeTest {
++ protected:
++  // The vault has "two", and another device "one" as a later change that did
++  // not know of it.
++  void MakeConflict() {
++    Share();
++    EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++    Wait();
++    id_ = Items().at("Synthetic");
++    const std::vector<uint8_t> first = sync_.Sealed(id_);
++    const std::optional<Stamp> stamp = sync_.records.GetStamp(id_, 1);
++    EXPECT_EQ(Edit(id_, "Renamed", "two"), VaultResult::kOk);
++    Wait();
++    sync_.SetByOtherAtOnce(id_, first, stamp);
++    Wait();
++    EXPECT_EQ(Text("Synthetic"), "one");
++  }
++
++  VaultBridge::History History() {
++    base::test::TestFuture<VaultBridge::History> history;
++    bridge_->GetHistory(history.GetCallback());
++    return history.Take();
++  }
++
++  VaultResult Settle(const Stamp& stamp, VaultBridge::Choice choice) {
++    base::test::TestFuture<VaultResult> result;
++    bridge_->Settle(id_, stamp, choice, result.GetCallback());
++    const VaultResult value = result.Get();
++    Wait();
++    return value;
++  }
++
++  VaultResult Restore() {
++    base::test::TestFuture<VaultResult> result;
++    bridge_->Restore(id_, result.GetCallback());
++    const VaultResult value = result.Get();
++    Wait();
++    return value;
++  }
++
++  ItemId id_ = {};
++};
++
++TEST_F(StainlessSyncVaultHistoryTest, DescribesOtherVersions) {
++  MakeConflict();
++  const VaultBridge::History history = History();
++  EXPECT_TRUE(history.deleted.empty());
++  ASSERT_EQ(history.conflicts.size(), 1u);
++  const VaultBridge::OtherVersion& other = history.conflicts[0];
++  EXPECT_EQ(other.id, id_);
++  EXPECT_EQ(other.stamp.device, Id{1});
++  ASSERT_TRUE(other.info);
++  EXPECT_EQ(other.info->summary->title, "Renamed");
++  EXPECT_TRUE(other.info->has_other_title);
++  EXPECT_FALSE(other.info->has_other_sites);
++  EXPECT_EQ(other.info->other_fields,
++            std::vector{stainless_vault::mojom::Field::kNote});
++  EXPECT_TRUE(other.info->can_add);
++
++  // Titles are only for an open vault.
++  service_->Lock();
++  EXPECT_TRUE(History().conflicts.empty());
++  EXPECT_EQ(Settle(other.stamp, VaultBridge::Choice::kUseOther),
++            VaultResult::kNotNow);
++  EXPECT_EQ(Restore(), VaultResult::kNotNow);
++  EXPECT_EQ(sync_.answers, 0);
++  EXPECT_EQ(Unlock(), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(History().conflicts.size(), 1u);
++  sync_.is_complete = false;
++  EXPECT_TRUE(History().conflicts.empty());
++}
++
++// The page shows what is new without being asked.
++TEST_F(StainlessSyncVaultHistoryTest, TellsWhenTheListsCanBeDifferent) {
++  class Watcher : public VaultBridge::Observer {
++   public:
++    void OnVaultSharingChanged() override { look.Run(); }
++    base::RepeatingClosure look;
++  };
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  size_t deleted = 0;
++  size_t left_behind = 0;
++  Watcher watcher;
++  watcher.look = base::BindLambdaForTesting([&] {
++    deleted = ListDeletedVaultItems(sync_.records).size();
++    left_behind = bridge_->left_behind().size();
++  });
++  bridge_->AddObserver(&watcher);
++  service_->Remove(Items().at("Synthetic"), base::DoNothing());
++  Wait();
++  EXPECT_EQ(deleted, 1u);
++  EXPECT_EQ(SaveNote("Large", std::string(61 * 1024, 'x')), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(left_behind, 1u);
++  bridge_->RemoveObserver(&watcher);
++}
++
++TEST_F(StainlessSyncVaultHistoryTest, SaysWhatDoesNotMove) {
++  Share();
++  EXPECT_EQ(SaveNote("Large", std::string(61 * 1024, 'x')), VaultResult::kOk);
++  sync_.SetByOther({9}, {1, 2, 3});
++  Wait();
++  EXPECT_EQ(bridge_->left_behind(), std::vector{Items().at("Large")});
++  EXPECT_EQ(bridge_->unreadable(), 1u);
++  service_->Lock();
++  EXPECT_TRUE(bridge_->left_behind().empty());
++  EXPECT_EQ(bridge_->unreadable(), 0u);
++}
++
++// The version that cannot be added stays with sync.
++TEST_F(StainlessSyncVaultHistoryTest, KeepsAVersionThatItCannotAdd) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  id_ = Items().at("Synthetic");
++  const std::vector<uint8_t> used = sync_.Sealed(id_);
++  sync_.SetByOtherAtOnce(id_, {1, 2, 3}, std::nullopt);
++  const Stamp stamp = *sync_.records.GetStamp(id_, 1);
++  sync_.SetByOtherAtOnce(id_, used, std::nullopt);
++  Wait();
++  ASSERT_FALSE(ListVaultConflicts(sync_.records).empty());
++  // It cannot be read, so it is not shown either.
++  EXPECT_TRUE(History().conflicts.empty());
++  EXPECT_NE(Settle(stamp, VaultBridge::Choice::kKeepBoth), VaultResult::kOk);
++  EXPECT_EQ(sync_.answers, 0);
++}
++
++TEST_F(StainlessSyncVaultHistoryTest, KeepsWhatIsUsed) {
++  MakeConflict();
++  EXPECT_EQ(
++      Settle(History().conflicts[0].stamp, VaultBridge::Choice::kKeepUsed),
++      VaultResult::kOk);
++  EXPECT_TRUE(History().conflicts.empty());
++  EXPECT_EQ(Text("Synthetic"), "one");
++  EXPECT_EQ(Items().size(), 1u);
++}
++
++TEST_F(StainlessSyncVaultHistoryTest, UsesTheOther) {
++  MakeConflict();
++  const Stamp stamp = History().conflicts[0].stamp;
++  sync_.can_save = false;
++  EXPECT_EQ(Settle(stamp, VaultBridge::Choice::kUseOther),
++            VaultResult::kFailed);
++  EXPECT_EQ(Text("Synthetic"), "one");
++  sync_.can_save = true;
++  EXPECT_EQ(Settle(stamp, VaultBridge::Choice::kUseOther), VaultResult::kOk);
++  EXPECT_TRUE(History().conflicts.empty());
++  EXPECT_EQ(Text("Renamed"), "two");
++  EXPECT_EQ(Items().size(), 1u);
++}
++
++TEST_F(StainlessSyncVaultHistoryTest, KeepsBoth) {
++  MakeConflict();
++  const Stamp stamp = History().conflicts[0].stamp;
++  // The vault has it before sync forgets it.
++  sync_.can_save = false;
++  EXPECT_EQ(Settle(stamp, VaultBridge::Choice::kKeepBoth),
++            VaultResult::kFailed);
++  EXPECT_EQ(Text("Renamed (other version)"), "two");
++  EXPECT_EQ(History().conflicts.size(), 1u);
++  sync_.can_save = true;
++  Wait(base::Seconds(10));
++  service_->Remove(Items().at("Renamed (other version)"), base::DoNothing());
++  Wait();
++  EXPECT_EQ(Settle(stamp, VaultBridge::Choice::kKeepBoth), VaultResult::kOk);
++  EXPECT_TRUE(History().conflicts.empty());
++  EXPECT_EQ(Items().size(), 2u);
++  EXPECT_EQ(Text("Synthetic"), "one");
++  EXPECT_EQ(Text("Renamed (other version)"), "two");
++  // The others get it too.
++  EXPECT_EQ(sync_.Items().size(), 2u);
++  // It is settled.
++  EXPECT_EQ(Settle(stamp, VaultBridge::Choice::kKeepBoth),
++            VaultResult::kNotNow);
++  EXPECT_EQ(Items().size(), 2u);
++}
++
++TEST_F(StainlessSyncVaultHistoryTest, DoesNotListTheSameContent) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  id_ = Items().at("Synthetic");
++  const std::vector<uint8_t> first = sync_.Sealed(id_);
++  EXPECT_EQ(Edit(id_, "Synthetic", "two"), VaultResult::kOk);
++  Wait();
++  EXPECT_EQ(Edit(id_, "Synthetic", "one"), VaultResult::kOk);
++  Wait();
++  // Encrypted twice, so the records take it for something else.
++  sync_.SetByOtherAtOnce(id_, first, std::nullopt);
++  sync_.SetByOtherAtOnce(id_, {1, 2, 3}, std::nullopt);
++  sync_.SetByOther(id_, first);
++  Wait();
++  EXPECT_FALSE(sync_.records.Conflicts().empty());
++  EXPECT_TRUE(History().conflicts.empty());
++}
++
++TEST_F(StainlessSyncVaultHistoryTest, RestoresDeletedItems) {
++  Share();
++  EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++  EXPECT_EQ(SaveNote("Another", "two"), VaultResult::kOk);
++  Wait();
++  id_ = Items().at("Synthetic");
++  service_->Remove(id_, base::DoNothing());
++  Wait();
++  sync_.DeleteByOther({Items().at("Another")});
++  Wait();
++  EXPECT_TRUE(Items().empty());
++  const VaultBridge::History history = History();
++  EXPECT_TRUE(history.conflicts.empty());
++  ASSERT_EQ(history.deleted.size(), 2u);
++  EXPECT_EQ(history.deleted[0].info->summary->title, "Another");
++  EXPECT_EQ(history.deleted[0].stamp.device, Id{2});
++  EXPECT_EQ(history.deleted[1].info->summary->title, "Synthetic");
++  EXPECT_EQ(Restore(), VaultResult::kOk);
++  EXPECT_EQ(Items().size(), 1u);
++  EXPECT_EQ(Text("Synthetic"), "one");
++  EXPECT_EQ(History().deleted.size(), 1u);
++}
++
++TEST_F(StainlessSyncVaultHistoryTest, SettlesADeletion) {
++  Share();
++  for (const auto choice :
++       {VaultBridge::Choice::kKeepUsed, VaultBridge::Choice::kKeepBoth,
++        VaultBridge::Choice::kUseOther}) {
++    EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
++    Wait();
++    id_ = Items().at("Synthetic");
++    sync_.Exchange();
++    EXPECT_EQ(Edit(id_, "Synthetic", "two"), VaultResult::kOk);
++    Wait();
++    sync_.DeleteByOtherAtOnce(id_);
++    Wait();
++    EXPECT_EQ(Text("Synthetic"), "two");
++    const VaultBridge::History history = History();
++    ASSERT_EQ(history.conflicts.size(), 1u);
++    EXPECT_FALSE(history.conflicts[0].info);
++    EXPECT_EQ(history.conflicts[0].stamp.device, Id{2});
++    // There is no other version to add.
++    const bool is_possible = choice != VaultBridge::Choice::kKeepBoth;
++    EXPECT_EQ(Settle(history.conflicts[0].stamp, choice),
++              is_possible ? VaultResult::kOk : VaultResult::kNotNow);
++    EXPECT_EQ(History().conflicts.size(), is_possible ? 0u : 1u);
++    EXPECT_EQ(Items().size(),
++              choice == VaultBridge::Choice::kUseOther ? 0u : 1u);
++    if (!Items().empty()) {
++      service_->Remove(id_, base::DoNothing());
++      Wait();
++    }
++  }
++}
++
+ TEST_F(StainlessSyncVaultBridgeTest, GoesOnWhenItIsLockedDuringAMerge) {
+   Share();
+   EXPECT_EQ(SaveNote("Synthetic", "one"), VaultResult::kOk);
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index d99ddd6b3d468cbf0f1b55d768a07114099c9a80..30fc08ba3c0324447b033fa6a3919623e7283739 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -144,6 +144,17 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   <button id="new-note" type="button">New note</button></p>
+   <p id="empty">The vault is empty.</p>
+   <ul id="items" aria-label="Items"></ul>
++  <details id="versions" hidden>
++    <summary id="versions-summary"></summary>
++    <p>The later change is used. The other version is here for 90 days.</p>
++    <ul id="version-list" aria-label="Other versions"></ul>
++  </details>
++  <details id="deleted" hidden>
++    <summary>Deleted items</summary>
++    <p>Sync keeps them for 30 days, encrypted. Restoring one brings it back on all
++    devices.</p>
++    <ul id="deleted-list" aria-label="Deleted items"></ul>
++  </details>
+   <form id="password-editor" hidden>
+     <label for="password-title">Title</label>
+     <input id="password-title" type="text" maxlength="200" autocomplete="off"
+@@ -286,6 +297,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     vault with its own recovery key. Passkeys that are only on this Mac and very
+     large items stay here.</p>
+     <p id="sharing-state"></p>
++    <p id="left-behind" hidden></p>
++    <p id="unreadable" hidden></p>
+     <button id="share" type="button">Turn on</button>
+     <button id="stop-sharing" type="button">Turn off</button>
+     <p id="stop-sharing-note">Turning it off keeps all items on this Mac and on
+@@ -457,6 +470,8 @@ li { display: flex; gap: .5rem; align-items: center;
+   padding: .4rem 0; }
+ li span { flex: 1; overflow-wrap: anywhere; }
+ li small { opacity: .8; }
++#version-list li { flex-wrap: wrap; }
++#version-list span, #version-list small { flex: 1 0 100%; }
+ li button { margin: 0; }
+ details { margin-top: 2rem; }
+ .question { border: 2px solid; border-radius: .5rem; padding: 0 1rem 1rem;
+@@ -924,10 +939,75 @@ function sameNameNote(device) {
+   return device.sameName ? 'More than one device has this name' : '';
+ }
+ 
++const differences = {
++  title: 'title', sites: 'websites', username: 'user name',
++  password: 'password', note: 'note', token: 'token', codes: 'one-time codes',
++  number: 'card number', details: 'details',
++};
++
++function changedBy(version) {
++  return ' ' + new Date(version.date).toLocaleString() + ' on ' + version.name;
++}
++
++function renderVersion(version) {
++  const used = items.find(item => item.id === version.id);
++  const isDeletion = !version.differs;
++  const title = used ? used.title : version.title || 'Item';
++  const settle = (text, choice, done) => button(text, title, async () => {
++    if (await ask('settleVersion', version.id, version.device, version.time,
++                  choice)) {
++      say(done);
++      await updateHistory();
++    }
++  });
++  if (isDeletion) {
++    return row(
++        version.id, title,
++        'Deleted' + changedBy(version) + ', but changed on another device',
++        settle('Keep it', 'used', title + ' stays.'),
++        settle('Delete it', 'other', title + ' is deleted.'));
++  }
++  // Several fields of a card or an address have the same name here.
++  const names = [...new Set(version.differs.map(name => differences[name]))];
++  return row(
++      version.id, title,
++      'Other ' + names.join(', ') + ', changed' + changedBy(version),
++      settle('Keep what is in use', 'used', title + ' stays as it is.'),
++      settle('Use the other', 'other', 'The other version of ' + title +
++          ' is used now.'),
++      ...(version.canAdd ? [settle('Keep both', 'both',
++          'The other version of ' + title + ' is an item of its own now.')] :
++          []));
++}
++
++function renderHistory({conflicts, deleted}) {
++  $('versions').hidden = conflicts.length === 0;
++  $('versions-summary').textContent =
++      'Changed on two devices (' + conflicts.length + ')';
++  $('version-list').replaceChildren(...conflicts.map(renderVersion));
++  $('deleted').hidden = deleted.length === 0;
++  $('deleted-list').replaceChildren(...deleted.map(version => row(
++      version.id, version.title,
++      [version.username, 'deleted' + changedBy(version)]
++          .filter(Boolean).join(', '),
++      button('Restore', version.title, async () => {
++        if (await ask('restoreItem', version.id)) {
++          say(version.title + ' is back.');
++          await updateHistory();
++        }
++      }))));
++}
++
++async function updateHistory() {
++  const history = await sendWithPromise('getHistory');
++  if (document.body.dataset.state === 'unlocked') renderHistory(history);
++}
++
+ async function updateSharing() {
+   const sharing = await sendWithPromise('getSharing');
+   document.body.dataset.sharing = sharing.state;
+-  const {letInBy, waiting = [], deleted = 0, canRecover = false} = sharing;
++  const {letInBy, waiting = [], deleted = 0, canRecover = false,
++    leftBehind = [], unreadable = 0} = sharing;
+   $('recover-sharing').hidden = !canRecover;
+   $('sharing').hidden = sharing.state === 'no_sync';
+   $('sharing-state').textContent = canRecover ?
+@@ -938,6 +1018,13 @@ async function updateSharing() {
+   $('stop-sharing').hidden = !isOn;
+   $('stop-sharing-note').hidden = !isOn;
+ 
++  $('left-behind').hidden = leftBehind.length === 0;
++  $('left-behind').textContent = 'Only on this Mac: ' + leftBehind.map(
++      id => items.find(item => item.id === id)?.title || 'an item').join(', ');
++  $('unreadable').hidden = unreadable === 0;
++  $('unreadable').textContent = 'Items of other devices that this version of ' +
++      'Stainless cannot read: ' + unreadable;
++
+   $('accept').hidden = !letInBy;
+   if (letInBy) {
+     $('accept-question').textContent = `Share this vault with ${letInBy.name}?`;
+@@ -956,6 +1043,7 @@ async function updateSharing() {
+   $('vault-deletions').hidden = deleted === 0;
+   $('vault-deletions-question').textContent = 'Other devices deleted ' +
+       deleted + ' items of this vault. Delete them here too?';
++  await updateHistory();
+ }
+ 
+ function render(state) {
+@@ -979,6 +1067,11 @@ function render(state) {
+       ...state.items.sort((a, b) => a.title.localeCompare(b.title))
+           .map(renderItem));
+   $('empty').hidden = state.items.length !== 0;
++  // The titles are secret like those of the items.
++  if (state.state !== 'unlocked') {
++    renderHistory({conflicts: [], deleted: []});
++    $('left-behind').textContent = '';
++  }
+   $('damaged-note').hidden = state.damaged.length === 0;
+   $('damaged-items').replaceChildren(...state.damaged.map(
+       (id, index) => row(id, 'Unreadable item ' + (index + 1), '',
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index f4cc17da7f17a076e5f8d096338993e363ddd2f0..289535a6f6d56d21488b3c119c24ff63acc60371 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -1253,6 +1253,31 @@ void VaultService::FinishMerge(std::vector<mojom::ItemStampPtr> stamps,
+                      AlwaysRun(std::move(callback))));
+ }
+ 
++void VaultService::DescribeSynced(
++    std::vector<mojom::SyncedItemPtr> items,
++    base::OnceCallback<void(std::vector<mojom::SyncedItemInfoPtr>)> callback) {
++  if (state_ != VaultState::kUnlocked) {
++    std::move(callback).Run({});
++    return;
++  }
++  worker_->DescribeSynced(
++      std::move(items),
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          std::move(callback), std::vector<mojom::SyncedItemInfoPtr>()));
++}
++
++void VaultService::AddSynced(mojom::SyncedItemPtr item,
++                             ResultCallback callback) {
++  if (busy_ || state_ != VaultState::kUnlocked) {
++    std::move(callback).Run(VaultResult::kNotNow);
++    return;
++  }
++  worker_->AddSynced(
++      std::move(item),
++      base::BindOnce(&VaultService::OnChange, session_factory_.GetWeakPtr(),
++                     AlwaysRun(std::move(callback))));
++}
++
+ void VaultService::ListClientCertificates(
+     base::OnceCallback<void(std::vector<mojom::ClientCertificateInfoPtr>)>
+         callback) {
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index bb021a420019ac8fdfbb4ecc340e46c33fa6349e..4de7b07d6618ca7abf10012ce454e12de86aea4c 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -377,6 +377,12 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+   void FinishMerge(std::vector<mojom::ItemStampPtr> stamps,
+                    bool keep_removed,
+                    ResultCallback callback);
++  // Versions that sync has and the vault does not use. See VaultWorker. The
++  // list is empty if the vault is locked.
++  void DescribeSynced(
++      std::vector<mojom::SyncedItemPtr> items,
++      base::OnceCallback<void(std::vector<mojom::SyncedItemInfoPtr>)> callback);
++  void AddSynced(mojom::SyncedItemPtr item, ResultCallback callback);
+ 
+   void ListClientCertificates(
+       base::OnceCallback<void(std::vector<mojom::ClientCertificateInfoPtr>)>
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 09188482914dad09c6125b5cbc33dde58bea305b..3bcdcdb71d591131b336f92e741dc351293f1540 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -238,6 +238,9 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     Register("answerDeletions", 2, &VaultHandler::AnswerDeletions);
+     Register("recoverSharing", 2, &VaultHandler::RecoverSharing);
+     Register("startSharingAgain", 1, &VaultHandler::StartSharingAgain);
++    Register("getHistory", 1, &VaultHandler::GetHistory);
++    Register("settleVersion", 5, &VaultHandler::SettleVersion);
++    Register("restoreItem", 2, &VaultHandler::RestoreItem);
+   }
+ 
+   void OnJavascriptAllowed() override {
+@@ -900,6 +903,10 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     for (const stainless_sync::SharingDevice& device : bridge->waiting()) {
+       waiting.Append(describe(device));
+     }
++    base::ListValue left_behind;
++    for (const ItemId& id : bridge->left_behind()) {
++      left_behind.Append(base::HexEncode(id));
++    }
+     const char* state = "unknown";
+     switch (bridge->sharing()) {
+       case Sharing::kUnknown:
+@@ -919,6 +926,8 @@ class VaultHandler final : public content::WebUIMessageHandler,
+             .Set("state", state)
+             .Set("waiting", std::move(waiting))
+             .Set("canRecover", bridge->can_recover())
++            .Set("leftBehind", std::move(left_behind))
++            .Set("unreadable", static_cast<int>(bridge->unreadable()))
+             .Set("deleted",
+                  static_cast<int>(bridge->deleted_items().value_or(0)));
+     if (bridge->let_in_by()) {
+@@ -1019,6 +1028,118 @@ class VaultHandler final : public content::WebUIMessageHandler,
+     }
+   }
+ 
++  using Bridge = stainless_sync::VaultBridge;
++
++  void GetHistory(VaultService&,
++                  const base::Value& callback,
++                  const base::ListValue&) {
++    if (!bridge() || !sync()) {
++      SendHistory(callback.Clone(), {}, {});
++      return;
++    }
++    bridge()->GetHistory(base::BindOnce(&VaultHandler::OnHistory,
++                                        weak_.GetWeakPtr(), callback.Clone()));
++  }
++
++  void OnHistory(base::Value callback, Bridge::History history) {
++    if (stainless_sync::SyncService* sync = this->sync()) {
++      sync->GetDevices(base::BindOnce(&VaultHandler::SendHistory,
++                                      weak_.GetWeakPtr(), std::move(callback),
++                                      std::move(history)));
++    }
++  }
++
++  void SendHistory(base::Value callback,
++                   Bridge::History history,
++                   std::vector<stainless_sync::mojom::DeviceInfoPtr> devices) {
++    const auto describe = [&](const std::vector<Bridge::OtherVersion>& list) {
++      base::ListValue result;
++      for (const Bridge::OtherVersion& version : list) {
++        auto item =
++            base::DictValue()
++                .Set("id", base::HexEncode(version.id))
++                .Set("device", base::HexEncode(version.stamp.device))
++                // Too large for a number.
++                .Set("time", base::NumberToString(version.stamp.time))
++                .Set("name", NameOf(version.stamp.device, devices))
++                .Set("date",
++                     static_cast<double>(version.stamp.unix_milliseconds()));
++        if (const auto& info = version.info) {
++          base::ListValue fields;
++          if (info->has_other_title) {
++            fields.Append("title");
++          }
++          if (info->has_other_sites) {
++            fields.Append("sites");
++          }
++          for (const mojom::Field field : info->other_fields) {
++            fields.Append(NameOfField(field));
++          }
++          item.Set("title", info->summary->title);
++          item.Set("username", info->summary->username);
++          item.Set("canAdd", info->can_add);
++          item.Set("differs", std::move(fields));
++        }
++        result.Append(std::move(item));
++      }
++      return result;
++    };
++    ResolveJavascriptCallback(callback,
++                              base::DictValue()
++                                  .Set("conflicts", describe(history.conflicts))
++                                  .Set("deleted", describe(history.deleted)));
++  }
++
++  static std::string_view NameOfField(mojom::Field field) {
++    switch (field) {
++      case mojom::Field::kUsername:
++        return "username";
++      case mojom::Field::kPassword:
++        return "password";
++      case mojom::Field::kNote:
++        return "note";
++      case mojom::Field::kToken:
++        return "token";
++      case mojom::Field::kOneTimeKey:
++        return "codes";
++      case mojom::Field::kCardNumber:
++        return "number";
++      default:
++        return "details";
++    }
++  }
++
++  void SettleVersion(VaultService&,
++                     const base::Value& callback,
++                     const base::ListValue& args) {
++    const std::optional<ItemId> id = ParseId(args[1].GetString());
++    const std::optional<ItemId> device = ParseId(args[2].GetString());
++    const std::string& choice = args[4].GetString();
++    stainless_sync::Stamp stamp;
++    if (!bridge() || !id || !device ||
++        !base::StringToUint64(args[3].GetString(), &stamp.time)) {
++      Resolve(callback.Clone(), VaultResult::kNotNow);
++      return;
++    }
++    stamp.device = *device;
++    bridge()->Settle(*id, stamp,
++                     choice == "other"  ? Bridge::Choice::kUseOther
++                     : choice == "both" ? Bridge::Choice::kKeepBoth
++                                        : Bridge::Choice::kKeepUsed,
++                     Reply(callback));
++  }
++
++  void RestoreItem(VaultService&,
++                   const base::Value& callback,
++                   const base::ListValue& args) {
++    const std::optional<ItemId> id = ParseId(args[1].GetString());
++    if (bridge() && id) {
++      bridge()->Restore(*id, Reply(callback));
++    } else {
++      Resolve(callback.Clone(), VaultResult::kNotNow);
++    }
++  }
++
+   void AnswerDeletions(VaultService&,
+                        const base::Value& callback,
+                        const base::ListValue& args) {
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index 99d42738c7ad9755850c7f19472d4b5a6330ede5..b7043773a6c13009ddd5a69543751faf9f3e14d1 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -320,6 +320,23 @@ struct VaultData {
+   bool is_only_device;
+ };
+ 
++// What is not in the vaults any more. Each list has the last one first.
++struct VaultHistory {
++  // Versions that are not used, because the item was changed on two devices.
++  // Without content, that device deleted the item.
++  array<VaultItem> conflicts;
++  // With their content, and when they were deleted.
++  array<VaultItem> deleted;
++};
++
++struct VaultAnswer {
++  Id id;
++  // Settles this conflict of the item. Nothing restores a deleted item.
++  Stamp? conflict;
++  // Otherwise what is in use stays.
++  bool use_it;
++};
++
+ struct ChangedVault {
+   SyncState state;
+   // One for each item that was given: when the content that is used now was
+@@ -476,6 +493,12 @@ interface SyncWorker {
+   ChangeVault(array<VaultItemChange> items,
+               array<NewVaultKeyRecord> keys,
+               uint64 unix_milliseconds) => result<ChangedVault, SyncError>;
++  // Only an open vault can tell what these are.
++  GetVaultHistory() => result<VaultHistory, SyncError>;
++  // The next GetVault() has what it changes. Does nothing if the conflict or
++  // the content is gone.
++  AnswerVault(VaultAnswer answer, uint64 unix_milliseconds)
++      => result<SyncState, SyncError>;
+ 
+   // The same batch until the server took it. If it refuses the batch, read what
+   // is new and ask again.
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index 955d447eec46b263e8c6e59005815831883379e0..c9e13fb37ced0dfa048da9b8cae02dd11b6b0b49 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -179,6 +179,30 @@ void Records::Settle(const Id& record,
+   Change(record, field, std::move(value), std::move(saw), unix_milliseconds);
+ }
+ 
++void Records::SettleOne(const Id& record,
++                        uint64_t field,
++                        const Stamp& stamp,
++                        bool use_it,
++                        uint64_t unix_milliseconds) {
++  CHECK_NE(field, kExists);
++  const auto fields = records_.find(record);
++  if (fields == records_.end() || IsDeleted(fields->second)) {
++    return;
++  }
++  const auto writes = fields->second.find(field);
++  if (writes == fields->second.end()) {
++    return;
++  }
++  const auto other = writes->second.find(stamp);
++  const auto used = std::prev(writes->second.end());
++  if (other == writes->second.end() || other == used) {
++    return;
++  }
++  Value value = (use_it ? other : used)->second.value;
++  Change(record, field, std::move(value), {stamp, used->first},
++         unix_milliseconds);
++}
++
+ void Records::Delete(const Id& record, uint64_t unix_milliseconds) {
+   if (!Has(record)) {
+     return;
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index a37817f52952764f11543e528cea2f6cd187fcae..42a575975035d295e637873fb0bed7d9383f2205 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -109,6 +109,13 @@ class Records {
+               uint64_t field,
+               Value value,
+               uint64_t unix_milliseconds);
++  // Settles only the conflict with the write `stamp`: that one is used from now
++  // on, or dropped. Does nothing if there is no such conflict any more.
++  void SettleOne(const Id& record,
++                 uint64_t field,
++                 const Stamp& stamp,
++                 bool use_it,
++                 uint64_t unix_milliseconds);
+   void Delete(const Id& record, uint64_t unix_milliseconds);
+   // Brings a deleted record back, or keeps one that another device deleted.
+   // Does nothing if its content is gone.
+diff --git a/components/stainless_sync/vault_items.cc b/components/stainless_sync/vault_items.cc
+index 04fde48966062b41efd7c7d0a901f74d084f7afb..d300a5b36682e5ffcb8fb0b603fec0f68d15c71b 100644
+--- a/components/stainless_sync/vault_items.cc
++++ b/components/stainless_sync/vault_items.cc
+@@ -2,6 +2,8 @@
+ 
+ #include "components/stainless_sync/vault_items.h"
+ 
++#include <algorithm>
++#include <functional>
+ #include <utility>
+ 
+ namespace stainless_sync {
+@@ -27,6 +29,14 @@ VaultItemChange& VaultItemChange::operator=(const VaultItemChange&) = default;
+ VaultItemChange& VaultItemChange::operator=(VaultItemChange&&) = default;
+ VaultItemChange::~VaultItemChange() = default;
+ 
++VaultConflict::VaultConflict() = default;
++VaultConflict::VaultConflict(const VaultConflict&) = default;
++VaultConflict::VaultConflict(VaultConflict&&) = default;
++VaultConflict& VaultConflict::operator=(const VaultConflict&) = default;
++VaultConflict& VaultConflict::operator=(VaultConflict&&) = default;
++VaultConflict::~VaultConflict() = default;
++bool VaultConflict::operator==(const VaultConflict&) const = default;
++
+ VaultKeyRecord::VaultKeyRecord() = default;
+ VaultKeyRecord::VaultKeyRecord(const VaultKeyRecord&) = default;
+ VaultKeyRecord::VaultKeyRecord(VaultKeyRecord&&) = default;
+@@ -83,6 +93,70 @@ std::optional<Stamp> ChangeVaultItem(Records& records,
+   return used();
+ }
+ 
++std::vector<VaultConflict> ListVaultConflicts(const Records& records) {
++  std::vector<VaultConflict> result;
++  for (Records::Conflict& conflict : records.Conflicts()) {
++    // The keys are records too.
++    if (conflict.field ? *conflict.field != kSealedField
++                       : !records.Get(conflict.record, kSealedField)) {
++      continue;
++    }
++    VaultConflict& item = result.emplace_back();
++    item.id = conflict.record;
++    item.stamp = conflict.stamp;
++    if (conflict.field) {
++      item.sealed = std::move(conflict.value);
++    }
++  }
++  std::ranges::sort(result, std::greater(), &VaultConflict::stamp);
++  return result;
++}
++
++std::vector<VaultItem> ListDeletedVaultItems(const Records& records) {
++  std::vector<VaultItem> result;
++  for (const auto& [id, stamp] : records.ListDeleted()) {
++    if (const Records::Value* sealed = records.Get(id, kSealedField)) {
++      VaultItem& item = result.emplace_back();
++      item.id = id;
++      item.sealed = *sealed;
++      item.stamp = stamp;
++    }
++  }
++  std::ranges::sort(result, std::greater(), &VaultItem::stamp);
++  return result;
++}
++
++void SettleVaultConflict(Records& records,
++                         const Id& id,
++                         const Stamp& stamp,
++                         bool use_it,
++                         uint64_t unix_milliseconds) {
++  const std::vector<VaultConflict> conflicts = ListVaultConflicts(records);
++  const auto conflict =
++      std::ranges::find_if(conflicts, [&](const VaultConflict& other) {
++        return other.id == id && other.stamp == stamp;
++      });
++  if (conflict == conflicts.end()) {
++    return;
++  }
++  if (conflict->sealed) {
++    records.SettleOne(id, kSealedField, stamp, use_it, unix_milliseconds);
++  } else if (use_it) {
++    records.Delete(id, unix_milliseconds);
++  } else {
++    records.Restore(id, unix_milliseconds);
++  }
++}
++
++void RestoreVaultItem(Records& records,
++                      const Id& id,
++                      uint64_t unix_milliseconds) {
++  // Not a key.
++  if (!records.Has(id) && records.Get(id, kSealedField)) {
++    records.Restore(id, unix_milliseconds);
++  }
++}
++
+ std::vector<VaultKeyRecord> ListVaultKeyRecords(const Records& records,
+                                                 VaultKeyField field) {
+   const auto number = static_cast<uint64_t>(field);
+diff --git a/components/stainless_sync/vault_items.h b/components/stainless_sync/vault_items.h
+index cfbec82d154ef628660c52efeec0231bc680bb34..edef917ecffb6572bd80353255f9fa221ff22280 100644
+--- a/components/stainless_sync/vault_items.h
++++ b/components/stainless_sync/vault_items.h
+@@ -61,6 +61,40 @@ std::optional<Stamp> ChangeVaultItem(Records& records,
+                                      VaultItemChange change,
+                                      uint64_t unix_milliseconds);
+ 
++// A version of an item that is not used, because the item was changed on two
++// devices.
++struct VaultConflict {
++  VaultConflict();
++  VaultConflict(const VaultConflict&);
++  VaultConflict(VaultConflict&&);
++  VaultConflict& operator=(const VaultConflict&);
++  VaultConflict& operator=(VaultConflict&&);
++  ~VaultConflict();
++  bool operator==(const VaultConflict&) const;
++
++  Id id = {};
++  // Tells it apart from others of the item, and says who wrote it and when.
++  Stamp stamp;
++  // Nothing if that device deleted the item, not knowing of the change.
++  std::optional<std::vector<uint8_t>> sealed;
++};
++
++// Both have the last one first.
++std::vector<VaultConflict> ListVaultConflicts(const Records& records);
++// Only those that can be restored. The stamp says who deleted it and when.
++std::vector<VaultItem> ListDeletedVaultItems(const Records& records);
++
++// Uses the version `stamp` or drops it, and leaves other conflicts of the item.
++// Does nothing if it is not a conflict any more.
++void SettleVaultConflict(Records& records,
++                         const Id& id,
++                         const Stamp& stamp,
++                         bool use_it,
++                         uint64_t unix_milliseconds);
++void RestoreVaultItem(Records& records,
++                      const Id& id,
++                      uint64_t unix_milliseconds);
++
+ // How vaults get the shared key. Also records, next to the items.
+ enum class VaultKeyField : uint64_t {
+   // The public keys of a vault that takes part, or wants to. The ID of the
+diff --git a/components/stainless_sync/vault_items_unittest.cc b/components/stainless_sync/vault_items_unittest.cc
+index b3db951e437c9349984cbf6edd699ea606b6a1ec..dc0b6e6aebede93d148eabad9dbeb2695ed249a1 100644
+--- a/components/stainless_sync/vault_items_unittest.cc
++++ b/components/stainless_sync/vault_items_unittest.cc
+@@ -440,5 +440,157 @@ TEST(StainlessSyncVaultConvergenceTest, AllVaultsEndWithTheSame) {
+   }
+ }
+ 
++// Exchanges all changes.
++void Sync(Records& a, const Id& a_id, Records& b, const Id& b_id) {
++  while (const auto batch = a.NextBatch()) {
++    ASSERT_TRUE(b.ApplyBatch(a_id, batch->content).has_value());
++    a.MarkSent(*batch);
++  }
++  while (const auto batch = b.NextBatch()) {
++    ASSERT_TRUE(a.ApplyBatch(b_id, batch->content).has_value());
++    b.MarkSent(*batch);
++  }
++}
++
++constexpr Id kA = {1};
++constexpr Id kB = {2};
++constexpr uint64_t kContent = 1;
++constexpr uint64_t kKey = 2;
++
++std::string Used(const Records& records) {
++  const Records::Value* value = records.Get(kItem, kContent);
++  return value ? std::string(value->begin(), value->end()) : "";
++}
++
++// Three versions that did not know of each other.
++class StainlessSyncVaultConflictTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    a_.SetAfter(kItem, kContent, Bytes("one"), std::nullopt, 1);
++    a_.SetAfter(kItem, kContent, Bytes("two"), std::nullopt, 2);
++    b_.SetAfter(kItem, kContent, Bytes("three"), std::nullopt, 3);
++    Sync(a_, kA, b_, kB);
++  }
++
++  std::vector<std::string> Others(const Records& records) {
++    std::vector<std::string> result;
++    for (const VaultConflict& conflict : ListVaultConflicts(records)) {
++      result.emplace_back(conflict.sealed->begin(), conflict.sealed->end());
++    }
++    return result;
++  }
++
++  Records a_{kA};
++  Records b_{kB};
++};
++
++TEST_F(StainlessSyncVaultConflictTest, SettlesOneAtATime) {
++  EXPECT_EQ(Used(a_), "three");
++  // The last one first.
++  EXPECT_EQ(Others(a_), (std::vector<std::string>{"two", "one"}));
++  const Stamp two = ListVaultConflicts(a_)[0].stamp;
++  EXPECT_EQ(two.device, kA);
++  SettleVaultConflict(a_, kItem, two, /*use_it=*/true, 4);
++  EXPECT_EQ(Used(a_), "two");
++  EXPECT_EQ(Others(a_), (std::vector<std::string>{"one"}));
++  // It is settled now.
++  SettleVaultConflict(a_, kItem, two, /*use_it=*/true, 5);
++  EXPECT_EQ(Others(a_), (std::vector<std::string>{"one"}));
++  Sync(a_, kA, b_, kB);
++  EXPECT_EQ(Used(b_), "two");
++  EXPECT_EQ(Others(b_), (std::vector<std::string>{"one"}));
++
++  SettleVaultConflict(b_, kItem, ListVaultConflicts(b_)[0].stamp,
++                      /*use_it=*/false, 6);
++  Sync(a_, kA, b_, kB);
++  EXPECT_EQ(Used(a_), "two");
++  EXPECT_TRUE(Others(a_).empty());
++  // What is used is no conflict.
++  const Stamp used = *a_.GetStamp(kItem, kContent);
++  SettleVaultConflict(a_, kItem, used, /*use_it=*/true, 7);
++  a_.SettleOne(kItem, kContent, used, /*use_it=*/true, 7);
++  a_.SettleOne(kItem, kKey, used, /*use_it=*/true, 7);
++  a_.SettleOne({9}, kContent, used, /*use_it=*/true, 7);
++  EXPECT_FALSE(a_.HasChanges());
++  EXPECT_FALSE(a_.Has({9}));
++}
++
++TEST_F(StainlessSyncVaultConflictTest, ListsOnlyItemsTheLastOneFirst) {
++  // The keys of a vault can have conflicts too.
++  a_.SetAfter({5}, kKey, Bytes("key"), std::nullopt, 10);
++  a_.SetAfter({5}, kKey, Bytes("new"), std::nullopt, 11);
++  // Comes before the other item, and has a later and an earlier conflict.
++  a_.SetAfter({0}, kContent, Bytes("four"), std::nullopt, 12);
++  a_.SetAfter({0}, kContent, Bytes("five"), std::nullopt, 13);
++  a_.SetAfter({9}, kContent, Bytes("six"), std::nullopt, 14);
++  a_.SetAfter({9}, kContent, Bytes("seven"), std::nullopt, 15);
++  EXPECT_EQ(Others(a_),
++            (std::vector<std::string>{"six", "four", "two", "one"}));
++}
++
++// Two devices that choose differently at once do not lose anything new.
++TEST_F(StainlessSyncVaultConflictTest, SettlesOnTwoDevices) {
++  const Stamp two = ListVaultConflicts(a_)[0].stamp;
++  SettleVaultConflict(a_, kItem, two, /*use_it=*/true, 4);
++  SettleVaultConflict(b_, kItem, two, /*use_it=*/false, 5);
++  Sync(a_, kA, b_, kB);
++  Sync(a_, kA, b_, kB);
++  EXPECT_EQ(Used(a_), "three");
++  EXPECT_EQ(Used(b_), "three");
++  EXPECT_EQ(Others(a_), (std::vector<std::string>{"two", "one"}));
++  EXPECT_EQ(Others(b_), Others(a_));
++}
++
++TEST_F(StainlessSyncVaultItemsTest, SettlesADeletion) {
++  for (const bool use_it : {false, true}) {
++    Records a(kA);
++    Records b(kB);
++    a.Set(kItem, kContent, Bytes("one"), 1);
++    a.Set({5}, kKey, Bytes("key"), 1);
++    Sync(a, kA, b, kB);
++    // Of both, only the item is one.
++    a.Delete(kItem, 2);
++    a.Delete({5}, 2);
++    b.Set(kItem, kContent, Bytes("two"), 3);
++    b.Set({5}, kKey, Bytes("new"), 3);
++    Sync(a, kA, b, kB);
++    const auto conflicts = ListVaultConflicts(b);
++    ASSERT_EQ(conflicts.size(), 1u);
++    EXPECT_EQ(conflicts[0].id, kItem);
++    EXPECT_EQ(conflicts[0].stamp.device, kA);
++    EXPECT_FALSE(conflicts[0].sealed);
++    SettleVaultConflict(b, kItem, conflicts[0].stamp, use_it, 4);
++    Sync(a, kA, b, kB);
++    for (const Records* records : {&a, &b}) {
++      EXPECT_TRUE(ListVaultConflicts(*records).empty());
++      EXPECT_EQ(records->Has(kItem), !use_it);
++      EXPECT_EQ(ListDeletedVaultItems(*records).size(), use_it ? 1u : 0u);
++    }
++  }
++}
++
++TEST_F(StainlessSyncVaultItemsTest, RestoresDeletedItems) {
++  Records records(kA);
++  records.Set({7}, kContent, Bytes("first"), 1);
++  records.Set(kItem, kContent, Bytes("one"), 1);
++  records.Set({5}, kKey, Bytes("key"), 1);
++  records.Delete({7}, 2);
++  records.Delete(kItem, 3);
++  records.Delete({5}, 4);
++  // A key is not an item, and a deleted one must not come back.
++  const auto deleted = ListDeletedVaultItems(records);
++  ASSERT_EQ(deleted.size(), 2u);
++  EXPECT_EQ(deleted[0].id, kItem);
++  EXPECT_EQ(deleted[0].sealed, Bytes("one"));
++  EXPECT_EQ(deleted[0].stamp.unix_milliseconds(), 3u);
++  EXPECT_EQ(deleted[1].id, Id{7});
++  RestoreVaultItem(records, {5}, 5);
++  EXPECT_FALSE(records.Has({5}));
++  RestoreVaultItem(records, kItem, 5);
++  EXPECT_EQ(Used(records), "one");
++  EXPECT_TRUE(records.Has(kItem));
++  EXPECT_EQ(ListDeletedVaultItems(records).size(), 1u);
++}
++
+ }  // namespace
+ }  // namespace stainless_sync
+diff --git a/components/stainless_sync/vault_merge_unittest.cc b/components/stainless_sync/vault_merge_unittest.cc
+index 25befce30ff994ebe71018b1b90a2bd520743175..d4267f67b74ccc5ebba45975e589f39a7471bf83 100644
+--- a/components/stainless_sync/vault_merge_unittest.cc
++++ b/components/stainless_sync/vault_merge_unittest.cc
+@@ -746,6 +746,93 @@ TEST_F(StainlessSyncVaultMergeTest, SkipsWhatItCannotRead) {
+   EXPECT_THAT(a_.Texts(), ElementsAre("note:one"));
+ }
+ 
++TEST_F(StainlessSyncVaultMergeTest, DescribesAndAddsOtherVersions) {
++  const auto password = [](const std::string& title, const std::string& site) {
++    auto content = vault::ItemContent::New();
++    content->kind = vault::ItemKind::kPassword;
++    content->title = title;
++    content->origins = {url::Origin::Create(GURL(site))};
++    content->fields = {{vault::Field::kUsername, "sam"},
++                       {vault::Field::kPassword, "synthetic"}};
++    return content;
++  };
++  const ItemId id =
++      a_.Put(std::nullopt, password("Used", "https://example.test"));
++  const auto seal = [&](vault::ItemContentPtr content) {
++    stainless_vault::Item item;
++    item.content = std::move(content);
++    return vault::SyncedItem::New(id, key_.SealItem(id, EncodeItem(item)),
++                                  ToMojom({}));
++  };
++  const auto describe = [&](Device& device, vault::SyncedItemPtr item) {
++    std::vector<vault::SyncedItemPtr> items;
++    items.push_back(std::move(item));
++    base::test::TestFuture<std::vector<vault::SyncedItemInfoPtr>> future;
++    device.remote()->DescribeSynced(std::move(items), future.GetCallback());
++    auto infos = future.Take();
++    EXPECT_EQ(infos.size(), 1u);
++    return std::move(infos[0]);
++  };
++  const auto add = [&](Device& device, vault::SyncedItemPtr item) {
++    base::test::TestFuture<vault::ChangePtr> future;
++    device.remote()->AddSynced(std::move(item), future.GetCallback());
++    return future.Take();
++  };
++
++  auto info = describe(a_, seal(password("Used", "https://other.test")));
++  EXPECT_TRUE(info->has_other_sites);
++  EXPECT_FALSE(info->has_other_title);
++  EXPECT_THAT(info->other_fields, IsEmpty());
++  auto other = password("Other", "https://example.test");
++  other->fields.erase(vault::Field::kUsername);
++  other->fields[vault::Field::kNote] = "new";
++  info = describe(a_, seal(other.Clone()));
++  EXPECT_FALSE(info->has_other_sites);
++  EXPECT_TRUE(info->has_other_title);
++  EXPECT_THAT(info->other_fields,
++              ElementsAre(vault::Field::kUsername, vault::Field::kNote));
++  EXPECT_TRUE(info->can_add);
++
++  const auto change = add(a_, seal(std::move(other)));
++  ASSERT_TRUE(change);
++  ASSERT_EQ(change->put.size(), 1u);
++  EXPECT_NE(change->put[0]->id, id);
++  // There is no room for more in this title.
++  const std::string long_title(stainless_vault::kMaxTitle, 'x');
++  EXPECT_TRUE(add(a_, seal(password(long_title, "https://example.test"))));
++  base::test::TestFuture<std::vector<vault::ItemSummaryPtr>> list;
++  a_.remote()->List(list.GetCallback());
++  std::vector<std::string> titles;
++  for (const auto& summary : list.Take()) {
++    titles.push_back(summary->title);
++  }
++  EXPECT_THAT(titles, UnorderedElementsAre("Used", "Other (other version)",
++                                           long_title));
++
++  // The same passkey twice would be the same credential twice.
++  auto passkey = vault::ItemContent::New();
++  passkey->kind = vault::ItemKind::kPasskey;
++  passkey->title = "example.test";
++  passkey->fields = stainless_vault::Passkey("example.test", {1}).ToFields();
++  info = describe(a_, seal(passkey.Clone()));
++  ASSERT_TRUE(info);
++  EXPECT_FALSE(info->can_add);
++  EXPECT_FALSE(add(a_, seal(std::move(passkey))));
++
++  // Deleted, damaged, and a vault without the key.
++  const auto deleted = vault::SyncedItem::New(id, std::nullopt, ToMojom({}));
++  const auto damaged =
++      vault::SyncedItem::New(id, std::vector<uint8_t>(300), ToMojom({}));
++  for (const auto& item : {&deleted, &damaged}) {
++    EXPECT_FALSE(describe(a_, item->Clone()));
++    EXPECT_FALSE(add(a_, item->Clone()));
++  }
++  Device alone(3);
++  const auto fine = seal(password("Used", "https://example.test"));
++  EXPECT_FALSE(describe(alone, fine.Clone()));
++  EXPECT_FALSE(add(alone, fine.Clone()));
++}
++
+ TEST_F(StainlessSyncVaultMergeTest, NeedsAStartThatFits) {
+   EXPECT_FALSE(a_.FinishMerge({}));
+   a_.Put(std::nullopt, Note("note", "one"));
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 9a70ffa0d631126b32e8285e4a1330ceb8254c67..392b3c737f431ee569ce7e02607482682e022e55 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -975,6 +975,48 @@ void SyncWorker::ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
+   std::move(callback).Run(std::move(changed));
+ }
+ 
++void SyncWorker::GetVaultHistory(GetVaultHistoryCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const Records& records = store_->records(Kind::kVault);
++  auto history = mojom::VaultHistory::New();
++  const auto add = [](std::vector<mojom::VaultItemPtr>& list, auto item) {
++    if (list.size() < kMaxListed) {
++      list.push_back(mojom::VaultItem::New(
++          item.id, std::move(item.sealed),
++          mojom::Stamp::New(item.stamp.time, item.stamp.device)));
++    }
++  };
++  for (VaultConflict& conflict : ListVaultConflicts(records)) {
++    add(history->conflicts, std::move(conflict));
++  }
++  for (VaultItem& item : ListDeletedVaultItems(records)) {
++    add(history->deleted, std::move(item));
++  }
++  std::move(callback).Run(std::move(history));
++}
++
++void SyncWorker::AnswerVault(mojom::VaultAnswerPtr answer,
++                             uint64_t unix_milliseconds,
++                             AnswerVaultCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  Records& records = store_->records(Kind::kVault);
++  if (answer->conflict) {
++    SettleVaultConflict(
++        records, answer->id,
++        {.time = answer->conflict->time, .device = answer->conflict->device},
++        answer->use_it, unix_milliseconds);
++  } else {
++    RestoreVaultItem(records, answer->id, unix_milliseconds);
++  }
++  std::move(callback).Run(SaveState());
++}
++
+ void SyncWorker::GetNextBatch(GetNextBatchCallback callback) {
+   if (!IsReady()) {
+     std::move(callback).Run(base::unexpected(SyncError::kNotReady));
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index f791b90995a5a53d0734a2bf5b42614859f24e07..2f79feb1f97e34b6c00a56e1b4e34e5e222012b2 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -109,6 +109,10 @@ class SyncWorker : public mojom::SyncWorker {
+                    std::vector<mojom::NewVaultKeyRecordPtr> keys,
+                    uint64_t unix_milliseconds,
+                    ChangeVaultCallback callback) override;
++  void GetVaultHistory(GetVaultHistoryCallback callback) override;
++  void AnswerVault(mojom::VaultAnswerPtr answer,
++                   uint64_t unix_milliseconds,
++                   AnswerVaultCallback callback) override;
+   void GetNextBatch(GetNextBatchCallback callback) override;
+   void MarkSent(uint64_t number, MarkSentCallback callback) override;
+   void RequestSnapshots(RequestSnapshotsCallback callback) override;
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index b4ff12c5315ea4580419b1066848272a7c406324..14076b9ba58bd0198652b504bc1c0c2a556d1b2d 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -762,6 +762,52 @@ TEST_F(StainlessSyncWorkerBookmarksTest, SyncsSettings) {
+   EXPECT_EQ(b_.Titles(), Titles({"One"}));
+ }
+ 
++TEST_F(StainlessSyncWorkerBookmarksTest, AnswersAboutTheVault) {
++  const auto change = [&](std::optional<Bytes> sealed, mojom::StampPtr seen) {
++    std::vector<mojom::VaultItemChangePtr> items;
++    items.push_back(mojom::VaultItemChange::New(Id{7}, std::move(sealed),
++                                                std::move(seen), nullptr));
++    auto changed = Get<mojom::ChangedVaultPtr>([&](auto callback) {
++      a_.worker().ChangeVault(std::move(items), {}, kNow * 1000,
++                              std::move(callback));
++    });
++    EXPECT_TRUE(changed.has_value());
++    return std::move((*changed)->stamps[0]);
++  };
++  const auto history = [&] {
++    return *Get<mojom::VaultHistoryPtr>([&](auto callback) {
++      a_.worker().GetVaultHistory(std::move(callback));
++    });
++  };
++  const auto answer = [&](mojom::StampPtr conflict, bool use_it) {
++    EXPECT_TRUE(
++        Get<mojom::SyncStatePtr>([&](auto callback) {
++          a_.worker().AnswerVault(
++              mojom::VaultAnswer::New(Id{7}, std::move(conflict), use_it),
++              kNow * 1000, std::move(callback));
++        }).has_value());
++  };
++  change(Bytes{1}, nullptr);
++  change(Bytes{2}, nullptr);
++  auto now = history();
++  EXPECT_TRUE(now->deleted.empty());
++  ASSERT_EQ(now->conflicts.size(), 1u);
++  EXPECT_EQ(now->conflicts[0]->sealed, Bytes{1});
++  answer(now->conflicts[0]->stamp.Clone(), /*use_it=*/true);
++  EXPECT_TRUE(history()->conflicts.empty());
++
++  auto vault = *Get<mojom::VaultDataPtr>(
++      [&](auto callback) { a_.worker().GetVault(std::move(callback)); });
++  ASSERT_EQ(vault->items.size(), 1u);
++  EXPECT_EQ(vault->items[0]->sealed, Bytes{1});
++  change(std::nullopt, std::move(vault->items[0]->stamp));
++  now = history();
++  ASSERT_EQ(now->deleted.size(), 1u);
++  EXPECT_EQ(now->deleted[0]->sealed, Bytes{1});
++  answer(nullptr, /*use_it=*/true);
++  EXPECT_TRUE(history()->deleted.empty());
++}
++
+ TEST_F(StainlessSyncWorkerBookmarksTest, SyncsTheVault) {
+   const auto change = [](BookmarkDevice& device,
+                          std::vector<mojom::VaultItemChangePtr> items,
+diff --git a/components/stainless_vault/public/mojom/vault_worker.mojom b/components/stainless_vault/public/mojom/vault_worker.mojom
+index f56ec14e09c7c0bd16764cda3ffeeef2416e7b68..4246a7b806ecbc8514c3332ef5e02319671a0f41 100644
+--- a/components/stainless_vault/public/mojom/vault_worker.mojom
++++ b/components/stainless_vault/public/mojom/vault_worker.mojom
+@@ -247,6 +247,19 @@ struct StartedMerge {
+   array<ItemId> unreadable;
+ };
+ 
++// A version of an item that sync has and the vault does not use. No secrets.
++struct SyncedItemInfo {
++  ItemSummary summary;
++  // What the vault's item with this ID has otherwise, or does not have. Nothing
++  // if there is none.
++  bool has_other_title;
++  bool has_other_sites;
++  array<Field> other_fields;
++  // Whether AddSynced() can add it. Two passkeys or keys that are the same
++  // would not help anybody.
++  bool can_add;
++};
++
+ struct NewVault {
+   // To show once.
+   string recovery_key;
+@@ -500,6 +513,11 @@ interface VaultWorker {
+   FinishMerge(array<ItemStamp?> stamps, bool keep_removed)
+       => (Change? change);
+ 
++  // What these are, in the same order. Nothing for what the vault cannot read.
++  DescribeSynced(array<SyncedItem> items) => (array<SyncedItemInfo?> items);
++  // Adds one of them as a new item, next to the one with its ID.
++  AddSynced(SyncedItem item) => (Change? change);
++
+   // Passwords for exactly this origin.
+   FindPasswords(url.mojom.Origin origin) => (array<Match> matches);
+ 
+diff --git a/components/stainless_vault/worker/vault_worker.cc b/components/stainless_vault/worker/vault_worker.cc
+index b166d5c6cb046f180f21e07863275eb01ce0466c..4904c7918cb264863e36ca8b8edc8b47ae4ea866 100644
+--- a/components/stainless_vault/worker/vault_worker.cc
++++ b/components/stainless_vault/worker/vault_worker.cc
+@@ -67,42 +67,6 @@ std::string LastDigits(const std::string& card_number) {
+   return card_number.substr(card_number.size() - 4);
+ }
+ 
+-mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item) {
+-  auto summary = mojom::ItemSummary::New();
+-  summary->id = id;
+-  summary->kind = item.content->kind;
+-  summary->title = item.content->title;
+-  summary->origins = item.content->origins;
+-  summary->created = item.created;
+-  summary->modified = item.modified;
+-  for (const auto& [field, value] : item.content->fields) {
+-    if (field == mojom::Field::kUsername) {
+-      summary->username = value;
+-    } else if (field == mojom::Field::kFullName &&
+-               item.content->kind == mojom::ItemKind::kAddress) {
+-      summary->hint = value;
+-    } else if (IsReadable(field) || field == mojom::Field::kOneTimeKey) {
+-      summary->secrets.push_back(field);
+-      if (field == mojom::Field::kCardNumber) {
+-        summary->hint = LastDigits(value);
+-      }
+-    }
+-  }
+-  if (item.content->kind == mojom::ItemKind::kPasskey) {
+-    // Content that is allowed has one.
+-    Passkey passkey = Passkey::FromFields(item.content->fields).value();
+-    summary->passkey = mojom::PasskeyInfo::New(
+-        std::move(passkey.rp_id), std::move(passkey.credential_id),
+-        std::move(passkey.user_handle), std::move(passkey.display_name),
+-        /*only_this_mac=*/!passkey.key);
+-  }
+-  if (item.content->kind == mojom::ItemKind::kSshKey) {
+-    summary->public_key =
+-        SshKey::FromFields(item.content->fields).value().PublicKeyLine();
+-  }
+-  return summary;
+-}
+-
+ // In whole seconds, as items store it.
+ base::Time StoredNow() {
+   return base::Time::UnixEpoch() + (base::Time::Now() - base::Time::UnixEpoch())
+@@ -187,6 +151,44 @@ std::optional<std::string> FindLookalike(const url::Origin& origin,
+ 
+ }  // namespace
+ 
++// static
++mojom::ItemSummaryPtr VaultWorker::Summarize(const ItemId& id,
++                                             const Item& item) {
++  auto summary = mojom::ItemSummary::New();
++  summary->id = id;
++  summary->kind = item.content->kind;
++  summary->title = item.content->title;
++  summary->origins = item.content->origins;
++  summary->created = item.created;
++  summary->modified = item.modified;
++  for (const auto& [field, value] : item.content->fields) {
++    if (field == mojom::Field::kUsername) {
++      summary->username = value;
++    } else if (field == mojom::Field::kFullName &&
++               item.content->kind == mojom::ItemKind::kAddress) {
++      summary->hint = value;
++    } else if (IsReadable(field) || field == mojom::Field::kOneTimeKey) {
++      summary->secrets.push_back(field);
++      if (field == mojom::Field::kCardNumber) {
++        summary->hint = LastDigits(value);
++      }
++    }
++  }
++  if (item.content->kind == mojom::ItemKind::kPasskey) {
++    // Content that is allowed has one.
++    Passkey passkey = Passkey::FromFields(item.content->fields).value();
++    summary->passkey = mojom::PasskeyInfo::New(
++        std::move(passkey.rp_id), std::move(passkey.credential_id),
++        std::move(passkey.user_handle), std::move(passkey.display_name),
++        /*only_this_mac=*/!passkey.key);
++  }
++  if (item.content->kind == mojom::ItemKind::kSshKey) {
++    summary->public_key =
++        SshKey::FromFields(item.content->fields).value().PublicKeyLine();
++  }
++  return summary;
++}
++
+ VaultWorker::VaultWorker(mojo::PendingReceiver<mojom::VaultWorker> receiver)
+     : receiver_(this, std::move(receiver)) {
+   // The keys are part of this object.
+diff --git a/components/stainless_vault/worker/vault_worker.h b/components/stainless_vault/worker/vault_worker.h
+index a8d7d2024800ad27a0eff9d6d43fa330133104f2..1251d4a0366cfaec144105f5b7070301486d2f8c 100644
+--- a/components/stainless_vault/worker/vault_worker.h
++++ b/components/stainless_vault/worker/vault_worker.h
+@@ -90,6 +90,10 @@ class VaultWorker : public mojom::VaultWorker {
+   void FinishMerge(std::vector<mojom::ItemStampPtr> stamps,
+                    bool keep_removed,
+                    FinishMergeCallback callback) override;
++  void DescribeSynced(std::vector<mojom::SyncedItemPtr> items,
++                      DescribeSyncedCallback callback) override;
++  void AddSynced(mojom::SyncedItemPtr item,
++                 AddSyncedCallback callback) override;
+   void FindPasswords(const url::Origin& origin,
+                      FindPasswordsCallback callback) override;
+   void CheckPasswords(CheckPasswordsCallback callback) override;
+@@ -188,6 +192,10 @@ class VaultWorker : public mojom::VaultWorker {
+   mojom::StartedMergePtr DoStartMerge(std::vector<mojom::SyncedItemPtr> items);
+   mojom::ChangePtr DoFinishMerge(const std::vector<mojom::ItemStampPtr>& stamps,
+                                  bool keep_removed);
++  // What the lists show.
++  static mojom::ItemSummaryPtr Summarize(const ItemId& id, const Item& item);
++  mojom::SyncedItemInfoPtr Describe(const mojom::SyncedItem& synced) const;
++  mojom::ChangePtr DoAddSynced(const mojom::SyncedItem& synced);
+   // What another vault sealed. Returns nothing if this one cannot use it.
+   std::optional<Item> OpenSynced(const ItemId& id,
+                                  base::span<const uint8_t> sealed) const;
+diff --git a/components/stainless_vault/worker/vault_worker_merge.cc b/components/stainless_vault/worker/vault_worker_merge.cc
+index 6febfbb0e51c64332d14627a37d1315cd1aa663a..221e33c0c9fb0f027e4ada17eb9d1e4f78d0dfe2 100644
+--- a/components/stainless_vault/worker/vault_worker_merge.cc
++++ b/components/stainless_vault/worker/vault_worker_merge.cc
+@@ -7,6 +7,8 @@
+ #include <array>
+ #include <map>
+ #include <set>
++#include <string>
++#include <string_view>
+ #include <utility>
+ 
+ #include "base/containers/span.h"
+@@ -15,6 +17,7 @@
+ #include "components/stainless_vault/worker/passkey.h"
+ #include "components/stainless_vault/worker/vault_worker.h"
+ #include "crypto/hash.h"
++#include "crypto/random.h"
+ 
+ namespace stainless_vault {
+ 
+@@ -44,6 +47,12 @@ Digest DigestOf(const Item& item) {
+   return crypto::hash::Sha256(EncodeItem(copy));
+ }
+ 
++bool CanBeTwice(mojom::ItemKind kind) {
++  return kind != mojom::ItemKind::kPasskey &&
++         kind != mojom::ItemKind::kSshKey &&
++         kind != mojom::ItemKind::kClientCertificate;
++}
++
+ }  // namespace
+ 
+ VaultWorker::Merge::Merge() = default;
+@@ -64,6 +73,84 @@ void VaultWorker::FinishMerge(std::vector<mojom::ItemStampPtr> stamps,
+   std::move(callback).Run(std::move(change));
+ }
+ 
++void VaultWorker::DescribeSynced(std::vector<mojom::SyncedItemPtr> items,
++                                 DescribeSyncedCallback callback) {
++  std::vector<mojom::SyncedItemInfoPtr> result;
++  result.reserve(items.size());
++  for (const mojom::SyncedItemPtr& item : items) {
++    result.push_back(Describe(*item));
++  }
++  std::move(callback).Run(std::move(result));
++}
++
++mojom::SyncedItemInfoPtr VaultWorker::Describe(
++    const mojom::SyncedItem& synced) const {
++  if (!loaded_ || !sharing_ || !synced.sealed) {
++    return nullptr;
++  }
++  const std::optional<Item> other = OpenSynced(synced.id, *synced.sealed);
++  if (!other) {
++    return nullptr;
++  }
++  auto info = mojom::SyncedItemInfo::New();
++  info->summary = Summarize(synced.id, *other);
++  info->can_add = CanBeTwice(other->content->kind);
++  const std::optional<Item> used = OpenItem(synced.id);
++  if (!used) {
++    return info;
++  }
++  info->has_other_title = other->content->title != used->content->title;
++  info->has_other_sites = other->content->origins != used->content->origins;
++  std::set<mojom::Field> fields;
++  for (const Item* item : {&*other, &*used}) {
++    for (const auto& [field, value] : item->content->fields) {
++      fields.insert(field);
++    }
++  }
++  const auto value_of = [](const Item& item, mojom::Field field) {
++    const auto found = item.content->fields.find(field);
++    return found == item.content->fields.end() ? std::string_view()
++                                               : found->second;
++  };
++  for (const mojom::Field field : fields) {
++    if (value_of(*other, field) != value_of(*used, field)) {
++      info->other_fields.push_back(field);
++    }
++  }
++  return info;
++}
++
++void VaultWorker::AddSynced(mojom::SyncedItemPtr item,
++                            AddSyncedCallback callback) {
++  std::move(callback).Run(DoAddSynced(*item));
++}
++
++mojom::ChangePtr VaultWorker::DoAddSynced(const mojom::SyncedItem& synced) {
++  if (!loaded_ || !sharing_ || !synced.sealed || index_.size() >= kMaxItems) {
++    return nullptr;
++  }
++  std::optional<Item> item = OpenSynced(synced.id, *synced.sealed);
++  if (!item || !CanBeTwice(item->content->kind)) {
++    return nullptr;
++  }
++  // Otherwise nobody can tell them apart.
++  const std::string title = item->content->title;
++  item->content->title += " (other version)";
++  if (!IsContentAllowed(*item->content)) {
++    item->content->title = title;
++  }
++  ItemId id;
++  crypto::RandBytes(id);
++  mojom::SealedItemPtr sealed = Store(id, /*version=*/1, *std::move(item));
++  if (!sealed) {
++    return nullptr;
++  }
++  auto change = mojom::Change::New();
++  change->index = vault_->SealIndex(index_);
++  change->put.push_back(std::move(sealed));
++  return change;
++}
++
+ std::optional<Item> VaultWorker::OpenSynced(
+     const ItemId& id,
+     base::span<const uint8_t> sealed) const {

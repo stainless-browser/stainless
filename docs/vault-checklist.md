@@ -61,6 +61,8 @@ In builds after preview.18 that sync the vault. Use throwaway profiles with made
 | 17 | Turn it on on the first Mac, then on the second | One prompt each. The second says that it waits, and the first asks about it by name |
 | 18 | Choose **Let in** on the first Mac, then **Share with it** on the second | One prompt each, which names the other Mac. Then both vaults have the items of both, and identical ones only once |
 | 19 | Change an item on one Mac and delete another | Both changes arrive while the vaults are open |
+| 19a | Turn off Wi-Fi on one Mac, change the password of the same item on both, and turn Wi-Fi on again | Both use the later password. **Changed on two devices** lists the other one, and **Keep both** makes it an item of its own |
+| 19b | Open **Deleted items** and restore one | It comes back on both Macs |
 | 20 | Turn it off on one Mac | The items stay on both, and later changes no longer arrive |
 | 21 | With sync of the vault on, close both. In a new profile, open `stainless://sync` and choose **Bring it back** with the recovery key of sync | The bookmarks come back, and this is the only device. The vault's items are not there |
 | 22 | Make a vault there, turn on **Sync this vault**, and enter the recovery key of one of the two vaults | One prompt when turning it on. The page asks for the key, and then the items of both vaults appear |
