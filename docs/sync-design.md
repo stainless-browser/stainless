@@ -181,7 +181,7 @@ clock. A device that only reads leaves no trace there. Each device can rename it
 
 ## Changes and conflicts
 
-Each bookmark, folder or setting is a record with a random ID and fields. A device sends the changed fields with a
+Each bookmark, folder or setting is a record with an ID and fields. The ID is random, but for a setting it comes from its name. A device sends the changed fields with a
 logical time (a hybrid logical clock), and which version of the record it saw.
 
 | Case | Result |
@@ -332,7 +332,8 @@ Each step is one or a few pull requests that are useful or harmless on their own
    sync off, adds and joins devices, and asks before large deletions. The browser's bookmarks sync. Snapshots keep the
    server small, and **Devices** lists, renames and removes devices. No menu links to the page before someone else has
    reviewed the keys and the list of members
-6. Settings, **Conflicts** and **Recently deleted**. The last two are *in the source*, without a mark in the S menu
+6. Settings, **Conflicts** and **Recently deleted**. The last two are *in the source*, without a mark in the S menu, and
+   so is the storage and exchange of settings, which nothing uses yet
 7. PostgreSQL and the dashboard
 8. The vault
 
