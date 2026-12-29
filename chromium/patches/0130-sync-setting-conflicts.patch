@@ -1,0 +1,992 @@
+diff --git a/chrome/browser/stainless_settings/BUILD.gn b/chrome/browser/stainless_settings/BUILD.gn
+index 4a4e7c062a0b7778f2ab8a65393cbd19bec4d366..6dcac283bb91b72e90615c1e859acf6a66684dc0 100644
+--- a/chrome/browser/stainless_settings/BUILD.gn
++++ b/chrome/browser/stainless_settings/BUILD.gn
+@@ -15,5 +15,6 @@ source_set("stainless_settings") {
+     "//components/password_manager/core/common",
+     "//components/prefs",
+     "//components/spellcheck/browser",
++    "//ui/base",
+   ]
+ }
+diff --git a/chrome/browser/stainless_settings/transferable_settings.cc b/chrome/browser/stainless_settings/transferable_settings.cc
+index 59fed214f70d3f6dbefcaca824ba16efb862e339..73b08cf2b8fde77e48462fae056a128dc7106638 100644
+--- a/chrome/browser/stainless_settings/transferable_settings.cc
++++ b/chrome/browser/stainless_settings/transferable_settings.cc
+@@ -7,6 +7,7 @@
+ 
+ #include "base/no_destructor.h"
+ #include "base/notreached.h"
++#include "base/strings/string_number_conversions.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/stainless_pref_names.h"
+@@ -16,6 +17,7 @@
+ #include "components/password_manager/core/common/password_manager_pref_names.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/spellcheck/browser/pref_names.h"
++#include "ui/base/l10n/l10n_util.h"
+ 
+ namespace stainless {
+ 
+@@ -161,6 +163,28 @@ base::span<const TransferableSetting> TransferableSettings() {
+   return *specs;
+ }
+ 
++std::u16string GetSettingLabel(const TransferableSetting& setting) {
++  return l10n_util::GetStringUTF16(setting.label);
++}
++
++std::u16string GetValueLabel(const TransferableSetting& setting,
++                             const base::Value& value) {
++  switch (setting.kind) {
++    case SettingKind::kBool:
++      return l10n_util::GetStringUTF16(value.GetBool()
++                                           ? IDS_STAINLESS_SETTINGS_ON
++                                           : IDS_STAINLESS_SETTINGS_OFF);
++    case SettingKind::kChoice:
++      return l10n_util::GetStringUTF16(
++          std::ranges::find(setting.choices, value.GetString(),
++                            &SettingChoice::name)
++              ->label);
++    case SettingKind::kRange:
++      return base::NumberToString16(value.GetInt());
++  }
++  NOTREACHED();
++}
++
+ std::optional<base::Value> GetTransferValue(const TransferableSetting& setting,
+                                             const PrefService& prefs) {
+   const base::Value& value = prefs.GetValue(setting.pref);
+diff --git a/chrome/browser/stainless_settings/transferable_settings.h b/chrome/browser/stainless_settings/transferable_settings.h
+index f6eabc0dbec293dd407751acae5011ea9c9f0a43..570d21abe986a5db4635f3418dba0f639f35f73f 100644
+--- a/chrome/browser/stainless_settings/transferable_settings.h
++++ b/chrome/browser/stainless_settings/transferable_settings.h
+@@ -4,6 +4,7 @@
+ #define CHROME_BROWSER_STAINLESS_SETTINGS_TRANSFERABLE_SETTINGS_H_
+ 
+ #include <optional>
++#include <string>
+ #include <vector>
+ 
+ #include "base/containers/span.h"
+@@ -51,6 +52,11 @@ struct TransferableSetting {
+ // In display order.
+ base::span<const TransferableSetting> TransferableSettings();
+ 
++// For the user. The value has to be valid.
++std::u16string GetSettingLabel(const TransferableSetting& setting);
++std::u16string GetValueLabel(const TransferableSetting& setting,
++                             const base::Value& value);
++
+ // The effective value, or nullopt if it is outside of what can be carried.
+ std::optional<base::Value> GetTransferValue(const TransferableSetting& setting,
+                                             const PrefService& prefs);
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index 2407b3750247ea2fafef83a1b481ada1de5d2229..0daf8dbed340b312b0326f95ab2c11cfcd668ac0 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -97,6 +97,8 @@ source_set("bookmarks") {
+ 
+ source_set("settings") {
+   sources = [
++    "setting_text.cc",
++    "setting_text.h",
+     "settings_bridge.cc",
+     "settings_bridge.h",
+     "shortcut_text.cc",
+@@ -112,6 +114,7 @@ source_set("settings") {
+   deps = [
+     "//chrome/browser/stainless_settings",
+     "//chrome/browser/ui:stainless_browser_actions",
++    "//ui/base",
+   ]
+ }
+ 
+@@ -155,6 +158,7 @@ source_set("ui") {
+   public_deps = [ "//content/public/browser" ]
+   deps = [
+     ":core",
++    ":settings",
+     ":stainless_sync",
+     ":url",
+     "//base",
+@@ -169,6 +173,7 @@ source_set("unit_tests") {
+   testonly = true
+   sources = [
+     "bookmark_bridge_unittest.cc",
++    "setting_text_unittest.cc",
+     "settings_bridge_unittest.cc",
+     "shortcut_text_unittest.cc",
+     "sync_engine_unittest.cc",
+diff --git a/chrome/browser/stainless_sync/setting_text.cc b/chrome/browser/stainless_sync/setting_text.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1f9533b09a0577e20dadd33ba361825bed35043
+--- /dev/null
++++ b/chrome/browser/stainless_sync/setting_text.cc
+@@ -0,0 +1,111 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/setting_text.h"
++
++#include <algorithm>
++#include <vector>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/stainless_settings/transferable_settings.h"
++#include "chrome/browser/stainless_sync/shortcut_text.h"
++#include "ui/base/accelerators/accelerator.h"
++
++namespace stainless_sync {
++
++namespace {
++
++using stainless::SettingKind;
++using stainless::TransferableSetting;
++
++constexpr std::string_view kTrue = "true";
++constexpr std::string_view kFalse = "false";
++
++const TransferableSetting* FindSetting(std::string_view name) {
++  const auto settings = stainless::TransferableSettings();
++  const auto found =
++      std::ranges::find(settings, name, &TransferableSetting::id);
++  return found == settings.end() ? nullptr : &*found;
++}
++
++std::u16string DescribeShortcuts(const base::DictValue& shortcuts) {
++  if (shortcuts.empty()) {
++    return u"The defaults";
++  }
++  std::vector<std::u16string> parts;
++  for (const auto [action, shortcut] : shortcuts) {
++    std::string name = action;
++    base::ReplaceChars(name, "_", " ", &name);
++    const base::DictValue& binding = shortcut.GetDict();
++    const ui::Accelerator accelerator(
++        static_cast<ui::KeyboardCode>(*binding.FindInt("key")),
++        *binding.FindInt("modifiers"));
++    parts.push_back(base::StrCat(
++        {base::UTF8ToUTF16(name), u" ",
++         accelerator.IsEmpty() ? u"none" : accelerator.GetShortcutText()}));
++  }
++  return base::JoinString(parts, u", ");
++}
++
++}  // namespace
++
++std::string SettingToText(const base::Value& value) {
++  if (value.is_bool()) {
++    return std::string(value.GetBool() ? kTrue : kFalse);
++  }
++  return value.is_int() ? base::NumberToString(value.GetInt())
++                        : value.GetString();
++}
++
++// The sandboxed worker read this from another device, so it can be anything.
++std::optional<base::Value> SettingFromText(const TransferableSetting& setting,
++                                           const std::string& text) {
++  base::Value value;
++  switch (setting.kind) {
++    case SettingKind::kBool:
++      if (text == kTrue || text == kFalse) {
++        value = base::Value(text == kTrue);
++      }
++      break;
++    case SettingKind::kChoice:
++      value = base::Value(text);
++      break;
++    case SettingKind::kRange:
++      if (int number; base::StringToInt(text, &number)) {
++        value = base::Value(number);
++      }
++      break;
++  }
++  if (!stainless::IsTransferValue(setting, value) ||
++      SettingToText(value) != text) {
++    return std::nullopt;
++  }
++  return value;
++}
++
++std::u16string DescribeSetting(std::string_view name) {
++  if (name == kShortcutsSetting) {
++    return u"Keyboard shortcuts";
++  }
++  const TransferableSetting* setting = FindSetting(name);
++  return setting ? stainless::GetSettingLabel(*setting)
++                 : base::UTF8ToUTF16(name);
++}
++
++std::u16string DescribeSettingValue(std::string_view name,
++                                    const std::string& value) {
++  if (name == kShortcutsSetting) {
++    if (const auto shortcuts = ShortcutsFromText(value)) {
++      return DescribeShortcuts(*shortcuts);
++    }
++  } else if (const TransferableSetting* setting = FindSetting(name)) {
++    if (const auto known = SettingFromText(*setting, value)) {
++      return stainless::GetValueLabel(*setting, *known);
++    }
++  }
++  return base::UTF8ToUTF16(value);
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/setting_text.h b/chrome/browser/stainless_sync/setting_text.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c708e4ed428ade001d5450d32b2d82426a96a34a
+--- /dev/null
++++ b/chrome/browser/stainless_sync/setting_text.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SETTING_TEXT_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SETTING_TEXT_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/values.h"
++
++namespace stainless {
++struct TransferableSetting;
++}
++
++namespace stainless_sync {
++
++// Settings sync as texts: "true" or "false", the name of a choice, or a number.
++std::string SettingToText(const base::Value& value);
++// Nothing if this browser does not know the value.
++std::optional<base::Value> SettingFromText(
++    const stainless::TransferableSetting& setting,
++    const std::string& text);
++
++// The synced setting with all shortcuts. See shortcut_text.h.
++inline constexpr std::string_view kShortcutsSetting = "keyboard_shortcuts";
++
++// For the user. Those that this browser does not know stay as they are.
++std::u16string DescribeSetting(std::string_view name);
++std::u16string DescribeSettingValue(std::string_view name,
++                                    const std::string& value);
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SETTING_TEXT_H_
+diff --git a/chrome/browser/stainless_sync/setting_text_unittest.cc b/chrome/browser/stainless_sync/setting_text_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6cc915c5f71abf58afa092a0412fbf6f93f2aa53
+--- /dev/null
++++ b/chrome/browser/stainless_sync/setting_text_unittest.cc
+@@ -0,0 +1,29 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/setting_text.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_sync {
++namespace {
++
++TEST(StainlessSyncSettingTextTest, DescribesValues) {
++  EXPECT_EQ(DescribeSettingValue("default_font_size", "20"), u"20");
++  EXPECT_EQ(DescribeSetting("keyboard_shortcuts"), u"Keyboard shortcuts");
++  EXPECT_EQ(DescribeSettingValue("keyboard_shortcuts", "default"),
++            u"The defaults");
++  // Command and J.
++  EXPECT_EQ(
++      DescribeSettingValue("keyboard_shortcuts", "bookmark_tab:0:0 find:74:16"),
++      u"bookmark tab none, find \u2318J");
++}
++
++TEST(StainlessSyncSettingTextTest, LeavesWhatItDoesNotKnow) {
++  EXPECT_EQ(DescribeSetting("of_a_newer_version"), u"of_a_newer_version");
++  EXPECT_EQ(DescribeSettingValue("of_a_newer_version", "\u00e8"), u"\u00e8");
++  EXPECT_EQ(DescribeSettingValue("tab_sleep", "3_days"), u"3_days");
++  EXPECT_EQ(DescribeSettingValue("keyboard_shortcuts", "x"), u"x");
++}
++
++}  // namespace
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/settings_bridge.cc b/chrome/browser/stainless_sync/settings_bridge.cc
+index f63ff8d33b359d8dce4b76494d53b3aba2651553..cf7498ca2e8c6e58d8f03f5c4b3bbaef936c17b5 100644
+--- a/chrome/browser/stainless_sync/settings_bridge.cc
++++ b/chrome/browser/stainless_sync/settings_bridge.cc
+@@ -12,6 +12,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/values.h"
+ #include "chrome/browser/stainless_settings/transferable_settings.h"
++#include "chrome/browser/stainless_sync/setting_text.h"
+ #include "chrome/browser/stainless_sync/shortcut_text.h"
+ #include "chrome/browser/ui/stainless_browser_actions.h"
+ #include "components/prefs/pref_registry_simple.h"
+@@ -21,56 +22,19 @@ namespace stainless_sync {
+ 
+ namespace {
+ 
+-using stainless::SettingKind;
+ using stainless::TransferableSetting;
+ 
+ constexpr char kAgreedPref[] = "stainless.sync.agreed_settings";
+ constexpr char kOriginKey[] = "origin";
+ constexpr char kCountKey[] = "count";
+ constexpr char kValuesKey[] = "values";
+-constexpr char kShortcutsName[] = "keyboard_shortcuts";
+-constexpr std::string_view kTrue = "true";
+-constexpr std::string_view kFalse = "false";
+ // The worker refused changes because it had read others in between.
+ constexpr base::TimeDelta kRetryDelay = base::Seconds(5);
+ 
+-std::string ToText(const base::Value& value) {
+-  if (value.is_bool()) {
+-    return std::string(value.GetBool() ? kTrue : kFalse);
+-  }
+-  return value.is_int() ? base::NumberToString(value.GetInt())
+-                        : value.GetString();
+-}
+-
+-// The sandboxed worker read this from another device, so it can be anything.
+-std::optional<base::Value> ToValue(const TransferableSetting& setting,
+-                                   const std::string& text) {
+-  base::Value value;
+-  switch (setting.kind) {
+-    case SettingKind::kBool:
+-      if (text == kTrue || text == kFalse) {
+-        value = base::Value(text == kTrue);
+-      }
+-      break;
+-    case SettingKind::kChoice:
+-      value = base::Value(text);
+-      break;
+-    case SettingKind::kRange:
+-      if (int number; base::StringToInt(text, &number)) {
+-        value = base::Value(number);
+-      }
+-      break;
+-  }
+-  if (!stainless::IsTransferValue(setting, value) || ToText(value) != text) {
+-    return std::nullopt;
+-  }
+-  return value;
+-}
+-
+ bool SetValue(const TransferableSetting& setting,
+               PrefService& prefs,
+               const std::string& text) {
+-  const auto value = ToValue(setting, text);
++  const auto value = SettingFromText(setting, text);
+   if (value) {
+     stainless::SetTransferValue(setting, prefs, *value);
+   }
+@@ -143,7 +107,7 @@ std::vector<SettingsBridge::LocalSetting> SettingsBridge::ReadSettings() {
+     }
+     if (const auto value = stainless::GetTransferValue(setting, *prefs_)) {
+       settings.emplace_back(
+-          setting.id, ToText(*value),
++          setting.id, SettingToText(*value),
+           prefs_->FindPreference(setting.pref)->IsDefaultValue(),
+           base::BindOnce(&SetValue, std::cref(setting), std::ref(*prefs_)));
+     }
+@@ -151,7 +115,8 @@ std::vector<SettingsBridge::LocalSetting> SettingsBridge::ReadSettings() {
+   const auto shortcuts = shortcuts_->Read();
+   if (const auto text =
+           shortcuts ? ShortcutsToText(*shortcuts) : std::nullopt) {
+-    settings.emplace_back(kShortcutsName, *text, *text == kDefaultShortcuts,
++    settings.emplace_back(std::string(kShortcutsSetting), *text,
++                          *text == kDefaultShortcuts,
+                           base::BindOnce(&SettingsBridge::WriteShortcuts,
+                                          base::Unretained(this)));
+   }
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index 4e943fb8dcb0a3d952d3a1beed68044b09f3b6ff..bc934114c63e06ccf4bbfe6a71ffc0f83c9a4e74 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -127,6 +127,14 @@ void SyncEngine::GetBookmarkConflicts(
+   }
+ }
+ 
++void SyncEngine::GetSettingConflicts(
++    base::OnceCallback<void(std::vector<mojom::SettingConflictPtr>)> callback) {
++  auto on_conflicts = OrEmpty(std::move(callback));
++  if (worker_) {
++    worker_->GetSettingConflicts(std::move(on_conflicts));
++  }
++}
++
+ void SyncEngine::GetDeletedBookmarks(
+     base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)> callback) {
+   auto on_bookmarks = OrEmpty(std::move(callback));
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index dd905bdaa641dfc23260d4542a92bc925741bf9f..f6a099de8cc8d29d81080ea4275346004f79cbee 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -119,6 +119,9 @@ class SyncEngine {
+   void GetDeletedBookmarks(
+       base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)>
+           callback);
++  void GetSettingConflicts(
++      base::OnceCallback<void(std::vector<mojom::SettingConflictPtr>)>
++          callback);
+   void GetBookmarkConflicts(
+       base::OnceCallback<void(std::vector<mojom::BookmarkConflictPtr>)>
+           callback);
+diff --git a/chrome/browser/stainless_sync/sync_engine_unittest.cc b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+index b075a82062bd608ef75ef6ce9ea39e1fef1d3e75..f0927e9078e2341d4f690e1476317460362b5efd 100644
+--- a/chrome/browser/stainless_sync/sync_engine_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_engine_unittest.cc
+@@ -1009,6 +1009,35 @@ TEST_F(StainlessSyncEngineTest, SyncsSettings) {
+   EXPECT_EQ(a_.refused_settings, 0);
+ }
+ 
++TEST_F(StainlessSyncEngineTest, SettlesConflictsOfSettings) {
++  Start();
++  Run(base::Seconds(10));
++  a_.is_online = b_.is_online = false;
++  a_.Set("tab_sleep", "never");
++  Run(base::Seconds(2));
++  b_.Set("tab_sleep", "5_minutes");
++  Run(base::Seconds(2));
++  a_.is_online = b_.is_online = true;
++  Run(base::Minutes(2));
++  const auto conflicts = [](Device& device) {
++    base::test::TestFuture<std::vector<mojom::SettingConflictPtr>> future;
++    device.engine->GetSettingConflicts(future.GetCallback());
++    return future.Take();
++  };
++  const auto list = conflicts(a_);
++  ASSERT_EQ(list.size(), 1u);
++  EXPECT_EQ(list[0]->used->name, "tab_sleep");
++  EXPECT_EQ(list[0]->used->value, "5_minutes");
++  EXPECT_EQ(list[0]->other, "never");
++  EXPECT_EQ(list[0]->device, a_.keys.id());
++  EXPECT_EQ(conflicts(b_).size(), 1u);
++  // Neither device changed its mind about the value.
++  b_.Set("tab_sleep", "5_minutes");
++  Run(base::Seconds(10));
++  EXPECT_TRUE(conflicts(a_).empty());
++  EXPECT_TRUE(conflicts(b_).empty());
++}
++
+ TEST_F(StainlessSyncEngineTest, RefusesSettingsUntilItListedNews) {
+   Start();
+   a_.Set("tab_sleep", "never");
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+index d3e667172c772c8f825bb23929c2cfdea1c4f80f..2c589e43177a25cf442672c619b79e1217ce21e9 100644
+--- a/chrome/browser/stainless_sync/sync_page.cc
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -398,25 +398,45 @@ function makeButton(text, label, action) {
+ 
+ const conflictFields = {title: 'Name', address: 'Address', folder: 'Folder'};
+ 
+-function renderConflicts(conflicts, devices) {
+-  $('no-conflicts').hidden = conflicts.length > 0;
+-  $('conflicts').hidden = conflicts.length === 0;
++function describeConflict(field, conflict, devices) {
++  return [
++    field + ' in use: \u201c', isolate(conflict.used),
++    '\u201d. Not used: \u201c', isolate(conflict.other), '\u201d, from ',
++    nameDevice(devices, conflict.device),
++    ', ' + formatDate(conflict.date) + '.',
++  ];
++}
++
++function renderConflicts(conflicts, settings, devices) {
++  const isEmpty = conflicts.length + settings.length === 0;
++  $('no-conflicts').hidden = !isEmpty;
++  $('conflicts').hidden = isEmpty;
++  const settingItems = settings.map(conflict => {
++    const item = document.createElement('li');
++    const details = document.createElement('div');
++    details.append(...describeConflict('Value', conflict, devices));
++    const choose = (text, value) => makeButton(
++        text, text + ': ' + conflict.label,
++        () => sendWithPromise('chooseSetting', conflict.name, value));
++    item.append(
++        isolate(conflict.label), details,
++        choose('Keep what is in use', conflict.usedValue), ' ',
++        choose('Use the other', conflict.otherValue));
++    return item;
++  });
+   $('conflict-list').replaceChildren(...conflicts.map(conflict => {
+     const item = document.createElement('li');
+     const title = nameBookmark(conflict);
+-    const device = nameDevice(devices, conflict.device);
+-    const date = formatDate(conflict.date);
+     const isDeletion = conflict.kind === 'deleted';
+     const details = document.createElement('div');
+     if (isDeletion) {
+       details.append(
+-          'Deleted ' + date + ' on ', device,
++          'Deleted ' + formatDate(conflict.date) + ' on ',
++          nameDevice(devices, conflict.device),
+           ', but another device changed it. It is still there.');
+     } else {
+       details.append(
+-          conflictFields[conflict.kind] + ' in use: \u201c',
+-          isolate(conflict.used), '\u201d. Not used: \u201c',
+-          isolate(conflict.other), '\u201d, from ', device, ', ' + date + '.',
++          ...describeConflict(conflictFields[conflict.kind], conflict, devices),
+           conflict.canUseOther ? '' :
+               ' That folder is gone, or it is inside this one.');
+     }
+@@ -433,7 +453,7 @@ function renderConflicts(conflicts, devices) {
+           use, use + ': ' + title.textContent, () => settle(true)));
+     }
+     return item;
+-  }));
++  }), ...settingItems);
+ }
+ 
+ function renderDeleted(bookmarks, devices) {
+@@ -468,13 +488,14 @@ async function update() {
+   const reply = await sendWithPromise('getState');
+   render(reply);
+   if (reply.state !== 'on') return;
+-  const [devices, conflicts, deleted] = await Promise.all([
++  const [devices, conflicts, settings, deleted] = await Promise.all([
+     sendWithPromise('getDevices'),
+     sendWithPromise('getConflicts'),
++    sendWithPromise('getSettingConflicts'),
+     sendWithPromise('getDeletedBookmarks'),
+   ]);
+   renderDevices(devices);
+-  renderConflicts(conflicts, devices);
++  renderConflicts(conflicts, settings, devices);
+   renderDeleted(deleted, devices);
+ }
+ 
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index 6150d5f13f88b6988226f1bd6d9529be069c4a6f..d4a6f40b7b7ec7d47ee8a986ec319ee0021895b3 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -149,6 +149,23 @@ void SyncService::SettleBookmarkConflict(
+   ChangeBookmark(mojom::BookmarkChange::NewSettled(std::move(settled)));
+ }
+ 
++void SyncService::GetSettingConflicts(
++    base::OnceCallback<void(std::vector<mojom::SettingConflictPtr>)> callback) {
++  if (engine_) {
++    engine_->GetSettingConflicts(std::move(callback));
++  } else {
++    std::move(callback).Run({});
++  }
++}
++
++void SyncService::ChooseSetting(std::string name, std::string value) {
++  if (TakesChanges()) {
++    std::vector<mojom::SettingPtr> settings;
++    settings.push_back(mojom::Setting::New(std::move(name), std::move(value)));
++    engine_->ChangeSettings(std::move(settings));
++  }
++}
++
+ void SyncService::ChangeBookmark(mojom::BookmarkChangePtr change) {
+   if (TakesChanges()) {
+     std::vector<mojom::BookmarkChangePtr> changes;
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index 7c778457cd51f8bc97b308bfa78fc029db906c14..aa89b0b5cecd8628e621e672550e633887c114d4 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -82,10 +82,15 @@ class SyncService
+       base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)>
+           callback);
+   void RestoreBookmark(const Id& id);
++  void GetSettingConflicts(
++      base::OnceCallback<void(std::vector<mojom::SettingConflictPtr>)>
++          callback);
+   void GetBookmarkConflicts(
+       base::OnceCallback<void(std::vector<mojom::BookmarkConflictPtr>)>
+           callback);
+   void SettleBookmarkConflict(mojom::SettledBookmarkConflictPtr settled);
++  // Ends a conflict of a setting with either value.
++  void ChooseSetting(std::string name, std::string value);
+   // The user agreed to it. See SyncEngine. Never this one: use TurnOff().
+   void RemoveDevice(const Id& device, SyncEngine::Removed callback);
+   // Of this Mac in the group. Ignores one that is not possible.
+diff --git a/chrome/browser/stainless_sync/sync_service_unittest.cc b/chrome/browser/stainless_sync/sync_service_unittest.cc
+index 181f4522cf5203684dd1f6261d0fbb305bab4573..c1ce9df365dbe4354c4a3fffae3064a1bf875b98 100644
+--- a/chrome/browser/stainless_sync/sync_service_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_service_unittest.cc
+@@ -311,6 +311,9 @@ TEST_F(StainlessSyncServiceTest, KeepsSettings) {
+   settings_.clear();
+   Start();
+   EXPECT_EQ(settings_, Titles({"tab_sleep=never"}));
++  service_->ChooseSetting("tab_sleep", "1_hour");
++  Run(base::Seconds(5));
++  EXPECT_EQ(settings_, Titles({"tab_sleep=1_hour"}));
+ }
+ 
+ TEST_F(StainlessSyncServiceTest, NamesThisMac) {
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+index 2193e918925efe9c77f7dc858b2bdd28bfa1f892..2046a4c8ebeefd1b58e8fce441da065efa86d1df 100644
+--- a/chrome/browser/stainless_sync/sync_ui.cc
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -18,6 +18,7 @@
+ #include "base/values.h"
+ #include "chrome/browser/device_reauth/chrome_device_authenticator_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_sync/setting_text.h"
+ #include "chrome/browser/stainless_sync/sync_page.h"
+ #include "chrome/browser/stainless_sync/sync_service.h"
+ #include "chrome/browser/stainless_sync/sync_service_factory.h"
+@@ -237,6 +238,8 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     Register("restoreBookmark", 2, &SyncHandler::RestoreBookmark);
+     Register("getConflicts", 1, &SyncHandler::GetConflicts);
+     Register("settleConflict", 5, &SyncHandler::SettleConflict);
++    Register("getSettingConflicts", 1, &SyncHandler::GetSettingConflicts);
++    Register("chooseSetting", 3, &SyncHandler::ChooseSetting);
+     Register("removeDevice", 2, &SyncHandler::RemoveDevice);
+     Register("renameDevice", 2, &SyncHandler::RenameDevice);
+     Register("joinGroup", 4, &SyncHandler::JoinGroup);
+@@ -266,6 +269,9 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     // Names may be new too.
+     FireWebUIListener("sync-changed");
+   }
++  void OnSyncedSettings(const std::vector<mojom::SettingPtr>&) override {
++    FireWebUIListener("sync-changed");
++  }
+ 
+  private:
+   using Method = void (SyncHandler::*)(SyncService&,
+@@ -525,6 +531,40 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     ResolveJavascriptCallback(callback, base::Value());
+   }
+ 
++  void GetSettingConflicts(SyncService& sync,
++                           const base::Value& callback,
++                           const base::ListValue&) {
++    sync.GetSettingConflicts(base::BindOnce(&SyncHandler::SendSettingConflicts,
++                                            weak_.GetWeakPtr(),
++                                            callback.Clone()));
++  }
++
++  void SendSettingConflicts(base::Value callback,
++                            std::vector<mojom::SettingConflictPtr> conflicts) {
++    base::ListValue list;
++    for (const auto& conflict : conflicts) {
++      const auto& [name, value] = *conflict->used;
++      list.Append(
++          base::DictValue()
++              .Set("name", name)
++              .Set("label", DescribeSetting(name))
++              .Set("usedValue", value)
++              .Set("used", DescribeSettingValue(name, value))
++              .Set("otherValue", conflict->other)
++              .Set("other", DescribeSettingValue(name, conflict->other))
++              .Set("device", base::HexEncode(conflict->device))
++              .Set("date", static_cast<double>(conflict->unix_milliseconds)));
++    }
++    ResolveJavascriptCallback(callback, list);
++  }
++
++  void ChooseSetting(SyncService& sync,
++                     const base::Value& callback,
++                     const base::ListValue& args) {
++    sync.ChooseSetting(args[1].GetString(), args[2].GetString());
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
+   void RemoveDevice(SyncService&,
+                     const base::Value& callback,
+                     const base::ListValue& args) {
+diff --git a/chrome/browser/ui/views/stainless_settings_transfer.cc b/chrome/browser/ui/views/stainless_settings_transfer.cc
+index 2849f280bc9a5250fff8135a8e1018fa3c83125a..bf57d3fabef59df937aaa7f7b5a0ffcc8aa58c4b 100644
+--- a/chrome/browser/ui/views/stainless_settings_transfer.cc
++++ b/chrome/browser/ui/views/stainless_settings_transfer.cc
+@@ -15,8 +15,6 @@
+ #include "base/files/important_file_writer.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+-#include "base/notreached.h"
+-#include "base/strings/string_number_conversions.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/stainless_settings/transferable_settings.h"
+@@ -46,7 +44,7 @@ std::u16string Error(int message_id) {
+ std::u16string SettingError(int message_id, std::string_view id) {
+   const TransferableSetting* spec = FindSpec(id);
+   return l10n_util::GetStringFUTF16(
+-      message_id, spec ? l10n_util::GetStringUTF16(spec->label)
++      message_id, spec ? GetSettingLabel(*spec)
+                        : std::u16string(id.begin(), id.end()));
+ }
+ 
+@@ -94,7 +92,7 @@ std::vector<std::string> SettingsTransferIds() {
+ 
+ std::u16string SettingsTransferLabel(std::string_view id) {
+   const TransferableSetting* spec = FindSpec(id);
+-  return spec ? l10n_util::GetStringUTF16(spec->label) : std::u16string();
++  return spec ? GetSettingLabel(*spec) : std::u16string();
+ }
+ 
+ std::u16string SettingsTransferValueLabel(std::string_view id,
+@@ -103,21 +101,7 @@ std::u16string SettingsTransferValueLabel(std::string_view id,
+   if (!spec || !IsTransferValue(*spec, value)) {
+     return std::u16string();
+   }
+-  switch (spec->kind) {
+-    case SettingKind::kBool:
+-      return Error(value.GetBool() ? IDS_STAINLESS_SETTINGS_ON
+-                                   : IDS_STAINLESS_SETTINGS_OFF);
+-    case SettingKind::kChoice:
+-      for (const SettingChoice& choice : spec->choices) {
+-        if (value.GetString() == choice.name) {
+-          return Error(choice.label);
+-        }
+-      }
+-      return std::u16string();
+-    case SettingKind::kRange:
+-      return base::NumberToString16(value.GetInt());
+-  }
+-  NOTREACHED();
++  return GetValueLabel(*spec, value);
+ }
+ 
+ std::u16string SettingsImportUnavailableReason(Profile* profile) {
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index d09b23b47acf125cf93a0d1b76b55a4c5e710b79..e7b92dda728c52c47f618f4d5206d8eda6d87948 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -252,6 +252,16 @@ struct Setting {
+   string value;
+ };
+ 
++struct SettingConflict {
++  // As it is now.
++  Setting used;
++  // The value of another device.
++  string other;
++  Id device;
++  // By its clock.
++  uint64 unix_milliseconds;
++};
++
+ // What this device knows, encrypted. The browser stores it before it does
+ // anything else.
+ struct SyncState {
+@@ -389,7 +399,9 @@ interface SyncWorker {
+ 
+   // Sorted by name. Also those that this version does not know.
+   GetSettings() => result<array<Setting>, SyncError>;
+-  // Adds or changes them, or none if one is not possible.
++  // Like GetBookmarkConflicts().
++  GetSettingConflicts() => result<array<SettingConflict>, SyncError>;
++  // Adds or changes them, or none if one is not possible. Ends their conflicts.
+   SetSettings(array<Setting> settings, uint64 unix_milliseconds)
+       => result<SyncState, SyncError>;
+ 
+diff --git a/components/stainless_sync/settings.cc b/components/stainless_sync/settings.cc
+index 1f10b1583b0eb6d4929f0dbdbb987613d1096f10..ad68084e7ef92d2d971aae70ecb77fcf20fffac8 100644
+--- a/components/stainless_sync/settings.cc
++++ b/components/stainless_sync/settings.cc
+@@ -3,6 +3,8 @@
+ #include "components/stainless_sync/settings.h"
+ 
+ #include <algorithm>
++#include <functional>
++#include <map>
+ #include <string_view>
+ 
+ #include "base/check.h"
+@@ -68,12 +70,36 @@ void PutSetting(Records& records,
+                 uint64_t unix_milliseconds) {
+   CHECK(IsValid(setting));
+   const Id id = ToId(setting.name);
+-  const auto set = [&](uint64_t field, std::string_view text) {
+-    records.Set(id, field, base::ToVector(base::as_byte_span(text)),
+-                unix_milliseconds);
+-  };
+-  set(kNameField, setting.name);
+-  set(kValueField, setting.value);
++  records.Set(id, kNameField, base::ToVector(base::as_byte_span(setting.name)),
++              unix_milliseconds);
++  const auto value = base::ToVector(base::as_byte_span(setting.value));
++  if (std::ranges::any_of(records.Conflicts(), [&](const auto& conflict) {
++        return conflict.record == id && conflict.field == kValueField;
++      })) {
++    records.Settle(id, kValueField, value, unix_milliseconds);
++  } else {
++    records.Set(id, kValueField, value, unix_milliseconds);
++  }
++}
++
++std::vector<SettingConflict> ListSettingConflicts(const Records& records) {
++  std::map<Id, Setting> settings;
++  for (Setting& setting : ListSettings(records)) {
++    settings.emplace(ToId(setting.name), std::move(setting));
++  }
++  std::vector<SettingConflict> conflicts;
++  for (const Records::Conflict& conflict : records.Conflicts()) {
++    const auto setting = settings.find(conflict.record);
++    if (setting == settings.end() || conflict.field != kValueField) {
++      continue;
++    }
++    std::string other(base::as_string_view(conflict.value));
++    if (IsValid({setting->second.name, other})) {
++      conflicts.emplace_back(setting->second, std::move(other), conflict.stamp);
++    }
++  }
++  std::ranges::sort(conflicts, std::ranges::greater(), &SettingConflict::stamp);
++  return conflicts;
+ }
+ 
+ }  // namespace stainless_sync
+diff --git a/components/stainless_sync/settings.h b/components/stainless_sync/settings.h
+index bbc4391f5a2dbad043f1430da718ab860f02f06d..c1e9e5ce47befaf36945732e44d5e0ffcd5e60cc 100644
+--- a/components/stainless_sync/settings.h
++++ b/components/stainless_sync/settings.h
+@@ -26,7 +26,19 @@ bool IsValid(const Setting& setting);
+ // Sorted by name. Without those that are not valid.
+ std::vector<Setting> ListSettings(const Records& records);
+ 
+-// The setting has to be valid. Writes nothing if it has this value.
++// What another device wrote without knowing of the value that is used now.
++struct SettingConflict {
++  bool operator==(const SettingConflict&) const = default;
++
++  Setting used;
++  std::string other;
++  Stamp stamp;
++};
++// The latest first.
++std::vector<SettingConflict> ListSettingConflicts(const Records& records);
++
++// The setting has to be valid. Ends its conflicts, and otherwise writes nothing
++// if it has this value.
+ void PutSetting(Records& records,
+                 const Setting& setting,
+                 uint64_t unix_milliseconds);
+diff --git a/components/stainless_sync/settings_unittest.cc b/components/stainless_sync/settings_unittest.cc
+index e718491bcad94a417d09351d148d50bb1eb79961..3d58a6e1d04ce672d297f1af64da366b925db46b 100644
+--- a/components/stainless_sync/settings_unittest.cc
++++ b/components/stainless_sync/settings_unittest.cc
+@@ -2,8 +2,11 @@
+ 
+ #include "components/stainless_sync/settings.h"
+ 
++#include <optional>
+ #include <string>
++#include <string_view>
+ 
++#include "base/strings/string_view_util.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+ namespace stainless_sync {
+@@ -28,6 +31,24 @@ void Exchange(Records& a, Records& b) {
+   }
+ }
+ 
++Id RecordOf(const Records& records, std::string_view name) {
++  for (const Id& id : records.List()) {
++    if (base::as_string_view(*records.Get(id, 1)) == name) {
++      return id;
++    }
++  }
++  return {};
++}
++
++std::optional<Stamp> StampOf(const Records& records, std::string_view value) {
++  for (const auto& conflict : records.Conflicts()) {
++    if (base::as_string_view(conflict.value) == value) {
++      return conflict.stamp;
++    }
++  }
++  return std::nullopt;
++}
++
+ TEST(StainlessSyncSettingsTest, TwoDevicesHaveTheSameRecord) {
+   Records a(kA);
+   Records b(kB);
+@@ -42,10 +63,45 @@ TEST(StainlessSyncSettingsTest, TwoDevicesHaveTheSameRecord) {
+   EXPECT_EQ(a.Conflicts().size(), 1u);
+   EXPECT_EQ(a.Conflicts(), b.Conflicts());
+ 
++  for (Records* device : {&a, &b}) {
++    ASSERT_EQ(ListSettingConflicts(*device),
++              std::vector({SettingConflict{{"tab_sleep", "never"},
++                                           "5_minutes",
++                                           *StampOf(*device, "5_minutes")}}));
++  }
++  PutSetting(a, {"spell_check", "true"}, kNow + 2);
++  EXPECT_FALSE(a.HasChanges());
++  // So does choosing the one that is used already.
+   PutSetting(a, {"tab_sleep", "never"}, kNow + 2);
++  EXPECT_TRUE(a.HasChanges());
++  Exchange(a, b);
++  for (Records* device : {&a, &b}) {
++    EXPECT_TRUE(ListSettingConflicts(*device).empty());
++    EXPECT_EQ(ListSettings(*device), expected);
++  }
++  PutSetting(a, {"tab_sleep", "never"}, kNow + 3);
+   EXPECT_FALSE(a.HasChanges());
+ }
+ 
++TEST(StainlessSyncSettingsTest, ListsTheLatestConflictFirst) {
++  Records a(kA);
++  Records b(kB);
++  PutSetting(a, {"one", "1"}, kNow);
++  PutSetting(a, {"two", "1"}, kNow + 1);
++  // It is not valid, so nobody can choose it.
++  PutSetting(a, {"three", "1"}, kNow);
++  a.Set(RecordOf(a, "three"), 2, {}, kNow + 1);
++  for (const char* name : {"one", "two", "three"}) {
++    PutSetting(b, {name, "2"}, kNow + 2);
++  }
++  Exchange(a, b);
++  std::vector<std::string> names;
++  for (const auto& conflict : ListSettingConflicts(b)) {
++    names.push_back(conflict.used.name + conflict.other + conflict.used.value);
++  }
++  EXPECT_EQ(names, std::vector<std::string>({"two12", "one12"}));
++}
++
+ TEST(StainlessSyncSettingsTest, LeavesOutWhatIsNotValid) {
+   EXPECT_TRUE(IsValid({"a_1", "x"}));
+   EXPECT_TRUE(IsValid({std::string(64, 'a'), std::string(1024, 'x')}));
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 8fce9fff99f1119e12c144744c6a1963bf136f63..808d3276d9b79c05504ce4277d6b1fe134c0b0e6 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -821,6 +821,26 @@ void SyncWorker::GetSettings(GetSettingsCallback callback) {
+   std::move(callback).Run(std::move(result));
+ }
+ 
++void SyncWorker::GetSettingConflicts(GetSettingConflictsCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  std::vector<mojom::SettingConflictPtr> result;
++  for (SettingConflict& conflict :
++       ListSettingConflicts(store_->records(Kind::kSettings))) {
++    if (result.size() == kMaxListed) {
++      break;
++    }
++    result.push_back(mojom::SettingConflict::New(
++        mojom::Setting::New(std::move(conflict.used.name),
++                            std::move(conflict.used.value)),
++        std::move(conflict.other), conflict.stamp.device,
++        conflict.stamp.unix_milliseconds()));
++  }
++  std::move(callback).Run(std::move(result));
++}
++
+ void SyncWorker::SetSettings(std::vector<mojom::SettingPtr> settings,
+                              uint64_t unix_milliseconds,
+                              SetSettingsCallback callback) {
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index c9f3adf65d271fcde6cf9910339dd6107a327e87..399461c7d68d63314a604344207c573c361a0b18 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -101,6 +101,7 @@ class SyncWorker : public mojom::SyncWorker {
+                        uint64_t unix_milliseconds,
+                        ChangeBookmarksCallback callback) override;
+   void GetSettings(GetSettingsCallback callback) override;
++  void GetSettingConflicts(GetSettingConflictsCallback callback) override;
+   void SetSettings(std::vector<mojom::SettingPtr> settings,
+                    uint64_t unix_milliseconds,
+                    SetSettingsCallback callback) override;

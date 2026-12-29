@@ -335,7 +335,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
    server small, and **Devices** lists, renames and removes devices. No menu links to the page before someone else has
    reviewed the keys and the list of members
 6. Settings, **Conflicts** and **Recently deleted**. The last two are *in the source*, without a mark in the S menu, and
-   so are settings with shortcuts, without their conflicts on the page
+   so are settings with shortcuts
 7. PostgreSQL and the dashboard
 8. The vault
 

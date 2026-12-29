@@ -1819,18 +1819,24 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
             {...conflict, kind: 'title'}, {...conflict, kind: 'deleted'},
             {...conflict, kind: 'folder', canUseOther: false},
         ];
+        const settings = [{
+            name: 'tab_sleep', label: 'Synthetic setting', usedValue: 'never', used: 'Never',
+            otherValue: '1_hour', other: 'After 1 hour', device: '0A', date: conflict.date,
+        }];
         const list = $('conflict-list');
         if (list.children.length || $('no-conflicts').hidden) throw new Error('There are conflicts');
         chrome.send = (name, args) => {
             if (name === 'getConflicts') cr.webUIResponse(args[0], true, conflicts);
-            else if (name === 'settleConflict') { settled.push(args.slice(1)); cr.webUIResponse(args[0], true, null); }
+            else if (name === 'getSettingConflicts') cr.webUIResponse(args[0], true, settings);
+            else if (name === 'settleConflict' || name === 'chooseSetting') { settled.push(args.slice(1)); cr.webUIResponse(args[0], true, null); }
             else send.call(chrome, name, args);
         };
         try {
             cr.webUIListenerCallback('sync-changed');
-            await until(() => list.children.length === 3 && !$('conflicts').hidden);
+            await until(() => list.children.length === 4 && !$('conflicts').hidden);
             const buttons = [...list.querySelectorAll('button')].map(button => button.textContent);
-            const expected = ['Keep what is in use', 'Use the other', 'Keep it', 'Delete it', 'Keep what is in use'];
+            const expected = ['Keep what is in use', 'Use the other', 'Keep it', 'Delete it', 'Keep what is in use',
+                'Keep what is in use', 'Use the other'];
             const text = list.children[0].innerText;
             if (String(buttons) !== String(expected) || !text.startsWith('<b>Used</b>') || !text.includes('Lost') ||
                 !text.includes('a device that was removed')) {
@@ -1839,6 +1845,15 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
             list.querySelectorAll('button')[1].click();
             await until(() => settled.length === 1);
             if (JSON.stringify(settled[0]) !== JSON.stringify(['07', '0A', conflict.time, true])) {
+                throw new Error('The page sent ' + JSON.stringify(settled));
+            }
+            const setting = list.children[3];
+            if (!setting.innerText.startsWith('Synthetic setting') || !setting.innerText.includes('After 1 hour')) {
+                throw new Error('The page shows ' + setting.innerText);
+            }
+            setting.querySelectorAll('button')[1].click();
+            await until(() => settled.length === 2);
+            if (String(settled[1]) !== 'tab_sleep,1_hour') {
                 throw new Error('The page sent ' + JSON.stringify(settled));
             }
         } finally {
