@@ -1,7 +1,7 @@
 # Sync: design and threat model
 
-*Design reviewed on 27 December 2026. Nothing in the app syncs yet. Step 1 of the
-[order of work](#order-of-work) and the server of step 2 are in the source.* It covers the sync part of
+*Design reviewed on 27 December 2026. The source syncs bookmarks, but no release does yet. The
+[order of work](#order-of-work) says what is there.* It covers the sync part of
 [#12](https://github.com/stainless-browser/stainless/issues/12). The [decisions](#decisions-from-the-review) are at the
 end. Backups are separate and already started:
 [encrypted backup files](profile-isolation.md#encrypted-backup-files). The exact bytes are in the
@@ -215,7 +215,7 @@ Sync should stay small, on the server and on each device. These are the defaults
 ### Deleting
 
 - A deletion is a signed mark that replaces the content. **Undo** is offered for 10 seconds before it is sent. For 30 days,
-  **Recently deleted** can bring the item back, on any device.
+  **Recently deleted** can bring the item back, on any device. A folder comes back with what was deleted together with it.
 - The mark stays for 180 days. **Devices** shows which devices have applied it.
 - A device that was away for longer than 180 days does not bring deleted things back: it shows what only it has and
   asks.
@@ -332,7 +332,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
    sync off, adds and joins devices, and asks before large deletions. The browser's bookmarks sync. Snapshots keep the
    server small, and **Devices** lists, renames and removes devices. No menu links to the page before someone else has
    reviewed the keys and the list of members
-6. Settings, **Conflicts** and **Recently deleted**
+6. Settings, **Conflicts** and **Recently deleted**. The last one is *in the source*
 7. PostgreSQL and the dashboard
 8. The vault
 

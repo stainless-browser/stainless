@@ -1,0 +1,859 @@
+diff --git a/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+index 4b4582de38648f860f3d4d1210abe9d3f503f60f..bf47078a3da4d679bbe80c3e89bbbac8e81682e6 100644
+--- a/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
++++ b/chrome/browser/stainless_sync/bookmark_bridge_unittest.cc
+@@ -194,6 +194,8 @@ class Device : public SyncedBookmarks {
+     std::ranges::move(changes, std::back_inserter(changes_));
+   }
+ 
++  const Records& records() const { return records_; }
++
+   int sent_ = 0;
+   size_t change_count_ = 0;
+   int refused_ = 0;
+@@ -215,6 +217,8 @@ class Device : public SyncedBookmarks {
+                               kNow)) {
+           return false;
+         }
++      } else if (change->is_restored()) {
++        editor.Restore(change->get_restored(), kNow);
+       } else {
+         editor.Delete(change->get_deleted(), kNow);
+       }
+@@ -324,6 +328,29 @@ TEST_F(StainlessSyncBridgeTest, SyncsAllKindsOfChanges) {
+   EXPECT_EQ(a_.refused_ + b_.refused_, 0);
+ }
+ 
++TEST_F(StainlessSyncBridgeTest, TakesWhatThePageRestores) {
++  const BookmarkNode* work = a_.AddFolder("work");
++  a_.Add("one", work);
++  a_.Add("two");
++  Sync();
++  const base::Uuid uuid = a_.Find("one")->uuid();
++  a_.Delete("work");
++  Sync();
++  EXPECT_EQ(b_.Text(), "two|");
++
++  // The service gets this from the page, and not from the bridge.
++  const auto deleted = ListDeletedBookmarks(a_.records());
++  ASSERT_EQ(deleted.size(), 1u);
++  std::vector<mojom::BookmarkChangePtr> changes;
++  changes.push_back(mojom::BookmarkChange::NewRestored(deleted[0].bookmark.id));
++  a_.ChangeBookmarks(std::move(changes));
++  Sync();
++  EXPECT_EQ(a_.Text(), "work(one) two|");
++  EXPECT_EQ(b_.Text(), a_.Text());
++  EXPECT_EQ(b_.Find("one")->uuid(), uuid);
++  EXPECT_EQ(a_.refused_ + b_.refused_, 0);
++}
++
+ TEST_F(StainlessSyncBridgeTest, SendsOnlyWhatChanged) {
+   for (int i = 0; i < 20; ++i) {
+     a_.Add(base::StrCat({"n", base::NumberToString(i)}));
+diff --git a/chrome/browser/stainless_sync/sync_engine.cc b/chrome/browser/stainless_sync/sync_engine.cc
+index 49166a0988598126a92401aee4639e43a8e6149b..d78c1a0db0c69bc53f3c65e8c0aa03989614f873 100644
+--- a/chrome/browser/stainless_sync/sync_engine.cc
++++ b/chrome/browser/stainless_sync/sync_engine.cc
+@@ -39,6 +39,17 @@ bool IsFinal(ServerError error) {
+          error == ServerError::kFull;
+ }
+ 
++// For an answer of the worker, which can also end before it.
++template <typename T>
++base::OnceCallback<void(base::expected<T, SyncError>)> OrEmpty(
++    base::OnceCallback<void(T)> callback) {
++  return mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++      base::BindOnce([](base::expected<T, SyncError> answer) {
++        return std::move(answer).value_or(T());
++      }).Then(std::move(callback)),
++      base::expected<T, SyncError>());
++}
++
+ }  // namespace
+ 
+ SyncEngine::SyncEngine(mojo::PendingRemote<mojom::SyncWorker> worker,
+@@ -96,18 +107,20 @@ void SyncEngine::SetDeviceName(std::string name, bool replace) {
+ 
+ void SyncEngine::GetDevices(
+     base::OnceCallback<void(std::vector<mojom::DeviceInfoPtr>)> callback) {
+-  using Devices =
+-      base::expected<std::vector<mojom::DeviceInfoPtr>, mojom::SyncError>;
+-  auto on_devices = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+-      base::BindOnce([](Devices devices) {
+-        return std::move(devices).value_or({});
+-      }).Then(std::move(callback)),
+-      Devices());
++  auto on_devices = OrEmpty(std::move(callback));
+   if (worker_) {
+     worker_->GetDevices(std::move(on_devices));
+   }
+ }
+ 
++void SyncEngine::GetDeletedBookmarks(
++    base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)> callback) {
++  auto on_bookmarks = OrEmpty(std::move(callback));
++  if (worker_) {
++    worker_->GetDeletedBookmarks(std::move(on_bookmarks));
++  }
++}
++
+ void SyncEngine::StartPairing() {
+   if (!worker_ || IsAddingDevice()) {
+     return;
+diff --git a/chrome/browser/stainless_sync/sync_engine.h b/chrome/browser/stainless_sync/sync_engine.h
+index b551a41f3d554ddd2ed6c5defebbbbf2010bf9a2..c2e5cb422252ce8049877d4c6a96aa0367d152a6 100644
+--- a/chrome/browser/stainless_sync/sync_engine.h
++++ b/chrome/browser/stainless_sync/sync_engine.h
+@@ -110,6 +110,9 @@ class SyncEngine {
+   // `replace`. The name has to fit IsDeviceName().
+   void SetDeviceName(std::string name, bool replace);
+   // Runs the callback with an empty list if that does not work now.
++  void GetDeletedBookmarks(
++      base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)>
++          callback);
+   void GetDevices(
+       base::OnceCallback<void(std::vector<mojom::DeviceInfoPtr>)> callback);
+ 
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+index 08a3943e4ae36a9aca81dda0eb8a77154d264359..fb7baabe35b8f77083a5058f863cbe09b59d8c4a 100644
+--- a/chrome/browser/stainless_sync/sync_page.cc
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -109,6 +109,15 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <button>Rename</button>
+   </form>
+ 
++  <h2>Recently deleted</h2>
++  <p id="no-deleted">Nothing was deleted since this Mac syncs, or it is too long
++  ago.</p>
++  <div id="deleted" hidden>
++    <p>Bookmarks that were deleted on any device stay here for 30 days. Restoring
++    one brings it back on all of them.</p>
++    <ul id="deleted-list"></ul>
++  </div>
++
+   <h2>Add a device</h2>
+   <div data-pairing="none">
+     <button id="add" type="button">Add a device</button>
+@@ -173,6 +182,8 @@ button { margin-top: .75rem; }
+ #groups { display: flex; flex-wrap: wrap; gap: 1rem; }
+ #groups input { font-family: ui-monospace, monospace; }
+ details { margin-top: 2rem; }
++li { overflow-wrap: anywhere; }
++#deleted-list { max-height: 24rem; overflow-y: auto; }
+ )CSS";
+ 
+ constexpr char kScript[] = R"JS(
+@@ -346,6 +357,36 @@ function renderDevices(devices) {
+   }
+ }
+ 
++function renderDeleted(bookmarks, devices) {
++  $('no-deleted').hidden = bookmarks.length > 0;
++  $('deleted').hidden = bookmarks.length === 0;
++  $('deleted-list').replaceChildren(...bookmarks.map(bookmark => {
++    const item = document.createElement('li');
++    const title = document.createElement('bdi');
++    title.textContent = bookmark.title || bookmark.address ||
++        'Folder without a name';
++    const device = devices.find(device => device.id === bookmark.device);
++    const name = document.createElement('bdi');
++    name.textContent = !device ? 'a device that was removed' :
++        device.isThis ? 'this Mac' : device.name || 'a device without a name';
++    const details = document.createElement('div');
++    details.append(
++        bookmark.isFolder ? 'Folder with ' + bookmark.others +
++            (bookmark.others === 1 ? ' item' : ' items') + '. ' : '',
++        'Deleted ' + formatDate(bookmark.time) + ' on ', name, '.');
++    const restore = document.createElement('button');
++    restore.type = 'button';
++    restore.textContent = 'Restore';
++    restore.ariaLabel = 'Restore ' + title.textContent;
++    restore.addEventListener('click', () => {
++      restore.disabled = true;
++      sendWithPromise('restoreBookmark', bookmark.id);
++    });
++    item.append(title, details, restore);
++    return item;
++  }));
++}
++
+ function askToRemove(id, name) {
+   toRemove = id;
+   $('removal-question').textContent =
+@@ -358,7 +399,13 @@ function askToRemove(id, name) {
+ async function update() {
+   const reply = await sendWithPromise('getState');
+   render(reply);
+-  if (reply.state === 'on') renderDevices(await sendWithPromise('getDevices'));
++  if (reply.state !== 'on') return;
++  const [devices, deleted] = await Promise.all([
++    sendWithPromise('getDevices'),
++    sendWithPromise('getDeletedBookmarks'),
++  ]);
++  renderDevices(devices);
++  renderDeleted(deleted, devices);
+ }
+ 
+ // Runs `action` with the buttons of the form disabled.
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index ed547a98455118123ff8f1b6296aa8a01abddbdb..b2b4234c515cc5404b9ed7fa48fad5e188f65f6d 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -116,6 +116,23 @@ void SyncService::GetDevices(
+   }
+ }
+ 
++void SyncService::GetDeletedBookmarks(
++    base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)> callback) {
++  if (engine_) {
++    engine_->GetDeletedBookmarks(std::move(callback));
++  } else {
++    std::move(callback).Run({});
++  }
++}
++
++void SyncService::RestoreBookmark(const Id& id) {
++  if (TakesChanges()) {
++    std::vector<mojom::BookmarkChangePtr> changes;
++    changes.push_back(mojom::BookmarkChange::NewRestored(id));
++    engine_->ChangeBookmarks(std::move(changes));
++  }
++}
++
+ void SyncService::RemoveDevice(const Id& device, SyncEngine::Removed callback) {
+   if (engine_ && device != keys_->member().id()) {
+     engine_->RemoveDevice(device, std::move(callback));
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index 63a88fc4c343a91bc87c79ed56a0ac3d9ca10293..377ae6353613d7a3855e98f1d22eaa70dbd52ae9 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -75,6 +75,11 @@ class SyncService
+   // Runs the callback with an empty list if it does not work now.
+   void GetDevices(
+       base::OnceCallback<void(std::vector<mojom::DeviceInfoPtr>)> callback);
++  // The same.
++  void GetDeletedBookmarks(
++      base::OnceCallback<void(std::vector<mojom::DeletedBookmarkPtr>)>
++          callback);
++  void RestoreBookmark(const Id& id);
+   // The user agreed to it. See SyncEngine. Never this one: use TurnOff().
+   void RemoveDevice(const Id& device, SyncEngine::Removed callback);
+   // Of this Mac in the group. Ignores one that is not possible.
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+index 8469d077dfce8eeba499f9f9b8faa2979d022a75..f183cbef7d73dc13b5ccd1b3492d53b3a4f5bda0 100644
+--- a/chrome/browser/stainless_sync/sync_ui.cc
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -178,10 +178,14 @@ base::DictValue ToValue(const SetupFailure& failure) {
+   return value;
+ }
+ 
++std::string Shorten(const std::string& text, size_t size) {
++  std::string result;
++  base::TruncateUTF8ToByteSize(text, size, &result);
++  return result;
++}
++
+ std::string ToDeviceName(const std::string& typed) {
+-  std::string name;
+-  base::TruncateUTF8ToByteSize(typed, kMaxDeviceNameSize, &name);
+-  return name;
++  return Shorten(typed, kMaxDeviceNameSize);
+ }
+ 
+ class SyncHandler final : public content::WebUIMessageHandler,
+@@ -197,6 +201,8 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     Register("cancelSetup", 1, &SyncHandler::CancelSetup);
+     Register("getDeviceName", 1, &SyncHandler::GetDeviceName);
+     Register("getDevices", 1, &SyncHandler::GetDevices);
++    Register("getDeletedBookmarks", 1, &SyncHandler::GetDeletedBookmarks);
++    Register("restoreBookmark", 2, &SyncHandler::RestoreBookmark);
+     Register("removeDevice", 2, &SyncHandler::RemoveDevice);
+     Register("renameDevice", 2, &SyncHandler::RenameDevice);
+     Register("joinGroup", 4, &SyncHandler::JoinGroup);
+@@ -395,6 +401,44 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     ResolveJavascriptCallback(callback, list);
+   }
+ 
++  void GetDeletedBookmarks(SyncService& sync,
++                           const base::Value& callback,
++                           const base::ListValue&) {
++    sync.GetDeletedBookmarks(base::BindOnce(&SyncHandler::SendDeletedBookmarks,
++                                            weak_.GetWeakPtr(),
++                                            callback.Clone()));
++  }
++
++  void SendDeletedBookmarks(base::Value callback,
++                            std::vector<mojom::DeletedBookmarkPtr> bookmarks) {
++    // Enough to recognize it.
++    constexpr size_t kMaxText = 200;
++    base::ListValue list;
++    for (const auto& deleted : bookmarks) {
++      const mojom::Bookmark& bookmark = *deleted->bookmark;
++      list.Append(base::DictValue()
++                      .Set("id", base::HexEncode(bookmark.id))
++                      .Set("isFolder", bookmark.is_folder)
++                      .Set("title", Shorten(bookmark.title, kMaxText))
++                      .Set("address", Shorten(bookmark.address, kMaxText))
++                      .Set("others", static_cast<double>(deleted->others))
++                      .Set("device", base::HexEncode(deleted->device))
++                      .Set("time", static_cast<double>(
++                                       deleted->deleted_unix_milliseconds)));
++    }
++    ResolveJavascriptCallback(callback, list);
++  }
++
++  void RestoreBookmark(SyncService& sync,
++                       const base::Value& callback,
++                       const base::ListValue& args) {
++    Id id;
++    if (base::HexStringToSpan(args[1].GetString(), id)) {
++      sync.RestoreBookmark(id);
++    }
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
+   void RemoveDevice(SyncService&,
+                     const base::Value& callback,
+                     const base::ListValue& args) {
+diff --git a/components/stainless_sync/bookmarks.cc b/components/stainless_sync/bookmarks.cc
+index ed5b34cb243216db3a28b7f76d7030af19403e31..07305748b08ef6be56be7c601c5885cf24fff27b 100644
+--- a/components/stainless_sync/bookmarks.cc
++++ b/components/stainless_sync/bookmarks.cc
+@@ -46,6 +46,69 @@ std::string GetText(const Records& records, const Id& id, BookmarkField field) {
+   return base::IsStringUTF8(text) ? std::string(text) : std::string();
+ }
+ 
++Bookmark GetBookmark(const Records& records, const Id& id, const Id& folder) {
++  Bookmark bookmark;
++  bookmark.id = id;
++  bookmark.folder = folder;
++  bookmark.is_folder = IsFolder(records, id);
++  bookmark.title = GetText(records, id, BookmarkField::kTitle);
++  if (!bookmark.is_folder) {
++    bookmark.address = GetText(records, id, BookmarkField::kAddress);
++  }
++  return bookmark;
++}
++
++// What was deleted, and what of it was in a folder that the same device deleted
++// at the same time.
++struct Deletions {
++  std::map<Id, Stamp> all;
++  std::map<Id, std::vector<Id>> with_folder;
++
++  // Everything that was deleted together with `id`.
++  std::vector<Id> With(const Id& id) const {
++    std::vector<Id> result;
++    std::set<Id> done = {id};
++    std::vector<Id> left = {id};
++    while (!left.empty()) {
++      const auto found = with_folder.find(left.back());
++      left.pop_back();
++      if (found == with_folder.end()) {
++        continue;
++      }
++      for (const Id& next : found->second) {
++        if (done.insert(next).second) {
++          result.push_back(next);
++          left.push_back(next);
++        }
++      }
++    }
++    return result;
++  }
++};
++
++Deletions ReadDeletions(const Records& records) {
++  // One deletion can have more items than fit in a millisecond.
++  constexpr uint64_t kSameTime = 1000;
++  Deletions deletions;
++  deletions.all = records.ListDeleted();
++  for (const auto& [id, stamp] : deletions.all) {
++    const auto place = GetPlace(records, id);
++    const auto folder =
++        place ? deletions.all.find(place->folder) : deletions.all.end();
++    if (folder == deletions.all.end() ||
++        folder->second.device != stamp.device) {
++      continue;
++    }
++    const uint64_t time = stamp.unix_milliseconds();
++    const uint64_t folder_time = folder->second.unix_milliseconds();
++    if (std::max(time, folder_time) - std::min(time, folder_time) <=
++        kSameTime) {
++      deletions.with_folder[place->folder].push_back(id);
++    }
++  }
++  return deletions;
++}
++
+ struct Item {
+   Id folder;
+   Id previous;
+@@ -204,18 +267,11 @@ std::vector<Bookmark> ListBookmarks(const Records& records) {
+       continue;
+     }
+     for (const Id& id : found->second) {
+-      Bookmark bookmark;
+-      bookmark.id = id;
+-      bookmark.folder = folder;
+-      bookmark.is_folder = IsFolder(records, id);
+-      bookmark.title = GetText(records, id, BookmarkField::kTitle);
++      Bookmark bookmark = GetBookmark(records, id, folder);
+       if (bookmark.is_folder) {
+         left.push_back(id);
+-      } else {
+-        bookmark.address = GetText(records, id, BookmarkField::kAddress);
+-        if (bookmark.address.empty()) {
+-          continue;
+-        }
++      } else if (bookmark.address.empty()) {
++        continue;
+       }
+       bookmarks.push_back(std::move(bookmark));
+     }
+@@ -223,8 +279,34 @@ std::vector<Bookmark> ListBookmarks(const Records& records) {
+   return bookmarks;
+ }
+ 
+-BookmarkEditor::BookmarkEditor(Records& records)
+-    : records_(records), tree_(ReadBookmarks(records)) {
++std::vector<DeletedBookmark> ListDeletedBookmarks(const Records& records) {
++  const Deletions deletions = ReadDeletions(records);
++  std::set<Id> with_folder;
++  for (const auto& [folder, ids] : deletions.with_folder) {
++    with_folder.insert(ids.begin(), ids.end());
++  }
++  std::vector<DeletedBookmark> result;
++  for (const auto& [id, stamp] : deletions.all) {
++    const auto place = GetPlace(records, id);
++    if (!place || with_folder.contains(id)) {
++      continue;
++    }
++    Bookmark bookmark = GetBookmark(records, id, place->folder);
++    if (bookmark.is_folder || !bookmark.address.empty()) {
++      result.push_back({std::move(bookmark), stamp, deletions.With(id).size()});
++    }
++  }
++  std::ranges::sort(result, std::ranges::greater(), &DeletedBookmark::deleted);
++  return result;
++}
++
++BookmarkEditor::BookmarkEditor(Records& records) : records_(records) {
++  ReadTree();
++}
++
++void BookmarkEditor::ReadTree() {
++  tree_ = ReadBookmarks(*records_);
++  folder_of_.clear();
+   for (const auto& [folder, ids] : tree_.folders) {
+     for (const Id& id : ids) {
+       folder_of_[id] = folder;
+@@ -308,6 +390,17 @@ void BookmarkEditor::Delete(const Id& id, uint64_t unix_milliseconds) {
+   }
+ }
+ 
++void BookmarkEditor::Restore(const Id& id, uint64_t unix_milliseconds) {
++  if (!records_->Has(id)) {
++    for (const Id& other : ReadDeletions(*records_).With(id)) {
++      records_->Restore(other, unix_milliseconds);
++    }
++    records_->Restore(id, unix_milliseconds);
++    KeepUsedFolders(*records_, unix_milliseconds);
++    ReadTree();
++  }
++}
++
+ void BookmarkEditor::Place(const Id& id,
+                            const Id& folder,
+                            size_t index,
+diff --git a/components/stainless_sync/bookmarks.h b/components/stainless_sync/bookmarks.h
+index 5b5598e7d18495a4b568d2d3fa249958e9bf7c0a..05749d15f914506511ebddb57288eebcd513a878 100644
+--- a/components/stainless_sync/bookmarks.h
++++ b/components/stainless_sync/bookmarks.h
+@@ -104,6 +104,17 @@ struct Bookmark {
+ // that lost a part because several devices changed and deleted them.
+ std::vector<Bookmark> ListBookmarks(const Records& records);
+ 
++struct DeletedBookmark {
++  Bookmark bookmark;
++  Stamp deleted;
++  // Of a folder: how many others come back with it.
++  size_t others = 0;
++};
++
++// What BookmarkEditor::Restore() can bring back, the last one first. What was
++// deleted together with its folder is not in it.
++std::vector<DeletedBookmark> ListDeletedBookmarks(const Records& records);
++
+ // For changes on this device. It reads the tree only once.
+ class BookmarkEditor {
+  public:
+@@ -123,8 +134,13 @@ class BookmarkEditor {
+                  uint64_t unix_milliseconds);
+   // Also deletes all that is in a folder on this device.
+   void Delete(const Id& id, uint64_t unix_milliseconds);
++  // With all that was deleted together with a folder, and with the folders that
++  // it was in. Does nothing if the content is gone.
++  void Restore(const Id& id, uint64_t unix_milliseconds);
+ 
+  private:
++  void ReadTree();
++
+   // Before the item at `index`.
+   void Place(const Id& id,
+              const Id& folder,
+diff --git a/components/stainless_sync/bookmarks_unittest.cc b/components/stainless_sync/bookmarks_unittest.cc
+index 85ac7301b758e83bda0e60fca76172bff99955dd..460f81c938080760faee647a45acf5d91d832a93 100644
+--- a/components/stainless_sync/bookmarks_unittest.cc
++++ b/components/stainless_sync/bookmarks_unittest.cc
+@@ -246,6 +246,91 @@ TEST_F(StainlessSyncBookmarksTest, DeletingAFolderKeepsWhatWasMovedOut) {
+   EXPECT_EQ(In(a_, kY), Ids({kItem}));
+ }
+ 
++TEST_F(StainlessSyncBookmarksTest, RestoresWhatWasDeletedTogether) {
++  const Bookmark folder = {kX, kBookmarkBar, true, "Folder", ""};
++  const Bookmark inner = {kY, kX, true, "Inner", ""};
++  const Bookmark item = {kItem, kY, false, "Item", "https://example.com/"};
++  const Bookmark other = {kNew, kX, false, "Other", "https://example.org/"};
++  {
++    BookmarkEditor editor(a_);
++    for (const Bookmark& bookmark : {folder, inner, other, item}) {
++      ASSERT_TRUE(editor.Put(bookmark, kNow));
++    }
++    const auto all = ListBookmarks(a_);
++    EXPECT_TRUE(ListDeletedBookmarks(a_).empty());
++    editor.Delete(kNew, kNow + kDay);
++    editor.Delete(kX, kNow + 2 * kDay);
++    Exchange();
++
++    // The last one first. What was in the folder is not listed again.
++    const auto deleted = ListDeletedBookmarks(b_);
++    ASSERT_EQ(deleted.size(), 2u);
++    EXPECT_EQ(deleted[0].bookmark, folder);
++    EXPECT_EQ(deleted[0].others, 2u);
++    EXPECT_EQ(deleted[0].deleted.unix_milliseconds(), kNow + 2 * kDay);
++    EXPECT_EQ(deleted[0].deleted.device, kA);
++    EXPECT_EQ(deleted[1].bookmark, other);
++    EXPECT_EQ(deleted[1].others, 0u);
++
++    // The folder comes back without what was deleted before it.
++    BookmarkEditor(b_).Restore(kX, kNow + 3 * kDay);
++    Exchange();
++    EXPECT_EQ(ListBookmarks(a_), std::vector<Bookmark>({folder, inner, item}));
++    ASSERT_EQ(ListDeletedBookmarks(a_).size(), 1u);
++    BookmarkEditor(a_).Restore(kNew, kNow + 3 * kDay);
++    Exchange();
++    EXPECT_EQ(ListBookmarks(b_), all);
++    EXPECT_TRUE(ListDeletedBookmarks(b_).empty());
++  }
++
++  // Something that was deleted first brings its folder back, but only that. The
++  // editor knows of both.
++  BookmarkEditor editor(a_);
++  editor.Delete(kItem, kNow + 4 * kDay);
++  editor.Delete(kX, kNow + 5 * kDay);
++  editor.Restore(kItem, kNow + 6 * kDay);
++  EXPECT_EQ(ListBookmarks(a_), std::vector<Bookmark>({folder, inner, item}));
++  EXPECT_TRUE(editor.MoveAfter(kItem, std::nullopt, kNow + 6 * kDay));
++  // Again does nothing.
++  Exchange();
++  editor.Restore(kItem, kNow + 6 * kDay);
++  editor.Restore(kZ, kNow + 6 * kDay);
++  EXPECT_FALSE(a_.NextBatch());
++}
++
++TEST_F(StainlessSyncBookmarksTest, ListsWhatDifferentDevicesDeleted) {
++  ASSERT_TRUE(
++      BookmarkEditor(a_).Put({kX, kBookmarkBar, true, "Folder", ""}, kNow));
++  Exchange();
++  // At the same time, but the other device never knew of the item.
++  {
++    BookmarkEditor editor(a_);
++    ASSERT_TRUE(
++        editor.Put({kItem, kX, false, "Item", "https://example.com/"}, kNow));
++    editor.Delete(kItem, kNow);
++  }
++  BookmarkEditor(b_).Delete(kX, kNow);
++  Exchange();
++  const auto deleted = ListDeletedBookmarks(a_);
++  ASSERT_EQ(deleted.size(), 2u);
++  EXPECT_EQ(deleted[0].others + deleted[1].others, 0u);
++}
++
++TEST_F(StainlessSyncBookmarksTest, ForgetsDeletedBookmarks) {
++  BookmarkEditor editor(a_);
++  ASSERT_TRUE(editor.Put(
++      {kItem, kBookmarkBar, false, "Item", "https://example.com/"}, kNow));
++  editor.Delete(kItem, kNow);
++  a_.MarkSent(*a_.NextBatch());
++  a_.Expire(kNow);
++  a_.Expire(kNow + 30 * kDay);
++  EXPECT_EQ(ListDeletedBookmarks(a_).size(), 1u);
++  a_.Expire(kNow + 31 * kDay);
++  EXPECT_TRUE(ListDeletedBookmarks(a_).empty());
++  editor.Restore(kItem, kNow + 31 * kDay);
++  EXPECT_FALSE(a_.Has(kItem));
++}
++
+ // An editor that made many changes has the same order as the records.
+ TEST_F(StainlessSyncBookmarksTest, TheEditorKeepsUp) {
+   std::mt19937 random(1);
+@@ -254,9 +339,12 @@ TEST_F(StainlessSyncBookmarksTest, TheEditorKeepsUp) {
+   for (int i = 0; i < 3000; ++i) {
+     const Id one = id();
+     const Id folder = random() % 3 ? id() : kBookmarkBar;
+-    switch (random() % 6) {
++    switch (random() % 7) {
+       case 0:
+-        editor.Delete(one, kNow);
++        editor.Delete(one, kNow + 5000 * i);
++        break;
++      case 6:
++        editor.Restore(one, kNow);
+         break;
+       case 1:
+       case 2:
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index 20d9b7399e6a5a6f085116bc83a84d7a70969b19..8396291851c800da13ea9a0fb0251757ffde53e8 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -176,6 +176,16 @@ struct Bookmark {
+   string address;
+ };
+ 
++struct DeletedBookmark {
++  // Its folder may be gone too.
++  Bookmark bookmark;
++  // How many others were deleted together with this folder.
++  uint32 others;
++  Id device;
++  // By the clock of that device.
++  uint64 deleted_unix_milliseconds;
++};
++
+ struct BookmarkMove {
+   Id id;
+   // In the same folder. Nothing for the start.
+@@ -188,6 +198,9 @@ union BookmarkChange {
+   BookmarkMove move;
+   // With all that is in a folder.
+   Id deleted;
++  // Brings back something of GetDeletedBookmarks(), with the others. Nothing
++  // happens if it is not there any more.
++  Id restored;
+ };
+ 
+ // What this device knows, encrypted. The browser stores it before it does
+@@ -316,6 +329,8 @@ interface SyncWorker {
+ 
+   // Folders come before what is in them, and items in their order.
+   GetBookmarks() => result<array<Bookmark>, SyncError>;
++  // The last ones that can be brought back, the latest first.
++  GetDeletedBookmarks() => result<array<DeletedBookmark>, SyncError>;
+   // Does all of them, or none if one is not possible.
+   ChangeBookmarks(array<BookmarkChange> changes, uint64 unix_milliseconds)
+       => result<SyncState, SyncError>;
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index 8b5cef4679585c50ab7d31dfc23b6d1009941743..1a223b172f0505dab80c4b93c0773a8b056617d6 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -47,6 +47,10 @@ struct Records::Content {
+   std::map<Id, Fields> records;
+ };
+ 
++uint64_t Stamp::unix_milliseconds() const {
++  return time >> kCounterBits;
++}
++
+ Records::Write::Write() = default;
+ Records::Write::Write(const Write&) = default;
+ Records::Write::Write(Write&&) = default;
+@@ -71,6 +75,16 @@ std::vector<Id> Records::List() const {
+   return result;
+ }
+ 
++std::map<Id, Stamp> Records::ListDeleted() const {
++  std::map<Id, Stamp> result;
++  for (const auto& [id, fields] : records_) {
++    if (IsDeleted(fields) && fields.rbegin()->first != kExists) {
++      result[id] = fields.at(kExists).rbegin()->first;
++    }
++  }
++  return result;
++}
++
+ bool Records::Has(const Id& record) const {
+   const auto found = records_.find(record);
+   return found != records_.end() && !IsDeleted(found->second);
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index 44d0ed1a12bfd98aeb72df1a23bf3f1223428b1a..0f69fc5ec21cfd9b133fd53ac7f51c4a443eda61 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -29,6 +29,9 @@ struct Stamp {
+   Id device = {};
+ 
+   auto operator<=>(const Stamp&) const = default;
++
++  // By the clock of the device, which can be wrong.
++  uint64_t unix_milliseconds() const;
+ };
+ 
+ // The records of one kind, such as bookmarks, as this device knows them. A
+@@ -71,6 +74,8 @@ class Records {
+ 
+   // Those that are not deleted.
+   std::vector<Id> List() const;
++  // Those that are, as long as Restore() can bring them back, and when.
++  std::map<Id, Stamp> ListDeleted() const;
+   // False also for a record that was never there.
+   bool Has(const Id& record) const;
+   // Also of a deleted record. Null if the field was never written.
+diff --git a/components/stainless_sync/records_unittest.cc b/components/stainless_sync/records_unittest.cc
+index 70d22e9db4b50846a874febf0264dc52ed2c9e29..a65de20d42065792deab6cea1a619c9b806387e7 100644
+--- a/components/stainless_sync/records_unittest.cc
++++ b/components/stainless_sync/records_unittest.cc
+@@ -210,9 +210,12 @@ TEST_F(StainlessSyncRecordsTest, DropsDeletedRecordsInSteps) {
+   a_.Expire(kNow + 30 * kDay);
+   EXPECT_FALSE(a_.NextBatch());
+   EXPECT_EQ(Text(a_, kRecord, kTitle), "title");
++  ASSERT_EQ(a_.ListDeleted().size(), 1u);
++  EXPECT_EQ(a_.ListDeleted().at(kRecord).unix_milliseconds(), kNow);
+ 
+   a_.Expire(kNow + 31 * kDay);
+   Exchange();
++  EXPECT_TRUE(b_.ListDeleted().empty());
+   EXPECT_EQ(Text(b_, kRecord, kTitle), "(none)");
+   EXPECT_LT(b_.WriteSnapshot()->size(), 150u);
+   // There is nothing to bring back.
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 53eb116cd890c749ab6cc23921656c1c662bc0d6..e058d2be7ce77ea0dbb2355b5ab2d2b05eb12bae 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -30,6 +30,15 @@ static_assert(static_cast<int>(Kind::kSettings) ==
+ static_assert(static_cast<int>(Kind::kVault) ==
+               static_cast<int>(mojom::Kind::kVault));
+ 
++// The page shows all of them at once.
++constexpr size_t kMaxDeletedBookmarks = 500;
++
++mojom::BookmarkPtr ToMojom(Bookmark bookmark) {
++  return mojom::Bookmark::New(bookmark.id, bookmark.folder, bookmark.is_folder,
++                              std::move(bookmark.title),
++                              std::move(bookmark.address));
++}
++
+ SyncError ToMojom(Error error) {
+   switch (error) {
+     case Error::kDamaged:
+@@ -687,9 +696,27 @@ void SyncWorker::GetBookmarks(GetBookmarksCallback callback) {
+   }
+   std::vector<mojom::BookmarkPtr> result;
+   for (Bookmark& item : ListBookmarks(store_->records(Kind::kBookmarks))) {
+-    result.push_back(mojom::Bookmark::New(item.id, item.folder, item.is_folder,
+-                                          std::move(item.title),
+-                                          std::move(item.address)));
++    result.push_back(ToMojom(std::move(item)));
++  }
++  std::move(callback).Run(std::move(result));
++}
++
++void SyncWorker::GetDeletedBookmarks(GetDeletedBookmarksCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  std::vector<DeletedBookmark> list =
++      ListDeletedBookmarks(store_->records(Kind::kBookmarks));
++  if (list.size() > kMaxDeletedBookmarks) {
++    list.erase(list.begin() + kMaxDeletedBookmarks, list.end());
++  }
++  std::vector<mojom::DeletedBookmarkPtr> result;
++  for (DeletedBookmark& item : list) {
++    result.push_back(mojom::DeletedBookmark::New(
++        ToMojom(std::move(item.bookmark)),
++        base::checked_cast<uint32_t>(item.others), item.deleted.device,
++        item.deleted.unix_milliseconds()));
+   }
+   std::move(callback).Run(std::move(result));
+ }
+@@ -723,6 +750,9 @@ void SyncWorker::ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes,
+         case mojom::BookmarkChange::Tag::kDeleted:
+           editor.Delete(change->get_deleted(), unix_milliseconds);
+           break;
++        case mojom::BookmarkChange::Tag::kRestored:
++          editor.Restore(change->get_restored(), unix_milliseconds);
++          break;
+       }
+       if (!ok) {
+         std::move(callback).Run(base::unexpected(SyncError::kNotAllowed));
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index 4d0a4243011a9b7cf1e1916cae0fd4ebf88bab2f..fa995c77378ef538865be5694546af5d72f1d058 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -95,6 +95,7 @@ class SyncWorker : public mojom::SyncWorker {
+                      uint64_t unix_milliseconds,
+                      SetDeviceNameCallback callback) override;
+   void GetBookmarks(GetBookmarksCallback callback) override;
++  void GetDeletedBookmarks(GetDeletedBookmarksCallback callback) override;
+   void ChangeBookmarks(std::vector<mojom::BookmarkChangePtr> changes,
+                        uint64_t unix_milliseconds,
+                        ChangeBookmarksCallback callback) override;
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index 8dc4988df55947302bf90a34bd09d729078fecf7..da4bf432ff9f8bc1cb2a5dd3f5b6c40bf0005fd7 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -7,6 +7,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/strings/string_number_conversions.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+ #include "components/stainless_sync/data.h"
+@@ -593,6 +594,46 @@ TEST_F(StainlessSyncWorkerBookmarksTest, SyncsBookmarks) {
+   EXPECT_FALSE((*first_.Open(PageAnswer(batches)))->data[0]->content);
+ }
+ 
++TEST_F(StainlessSyncWorkerBookmarksTest, RestoresDeletedBookmarks) {
++  using List = std::vector<mojom::DeletedBookmarkPtr>;
++  const auto deleted = [](BookmarkDevice& device) {
++    auto list = Get<List>([&](auto callback) {
++      device.worker().GetDeletedBookmarks(std::move(callback));
++    });
++    EXPECT_TRUE(list.has_value());
++    return *std::move(list);
++  };
++  // More than the list has.
++  std::vector<mojom::BookmarkChangePtr> add;
++  std::vector<mojom::BookmarkChangePtr> remove;
++  for (int i = 0; i < 501; ++i) {
++    const Id id = {7, static_cast<uint8_t>(i), static_cast<uint8_t>(i >> 8)};
++    add.push_back(mojom::BookmarkChange::NewPut(mojom::Bookmark::New(
++        id, Id{1}, false, base::NumberToString(i), "https://example.com/")));
++    remove.push_back(mojom::BookmarkChange::NewDeleted(id));
++  }
++  ASSERT_FALSE(a_.Change(std::move(add)));
++  EXPECT_TRUE(deleted(a_).empty());
++  ASSERT_FALSE(a_.Change(std::move(remove)));
++  EXPECT_EQ(deleted(a_).size(), 500u);
++  ASSERT_TRUE(b_.Read(a_.Send()).has_value());
++
++  const List list = deleted(b_);
++  ASSERT_EQ(list.size(), 500u);
++  EXPECT_EQ(list[0]->bookmark->title, "500");
++  EXPECT_EQ(list[0]->bookmark->address, "https://example.com/");
++  EXPECT_EQ(list[0]->others, 0u);
++  EXPECT_EQ(list[0]->deleted_unix_milliseconds, kNow * 1000);
++  EXPECT_EQ(list[0]->device, first_.keys.id());
++  std::vector<mojom::BookmarkChangePtr> restore;
++  restore.push_back(mojom::BookmarkChange::NewRestored(list[0]->bookmark->id));
++  // It is not there, and that is no error.
++  restore.push_back(mojom::BookmarkChange::NewRestored(Id{99}));
++  ASSERT_FALSE(b_.Change(std::move(restore)));
++  ASSERT_TRUE(a_.Read(b_.Send()).has_value());
++  EXPECT_EQ(a_.Titles(), Titles({"500"}));
++}
++
+ TEST_F(StainlessSyncWorkerBookmarksTest, GoesOnAfterARestart) {
+   ASSERT_FALSE(a_.Put({7}, "One"));
+   const auto next = Get<mojom::NextBatchPtr>(
