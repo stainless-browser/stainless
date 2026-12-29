@@ -201,7 +201,8 @@ devices have the same one.
 | 2 | Value: UTF-8 with 1 to 1024 bytes |
 
 A record whose name does not fit its ID, or with a name or value that is not valid, is left out. The meaning of a value
-depends on the name. A device keeps and passes on settings that it does not know, but does not apply them.
+depends on the name: for those of [settings transfer](settings-transfer.md) it is `true` or `false`, the name of a
+choice, or a whole number. A device keeps and passes on settings that it does not know, but does not apply them.
 
 ## Requests
 

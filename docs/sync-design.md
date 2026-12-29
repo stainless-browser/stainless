@@ -28,7 +28,7 @@ cannot read. Sync is off until you set it up, needs no Stainless account, and br
 | Data | First version | Default | Notes |
 | --- | --- | --- | --- |
 | Bookmarks | Yes | On | Title, address, folder and order |
-| Settings | Yes | On | The allowlist of [settings transfer](settings-transfer.md) without its protections, and [shortcuts](keymaps.md) |
+| Settings | Yes | On | The allowlist of [settings transfer](settings-transfer.md) without its protections and what applies to all profiles, and [shortcuts](keymaps.md) |
 | Vault | Second | Off | The encrypted items as they are. See [the vault](#the-vault) |
 | Spaces | Later | On | Today a [space](spaces.md) is only a named window of the session. It needs a store of its own first |
 | Extension list | Later | On | Names and versions, not data. Waits for [#15](https://github.com/stainless-browser/stainless/issues/15) |
@@ -193,6 +193,7 @@ logical time (a hybrid logical clock), and which version of the record it saw.
 | Deleted on one device, changed on another that had not seen the deletion | It stays, and **Conflicts** lists the deletion |
 | Folder deleted, something added to it elsewhere | The folder comes back with only the new things |
 | Two moves that would put folders inside each other | The earlier one counts, the other is listed |
+| A profile joins, and the group has another value for a setting | The one of the group. Settings that only this profile changed are added, but not its defaults |
 | A setting this version does not know | Kept and passed on, not applied |
 
 **Conflicts** leaves out a different order in the same folder: the later one counts. Nothing asks while you browse. A mark in the S menu says that there are conflicts. They stay for 90 days, within the [storage limits](#storage).
@@ -333,7 +334,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
    server small, and **Devices** lists, renames and removes devices. No menu links to the page before someone else has
    reviewed the keys and the list of members
 6. Settings, **Conflicts** and **Recently deleted**. The last two are *in the source*, without a mark in the S menu, and
-   so is the storage and exchange of settings, which nothing uses yet
+   so are settings, without shortcuts and without their conflicts on the page
 7. PostgreSQL and the dashboard
 8. The vault
 
