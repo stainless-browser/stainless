@@ -194,6 +194,7 @@ logical time (a hybrid logical clock), and which version of the record it saw.
 | Folder deleted, something added to it elsewhere | The folder comes back with only the new things |
 | Two moves that would put folders inside each other | The earlier one counts, the other is listed |
 | A profile joins, and the group has another value for a setting | The one of the group. Settings that only this profile changed are added, but not its defaults |
+| Shortcuts that this Mac cannot have, for example because macOS uses one | They stay as they are here, and the other devices keep theirs |
 | A setting this version does not know | Kept and passed on, not applied |
 
 **Conflicts** leaves out a different order in the same folder: the later one counts. Nothing asks while you browse. A mark in the S menu says that there are conflicts. They stay for 90 days, within the [storage limits](#storage).
@@ -334,7 +335,7 @@ Each step is one or a few pull requests that are useful or harmless on their own
    server small, and **Devices** lists, renames and removes devices. No menu links to the page before someone else has
    reviewed the keys and the list of members
 6. Settings, **Conflicts** and **Recently deleted**. The last two are *in the source*, without a mark in the S menu, and
-   so are settings, without shortcuts and without their conflicts on the page
+   so are settings with shortcuts, without their conflicts on the page
 7. PostgreSQL and the dashboard
 8. The vault
 

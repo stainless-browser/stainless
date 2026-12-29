@@ -6,6 +6,9 @@ This unpublished source slice adds **Export keymap...** and **Import keymap...**
 profile backup, settings migration, cloud sync, macro system or cross-platform
 compatibility promise.
 
+[Sync](sync-design.md) will keep the shortcuts of your devices the same. It is in the source, but no menu links to it
+yet.
+
 ## Export and privacy
 
 Export uses the native save dialog, including its overwrite confirmation. It writes
