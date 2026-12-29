@@ -29,7 +29,7 @@ cannot read. Sync is off until you set it up, needs no Stainless account, and br
 | --- | --- | --- | --- |
 | Bookmarks | Yes | On | Title, address, folder and order |
 | Settings | Yes | On | The allowlist of [settings transfer](settings-transfer.md) without its protections and what applies to all profiles, and [shortcuts](keymaps.md) |
-| Vault | Second | Off | The encrypted items as they are. See [the vault](#the-vault) |
+| Vault | Second | Off | Encrypted once more, so that only an open vault can read the items. See [the vault](#the-vault) |
 | Spaces | Later | On | Today a [space](spaces.md) is only a named window of the session. It needs a store of its own first |
 | Extension list | Later | On | Names and versions, not data. Waits for [#15](https://github.com/stainless-browser/stainless/issues/15) |
 | Workspace state | Later | Off | Waits for [#18](https://github.com/stainless-browser/stainless/issues/18) |
@@ -228,18 +228,94 @@ Sync should stay small, on the server and on each device. These are the defaults
 
 ## The vault
 
-Syncing the vault has its own switch and asks for Touch ID or the password. Its items are already encrypted and have
-random IDs and versions, so sync moves them as they are, inside its own encryption.
+*Changed on 29 December 2026 while preparing step 8, with the maintainer's yes.
+[What changed](#what-changed-in-this-part) is at the end of this part.*
 
-- The other Mac gets the vault's key through the paired Mac while both workers are open, and makes its own Touch ID
-  slot. The recovery key stays the same.
+Syncing the vault has its own switch on each device, off by default, and asks for Touch ID or the password. Passwords
+stay encrypted for the sync worker too: it moves items that only an open vault can read.
+
+### Keys of the vault
+
+Each Mac keeps its own vault, with its own vault key, recovery key, passphrase and Touch ID. What the vaults share is a
+**shared key**: 32 random bytes that a vault worker makes when the first device turns this on. It encrypts items for
+sync and nothing else.
+
+- Each vault keeps the shared key as part of its own encrypted content. It never leaves a vault worker unwrapped.
+- Each vault that takes part has an X25519 key pair for this, made in its worker. The private half stays in the vault.
+- The shared key is wrapped with HPKE, as in the [vault's recovery slot](vault-design.md#keys), for the key pair of each
+  of these vaults and for the public key of its recovery slot.
+- The list of vaults it may be wrapped for is itself sealed with the shared key. A device that belongs to the group but
+  was never let into the vault cannot add itself.
+
+### Another device
+
+1. The new device turns the switch on. If it has no vault it makes one first, with a recovery key of its own.
+2. Its request, with the public halves of its two keys, goes to the others as synced data, signed by the device.
+3. The vault's page on a device that already takes part names the new device and asks. After Touch ID or the password,
+   its worker wraps the shared key for the new vault.
+4. The new device names the device that let it in, and asks too. Any device of the group could wrap a key of its own for
+   a vault that waits, and then read what that vault sends.
+5. The new vault opens the key, and both merge. The first merge deletes nothing: an item that both have with exactly the
+   same content becomes one, and all others stay.
+
+So being a device of the group is not enough to read passwords, and neither is the recovery key of sync.
+
+**All devices lost:** the recovery key of sync brings back the group, and the recovery key of any vault that took part
+opens the shared key. Both are needed.
+
+### Items
+
+An item is one [record](sync-protocol.md) with one field: the ID of the shared key and the content, padded to 256 bytes
+and encrypted with AES-256-GCM. The ID of the item and of the key are authenticated.
+
 - Merging needs the vault open. While it is locked, encrypted changes are stored and wait.
-- If one item changed on two devices, both versions stay, and the vault's page shows them. Nothing about it appears
-  outside the vault.
-- Passkeys and keys that are only on one Mac do not move.
-- After a device is removed, the vault gets a new key too.
+- The vault remembers for each item which change it merged last and which version it had then. So it knows on opening
+  what changed here, what changed elsewhere, and what changed in both. This list is sealed and in the vault's file, in a
+  table of its own that older versions leave alone.
+- If one item changed on two devices, the later version is used and the vault's page lists the other, for 90 days.
+  Nothing about it appears outside the vault.
+- Deleting works as for [other data](#deleting), also the question before large deletions. Deleted items can be brought
+  back for 30 days, on the vault's page only.
+- Passkeys that are only on one Mac do not move. Neither do items above 60 KiB. The page says which ones stay behind.
 
-This needs its own step, with changes to the vault's index, and its own review of the code.
+The other devices of the group can see how many items there are, their rough sizes and when they change, also without
+the vault. The server sees that one kind of data changed and roughly how much, but not that it is the vault.
+
+### Removing a device from the vault
+
+After a device is removed, or turns this switch off, the next open vault makes a new shared key before it sends anything,
+and wraps it for the vaults that are left. Replacing a vault's recovery key does the same. If two vaults do this at once,
+the later key is used, and all vaults keep both.
+
+Items that were sent before stay under the old key until they change, because the removed device could already read them.
+The new group key keeps it from getting them again.
+
+Turning the switch off keeps all items on this Mac.
+
+### What changed in this part
+
+The design of 27 December moved the items as they are in the vault's file. That needs one vault key and one recovery key
+for all devices:
+
+| Topic | Before | Now | Why |
+| --- | --- | --- | --- |
+| Vault key | The same on all devices | One for each vault, and a shared key only for sync | A new passphrase or recovery key on one Mac would have to reach all others at the same moment |
+| Recovery key | The same everywhere | One for each vault. Any of them opens the synced items | Two Macs that both have a vault could not be joined without replacing one of them |
+| Vault's index | Changes | Stays | Older versions can still open the file |
+| Conflicts | Both versions stay | The later one is used, the other is listed | As decided for all other data |
+
+The cost is one more key, and one recovery key to keep for each Mac.
+
+### Order of work for the vault
+
+1. The shared key, wrapping, the format of items, and test vectors
+2. What the vault remembers of each item, and merging, with random tests on many vaults
+3. The kind "vault" in the sync worker and engine
+4. The switch, and letting in another device
+5. New keys after a removal, and recovery with both keys
+6. Other versions and deleted items on the vault's page
+
+This part needs its own review of the code, by someone other than its author, before a release has it.
 
 ## Protocol
 
