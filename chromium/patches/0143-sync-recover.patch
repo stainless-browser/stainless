@@ -1,0 +1,1687 @@
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index 9cbbf673ddfc8867caa28a256fd01b24d69a5714..f4ca28b68c6089690a5d4f5622896decd7d0ee20 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -48,6 +48,8 @@ source_set("core") {
+     "sync_file.cc",
+     "sync_file.h",
+     "sync_platform.h",
++    "sync_recovery.cc",
++    "sync_recovery.h",
+     "sync_service.cc",
+     "sync_service.h",
+     "sync_setup.cc",
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+index 58e119d649df64061709d74f467a802ad9169417..33a4de1427512ae8c9aeeebee6fdb15f5645cdb3 100644
+--- a/chrome/browser/stainless_sync/sync_page.cc
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -27,7 +27,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ <section data-state="off" hidden>
+   <p>Sync will keep your own devices the same, through a server that you or
+   someone you trust runs. The server cannot read your data.</p>
+-  <p><strong>This version syncs only bookmarks.</strong></p>
++  <p><strong>This version syncs bookmarks, some settings and keyboard shortcuts,
++  and the vault if you turn that on.</strong></p>
+   <h2>Join your other devices</h2>
+   <p>On a device that syncs, open this page and choose <b>Add a device</b>. The
+   bookmarks of both are added up. Nothing is deleted, so some may be there
+@@ -50,6 +51,27 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+         placeholder="https://sync.example.com">
+     <button>Continue</button>
+   </form>
++  <h2>Or bring everything back</h2>
++  <p>Only if all your devices that synced are gone: <b>this Mac takes their place,
++  and they are removed.</b> If you still have one, join it instead.</p>
++  <form id="recover">
++    <label for="recover-server">Address of the server</label>
++    <input id="recover-server" type="url" autocomplete="off" spellcheck="false"
++        required placeholder="https://sync.example.com">
++    <label for="recover-key">Recovery key of sync</label>
++    <input id="recover-key" type="text" autocomplete="off"
++        autocapitalize="characters" spellcheck="false" required>
++    <label for="recover-name">Name of this Mac</label>
++    <input id="recover-name" type="text" autocomplete="off" spellcheck="false"
++        required maxlength="100">
++    <button>Bring it back</button>
++  </form>
++</section>
++
++<section data-state="recovering" hidden>
++  <h2>Reading your synced data</h2>
++  <p>This can take a few minutes. Keep Stainless open.</p>
++  <button id="cancel-recover" type="button">Cancel</button>
+ </section>
+ 
+ <section data-state="joining" hidden>
+@@ -211,10 +233,14 @@ const failures = {
+   wrong_code: 'This code has a typing mistake.',
+   unknown_code: 'The server does not know this code. It may be too old, or ' +
+       'the address is wrong. Ask for a new one on the other device.',
++  mistyped_key: 'This recovery key has a typing mistake.',
++  unknown_key: 'The server does not know this recovery key. It may be of ' +
++      'another server or replaced by a newer one, or the clock of this Mac is ' +
++      'wrong.',
+   used_code: 'This code was used already. Ask for a new one on the other ' +
+       'device.',
+   cannot_save: 'Stainless could not write to the disk. Make room and try ' +
+-      'again. The invitation still works for this.',
++      'again. An invitation still works for this.',
+ };
+ const serverErrors = {
+   unreachable: 'The server does not answer. Check the address and the ' +
+@@ -266,6 +292,7 @@ const pairingFailures = {
+ 
+ let confirming = false;
+ let joining = false;
++let recovering = false;
+ let toRemove = '';
+ let isRemoving = false;
+ 
+@@ -295,7 +322,8 @@ function forgetKey() {
+ function render(reply) {
+   if (reply.state !== 'off') forgetKey();
+   const state = reply.state !== 'off' ? reply.state :
+-      confirming ? 'confirming' : joining ? 'joining' : 'off';
++      confirming ? 'confirming' : joining ? 'joining' :
++      recovering ? 'recovering' : 'off';
+   document.body.dataset.state = state;
+   for (const section of document.querySelectorAll('section')) {
+     section.hidden = section.dataset.state !== state;
+@@ -549,6 +577,24 @@ onSubmit('join', async () => {
+   await update();
+ });
+ 
++onSubmit('recover', async () => {
++  const reply = sendWithPromise(
++      'recoverGroup', $('recover-server').value, $('recover-key').value,
++      $('recover-name').value);
++  recovering = true;
++  await update();
++  const result = await reply;
++  recovering = false;
++  if (result.result === 'ok') {
++    $('recover-key').value = '';
++    say('Your synced data is back. If your vault synced too, open it to get ' +
++        'its items.');
++  } else {
++    explain(result);
++  }
++  await update();
++});
++
+ onSubmit('rename', async () => {
+   $('new-name').blur();
+   await sendWithPromise('renameDevice', $('new-name').value);
+@@ -568,7 +614,7 @@ onSubmit('confirm', async () => {
+   await update();
+ });
+ 
+-for (const id of ['cancel', 'cancel-join']) {
++for (const id of ['cancel', 'cancel-join', 'cancel-recover']) {
+   $(id).addEventListener('click', async () => {
+     await sendWithPromise('cancelSetup');
+     // The answer to a request that was cancelled never comes.
+diff --git a/chrome/browser/stainless_sync/sync_pairing_unittest.cc b/chrome/browser/stainless_sync/sync_pairing_unittest.cc
+index 5f3fa7093869531cb00dfc1d43ddb0fc0bfaf2c7..3c24a0bbc2506b698b4f40cb04046364c8d679bb 100644
+--- a/chrome/browser/stainless_sync/sync_pairing_unittest.cc
++++ b/chrome/browser/stainless_sync/sync_pairing_unittest.cc
+@@ -11,6 +11,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/files/file_util.h"
+ #include "base/files/scoped_temp_dir.h"
+ #include "base/functional/bind.h"
+ #include "base/i18n/time_formatting.h"
+@@ -60,8 +61,23 @@ struct FakeServer {
+   // The same for the whole list of members.
+   bool loses_list = false;
+   bool never_waits = false;
++  // For members only, as a real one. Not when their signature is wrong.
++  bool checks_members = false;
++  // Until then it does not hear of requests to add an entry.
++  int misses_entries = 0;
++  std::map<uint64_t, Bytes> snapshots;
++  // The batches up to here are only in snapshots.
++  uint64_t replaced_to = 0;
+ };
+ 
++// The start of the header, without the prefix, a CBOR array of three and the
++// start of 16 bytes.
++std::string MemberOf(const network::ResourceRequest& request) {
++  const auto header = request.headers.GetHeader("Authorization").value_or("");
++  const std::string_view prefix = "Stainless-Sync 8350";
++  return header.starts_with(prefix) ? header.substr(prefix.size(), 32) : "";
++}
++
+ // A Mac with a browser.
+ class Device : public SyncService::Observer {
+  public:
+@@ -104,6 +120,21 @@ class Device : public SyncService::Observer {
+             base::Unretained(this)));
+   }
+ 
++  void Recover(const std::string& key, const std::string& address = kAddress) {
++    joined.reset();
++    failure.reset();
++    service->RecoverGroup(
++        address, key, kName,
++        base::BindOnce(
++            [](Device* device, base::expected<void, SetupFailure> result) {
++              device->joined = result.has_value();
++              if (!result.has_value()) {
++                device->failure = result.error();
++              }
++            },
++            base::Unretained(this)));
++  }
++
+   void Add(uint8_t id, const std::string& title) {
+     std::vector<mojom::BookmarkChangePtr> changes;
+     changes.push_back(mojom::BookmarkChange::NewPut(mojom::Bookmark::New(
+@@ -159,6 +190,17 @@ class Device : public SyncService::Observer {
+     return Group::Replay(list).has_value();
+   }
+ 
++  bool IsMember(const std::string& id) const {
++    std::vector<Entry> list;
++    for (const Bytes& bytes : server_->entries) {
++      list.push_back(*Entry::Parse(bytes));
++    }
++    const auto group = Group::Replay(list);
++    return std::ranges::any_of(group->records(), [&](const auto& record) {
++      return !record.second.removed && base::HexEncodeLower(record.first) == id;
++    });
++  }
++
+   // A server never waits longer than it was asked to.
+   bool MustWait(const GURL& url, uint64_t seconds) {
+     const base::TimeTicks now = base::TimeTicks::Now();
+@@ -184,7 +226,27 @@ class Device : public SyncService::Observer {
+     };
+     net::HttpStatusCode status = net::HTTP_NO_CONTENT;
+     Bytes answer;
+-    if (path == "/v1/entries" && request.method == "GET") {
++    if (path == "/v1/entries" && request.method == "POST" &&
++        server_->misses_entries > 0) {
++      --server_->misses_entries;
++      Fail(request.url);
++      return true;
++    }
++    if (server_->checks_members && path != "/v1/health" &&
++        !IsMember(MemberOf(request))) {
++      status = net::HTTP_UNAUTHORIZED;
++    } else if (path.starts_with("/v1/snapshots/")) {
++      uint64_t id = 0;
++      EXPECT_TRUE(base::StringToUint64(path.substr(14), &id));
++      const auto snapshot = server_->snapshots.find(id);
++      status = snapshot == server_->snapshots.end() ? net::HTTP_NOT_FOUND
++                                                    : net::HTTP_OK;
++      if (status == net::HTTP_OK) {
++        answer = snapshot->second;
++      }
++    } else if (path == "/v1/snapshots") {
++      server_->snapshots[server_->snapshots.size() + 1] = bytes;
++    } else if (path == "/v1/entries" && request.method == "GET") {
+       status = net::HTTP_OK;
+       const auto from = static_cast<ptrdiff_t>(number("from"));
+       if (from == 0 && std::exchange(server_->loses_list, false)) {
+@@ -207,14 +269,22 @@ class Device : public SyncService::Observer {
+       }
+     } else if (path == "/v1/batches" && request.method == "GET") {
+       const std::vector<std::pair<uint64_t, Bytes>> news(
+-          server_->batches.upper_bound(number("after")),
++          server_->batches.upper_bound(
++              std::max(number("after"), server_->replaced_to)),
+           server_->batches.end());
+-      if (news.empty() && server_->entries.size() <= number("entries") &&
++      std::vector<uint64_t> snapshots;
++      if (number("after") < server_->replaced_to) {
++        for (const auto& [id, snapshot] : server_->snapshots) {
++          snapshots.push_back(id);
++        }
++      }
++      if (news.empty() && snapshots.empty() &&
++          server_->entries.size() <= number("entries") &&
+           MustWait(request.url, number("wait"))) {
+         return false;
+       }
+       status = net::HTTP_OK;
+-      answer = PageAnswer({}, news, false, server_->batches.size());
++      answer = PageAnswer(snapshots, news, false, server_->batches.size());
+     } else if (path == "/v1/batches") {
+       server_->batches[server_->batches.size() + 1] = bytes;
+     } else if (path == "/v1/pairing") {
+@@ -276,9 +346,8 @@ class Device : public SyncService::Observer {
+ class StainlessSyncPairingTest : public testing::Test {
+  protected:
+   void SetUp() override {
+-    auto entry =
+-        Group::Create(a_.mac.keys.member(),
+-                      SecretKeys::FromRecoveryKey(SecretKey::Random()), 1);
++    auto entry = Group::Create(a_.mac.keys.member(),
++                               SecretKeys::FromRecoveryKey(recovery_key_), 1);
+     ASSERT_TRUE(entry.has_value());
+     entry->signature = a_.mac.keys.Sign(entry->Message());
+     server_.entries = {entry->Serialize()};
+@@ -298,6 +367,7 @@ class StainlessSyncPairingTest : public testing::Test {
+   void TearDown() override {
+     a_.End();
+     b_.End();
++    c_.End();
+     environment_.RunUntilIdle();
+   }
+ 
+@@ -305,7 +375,7 @@ class StainlessSyncPairingTest : public testing::Test {
+   void Settle() {
+     do {
+       environment_.RunUntilIdle();
+-    } while (a_.Answer() || b_.Answer());
++    } while (a_.Answer() || b_.Answer() || c_.Answer());
+   }
+ 
+   void Run(base::TimeDelta time) {
+@@ -350,9 +420,12 @@ class StainlessSyncPairingTest : public testing::Test {
+   mojo::core::test::ScopedMojoSupport mojo_support_;
+   std::unique_ptr<network::TestNetworkConnectionTracker> network_ =
+       network::TestNetworkConnectionTracker::CreateInstance();
++  const SecretKey recovery_key_ = SecretKey::Random();
+   FakeServer server_;
+   Device a_{server_, *network_};
+   Device b_{server_, *network_};
++  // Not started.
++  Device c_{server_, *network_};
+ };
+ 
+ TEST_F(StainlessSyncPairingTest, AddsADevice) {
+@@ -618,5 +691,191 @@ TEST_F(StainlessSyncPairingTest, NeedsAServerAndAnEnclave) {
+   EXPECT_EQ(b_.failure, SetupFailure(Reason::kWorker));
+ }
+ 
++// A is lost, and B is a new Mac.
++class StainlessSyncRecoveryTest : public StainlessSyncPairingTest {
++ protected:
++  void SetUp() override {
++    StainlessSyncPairingTest::SetUp();
++    server_.checks_members = true;
++    a_.Add(7, "From the lost Mac");
++    Run(base::Seconds(10));
++    ASSERT_EQ(server_.batches.size(), 1u);
++    a_.End();
++  }
++
++  std::string Key() const {
++    return std::string(SyncRecoveryKeyToText(recovery_key_));
++  }
++
++  void ExpectRecovered() {
++    EXPECT_EQ(b_.joined, true);
++    ASSERT_EQ(b_.service->state(), SyncState::kOn);
++    EXPECT_EQ(b_.titles, Titles({"From the lost Mac"}));
++    EXPECT_EQ(b_.devices(), 1u);
++    // Everything is on the server again, from a device that is not removed.
++    EXPECT_FALSE(server_.snapshots.empty());
++  }
++
++  bool HasFile() { return base::PathExists(b_.path()); }
++};
++
++TEST_F(StainlessSyncRecoveryTest, BringsEverythingBack) {
++  b_.Recover(Key());
++  Run(base::Seconds(10));
++  ExpectRecovered();
++  base::test::TestFuture<std::vector<mojom::DeviceInfoPtr>> list;
++  b_.service->GetDevices(list.GetCallback());
++  ASSERT_EQ(list.Get().size(), 1u);
++  EXPECT_EQ(list.Get()[0]->name, kName);
++  // The lost one is out.
++  a_.Start();
++  Run(base::Seconds(10));
++  EXPECT_EQ(a_.service->engine()->status(), SyncEngine::Status::kRetrying);
++  // B is lost too, and its snapshots replaced all batches.
++  b_.End();
++  server_.replaced_to = server_.batches.size();
++  c_.Start();
++  Run(base::Seconds(1));
++  c_.Recover(Key());
++  Run(base::Seconds(10));
++  EXPECT_EQ(c_.joined, true);
++  EXPECT_EQ(c_.titles, Titles({"From the lost Mac"}));
++  EXPECT_EQ(c_.devices(), 1u);
++}
++
++TEST_F(StainlessSyncRecoveryTest, NeedsTheRightKeyAndServer) {
++  const auto fails = [&](const std::string& key, SetupFailure failure,
++                         const std::string& address = kAddress) {
++    b_.Recover(key, address);
++    Run(base::Seconds(1));
++    EXPECT_EQ(b_.failure, failure);
++    EXPECT_FALSE(HasFile());
++  };
++  fails("synthetic", {Reason::kMistypedKey});
++  fails(std::string(SyncRecoveryKeyToText(SecretKey::Random())),
++        {Reason::kUnknownKey});
++  fails(Key(), {Reason::kWrongAddress}, "http://sync.example");
++  b_.mac.has_enclave = false;
++  fails(Key(), {Reason::kNoEnclave});
++  b_.mac.has_enclave = true;
++  b_.mac.workers_end = true;
++  fails(Key(), {Reason::kWorker});
++  b_.mac.workers_end = false;
++  b_.is_online = false;
++  fails(Key(), {Reason::kServer, ServerError::kUnreachable});
++  b_.is_online = true;
++  // A server that does not check who asks.
++  server_.checks_members = false;
++  fails(std::string(SyncRecoveryKeyToText(SecretKey::Random())),
++        {Reason::kUnknownKey});
++  EXPECT_EQ(server_.entries.size(), 1u);
++  b_.Recover(Key());
++  Run(base::Seconds(10));
++  ExpectRecovered();
++}
++
++TEST_F(StainlessSyncRecoveryTest, IsSavedBeforeTheServerHearsOfIt) {
++  server_.misses_entries = 1;
++  b_.Recover(Key());
++  // Up to the first try.
++  while (server_.misses_entries > 0) {
++    environment_.RunUntilIdle();
++    ASSERT_TRUE(b_.Answer());
++  }
++  EXPECT_TRUE(HasFile());
++  EXPECT_EQ(server_.entries.size(), 1u);
++  // It cannot be stopped any more.
++  b_.service->CancelSetup();
++  Run(base::Seconds(20));
++  ExpectRecovered();
++}
++
++TEST_F(StainlessSyncRecoveryTest, ForgetsWhatTheServerDidNotTake) {
++  server_.misses_entries = 100;
++  b_.Recover(Key());
++  Run(base::Minutes(1));
++  EXPECT_EQ(b_.failure,
++            SetupFailure(Reason::kServer, ServerError::kUnreachable));
++  EXPECT_FALSE(HasFile());
++  server_.misses_entries = 0;
++  server_.refuses_entries = net::HTTP_FORBIDDEN;
++  b_.Recover(Key());
++  Run(base::Seconds(10));
++  EXPECT_EQ(b_.failure,
++            SetupFailure(Reason::kServer, ServerError::kNotAllowed));
++  EXPECT_FALSE(HasFile());
++  EXPECT_EQ(b_.service->state(), SyncState::kOff);
++  server_.refuses_entries.reset();
++  b_.Recover(Key());
++  Run(base::Seconds(10));
++  ExpectRecovered();
++}
++
++TEST_F(StainlessSyncRecoveryTest, NeedsToSaveItFirst) {
++  ASSERT_TRUE(base::DeletePathRecursively(b_.path().DirName()));
++  b_.Recover(Key());
++  Run(base::Seconds(10));
++  EXPECT_EQ(b_.failure, SetupFailure(Reason::kCannotSave));
++  EXPECT_EQ(server_.entries.size(), 1u);
++  ASSERT_TRUE(base::CreateDirectory(b_.path().DirName()));
++  b_.Recover(Key());
++  Run(base::Seconds(10));
++  ExpectRecovered();
++}
++
++TEST_F(StainlessSyncRecoveryTest, FindsOutThatTheServerTookIt) {
++  server_.loses_answer_to = "/v1/entries";
++  b_.Recover(Key());
++  Run(base::Seconds(10));
++  ExpectRecovered();
++  EXPECT_EQ(server_.entries.size(), 2u);
++}
++
++TEST_F(StainlessSyncRecoveryTest, KeepsTheGroupIfNobodyKnows) {
++  server_.loses_answer_to = "/v1/entries";
++  b_.Recover(Key());
++  while (server_.entries.size() == 1) {
++    environment_.RunUntilIdle();
++    ASSERT_TRUE(b_.Answer());
++  }
++  b_.is_online = false;
++  Run(base::Seconds(30));
++  EXPECT_FALSE(b_.joined);
++  // The browser can end here.
++  EXPECT_TRUE(HasFile());
++  Run(base::Minutes(1));
++  EXPECT_EQ(b_.joined, true);
++  b_.is_online = true;
++  Run(base::Minutes(10));
++  ExpectRecovered();
++}
++
++TEST_F(StainlessSyncRecoveryTest, StartsAgainIfAnotherDeviceWasFaster) {
++  const SecretKeys third = SecretKeys::Derive(
++      Role::kDevice, SecretKey::Random(), SecretKey::Random());
++  Change change;
++  change.add_devices = {third.member()};
++  server_.faster_entry = NextEntry(server_.entries, a_.mac.keys, change, 2);
++  b_.Recover(Key());
++  Run(base::Seconds(10));
++  // It removed both.
++  ExpectRecovered();
++  EXPECT_EQ(server_.entries.size(), 3u);
++}
++
++TEST_F(StainlessSyncRecoveryTest, Stops) {
++  b_.Recover(Key());
++  environment_.RunUntilIdle();
++  b_.Recover(Key());
++  EXPECT_EQ(b_.failure, SetupFailure(Reason::kNotNow));
++  b_.service->CancelSetup();
++  b_.failure.reset();
++  Run(base::Minutes(1));
++  EXPECT_FALSE(b_.joined.value_or(false));
++  EXPECT_FALSE(b_.failure);
++  EXPECT_FALSE(HasFile());
++  EXPECT_EQ(server_.entries.size(), 1u);
++}
++
+ }  // namespace
+ }  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_recovery.cc b/chrome/browser/stainless_sync/sync_recovery.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..673f11772e660a412c8f728c9f4736944579d7c3
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_recovery.cc
+@@ -0,0 +1,392 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_sync/sync_recovery.h"
++
++#include <algorithm>
++#include <iterator>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/logging.h"
++#include "base/time/time.h"
++#include "chrome/browser/stainless_sync/sync_platform.h"
++#include "crypto/random.h"
++#include "crypto/secure_util.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++
++namespace stainless_sync {
++
++namespace {
++
++using mojom::SyncError;
++using Reason = SetupFailure::Reason;
++
++constexpr base::TimeDelta kRetry = base::Seconds(5);
++// Another device can change the list in between, but not all the time.
++constexpr int kMaxRounds = 5;
++constexpr int kMaxReplacedSnapshots = 5;
++constexpr int kMaxSent = 3;
++constexpr int kMaxLooked = 12;
++
++uint64_t UnixMilliseconds() {
++  return static_cast<uint64_t>(
++      std::max<int64_t>(0, base::Time::Now().InMillisecondsSinceUnixEpoch()));
++}
++
++bool MayWorkLater(ServerError error) {
++  return error == ServerError::kUnreachable ||
++         error == ServerError::kBadAnswer ||
++         error == ServerError::kTooManyRequests ||
++         error == ServerError::kFailed;
++}
++
++}  // namespace
++
++SyncRecovery::SyncRecovery(SyncPlatform& platform, Client& client)
++    : platform_(platform), client_(client) {}
++
++SyncRecovery::~SyncRecovery() {
++  crypto::SecureZeroBuffer(base::as_writable_byte_span(recovery_key_));
++}
++
++void SyncRecovery::Start(std::string_view address,
++                         std::string recovery_key,
++                         Callback callback) {
++  callback_ = std::move(callback);
++  recovery_key_ = std::move(recovery_key);
++  keys_ = platform_->CreateKeys();
++  if (!keys_) {
++    Fail({Reason::kNoEnclave});
++    return;
++  }
++  const auto url = SyncServer::ParseAddress(address);
++  if (!url) {
++    Fail({Reason::kWrongAddress});
++    return;
++  }
++  address_ = url->spec();
++  own_server_ =
++      std::make_unique<SyncServer>(*url, platform_->GetLoaderFactory(),
++                                   keys_->member().id(), RequestSigner(*keys_));
++  server_ = std::make_unique<SyncServer>(
++      *url, platform_->GetLoaderFactory(),
++      base::BindRepeating(
++          [](SyncRecovery* self, const std::string& server,
++             const std::string& method, const std::string& path,
++             uint64_t unix_seconds, const std::vector<uint8_t>& body,
++             base::OnceCallback<void(const std::optional<std::string>&)>
++                 callback) {
++            // The process can end before it answers.
++            self->worker_->SignAsRecoveryKey(
++                server, method, path, unix_seconds, body,
++                mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback),
++                                                            std::nullopt));
++          },
++          base::Unretained(this)));
++  server_->CheckHealth(
++      base::BindOnce(&SyncRecovery::OnHealth, base::Unretained(this)));
++}
++
++void SyncRecovery::OnHealth(ServerResult reply) {
++  if (!reply.has_value()) {
++    Fail({Reason::kServer, reply.error()});
++    return;
++  }
++  StartRound();
++}
++
++void SyncRecovery::StartRound() {
++  ++rounds_;
++  is_saved_ = false;
++  position_ = 0;
++  sent_ = looked_ = 0;
++  worker_.reset();
++  signer_ = std::make_unique<DeviceSigner>(*keys_);
++  worker_.Bind(platform_->StartWorker());
++  worker_.set_disconnect_handler(base::BindOnce(&SyncRecovery::Fail,
++                                                base::Unretained(this),
++                                                SetupFailure{Reason::kWorker}));
++  const Member& member = keys_->member();
++  worker_->Start(mojom::PublicKeys::New(member.sign, member.agree),
++                 signer_->BindNewRemote());
++  worker_->StartRecovery(recovery_key_, base::BindOnce(&SyncRecovery::OnKeyRead,
++                                                       base::Unretained(this)));
++}
++
++void SyncRecovery::OnKeyRead(std::optional<SyncError> error) {
++  if (error) {
++    if (error == SyncError::kMistyped) {
++      Fail({Reason::kMistypedKey});
++    } else {
++      FailWorker(*error);
++    }
++    return;
++  }
++  server_->GetEntries(
++      0, base::BindOnce(&SyncRecovery::OnList, base::Unretained(this)));
++}
++
++void SyncRecovery::OnList(ServerResult reply) {
++  if (!reply.has_value()) {
++    Fail(reply.error() == ServerError::kNotAMember
++             ? SetupFailure{Reason::kUnknownKey}
++             : SetupFailure{Reason::kServer, reply.error()});
++    return;
++  }
++  worker_->LoadEntriesForRecovery(
++      mojo_base::BigBuffer(reply->body),
++      base::BindOnce(&SyncRecovery::OnListRead, base::Unretained(this)));
++}
++
++void SyncRecovery::OnListRead(
++    base::expected<mojom::NewEntriesPtr, SyncError> entries) {
++  if (!entries.has_value()) {
++    if (entries.error() == SyncError::kNotAMember) {
++      Fail({Reason::kUnknownKey});
++    } else {
++      FailWorker(entries.error());
++    }
++    return;
++  }
++  entries_ = std::move((*entries)->entries);
++  worker_->LoadState(std::nullopt, base::BindOnce(&SyncRecovery::OnReadyToRead,
++                                                  base::Unretained(this)));
++}
++
++void SyncRecovery::OnReadyToRead(base::expected<uint64_t, SyncError> position) {
++  if (!position.has_value()) {
++    FailWorker(position.error());
++    return;
++  }
++  ReadPage();
++}
++
++void SyncRecovery::ReadPage() {
++  server_->GetBatches(
++      position_, entries_.size(), base::TimeDelta(),
++      base::BindOnce(&SyncRecovery::OnPage, base::Unretained(this)));
++}
++
++void SyncRecovery::OnPage(ServerResult reply) {
++  if (!reply.has_value()) {
++    Fail({Reason::kServer, reply.error()});
++    return;
++  }
++  page_ = std::move(reply->body);
++  // A batch can need entries that came after the list.
++  server_->GetEntries(
++      entries_.size(),
++      base::BindOnce(&SyncRecovery::OnNewEntries, base::Unretained(this)));
++}
++
++void SyncRecovery::OnNewEntries(ServerResult reply) {
++  if (!reply.has_value()) {
++    Fail({Reason::kServer, reply.error()});
++    return;
++  }
++  worker_->AddEntries(
++      mojo_base::BigBuffer(reply->body),
++      base::BindOnce(&SyncRecovery::OnNewEntriesRead, base::Unretained(this)));
++}
++
++void SyncRecovery::OnNewEntriesRead(
++    base::expected<mojom::NewEntriesPtr, SyncError> entries) {
++  if (!entries.has_value()) {
++    FailWorker(entries.error());
++    return;
++  }
++  std::ranges::move((*entries)->entries, std::back_inserter(entries_));
++  worker_->ListSnapshots(
++      mojo_base::BigBuffer(page_),
++      base::BindOnce(&SyncRecovery::OnSnapshots, base::Unretained(this)));
++}
++
++void SyncRecovery::OnSnapshots(
++    base::expected<std::vector<uint64_t>, SyncError> snapshots) {
++  if (!snapshots.has_value()) {
++    FailWorker(snapshots.error());
++    return;
++  }
++  snapshots_ = *std::move(snapshots);
++  std::ranges::reverse(snapshots_);
++  ReadNext();
++}
++
++void SyncRecovery::ReadNext() {
++  if (snapshots_.empty()) {
++    worker_->ReadBatches(
++        mojo_base::BigBuffer(page_), UnixMilliseconds(),
++        base::BindOnce(&SyncRecovery::OnRead, base::Unretained(this),
++                       /*is_last=*/true));
++    return;
++  }
++  const uint64_t id = snapshots_.back();
++  snapshots_.pop_back();
++  server_->GetSnapshot(
++      id, base::BindOnce(&SyncRecovery::OnSnapshot, base::Unretained(this)));
++}
++
++void SyncRecovery::OnSnapshot(ServerResult reply) {
++  if (!reply.has_value()) {
++    if (reply.error() == ServerError::kNotFound &&
++        ++replaced_snapshots_ <= kMaxReplacedSnapshots) {
++      ReadPage();
++    } else {
++      Fail({Reason::kServer, reply.error()});
++    }
++    return;
++  }
++  worker_->ReadSnapshot(
++      mojo_base::BigBuffer(reply->body), UnixMilliseconds(),
++      base::BindOnce(&SyncRecovery::OnRead, base::Unretained(this),
++                     /*is_last=*/false));
++}
++
++void SyncRecovery::OnRead(
++    bool is_last,
++    base::expected<mojom::ReadResultPtr, SyncError> result) {
++  if (!result.has_value()) {
++    FailWorker(result.error());
++    return;
++  }
++  auto on_state =
++      base::BindOnce(&SyncRecovery::OnReadDone, base::Unretained(this), is_last,
++                     (*result)->error, (*result)->has_more);
++  if ((*result)->state) {
++    std::move(on_state).Run(base::ok(std::move((*result)->state)));
++  } else {
++    // Many bookmarks came and were deleted again, all on the lost devices. This
++    // one never had them.
++    worker_->AnswerDeletions(/*accept=*/true, UnixMilliseconds(),
++                             std::move(on_state));
++  }
++}
++
++void SyncRecovery::OnReadDone(bool is_last,
++                              std::optional<SyncError> error,
++                              bool has_more,
++                              StateResult state) {
++  if (error || !state.has_value()) {
++    FailWorker(error ? *error : state.error());
++    return;
++  }
++  if (!is_last) {
++    ReadNext();
++    return;
++  }
++  const uint64_t before = std::exchange(position_, (*state)->server_position);
++  if (!has_more) {
++    worker_->FinishRecovery(
++        UnixMilliseconds() / 1000,
++        base::BindOnce(&SyncRecovery::OnMade, base::Unretained(this)));
++  } else if (position_ == before) {
++    Fail({Reason::kServer, ServerError::kBadAnswer});
++  } else {
++    ReadPage();
++  }
++}
++
++void SyncRecovery::OnMade(
++    base::expected<mojom::RecoveredGroupPtr, SyncError> group) {
++  if (!group.has_value()) {
++    FailWorker(group.error());
++    return;
++  }
++  // From here on the process only signs, and a request says if it is gone.
++  worker_.set_disconnect_handler(base::DoNothing());
++  entry_ = std::move((*group)->entry);
++  auto entries = entries_;
++  entries.push_back(entry_);
++  SyncFile::Contents contents =
++      NewGroupFile(address_, *keys_, std::move(entries));
++  const base::span<const uint8_t> state = (*group)->state;
++  contents.state.emplace(state.begin(), state.end());
++  crypto::RandBytes(contents.mark.origin);
++  is_saved_ = true;
++  client_->SaveGroup(
++      std::move(contents),
++      base::BindOnce(&SyncRecovery::OnSaved, base::Unretained(this)));
++}
++
++void SyncRecovery::OnSaved(bool saved) {
++  if (saved) {
++    Send();
++  } else {
++    is_saved_ = false;
++    Fail({Reason::kCannotSave});
++  }
++}
++
++void SyncRecovery::Send() {
++  ++sent_;
++  server_->SendEntry(
++      entry_, base::BindOnce(&SyncRecovery::OnSent, base::Unretained(this)));
++}
++
++void SyncRecovery::OnSent(ServerResult reply) {
++  if (reply.has_value()) {
++    Finish(base::ok());
++    return;
++  }
++  // The answer may have been lost, also the one to an earlier try.
++  send_error_ = reply.error();
++  Look();
++}
++
++void SyncRecovery::Look() {
++  ++looked_;
++  own_server_->GetEntries(
++      entries_.size(),
++      base::BindOnce(&SyncRecovery::OnLooked, base::Unretained(this)));
++}
++
++void SyncRecovery::OnLooked(ServerResult reply) {
++  if (reply.has_value()) {
++    Finish(base::ok());
++  } else if (reply.error() != ServerError::kNotAMember) {
++    if (looked_ < kMaxLooked) {
++      retry_timer_.Start(
++          FROM_HERE, kRetry,
++          base::BindOnce(&SyncRecovery::Look, base::Unretained(this)));
++    } else {
++      // Maybe it has this device, so the file has to stay.
++      LOG(WARNING) << "Sync: the server does not say if it has this device";
++      Finish(base::ok());
++    }
++  } else if (send_error_ == ServerError::kOutdated && rounds_ < kMaxRounds) {
++    // Another device was faster.
++    client_->ForgetGroup(
++        base::BindOnce(&SyncRecovery::StartRound, base::Unretained(this)));
++  } else if (MayWorkLater(send_error_) && sent_ < kMaxSent) {
++    retry_timer_.Start(
++        FROM_HERE, kRetry,
++        base::BindOnce(&SyncRecovery::Send, base::Unretained(this)));
++  } else {
++    Fail({Reason::kServer, send_error_});
++  }
++}
++
++void SyncRecovery::FailWorker(SyncError error) {
++  LOG(ERROR) << "Sync: cannot bring the group back, error " << error;
++  Fail({Reason::kWorker});
++}
++
++void SyncRecovery::Fail(SetupFailure failure) {
++  worker_.reset();
++  if (std::exchange(is_saved_, false)) {
++    client_->ForgetGroup(base::BindOnce(&SyncRecovery::Finish,
++                                        base::Unretained(this),
++                                        base::unexpected(failure)));
++  } else {
++    Finish(base::unexpected(failure));
++  }
++}
++
++void SyncRecovery::Finish(base::expected<void, SetupFailure> result) {
++  std::move(callback_).Run(result);
++}
++
++}  // namespace stainless_sync
+diff --git a/chrome/browser/stainless_sync/sync_recovery.h b/chrome/browser/stainless_sync/sync_recovery.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e566822135b79a8919d39a18a6e5f0050f15b46d
+--- /dev/null
++++ b/chrome/browser/stainless_sync/sync_recovery.h
+@@ -0,0 +1,134 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SYNC_SYNC_RECOVERY_H_
++#define CHROME_BROWSER_STAINLESS_SYNC_SYNC_RECOVERY_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/timer/timer.h"
++#include "base/types/expected.h"
++#include "chrome/browser/stainless_sync/sync_file.h"
++#include "chrome/browser/stainless_sync/sync_server.h"
++#include "chrome/browser/stainless_sync/sync_setup.h"
++#include "components/stainless_sync/enclave/device_keys.h"
++#include "components/stainless_sync/enclave/device_signer.h"
++#include "components/stainless_sync/public/mojom/sync_worker.mojom.h"
++#include "mojo/public/cpp/bindings/remote.h"
++
++namespace stainless_sync {
++
++class SyncPlatform;
++
++// Brings a group back with its recovery key when all devices are lost: reads
++// everything, adds this device and removes all others. Destroying it stops,
++// without a callback.
++class SyncRecovery {
++ public:
++  class Client {
++   public:
++    // Saves the group before the server hears of this device. After that only
++    // this Mac has what the snapshots of the others had, because they do not
++    // count any more. So the file must be there even if the browser ends now.
++    virtual void SaveGroup(SyncFile::Contents contents,
++                           base::OnceCallback<void(bool)> saved) = 0;
++    // The server did not take this device.
++    virtual void ForgetGroup(base::OnceClosure done) = 0;
++
++   protected:
++    virtual ~Client() = default;
++  };
++  using Callback = base::OnceCallback<void(base::expected<void, SetupFailure>)>;
++
++  // `client` must outlive this.
++  SyncRecovery(SyncPlatform& platform, Client& client);
++  SyncRecovery(const SyncRecovery&) = delete;
++  SyncRecovery& operator=(const SyncRecovery&) = delete;
++  ~SyncRecovery();
++
++  // The callback may destroy this. After a success the file is complete. If the
++  // server stopped answering at the end, it may not have this device: then sync
++  // says so.
++  void Start(std::string_view address,
++             std::string recovery_key,
++             Callback callback);
++
++ private:
++  using ServerResult = base::expected<ServerReply, ServerError>;
++  using StateResult = base::expected<mojom::SyncStatePtr, mojom::SyncError>;
++
++  // Reads all of the group, from the start.
++  void StartRound();
++  void OnHealth(ServerResult reply);
++  void OnKeyRead(std::optional<mojom::SyncError> error);
++  void OnList(ServerResult reply);
++  void OnListRead(
++      base::expected<mojom::NewEntriesPtr, mojom::SyncError> entries);
++  void OnReadyToRead(base::expected<uint64_t, mojom::SyncError> position);
++
++  void ReadPage();
++  void OnPage(ServerResult reply);
++  void OnNewEntries(ServerResult reply);
++  void OnNewEntriesRead(
++      base::expected<mojom::NewEntriesPtr, mojom::SyncError> entries);
++  void OnSnapshots(
++      base::expected<std::vector<uint64_t>, mojom::SyncError> snapshots);
++  void ReadNext();
++  void OnSnapshot(ServerResult reply);
++  void OnRead(bool is_last,
++              base::expected<mojom::ReadResultPtr, mojom::SyncError> result);
++  void OnReadDone(bool is_last,
++                  std::optional<mojom::SyncError> error,
++                  bool has_more,
++                  StateResult state);
++
++  void OnMade(base::expected<mojom::RecoveredGroupPtr, mojom::SyncError> group);
++  void OnSaved(bool saved);
++  void Send();
++  void OnSent(ServerResult reply);
++  // Whether the server has this device now.
++  void Look();
++  void OnLooked(ServerResult reply);
++
++  void FailWorker(mojom::SyncError error);
++  void Fail(SetupFailure failure);
++  void Finish(base::expected<void, SetupFailure> result);
++
++  const raw_ref<SyncPlatform> platform_;
++  const raw_ref<Client> client_;
++  Callback callback_;
++  std::string address_;
++  std::string recovery_key_;
++
++  std::unique_ptr<DeviceKeys> keys_;
++  // These use the keys and the worker.
++  std::unique_ptr<DeviceSigner> signer_;
++  mojo::Remote<mojom::SyncWorker> worker_;
++  // Signs as the recovery key.
++  std::unique_ptr<SyncServer> server_;
++  // Signs as this device.
++  std::unique_ptr<SyncServer> own_server_;
++
++  std::vector<std::vector<uint8_t>> entries_;
++  uint64_t position_ = 0;
++  std::vector<uint8_t> page_;
++  std::vector<uint64_t> snapshots_;
++  std::vector<uint8_t> entry_;
++  ServerError send_error_ = ServerError::kFailed;
++  bool is_saved_ = false;
++  int rounds_ = 0;
++  int replaced_snapshots_ = 0;
++  int sent_ = 0;
++  int looked_ = 0;
++  base::OneShotTimer retry_timer_;
++};
++
++}  // namespace stainless_sync
++
++#endif  // CHROME_BROWSER_STAINLESS_SYNC_SYNC_RECOVERY_H_
+diff --git a/chrome/browser/stainless_sync/sync_server.cc b/chrome/browser/stainless_sync/sync_server.cc
+index 1c14bde3161443abd78ea449f3c0b16fd208588c..74c574e02690b7f8876c485a0bbc5a5d6f2cf5ac 100644
+--- a/chrome/browser/stainless_sync/sync_server.cc
++++ b/chrome/browser/stainless_sync/sync_server.cc
+@@ -93,6 +93,27 @@ std::string WaitSeconds(base::TimeDelta wait) {
+       std::clamp(wait, base::TimeDelta(), kMaxWait).InSeconds());
+ }
+ 
++void AuthorizeAsDevice(
++    const Id& device,
++    const SyncServer::Signer& signer,
++    const std::string& server,
++    const std::string& method,
++    const std::string& path,
++    uint64_t unix_seconds,
++    const std::vector<uint8_t>& body,
++    base::OnceCallback<void(const std::optional<std::string>&)> callback) {
++  signer.Run(RequestMessage(server, method, path, unix_seconds, body),
++             base::BindOnce(
++                 [](const Id& device, uint64_t unix_seconds,
++                    std::optional<Signature> signature) {
++                   return signature ? std::optional(AuthorizationHeader(
++                                          device, unix_seconds, *signature))
++                                    : std::nullopt;
++                 },
++                 device, unix_seconds)
++                 .Then(std::move(callback)));
++}
++
+ }  // namespace
+ 
+ ServerReply::ServerReply() = default;
+@@ -118,13 +139,12 @@ class SyncServer::Request : public network::SimpleURLLoaderStreamConsumer {
+                               base::Time::Now().InSecondsFSinceUnixEpoch()))),
+         callback_(std::move(callback)) {}
+ 
+-  std::vector<uint8_t> Message(std::string_view server) const {
+-    return RequestMessage(server, method_, path_, unix_seconds_, body_);
+-  }
+-
+-  std::string Authorization(const Id& device,
+-                            const Signature& signature) const {
+-    return AuthorizationHeader(device, unix_seconds_, signature);
++  void Authorize(
++      const std::string& server,
++      const Authorizer& authorizer,
++      base::OnceCallback<void(const std::optional<std::string>&)> callback) {
++    authorizer.Run(server, method_, path_, unix_seconds_, body_,
++                   std::move(callback));
+   }
+ 
+   // `done` may destroy this.
+@@ -227,11 +247,18 @@ SyncServer::SyncServer(const GURL& address,
+                        scoped_refptr<network::SharedURLLoaderFactory> factory,
+                        const Id& device,
+                        Signer signer)
++    : SyncServer(
++          address,
++          std::move(factory),
++          base::BindRepeating(&AuthorizeAsDevice, device, std::move(signer))) {}
++
++SyncServer::SyncServer(const GURL& address,
++                       scoped_refptr<network::SharedURLLoaderFactory> factory,
++                       Authorizer authorizer)
+     : address_(address),
+       origin_(url::Origin::Create(address).Serialize()),
+       factory_(std::move(factory)),
+-      device_(device),
+-      signer_(std::move(signer)) {}
++      authorizer_(std::move(authorizer)) {}
+ 
+ SyncServer::~SyncServer() = default;
+ 
+@@ -328,20 +355,20 @@ void SyncServer::Send(std::string_view method,
+                       Callback callback) {
+   auto request = std::make_unique<Request>(
+       method, std::move(path), std::move(body), std::move(callback));
+-  std::vector<uint8_t> message = request->Message(origin_);
+-  signer_.Run(std::move(message),
+-              base::BindOnce(&SyncServer::OnSigned, weak_factory_.GetWeakPtr(),
+-                             std::move(request)));
++  Request& to_authorize = *request;
++  to_authorize.Authorize(
++      origin_, authorizer_,
++      base::BindOnce(&SyncServer::OnAuthorized, weak_factory_.GetWeakPtr(),
++                     std::move(request)));
+ }
+ 
+-void SyncServer::OnSigned(std::unique_ptr<Request> request,
+-                          std::optional<Signature> signature) {
+-  if (!signature) {
++void SyncServer::OnAuthorized(std::unique_ptr<Request> request,
++                              const std::optional<std::string>& authorization) {
++  if (!authorization) {
+     request->TakeCallback().Run(base::unexpected(ServerError::kNoSignature));
+     return;
+   }
+-  const std::string authorization = request->Authorization(device_, *signature);
+-  Start(std::move(request), authorization);
++  Start(std::move(request), *authorization);
+ }
+ 
+ void SyncServer::Start(std::unique_ptr<Request> request,
+diff --git a/chrome/browser/stainless_sync/sync_server.h b/chrome/browser/stainless_sync/sync_server.h
+index fe886bdd3a3c3928f7552878b1729b96a8705833..966c5260a87f1cbf013b9f46c857e19ec984d476 100644
+--- a/chrome/browser/stainless_sync/sync_server.h
++++ b/chrome/browser/stainless_sync/sync_server.h
+@@ -71,6 +71,15 @@ class SyncServer {
+       std::vector<uint8_t> message,
+       base::OnceCallback<void(std::optional<Signature>)>)>;
+ 
++  // Makes the Authorization header for a request, or nothing.
++  using Authorizer = base::RepeatingCallback<void(
++      const std::string& server,
++      const std::string& method,
++      const std::string& path,
++      uint64_t unix_seconds,
++      const std::vector<uint8_t>& body,
++      base::OnceCallback<void(const std::optional<std::string>&)>)>;
++
+   // The address of a server as the user wrote it. It has only a scheme, a host
+   // and a port, and needs https unless the server is on this Mac.
+   static std::optional<GURL> ParseAddress(std::string_view text);
+@@ -81,6 +90,9 @@ class SyncServer {
+              scoped_refptr<network::SharedURLLoaderFactory> factory,
+              const Id& device,
+              Signer signer);
++  SyncServer(const GURL& address,
++             scoped_refptr<network::SharedURLLoaderFactory> factory,
++             Authorizer authorizer);
+   SyncServer(const SyncServer&) = delete;
+   SyncServer& operator=(const SyncServer&) = delete;
+   ~SyncServer();
+@@ -135,8 +147,8 @@ class SyncServer {
+             std::string path,
+             std::vector<uint8_t> body,
+             Callback callback);
+-  void OnSigned(std::unique_ptr<Request> request,
+-                std::optional<Signature> signature);
++  void OnAuthorized(std::unique_ptr<Request> request,
++                    const std::optional<std::string>& authorization);
+   // `authorization` is a header, or empty.
+   void Start(std::unique_ptr<Request> request, std::string_view authorization);
+   void OnDone(Request* request, base::expected<ServerReply, ServerError> reply);
+@@ -145,8 +157,7 @@ class SyncServer {
+   // As it is in signatures.
+   const std::string origin_;
+   const scoped_refptr<network::SharedURLLoaderFactory> factory_;
+-  const Id device_;
+-  const Signer signer_;
++  const Authorizer authorizer_;
+   std::set<std::unique_ptr<Request>, base::UniquePtrComparator> requests_;
+   base::WeakPtrFactory<SyncServer> weak_factory_{this};
+ };
+diff --git a/chrome/browser/stainless_sync/sync_service.cc b/chrome/browser/stainless_sync/sync_service.cc
+index 7b0aa531eac4e675124700ac2ad3a7642b06304e..b48b010cf4b1208f16c202382388e6ace888eb2d 100644
+--- a/chrome/browser/stainless_sync/sync_service.cc
++++ b/chrome/browser/stainless_sync/sync_service.cc
+@@ -58,6 +58,7 @@ SyncService::~SyncService() {
+ void SyncService::Shutdown() {
+   weak_factory_.InvalidateWeakPtrs();
+   setup_.reset();
++  recovery_.reset();
+   restart_timer_.Stop();
+   StopEngine();
+ }
+@@ -237,9 +238,14 @@ void SyncService::CancelPairing() {
+   engine_->CancelPairing();
+ }
+ 
++bool SyncService::CanSetUp() const {
++  return state_ == SyncState::kOff && !setup_ && !recovery_ &&
++         !is_saving_group_;
++}
++
+ void SyncService::CreateGroup(std::string_view address,
+                               SyncSetup::KeyCallback callback) {
+-  if (state_ != SyncState::kOff || setup_ || is_saving_group_) {
++  if (!CanSetUp()) {
+     std::move(callback).Run(
+         base::unexpected(SetupFailure{SetupFailure::Reason::kNotNow}));
+     return;
+@@ -256,7 +262,7 @@ void SyncService::JoinGroup(std::string_view address,
+                             std::string code,
+                             std::string name,
+                             SetupCallback callback) {
+-  if (state_ != SyncState::kOff || setup_ || is_saving_group_) {
++  if (!CanSetUp()) {
+     std::move(callback).Run(
+         base::unexpected(SetupFailure{SetupFailure::Reason::kNotNow}));
+     return;
+@@ -333,10 +339,69 @@ void SyncService::OnGroupSaved(SetupCallback callback, bool saved) {
+   std::move(callback).Run(base::ok());
+ }
+ 
++void SyncService::RecoverGroup(std::string_view address,
++                               std::string recovery_key,
++                               std::string name,
++                               SetupCallback callback) {
++  if (!CanSetUp()) {
++    std::move(callback).Run(
++        base::unexpected(SetupFailure{SetupFailure::Reason::kNotNow}));
++    return;
++  }
++  device_name_ = std::move(name);
++  recovery_ = std::make_unique<SyncRecovery>(*platform_, *this);
++  recovery_->Start(address, std::move(recovery_key),
++                   base::BindOnce(&SyncService::OnRecovered,
++                                  base::Unretained(this), std::move(callback)));
++}
++
++void SyncService::SaveGroup(SyncFile::Contents contents,
++                            base::OnceCallback<void(bool)> saved) {
++  is_saving_group_ = true;
++  file_.AsyncCall(&SyncFile::Create)
++      .WithArgs(std::move(contents))
++      .Then(base::BindOnce(
++          [](base::WeakPtr<SyncService> service,
++             base::OnceCallback<void(bool)> saved, bool result) {
++            if (service) {
++              std::move(saved).Run(result);
++            }
++          },
++          weak_factory_.GetWeakPtr(), std::move(saved)));
++}
++
++void SyncService::ForgetGroup(base::OnceClosure done) {
++  file_.AsyncCall(&SyncFile::Delete)
++      .Then(base::BindOnce(
++          [](base::WeakPtr<SyncService> service, base::OnceClosure done,
++             bool deleted) {
++            if (!deleted) {
++              LOG(ERROR) << "Sync: cannot delete the file of a new group";
++            }
++            if (service) {
++              service->is_saving_group_ = false;
++              std::move(done).Run();
++            }
++          },
++          weak_factory_.GetWeakPtr(), std::move(done)));
++}
++
++void SyncService::OnRecovered(SetupCallback callback,
++                              base::expected<void, SetupFailure> result) {
++  recovery_.reset();
++  is_saving_group_ = false;
++  if (result.has_value()) {
++    SetState(SyncState::kLoading);
++    Load();
++  }
++  std::move(callback).Run(result);
++}
++
+ void SyncService::CancelSetup() {
+   // Once it is being saved, it is done.
+   if (!is_saving_group_) {
+     setup_.reset();
++    recovery_.reset();
+     is_setup_busy_ = false;
+   }
+ }
+@@ -345,6 +410,7 @@ void SyncService::TurnOff(base::OnceCallback<void(bool)> done) {
+   // Also ends loading and setup.
+   weak_factory_.InvalidateWeakPtrs();
+   setup_.reset();
++  recovery_.reset();
+   is_setup_busy_ = is_saving_group_ = false;
+   restart_timer_.Stop();
+   StopEngine();
+diff --git a/chrome/browser/stainless_sync/sync_service.h b/chrome/browser/stainless_sync/sync_service.h
+index 241f0c6907fb5152cb63e16318114a91d069c29e..79a10bca0af35370d74a09ffa55af41ece8c8c08 100644
+--- a/chrome/browser/stainless_sync/sync_service.h
++++ b/chrome/browser/stainless_sync/sync_service.h
+@@ -18,6 +18,7 @@
+ #include "base/types/expected.h"
+ #include "chrome/browser/stainless_sync/sync_engine.h"
+ #include "chrome/browser/stainless_sync/sync_file.h"
++#include "chrome/browser/stainless_sync/sync_recovery.h"
+ #include "chrome/browser/stainless_sync/sync_setup.h"
+ #include "chrome/browser/stainless_sync/synced_data.h"
+ #include "components/keyed_service/core/keyed_service.h"
+@@ -45,6 +46,7 @@ class SyncService
+     : public KeyedService,
+       public SyncedData,
+       public SyncEngine::Client,
++      public SyncRecovery::Client,
+       public network::NetworkConnectionTracker::NetworkConnectionObserver {
+  public:
+   using Observer = SyncedData::Observer;
+@@ -124,6 +126,12 @@ class SyncService
+                  std::string code,
+                  std::string name,
+                  SetupCallback callback);
++  // Also only while it is off. See SyncRecovery. CancelSetup() stops it until
++  // it saves the group.
++  void RecoverGroup(std::string_view address,
++                    std::string recovery_key,
++                    std::string name,
++                    SetupCallback callback);
+   void CancelSetup();
+ 
+   // Forgets the group on this Mac. Bookmarks stay. The other devices still list
+@@ -162,6 +170,14 @@ class SyncService
+   void OnJoined(SetupCallback callback,
+                 base::expected<SyncFile::Contents, SetupFailure> contents);
+   void OnGroupSaved(SetupCallback callback, bool saved);
++  bool CanSetUp() const;
++
++  // SyncRecovery::Client:
++  void SaveGroup(SyncFile::Contents contents,
++                 base::OnceCallback<void(bool)> saved) override;
++  void ForgetGroup(base::OnceClosure done) override;
++  void OnRecovered(SetupCallback callback,
++                   base::expected<void, SetupFailure> result);
+ 
+   void Load();
+   void OnLoaded(base::expected<SyncFile::Contents, SyncFile::Error> contents);
+@@ -183,6 +199,7 @@ class SyncService
+   base::OneShotTimer restart_timer_;
+ 
+   std::unique_ptr<SyncSetup> setup_;
++  std::unique_ptr<SyncRecovery> recovery_;
+   bool is_setup_busy_ = false;
+   bool is_saving_group_ = false;
+   // The name that the user chose when joining, for the first engine. Empty for
+diff --git a/chrome/browser/stainless_sync/sync_setup.cc b/chrome/browser/stainless_sync/sync_setup.cc
+index b42d00353c5ee806efa530bde2e178d1389a1eb8..fb161f45dd1407882a9f1544e2fc839c997c36ae 100644
+--- a/chrome/browser/stainless_sync/sync_setup.cc
++++ b/chrome/browser/stainless_sync/sync_setup.cc
+@@ -52,6 +52,17 @@ SyncServer::Signer RequestSigner(DeviceKeys& keys) {
+       base::Unretained(&keys));
+ }
+ 
++SyncFile::Contents NewGroupFile(std::string_view address,
++                                const DeviceKeys& keys,
++                                std::vector<std::vector<uint8_t>> entries) {
++  SyncFile::Contents contents;
++  contents.server = address;
++  contents.keys.sign = Copy(keys.saved().sign);
++  contents.keys.agree = Copy(keys.saved().agree);
++  contents.entries = std::move(entries);
++  return contents;
++}
++
+ SyncSetup::NewRecoveryKey::NewRecoveryKey() = default;
+ SyncSetup::NewRecoveryKey::NewRecoveryKey(NewRecoveryKey&&) = default;
+ SyncSetup::NewRecoveryKey& SyncSetup::NewRecoveryKey::operator=(
+@@ -190,12 +201,7 @@ void SyncSetup::OnLookedFor(DoneCallback callback,
+ }
+ 
+ void SyncSetup::Finish(DoneCallback callback) {
+-  SyncFile::Contents contents;
+-  contents.server = address_;
+-  contents.keys.sign = Copy(keys_->saved().sign);
+-  contents.keys.agree = Copy(keys_->saved().agree);
+-  contents.entries = entries_;
+-  std::move(callback).Run(std::move(contents));
++  std::move(callback).Run(NewGroupFile(address_, *keys_, entries_));
+ }
+ 
+ void SyncSetup::Join(std::string_view address,
+diff --git a/chrome/browser/stainless_sync/sync_setup.h b/chrome/browser/stainless_sync/sync_setup.h
+index b5b8552b616ad8059458034190b6c86aa8033a06..90a36e128a8ffdcaba6c11532e71c44229c7bc32 100644
+--- a/chrome/browser/stainless_sync/sync_setup.h
++++ b/chrome/browser/stainless_sync/sync_setup.h
+@@ -33,6 +33,11 @@ class SyncPlatform;
+ // outlive it.
+ SyncServer::Signer RequestSigner(DeviceKeys& keys);
+ 
++// What a device keeps of a group that it is new in.
++SyncFile::Contents NewGroupFile(std::string_view address,
++                                const DeviceKeys& keys,
++                                std::vector<std::vector<uint8_t>> entries);
++
+ struct SetupFailure {
+   enum class Reason {
+     // This profile syncs already, or something else is still running.
+@@ -49,6 +54,11 @@ struct SetupFailure {
+     kUnknownCode,
+     // Another device used the code.
+     kUsedCode,
++    // The recovery key has a typing mistake.
++    kMistypedKey,
++    // The server does not know the recovery key: it is of another group, or was
++    // replaced.
++    kUnknownKey,
+     // `server_error` says more. kNotAllowed is a wrong invitation.
+     kServer,
+     kCannotSave,
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+index 2046a4c8ebeefd1b58e8fce441da065efa86d1df..5220ef4cdfba6873a2443c424497c7ed231f57fa 100644
+--- a/chrome/browser/stainless_sync/sync_ui.cc
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -165,6 +165,10 @@ const char* Name(SetupFailure::Reason reason) {
+       return "unknown_code";
+     case SetupFailure::Reason::kUsedCode:
+       return "used_code";
++    case SetupFailure::Reason::kMistypedKey:
++      return "mistyped_key";
++    case SetupFailure::Reason::kUnknownKey:
++      return "unknown_key";
+     case SetupFailure::Reason::kServer:
+       return "server";
+     case SetupFailure::Reason::kCannotSave:
+@@ -243,6 +247,7 @@ class SyncHandler final : public content::WebUIMessageHandler,
+     Register("removeDevice", 2, &SyncHandler::RemoveDevice);
+     Register("renameDevice", 2, &SyncHandler::RenameDevice);
+     Register("joinGroup", 4, &SyncHandler::JoinGroup);
++    Register("recoverGroup", 4, &SyncHandler::RecoverGroup);
+     Register("startPairing", 1, &SyncHandler::StartPairing);
+     Register("acceptDevice", 1, &SyncHandler::AcceptDevice);
+     Register("cancelPairing", 1, &SyncHandler::CancelPairing);
+@@ -612,6 +617,17 @@ class SyncHandler final : public content::WebUIMessageHandler,
+                                   callback.Clone()));
+   }
+ 
++  void RecoverGroup(SyncService& sync,
++                    const base::Value& callback,
++                    const base::ListValue& args) {
++    AbandonSetup();
++    setting_up_ = true;
++    sync.RecoverGroup(args[1].GetString(), args[2].GetString(),
++                      ToDeviceName(args[3].GetString()),
++                      base::BindOnce(&SyncHandler::OnJoined, weak_.GetWeakPtr(),
++                                     callback.Clone()));
++  }
++
+   void OnJoined(base::Value callback,
+                 base::expected<void, SetupFailure> result) {
+     setting_up_ = false;
+@@ -708,7 +724,7 @@ class SyncHandler final : public content::WebUIMessageHandler,
+   }
+ 
+   // This page has the recovery key of a group that is not sent yet, or waits to
+-  // join one.
++  // join one or to bring one back.
+   bool setting_up_ = false;
+   // The user asked for a code on this page.
+   bool pairing_ = false;
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index a7f2115eb978a1ef65705f9c71eeaad7612ecdce..99d42738c7ad9755850c7f19472d4b5a6330ede5 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -129,6 +129,13 @@ struct NewEntries {
+   GroupState group;
+ };
+ 
++struct RecoveredGroup {
++  // For the server.
++  array<uint8> entry;
++  // For LoadState(), with all that was read.
++  mojo_base.mojom.BigBuffer state;
++};
++
+ struct CoveredBatch {
+   Id device;
+   uint64 number;
+@@ -407,11 +414,12 @@ interface SyncWorker {
+   ReplaceRecoveryKey(uint64 unix_seconds)
+       => result<EntryWithRecoveryKey, SyncError>;
+ 
+-  // For a device that has only the recovery key. It asks the server with
+-  // SignAsRecoveryKey(), which returns the Authorization header, and first reads
+-  // everything: snapshots of removed devices do not count any more.
+-  // FinishRecovery() makes the entry that adds this device and removes all
+-  // others. After AddEntries() with it, the recovery key is forgotten.
++  // For a device that has only the recovery key. SignAsRecoveryKey() returns the
++  // Authorization header for a request. Snapshots of removed devices do not
++  // count any more, so first load the state and read everything, with
++  // AddEntries() for entries that are new. FinishRecovery() then makes the entry
++  // that adds this device and removes all others. The group here has it at once.
++  // If the server does not take it, start again with a new process.
+   StartRecovery(string recovery_key) => (SyncError? error);
+   SignAsRecoveryKey(string server,
+                     string method,
+@@ -420,8 +428,7 @@ interface SyncWorker {
+                     array<uint8> body) => (string? authorization);
+   LoadEntriesForRecovery(mojo_base.mojom.BigBuffer entries)
+       => result<NewEntries, SyncError>;
+-  FinishRecovery(array<CoveredBatch> last_batches, uint64 unix_seconds)
+-      => result<array<uint8>, SyncError>;
++  FinishRecovery(uint64 unix_seconds) => result<RecoveredGroup, SyncError>;
+ 
+   // Opens what the browser stored, or starts with nothing. Has to come before
+   // the calls below, and returns where to go on reading.
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index ee9a9d00be2c303424e3357991ac45c45ecbf673..9a70ffa0d631126b32e8285e4a1330ceb8254c67 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -422,23 +422,17 @@ void SyncWorker::LoadEntriesForRecovery(
+   AdoptGroup(*std::move(group), *parsed, std::move(callback));
+ }
+ 
+-void SyncWorker::FinishRecovery(
+-    std::vector<mojom::CoveredBatchPtr> last_batches,
+-    uint64_t unix_seconds,
+-    FinishRecoveryCallback callback) {
+-  if (!group_ || !recovery_) {
++void SyncWorker::FinishRecovery(uint64_t unix_seconds,
++                                FinishRecoveryCallback callback) {
++  if (!IsReady() || !recovery_ || group_->IsMember(device_->id())) {
+     std::move(callback).Run(base::unexpected(SyncError::kNotReady));
+     return;
+   }
+-  std::map<Id, uint64_t> numbers;
+-  for (const auto& last : last_batches) {
+-    numbers[last->device] = last->number;
+-  }
+   Change change;
+   change.add_devices = {*device_};
+   for (const auto& [id, record] : group_->records()) {
+     if (!record.removed && record.member.role == Role::kDevice) {
+-      change.remove_devices.emplace_back(id, numbers[id]);
++      change.remove_devices.emplace_back(id, store_->LastBatch(id));
+     }
+   }
+   auto entry = group_->NextEntry(recovery_->id(), *keys_, change, unix_seconds);
+@@ -446,8 +440,34 @@ void SyncWorker::FinishRecovery(
+     std::move(callback).Run(Failed(entry.error()));
+     return;
+   }
+-  const Signature signature = recovery_->Sign(entry->Message());
+-  std::move(callback).Run(Finish(*std::move(entry), signature));
++  entry->signature = recovery_->Sign(entry->Message());
++  Group group = *group_;
++  if (auto applied = group.Apply(*entry); !applied.has_value()) {
++    std::move(callback).Run(Failed(applied.error()));
++    return;
++  }
++  SetGroup(
++      std::move(group),
++      base::BindOnce(
++          // `this` runs the callback.
++          [](SyncWorker* worker, std::vector<uint8_t> entry,
++             FinishRecoveryCallback callback,
++             base::expected<void, SyncError> result) {
++            if (!result.has_value()) {
++              std::move(callback).Run(base::unexpected(result.error()));
++              return;
++            }
++            // The ones of the others do not count any more.
++            worker->store_->RequestSnapshots();
++            auto state = worker->SaveState();
++            if (!state.has_value()) {
++              std::move(callback).Run(base::unexpected(state.error()));
++              return;
++            }
++            std::move(callback).Run(mojom::RecoveredGroup::New(
++                std::move(entry), std::move((*state)->sealed)));
++          },
++          base::Unretained(this), entry->Serialize(), std::move(callback)));
+ }
+ 
+ void SyncWorker::Seal(mojom::Kind kind,
+@@ -1188,7 +1208,6 @@ void SyncWorker::OnAgreed(
+   }
+   group_ = std::move(group);
+   keys_ = *std::move(keys);
+-  recovery_.reset();
+   std::move(callback).Run(base::ok());
+ }
+ 
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index ffedf6a23d4a7dcb13987b59a149566934b1372c..f791b90995a5a53d0734a2bf5b42614859f24e07 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -68,8 +68,7 @@ class SyncWorker : public mojom::SyncWorker {
+                          SignAsRecoveryKeyCallback callback) override;
+   void LoadEntriesForRecovery(mojo_base::BigBuffer entries,
+                               LoadEntriesForRecoveryCallback callback) override;
+-  void FinishRecovery(std::vector<mojom::CoveredBatchPtr> last_batches,
+-                      uint64_t unix_seconds,
++  void FinishRecovery(uint64_t unix_seconds,
+                       FinishRecoveryCallback callback) override;
+   void Seal(mojom::Kind kind,
+             mojom::PositionPtr position,
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index c134267e0dc90facf62b154494474b8f1690579d..b4ff12c5315ea4580419b1066848272a7c406324 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -25,7 +25,13 @@ constexpr uint64_t kNow = 1800000000;
+ 
+ // A device with its worker, which runs in this process here.
+ struct Device {
+-  Device() {
++  Device() { Start(); }
++
++  // Also as if the process ended.
++  void Start() {
++    remote.reset();
++    signer.receiver.reset();
++    worker = std::make_unique<SyncWorker>(remote.BindNewPipeAndPassReceiver());
+     auto public_keys =
+         mojom::PublicKeys::New(keys.member().sign, keys.member().agree);
+     remote->Start(std::move(public_keys),
+@@ -73,7 +79,7 @@ struct Device {
+                                              SecretKey::Random());
+   FakeSigner signer{keys};
+   mojo::Remote<mojom::SyncWorker> remote;
+-  SyncWorker worker{remote.BindNewPipeAndPassReceiver()};
++  std::unique_ptr<SyncWorker> worker;
+ };
+ 
+ // Runs `call` with a callback and returns what the callback gets.
+@@ -441,27 +447,42 @@ TEST_F(StainlessSyncWorkerTest, RecoversWithoutAnyDevice) {
+   const auto loaded = load();
+   ASSERT_TRUE(loaded.has_value());
+   EXPECT_FALSE((*loaded)->group->is_member);
++  const auto finish = [&] {
++    return Get<mojom::RecoveredGroupPtr>([&](auto callback) {
++      third.remote->FinishRecovery(kNow, std::move(callback));
++    });
++  };
++  // It has to read everything first.
++  EXPECT_EQ(finish().error(), SyncError::kNotReady);
++  third.remote->LoadState(std::nullopt, base::DoNothing());
+   EXPECT_EQ((*third.Open(PageAnswer({sealed})))->data.size(), 1u);
+   EXPECT_FALSE(third.Seal(1, content).has_value());
+ 
+-  const auto entry = Get<Bytes>([&](auto callback) {
+-    std::vector<mojom::CoveredBatchPtr> last;
+-    last.push_back(mojom::CoveredBatch::New(first_.keys.id(), 1));
+-    third.remote->FinishRecovery(std::move(last), kNow, std::move(callback));
+-  });
+-  ASSERT_TRUE(entry.has_value());
+-  const auto added = third.Add(EntriesAnswer({*entry}));
+-  ASSERT_TRUE(added.has_value());
+-  EXPECT_TRUE((*added)->group->is_member);
+-  // This device and the recovery key.
+-  EXPECT_EQ((*added)->group->members.size(), 2u);
+-  EXPECT_FALSE(sign());
++  const auto recovered = finish();
++  ASSERT_TRUE(recovered.has_value());
++  const Bytes entry = (*recovered)->entry;
++  EXPECT_EQ(finish().error(), SyncError::kNotReady);
++  // It still signs, to send this.
++  EXPECT_TRUE(sign());
++  // The state is for the new group, in which only this device and the recovery
++  // key are left.
++  entries_.push_back(entry);
++  third.Start();
++  const auto group = third.Load(entries_);
++  ASSERT_TRUE(group.has_value());
++  EXPECT_TRUE((*group)->is_member);
++  EXPECT_EQ((*group)->members.size(), 2u);
+ 
+   EXPECT_TRUE(third.Seal(1, content).has_value());
+-  EXPECT_EQ((*third.Open(PageAnswer({sealed})))->data.size(), 1u);
++  // What it did not read before does not count any more.
++  EXPECT_TRUE((*third.Open(PageAnswer({sealed})))->data.empty());
+   // The old ones are out.
+   const auto after = ToVector(*third.Seal(2, content));
+-  ASSERT_TRUE(first_.Add(EntriesAnswer({*entry})).has_value());
++  EXPECT_TRUE(Get<uint64_t>([&](auto callback) {
++                third.remote->LoadState(std::move((*recovered)->state),
++                                        std::move(callback));
++              }).has_value());
++  ASSERT_TRUE(first_.Add(EntriesAnswer({entry})).has_value());
+   EXPECT_EQ((*first_.Open(PageAnswer({after})))->error, SyncError::kNoKey);
+ }
+ 

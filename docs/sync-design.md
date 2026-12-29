@@ -153,8 +153,11 @@ someone gets the code, they still need step 3.
 part of it back. Stainless looks for the server before it makes the key, and the server hears of the group only after you
 typed that part. If its answer gets lost, trying again works with the same invitation.
 
-**All devices lost:** enter the server's address and the recovery key. The new Mac joins with it, removes the devices
-you name and makes a new epoch.
+**All devices lost:** choose **Or bring everything back** on `stainless://sync`, and enter the server's address and the
+recovery key. The new Mac reads everything, takes the place of all other devices, which are removed, and makes a new
+epoch. It saves what it read before the server hears of it, so nothing is lost if Stainless or the connection ends at
+that moment. If the server then never got the message, sync says that the server does not know this Mac: turn it off and
+enter the key again.
 
 All of this is in the file `Stainless Sync` in the profile's folder: the server's address, what the Secure Enclave needs to
 use its keys, the list of members and the encrypted state. A profile without it starts no process and sends no request.

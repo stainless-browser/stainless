@@ -69,7 +69,8 @@ An entry is valid if all of this is true:
 
 **Before removing a device,** the author applies everything that is on the server, and afterwards it writes new snapshots.
 Snapshots of a removed device do not count any more. With the recovery key, a new device therefore reads everything as
-the recovery key first, and then adds itself and removes the others.
+the recovery key first, and then adds itself and removes the others. It saves all that before it sends the entry, because
+once the server has it, nothing else has what the old snapshots had.
 
 **Who joins checks one thing more:** a paired device has sent the hash of an entry, which must be in the list. With the
 recovery key, that key must be a current member.
