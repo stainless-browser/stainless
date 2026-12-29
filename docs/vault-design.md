@@ -180,6 +180,9 @@ index of all items and their versions.
   items, or more than a quarter and at least 10, it waits for the user's answer. Nothing in the app starts sharing yet.
 - A vault gets the shared keys from another one, after the user agreed on both devices. The worker compares what sync has
   about all vaults with its own, and says what to write and which vaults wait. The browser only moves the bytes.
+- Starting to share, letting a vault in and accepting the device that let this one in each ask for Touch ID or the
+  password. Turning it off does not, and the next merge deletes what sync has about this vault. A copy of the vault on
+  another Mac, for example from a backup, keeps its own.
 - An unknown format or a damaged header is refused, never repaired or reset. A damaged item is reported and
   the others stay usable.
 - Backups and update snapshots copy the file as it is. On another Mac the enclave slot does not work,
