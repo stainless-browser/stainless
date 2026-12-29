@@ -1,13 +1,11 @@
 # Sync protocol
 
-The bytes behind the [sync design](sync-design.md), for anyone who writes a client or a server. Nothing in the app syncs
-yet. The code is the Rust library [`components/sync`](../components/sync/) with the server
+The bytes behind the [sync design](sync-design.md), for anyone who writes a client or a server. The code is the Rust library [`components/sync`](../components/sync/) with the server
 [`components/sync-server`](../components/sync-server/), and
 [`tests/vectors.py`](../components/sync/tests/vectors.py) is a second implementation that makes the test vectors. The
 browser has a third one in C++, `components/stainless_sync` in the Chromium patches.
 
-Ready: members, group keys, batches, snapshots, the requests to the server and pairing. Not decided yet: the content of
-a batch. Until a release syncs, all of this can change without a new version number.
+Ready: all but the records of the vault, of which only the [keys and the items](#items-of-the-vault) are. Until a release syncs, all of this can change without a new version number.
 
 ## Building blocks
 
@@ -279,6 +277,28 @@ read nor change a message, nor send one back as the other.
 2. After a yes it adds the entry with the new member to the list and sends the answer.
 3. The new device reads the list as a member. It must have the entry of the answer, and the new device as a member.
 
+## Items of the vault
+
+Only an open vault reads these. For all others they are bytes inside a record. What the keys are for is in the
+[design](sync-design.md#the-vault).
+
+- **Shared key:** 32 random bytes. Its ID is the first 16 bytes of `hkdf(shared key, "", "Stainless Vault sync 1 key ID")`
+- **Key pair of a vault:** X25519. The private key is
+  `hkdf(32 random bytes of the vault, vault ID, "Stainless Vault sync 1 vault key")`
+- **Wrapped for a vault:** HPKE in base mode with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and AES-256-GCM. The info is
+  `"Stainless Vault sync 1 wrap"`. The additional data is the vault ID, one byte, and the ID of the shared key. The byte
+  is 1 for the key pair of the vault, and 2 for the public key of its recovery slot
+- **Sealed content:** the ID of the shared key, a random nonce of 12 bytes, and the ciphertext of AES-256-GCM. The
+  plaintext is the length of the content in 4 bytes, the content, and zeros up to a multiple of 256 bytes
+
+| Content | Key | Additional data |
+| --- | --- | --- |
+| An item, at most 60 KiB | `hkdf(shared key, "", "Stainless Vault sync 1 item")` | `"Stainless Vault sync 1 item"`, ID of the shared key, ID of the item |
+| The list of vaults that may get the next key, 1 to 64 | `hkdf(shared key, "", "Stainless Vault sync 1 vaults")` | `"Stainless Vault sync 1 vaults"`, ID of the shared key |
+
+An entry of that list is the vault ID, the public key of its key pair and the one of its recovery slot, 80 bytes in all.
+Entries are sorted by vault ID, and each vault is there once.
+
 ## Test vectors
 
 [`vectors.json`](../components/sync/tests/vectors.json) has a group with three devices, two recovery keys and three epochs,
@@ -290,3 +310,6 @@ python3 components/sync/tests/vectors.py
 
 The browser's tests read a copy, `components/stainless_sync/test_vectors.json` in the Chromium patches. A test of
 `components/sync` fails if the two differ.
+
+Those for the items of the vault are in `components/stainless_vault/vault_test_vectors.h` in the same patches, made by
+`vault_test_vectors.py` next to it.

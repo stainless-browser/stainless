@@ -1,0 +1,1283 @@
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 5c39a6da267132665a515036fb49ed89592a845a..a210268d489c718e8614d23efa0720242f4a0aed 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1467,9 +1467,11 @@ if (!is_android) {
+         "StainlessSyncFuzzTest.ReadsAnyEntry",
+         "StainlessSyncFuzzTest.ReadsAnyRecords",
+         "StainlessVaultFuzzTest.ReadsAnyHeader",
++        "StainlessVaultFuzzTest.ReadsAnyImportFile",
+         "StainlessVaultFuzzTest.ReadsAnyItem",
+         "StainlessVaultFuzzTest.ReadsAnyItemContent",
+         "StainlessVaultFuzzTest.ReadsAnyRecoveryKey",
++        "StainlessVaultFuzzTest.ReadsAnySharedData",
+       ]
+       deps = [
+         "//base/test:run_all_unittests",
+diff --git a/components/stainless_vault/BUILD.gn b/components/stainless_vault/BUILD.gn
+index c327750daca8a4fd5ec2917f1d68a93ee7b2999d..a65ebee1bc8a24cce06157138a3ef95b4565de91 100644
+--- a/components/stainless_vault/BUILD.gn
++++ b/components/stainless_vault/BUILD.gn
+@@ -11,8 +11,12 @@ source_set("stainless_vault") {
+     "recovery_key.h",
+     "recovery_key_check.cc",
+     "recovery_key_check.h",
++    "sealing.cc",
++    "sealing.h",
+     "secret.cc",
+     "secret.h",
++    "shared_key.cc",
++    "shared_key.h",
+     "slot.cc",
+     "slot.h",
+     "vault.cc",
+@@ -100,6 +104,7 @@ source_set("unit_tests") {
+     "public/cpp/one_time_code_unittest.cc",
+     "recovery_key_check_unittest.cc",
+     "recovery_key_unittest.cc",
++    "shared_key_unittest.cc",
+     "slot_unittest.cc",
+     "vault_fuzz_unittest.cc",
+     "vault_store_unittest.cc",
+diff --git a/components/stainless_vault/sealing.cc b/components/stainless_vault/sealing.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..95c8f3adac6ea343d4e320079a9a36d65a75ab9e
+--- /dev/null
++++ b/components/stainless_vault/sealing.cc
+@@ -0,0 +1,137 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/sealing.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/numerics/byte_conversions.h"
++#include "crypto/aead.h"
++#include "crypto/hash.h"
++#include "crypto/hpke.h"
++#include "crypto/kdf.h"
++#include "crypto/random.h"
++#include "crypto/secure_util.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr size_t kNonceSize = 12;
++constexpr size_t kLengthSize = 4;
++constexpr size_t kX25519Size = 32;
++constexpr crypto::hpke::HpkeParams kHpke = {
++    crypto::hpke::KemType::kX25519HkdfSha256,
++    crypto::hpke::KdfType::kHkdfSha256, crypto::hpke::AeadType::kAes256Gcm};
++
++}  // namespace
++
++void Append(std::vector<uint8_t>& out, base::span<const uint8_t> bytes) {
++  out.insert(out.end(), bytes.begin(), bytes.end());
++}
++
++SecretKey DeriveKey(const SecretKey& key,
++                    base::span<const uint8_t> salt,
++                    std::string_view label) {
++  auto bytes = crypto::kdf::Hkdf<SecretKey::kSize>(
++      crypto::hash::kSha256, key.bytes(), salt, base::as_byte_span(label));
++  SecretKey derived(bytes);
++  crypto::SecureZeroBuffer(bytes);
++  return derived;
++}
++
++std::vector<uint8_t> Seal(const SecretKey& key,
++                          base::span<const uint8_t> plaintext,
++                          base::span<const uint8_t> context) {
++  std::vector<uint8_t> out(kNonceSize);
++  crypto::RandBytes(out);
++  Append(out, crypto::aead::Seal(crypto::aead::AES_256_GCM, key.bytes(),
++                                 plaintext, out, context));
++  return out;
++}
++
++std::optional<SecretBytes> Open(const SecretKey& key,
++                                base::span<const uint8_t> sealed,
++                                base::span<const uint8_t> context) {
++  if (sealed.size() < kSealOverhead) {
++    return std::nullopt;
++  }
++  auto plaintext = crypto::aead::Open(crypto::aead::AES_256_GCM, key.bytes(),
++                                      sealed.subspan(kNonceSize),
++                                      sealed.first(kNonceSize), context);
++  if (!plaintext) {
++    return std::nullopt;
++  }
++  return TakeSecret(*plaintext);
++}
++
++SecretBytes Pad(base::span<const uint8_t> content) {
++  const size_t size = kLengthSize + content.size();
++  SecretBytes padded((size + kPadding - 1) / kPadding * kPadding);
++  auto [length, rest] = base::span(padded).split_at<kLengthSize>();
++  length.copy_from(base::U32ToBigEndian(static_cast<uint32_t>(content.size())));
++  rest.copy_prefix_from(content);
++  return padded;
++}
++
++std::optional<SecretBytes> Unpad(const SecretBytes& padded) {
++  if (padded.size() < kLengthSize || padded.size() % kPadding != 0) {
++    return std::nullopt;
++  }
++  const auto [length, rest] = base::span(padded).split_at<kLengthSize>();
++  const size_t size = base::U32FromBigEndian(length);
++  if (size > rest.size() || rest.size() - size >= kPadding ||
++      std::ranges::any_of(rest.subspan(size),
++                          [](uint8_t byte) { return byte != 0; })) {
++    return std::nullopt;
++  }
++  const auto content = rest.first(size);
++  return SecretBytes(content.begin(), content.end());
++}
++
++std::optional<std::vector<uint8_t>> WrapKey(
++    base::span<const uint8_t> public_key,
++    const SecretKey& key,
++    std::string_view label,
++    base::span<const uint8_t> context) {
++  const auto point = public_key.to_fixed_extent<kX25519Size>();
++  if (!point) {
++    return std::nullopt;
++  }
++  return crypto::hpke::Seal(
++      kHpke, crypto::keypair::PublicKey::FromX25519PublicKey(*point),
++      key.bytes(), base::as_byte_span(label), context);
++}
++
++std::optional<SecretKey> UnwrapKey(
++    const crypto::keypair::PrivateKey& private_key,
++    base::span<const uint8_t> wrapped,
++    std::string_view label,
++    base::span<const uint8_t> context) {
++  return TakeKey(crypto::hpke::Open(kHpke, private_key, wrapped,
++                                    base::as_byte_span(label), context));
++}
++
++std::optional<SecretKey> TakeKey(std::optional<std::vector<uint8_t>> bytes) {
++  if (!bytes) {
++    return std::nullopt;
++  }
++  std::optional<SecretKey> key;
++  if (bytes->size() == SecretKey::kSize) {
++    key.emplace(base::span(*bytes).to_fixed_extent<SecretKey::kSize>().value());
++  }
++  crypto::SecureZeroBuffer(*bytes);
++  return key;
++}
++
++crypto::keypair::PrivateKey DeriveX25519Key(const SecretKey& secret,
++                                            base::span<const uint8_t> salt,
++                                            base::span<const uint8_t> info) {
++  auto scalar = crypto::kdf::Hkdf<kX25519Size>(crypto::hash::kSha256,
++                                               secret.bytes(), salt, info);
++  auto key = crypto::keypair::PrivateKey::FromX25519PrivateKey(scalar);
++  crypto::SecureZeroBuffer(scalar);
++  return key;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/sealing.h b/components/stainless_vault/sealing.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..96673e827addfcef001eafa15e52302796c1eaa9
+--- /dev/null
++++ b/components/stainless_vault/sealing.h
+@@ -0,0 +1,64 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_SEALING_H_
++#define COMPONENTS_STAINLESS_VAULT_SEALING_H_
++
++#include <cstdint>
++#include <optional>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_vault/secret.h"
++#include "crypto/keypair.h"
++
++namespace stainless_vault {
++
++// Parts of the formats of the vault and of its synced items.
++
++// What Seal() and Pad() add at most.
++inline constexpr size_t kSealOverhead = 12 + 16;
++inline constexpr size_t kPadding = 256;
++
++void Append(std::vector<uint8_t>& out, base::span<const uint8_t> bytes);
++
++SecretKey DeriveKey(const SecretKey& key,
++                    base::span<const uint8_t> salt,
++                    std::string_view label);
++
++// AES-256-GCM with a random nonce, which comes first.
++std::vector<uint8_t> Seal(const SecretKey& key,
++                          base::span<const uint8_t> plaintext,
++                          base::span<const uint8_t> context);
++std::optional<SecretBytes> Open(const SecretKey& key,
++                                base::span<const uint8_t> sealed,
++                                base::span<const uint8_t> context);
++
++// Hides the exact size: length, content, zeros up to a multiple of kPadding.
++SecretBytes Pad(base::span<const uint8_t> content);
++std::optional<SecretBytes> Unpad(const SecretBytes& padded);
++
++// Encrypts `key` with HPKE for the X25519 key `public_key`. Returns nothing if
++// that is not a valid one.
++std::optional<std::vector<uint8_t>> WrapKey(
++    base::span<const uint8_t> public_key,
++    const SecretKey& key,
++    std::string_view label,
++    base::span<const uint8_t> context);
++std::optional<SecretKey> UnwrapKey(
++    const crypto::keypair::PrivateKey& private_key,
++    base::span<const uint8_t> wrapped,
++    std::string_view label,
++    base::span<const uint8_t> context);
++
++// Copies a key of the right size, and clears `bytes`.
++std::optional<SecretKey> TakeKey(std::optional<std::vector<uint8_t>> bytes);
++
++// The X25519 key that belongs to a secret.
++crypto::keypair::PrivateKey DeriveX25519Key(const SecretKey& secret,
++                                            base::span<const uint8_t> salt,
++                                            base::span<const uint8_t> info);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_SEALING_H_
+diff --git a/components/stainless_vault/shared_key.cc b/components/stainless_vault/shared_key.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e0a7594a2b12bfaeb2b16480050874915c75315
+--- /dev/null
++++ b/components/stainless_vault/shared_key.cc
+@@ -0,0 +1,237 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/shared_key.h"
++
++#include <algorithm>
++#include <string_view>
++#include <utility>
++
++#include "components/stainless_vault/sealing.h"
++
++namespace stainless_vault {
++
++namespace {
++
++constexpr std::string_view kIdLabel = "Stainless Vault sync 1 key ID";
++constexpr std::string_view kVaultKeyLabel = "Stainless Vault sync 1 vault key";
++constexpr std::string_view kWrapLabel = "Stainless Vault sync 1 wrap";
++constexpr std::string_view kItemLabel = "Stainless Vault sync 1 item";
++constexpr std::string_view kVaultsLabel = "Stainless Vault sync 1 vaults";
++
++constexpr size_t kPublicKeySize = 32;
++constexpr size_t kVaultEntrySize = sizeof(VaultId) + 2 * kPublicKeySize;
++
++enum class WrappedFor : uint8_t { kVault = 1, kRecoveryKey = 2 };
++
++SharedKeyId MakeId(const SecretKey& key) {
++  const SecretKey bytes = DeriveKey(key, {}, kIdLabel);
++  SharedKeyId id;
++  base::span(id).copy_from(bytes.bytes().first<sizeof(SharedKeyId)>());
++  return id;
++}
++
++crypto::keypair::PrivateKey VaultPrivateKey(const VaultId& vault_id,
++                                            const SecretKey& secret) {
++  return DeriveX25519Key(secret, vault_id, base::as_byte_span(kVaultKeyLabel));
++}
++
++std::vector<uint8_t> WrapContext(const VaultId& vault_id,
++                                 WrappedFor wrapped_for,
++                                 const SharedKeyId& id) {
++  std::vector<uint8_t> context(vault_id.begin(), vault_id.end());
++  context.push_back(static_cast<uint8_t>(wrapped_for));
++  Append(context, id);
++  return context;
++}
++
++// All parts after the label have a fixed size.
++std::vector<uint8_t> SealContext(std::string_view label,
++                                 const SharedKeyId& key_id,
++                                 base::span<const uint8_t> item_id) {
++  std::vector<uint8_t> context(label.begin(), label.end());
++  Append(context, key_id);
++  Append(context, item_id);
++  return context;
++}
++
++std::vector<uint8_t> SealWithId(const SharedKeyId& key_id,
++                                const SecretKey& key,
++                                base::span<const uint8_t> content,
++                                base::span<const uint8_t> context) {
++  std::vector<uint8_t> out(key_id.begin(), key_id.end());
++  Append(out, Seal(key, Pad(content), context));
++  return out;
++}
++
++std::optional<SecretBytes> OpenWithId(const SharedKeyId& key_id,
++                                      const SecretKey& key,
++                                      base::span<const uint8_t> sealed,
++                                      base::span<const uint8_t> context) {
++  if (SealedWith(sealed) != key_id) {
++    return std::nullopt;
++  }
++  const auto padded = Open(key, sealed.subspan(key_id.size()), context);
++  return padded ? Unpad(*padded) : std::nullopt;
++}
++
++std::optional<SharedKey> UnwrapFor(const VaultId& vault_id,
++                                   WrappedFor wrapped_for,
++                                   const crypto::keypair::PrivateKey& key,
++                                   const SharedKeyId& id,
++                                   base::span<const uint8_t> wrapped) {
++  std::optional<SecretKey> bytes = UnwrapKey(
++      key, wrapped, kWrapLabel, WrapContext(vault_id, wrapped_for, id));
++  if (!bytes) {
++    return std::nullopt;
++  }
++  SharedKey shared(std::move(*bytes));
++  return shared.id() == id ? std::make_optional(std::move(shared))
++                           : std::nullopt;
++}
++
++// Sorted by vault, each one once.
++bool IsVaultListAllowed(const std::vector<SharingVault>& vaults) {
++  return !vaults.empty() && vaults.size() <= kMaxSharingVaults &&
++         std::ranges::adjacent_find(vaults, std::ranges::greater_equal(),
++                                    &SharingVault::vault_id) == vaults.end();
++}
++
++}  // namespace
++
++std::optional<SharingVault> MakeSharingVault(const VaultId& vault_id,
++                                             const SecretKey& secret,
++                                             const SlotKey& recovery) {
++  if (recovery.type != SlotType::kRecovery ||
++      recovery.public_key.size() != kPublicKeySize) {
++    return std::nullopt;
++  }
++  SharingVault vault;
++  vault.vault_id = vault_id;
++  vault.public_key = VaultPrivateKey(vault_id, secret).ToX25519PublicKey();
++  base::span(vault.recovery_public_key).copy_from(recovery.public_key);
++  return vault;
++}
++
++WrappedSharedKey::WrappedSharedKey() = default;
++WrappedSharedKey::WrappedSharedKey(const WrappedSharedKey&) = default;
++WrappedSharedKey::WrappedSharedKey(WrappedSharedKey&&) = default;
++WrappedSharedKey& WrappedSharedKey::operator=(const WrappedSharedKey&) =
++    default;
++WrappedSharedKey& WrappedSharedKey::operator=(WrappedSharedKey&&) = default;
++WrappedSharedKey::~WrappedSharedKey() = default;
++
++SharedKey::SharedKey(SecretKey key)
++    : key_(std::move(key)),
++      id_(MakeId(key_)),
++      item_key_(DeriveKey(key_, {}, kItemLabel)),
++      vaults_key_(DeriveKey(key_, {}, kVaultsLabel)) {}
++SharedKey::SharedKey(SharedKey&&) = default;
++SharedKey& SharedKey::operator=(SharedKey&&) = default;
++SharedKey::~SharedKey() = default;
++
++// static
++SharedKey SharedKey::Random() {
++  return SharedKey(SecretKey::Random());
++}
++
++// static
++std::optional<SharedKey> SharedKey::Unwrap(const VaultId& vault_id,
++                                           const SecretKey& secret,
++                                           const WrappedSharedKey& wrapped) {
++  return UnwrapFor(vault_id, WrappedFor::kVault,
++                   VaultPrivateKey(vault_id, secret), wrapped.id,
++                   wrapped.for_vault);
++}
++
++// static
++std::optional<SharedKey> SharedKey::UnwrapWithRecoveryKey(
++    const VaultId& vault_id,
++    const SecretKey& recovery_key,
++    const WrappedSharedKey& wrapped) {
++  return UnwrapFor(vault_id, WrappedFor::kRecoveryKey,
++                   RecoveryPrivateKey(vault_id, recovery_key), wrapped.id,
++                   wrapped.for_recovery_key);
++}
++
++std::optional<WrappedSharedKey> SharedKey::Wrap(
++    const SharingVault& vault) const {
++  auto for_vault =
++      WrapKey(vault.public_key, key_, kWrapLabel,
++              WrapContext(vault.vault_id, WrappedFor::kVault, id_));
++  auto for_recovery_key =
++      WrapKey(vault.recovery_public_key, key_, kWrapLabel,
++              WrapContext(vault.vault_id, WrappedFor::kRecoveryKey, id_));
++  if (!for_vault || !for_recovery_key) {
++    return std::nullopt;
++  }
++  WrappedSharedKey wrapped;
++  wrapped.id = id_;
++  wrapped.for_vault = std::move(*for_vault);
++  wrapped.for_recovery_key = std::move(*for_recovery_key);
++  return wrapped;
++}
++
++std::optional<std::vector<uint8_t>> SharedKey::SealVaults(
++    std::vector<SharingVault> vaults) const {
++  std::ranges::sort(vaults);
++  if (!IsVaultListAllowed(vaults)) {
++    return std::nullopt;
++  }
++  std::vector<uint8_t> entries;
++  entries.reserve(vaults.size() * kVaultEntrySize);
++  for (const SharingVault& vault : vaults) {
++    Append(entries, vault.vault_id);
++    Append(entries, vault.public_key);
++    Append(entries, vault.recovery_public_key);
++  }
++  return SealWithId(id_, vaults_key_, entries,
++                    SealContext(kVaultsLabel, id_, {}));
++}
++
++std::optional<std::vector<SharingVault>> SharedKey::OpenVaults(
++    base::span<const uint8_t> sealed) const {
++  const auto entries =
++      OpenWithId(id_, vaults_key_, sealed, SealContext(kVaultsLabel, id_, {}));
++  if (!entries || entries->size() % kVaultEntrySize != 0) {
++    return std::nullopt;
++  }
++  std::vector<SharingVault> vaults;
++  for (base::span<const uint8_t> rest(*entries); !rest.empty();
++       rest = rest.subspan(kVaultEntrySize)) {
++    SharingVault& vault = vaults.emplace_back();
++    base::span(vault.vault_id).copy_from(rest.first<sizeof(VaultId)>());
++    base::span(vault.public_key)
++        .copy_from(rest.subspan<sizeof(VaultId), kPublicKeySize>());
++    base::span(vault.recovery_public_key)
++        .copy_from(
++            rest.subspan<sizeof(VaultId) + kPublicKeySize, kPublicKeySize>());
++  }
++  return IsVaultListAllowed(vaults) ? std::make_optional(std::move(vaults))
++                                    : std::nullopt;
++}
++
++std::optional<std::vector<uint8_t>> SharedKey::SealItem(
++    const ItemId& id,
++    base::span<const uint8_t> content) const {
++  if (content.size() > kMaxSyncedItemSize) {
++    return std::nullopt;
++  }
++  return SealWithId(id_, item_key_, content, SealContext(kItemLabel, id_, id));
++}
++
++std::optional<SecretBytes> SharedKey::OpenItem(
++    const ItemId& id,
++    base::span<const uint8_t> sealed) const {
++  return OpenWithId(id_, item_key_, sealed, SealContext(kItemLabel, id_, id));
++}
++
++std::optional<SharedKeyId> SealedWith(base::span<const uint8_t> sealed) {
++  if (sealed.size() < sizeof(SharedKeyId)) {
++    return std::nullopt;
++  }
++  SharedKeyId id;
++  base::span(id).copy_from(sealed.first<sizeof(SharedKeyId)>());
++  return id;
++}
++
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/shared_key.h b/components/stainless_vault/shared_key.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..debc55e9b10871d65996272ea8a28fd19ef2b8a0
+--- /dev/null
++++ b/components/stainless_vault/shared_key.h
+@@ -0,0 +1,117 @@
++// Copyright 2026 Synctune Open
++
++#ifndef COMPONENTS_STAINLESS_VAULT_SHARED_KEY_H_
++#define COMPONENTS_STAINLESS_VAULT_SHARED_KEY_H_
++
++#include <array>
++#include <compare>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "components/stainless_vault/secret.h"
++#include "components/stainless_vault/slot.h"
++#include "components/stainless_vault/vault.h"
++
++namespace stainless_vault {
++
++// How vaults on several devices share their items. docs/sync-design.md has the
++// reasons, and docs/sync-protocol.md the bytes.
++//
++// Each vault keeps its own keys. The shared key only encrypts what is synced,
++// and leaves a vault only wrapped for another one that the user let in.
++
++// The largest content of an item that can be synced.
++inline constexpr size_t kMaxSyncedItemSize = 60 * 1024;
++inline constexpr size_t kMaxSharingVaults = 64;
++
++using SharedKeyId = std::array<uint8_t, 16>;
++
++// A vault that takes part, by its public keys.
++struct SharingVault {
++  auto operator<=>(const SharingVault&) const = default;
++
++  VaultId vault_id = {};
++  // Of the vault's own secret for this.
++  std::array<uint8_t, 32> public_key = {};
++  // Of its recovery slot.
++  std::array<uint8_t, 32> recovery_public_key = {};
++};
++
++// `secret` is random and stays in the vault. Returns nothing if `recovery` is
++// not a recovery slot.
++std::optional<SharingVault> MakeSharingVault(const VaultId& vault_id,
++                                             const SecretKey& secret,
++                                             const SlotKey& recovery);
++
++// A shared key for one vault. All of it can be public.
++struct WrappedSharedKey {
++  WrappedSharedKey();
++  WrappedSharedKey(const WrappedSharedKey&);
++  WrappedSharedKey(WrappedSharedKey&&);
++  WrappedSharedKey& operator=(const WrappedSharedKey&);
++  WrappedSharedKey& operator=(WrappedSharedKey&&);
++  ~WrappedSharedKey();
++
++  SharedKeyId id = {};
++  std::vector<uint8_t> for_vault;
++  std::vector<uint8_t> for_recovery_key;
++};
++
++class SharedKey {
++ public:
++  static SharedKey Random();
++  // With the vault's own secret, or with its recovery key.
++  static std::optional<SharedKey> Unwrap(const VaultId& vault_id,
++                                         const SecretKey& secret,
++                                         const WrappedSharedKey& wrapped);
++  static std::optional<SharedKey> UnwrapWithRecoveryKey(
++      const VaultId& vault_id,
++      const SecretKey& recovery_key,
++      const WrappedSharedKey& wrapped);
++
++  explicit SharedKey(SecretKey key);
++  SharedKey(SharedKey&&);
++  SharedKey& operator=(SharedKey&&);
++  ~SharedKey();
++
++  // Comes from the key, so nobody can give another key the same ID.
++  const SharedKeyId& id() const { return id_; }
++  // For the vault to keep.
++  const SecretKey& key() const { return key_; }
++
++  // Only for a vault that the user let in. Returns nothing if one of its public
++  // keys is not valid.
++  std::optional<WrappedSharedKey> Wrap(const SharingVault& vault) const;
++
++  // The vaults that a next key may be wrapped for. Only a vault that has this
++  // key can write the list, so a device cannot add itself.
++  //
++  // Returns nothing for more than kMaxSharingVaults, or the same vault twice.
++  std::optional<std::vector<uint8_t>> SealVaults(
++      std::vector<SharingVault> vaults) const;
++  std::optional<std::vector<SharingVault>> OpenVaults(
++      base::span<const uint8_t> sealed) const;
++
++  // Returns nothing if the content is larger than kMaxSyncedItemSize.
++  std::optional<std::vector<uint8_t>> SealItem(
++      const ItemId& id,
++      base::span<const uint8_t> content) const;
++  // Returns nothing if the item was changed, or is for another key or ID.
++  std::optional<SecretBytes> OpenItem(const ItemId& id,
++                                      base::span<const uint8_t> sealed) const;
++
++ private:
++  SecretKey key_;
++  SharedKeyId id_;
++  SecretKey item_key_;
++  SecretKey vaults_key_;
++};
++
++// Which key a synced item or a list of vaults is sealed with.
++std::optional<SharedKeyId> SealedWith(base::span<const uint8_t> sealed);
++
++}  // namespace stainless_vault
++
++#endif  // COMPONENTS_STAINLESS_VAULT_SHARED_KEY_H_
+diff --git a/components/stainless_vault/shared_key_unittest.cc b/components/stainless_vault/shared_key_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..de7080c43de114db18bcbd3091cd49d9d1adbefe
+--- /dev/null
++++ b/components/stainless_vault/shared_key_unittest.cc
+@@ -0,0 +1,253 @@
++// Copyright 2026 Synctune Open
++
++#include "components/stainless_vault/shared_key.h"
++
++#include <string_view>
++
++#include "base/containers/to_vector.h"
++#include "base/strings/string_number_conversions.h"
++#include "components/stainless_vault/sealing.h"
++#include "components/stainless_vault/vault_test_vectors.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vault {
++namespace {
++
++constexpr VaultId kVaultId = {1, 2, 3};
++constexpr VaultId kOtherVaultId = {3, 2, 1};
++constexpr ItemId kItemId = {4, 5, 6};
++
++std::vector<uint8_t> Hex(std::string_view text) {
++  std::vector<uint8_t> bytes;
++  CHECK(base::HexStringToBytes(text, &bytes));
++  return bytes;
++}
++
++template <size_t N>
++std::array<uint8_t, N> HexArray(std::string_view text) {
++  std::array<uint8_t, N> bytes;
++  CHECK(base::HexStringToSpan(text, bytes));
++  return bytes;
++}
++
++SecretKey HexKey(std::string_view text) {
++  return SecretKey(HexArray<32>(text));
++}
++
++// A vault with everything that it needs to take part.
++struct TestVault {
++  explicit TestVault(const VaultId& id)
++      : id(id),
++        sharing(
++            *MakeSharingVault(id, secret, MakeRecoverySlotKey(id, recovery))) {}
++
++  VaultId id;
++  SecretKey secret = SecretKey::Random();
++  SecretKey recovery = SecretKey::Random();
++  SharingVault sharing;
++};
++
++TEST(StainlessVaultSharedKeyTest, KnownAnswers) {
++  const auto vault_id = HexArray<16>(vectors::kVaultId);
++  const SecretKey secret = HexKey(vectors::kVaultSecret);
++  const SecretKey recovery = HexKey(vectors::kRecoveryKey);
++  const SharedKey key(HexKey(vectors::kSharedKey));
++  EXPECT_EQ(key.id(), HexArray<16>(vectors::kSharedKeyId));
++
++  const auto vault = MakeSharingVault(vault_id, secret,
++                                      MakeRecoverySlotKey(vault_id, recovery));
++  ASSERT_TRUE(vault);
++  EXPECT_EQ(vault->public_key, HexArray<32>(vectors::kSharingPublicKey));
++  EXPECT_EQ(vault->recovery_public_key,
++            HexArray<32>(vectors::kRecoveryPublicKey));
++
++  WrappedSharedKey wrapped;
++  wrapped.id = key.id();
++  wrapped.for_vault = Hex(vectors::kSharedForVault);
++  wrapped.for_recovery_key = Hex(vectors::kSharedForRecoveryKey);
++  const auto by_vault = SharedKey::Unwrap(vault_id, secret, wrapped);
++  ASSERT_TRUE(by_vault);
++  EXPECT_EQ(by_vault->key().bytes(), key.key().bytes());
++  const auto by_recovery_key =
++      SharedKey::UnwrapWithRecoveryKey(vault_id, recovery, wrapped);
++  ASSERT_TRUE(by_recovery_key);
++  EXPECT_EQ(by_recovery_key->key().bytes(), key.key().bytes());
++
++  EXPECT_EQ(key.OpenVaults(Hex(vectors::kSharedVaults)),
++            std::vector<SharingVault>{*vault});
++  const auto item =
++      key.OpenItem(HexArray<16>(vectors::kItemId), Hex(vectors::kSharedItem));
++  ASSERT_TRUE(item);
++  EXPECT_EQ(base::as_string_view(*item), "synthetic note");
++}
++
++TEST(StainlessVaultSharedKeyTest, OnlyOpensForTheVaultItIsFor) {
++  const TestVault vault(kVaultId);
++  const TestVault other(kOtherVaultId);
++  const SharedKey key = SharedKey::Random();
++  const auto wrapped = key.Wrap(vault.sharing);
++  ASSERT_TRUE(wrapped);
++
++  EXPECT_TRUE(SharedKey::Unwrap(kVaultId, vault.secret, *wrapped));
++  EXPECT_TRUE(
++      SharedKey::UnwrapWithRecoveryKey(kVaultId, vault.recovery, *wrapped));
++  // Not with the other vault's keys, its ID, or one key in place of the other.
++  EXPECT_FALSE(SharedKey::Unwrap(kVaultId, other.secret, *wrapped));
++  EXPECT_FALSE(SharedKey::Unwrap(kOtherVaultId, vault.secret, *wrapped));
++  EXPECT_FALSE(SharedKey::Unwrap(kVaultId, vault.recovery, *wrapped));
++  EXPECT_FALSE(
++      SharedKey::UnwrapWithRecoveryKey(kVaultId, vault.secret, *wrapped));
++  EXPECT_FALSE(SharedKey::UnwrapWithRecoveryKey(kOtherVaultId, vault.recovery,
++                                                *wrapped));
++
++  WrappedSharedKey swapped = *wrapped;
++  std::swap(swapped.for_vault, swapped.for_recovery_key);
++  EXPECT_FALSE(SharedKey::Unwrap(kVaultId, vault.secret, swapped));
++  EXPECT_FALSE(
++      SharedKey::UnwrapWithRecoveryKey(kVaultId, vault.recovery, swapped));
++}
++
++TEST(StainlessVaultSharedKeyTest, FindsAnyChangeOfAWrappedKey) {
++  const TestVault vault(kVaultId);
++  const auto wrapped = SharedKey::Random().Wrap(vault.sharing);
++  ASSERT_TRUE(wrapped);
++  WrappedSharedKey other_id = *wrapped;
++  other_id.id[0] ^= 1;
++  EXPECT_FALSE(SharedKey::Unwrap(kVaultId, vault.secret, other_id));
++  for (size_t i = 0; i < wrapped->for_vault.size(); ++i) {
++    WrappedSharedKey changed = *wrapped;
++    changed.for_vault[i] ^= 1;
++    EXPECT_FALSE(SharedKey::Unwrap(kVaultId, vault.secret, changed)) << i;
++  }
++}
++
++// Whoever wraps a key could claim the ID of another one.
++TEST(StainlessVaultSharedKeyTest, ChecksThatTheIdBelongsToTheKey) {
++  const TestVault vault(kVaultId);
++  const SharedKey key = SharedKey::Random();
++  WrappedSharedKey wrapped;
++  wrapped.id = SharedKey::Random().id();
++  std::vector<uint8_t> context(kVaultId.begin(), kVaultId.end());
++  context.push_back(1);
++  Append(context, wrapped.id);
++  wrapped.for_vault = *WrapKey(vault.sharing.public_key, key.key(),
++                               "Stainless Vault sync 1 wrap", context);
++  EXPECT_FALSE(SharedKey::Unwrap(kVaultId, vault.secret, wrapped));
++}
++
++TEST(StainlessVaultSharedKeyTest, RefusesInvalidPublicKeys) {
++  const TestVault vault(kVaultId);
++  const SharedKey key = SharedKey::Random();
++  // A point that makes the agreed secret zero for everyone.
++  SharingVault zero = vault.sharing;
++  zero.public_key = {};
++  EXPECT_FALSE(key.Wrap(zero));
++  zero = vault.sharing;
++  zero.recovery_public_key = {};
++  EXPECT_FALSE(key.Wrap(zero));
++
++  SlotKey slot = MakeRecoverySlotKey(kVaultId, vault.recovery);
++  slot.type = SlotType::kPassphrase;
++  EXPECT_FALSE(MakeSharingVault(kVaultId, vault.secret, slot));
++  slot.type = SlotType::kRecovery;
++  slot.public_key.pop_back();
++  EXPECT_FALSE(MakeSharingVault(kVaultId, vault.secret, slot));
++}
++
++TEST(StainlessVaultSharedKeyTest, OnlyTheKeyWritesTheListOfVaults) {
++  const TestVault vault(kVaultId);
++  const TestVault other(kOtherVaultId);
++  const SharedKey key = SharedKey::Random();
++  const auto sealed = key.SealVaults({other.sharing, vault.sharing});
++  ASSERT_TRUE(sealed);
++  EXPECT_EQ(key.OpenVaults(*sealed),
++            (std::vector<SharingVault>{vault.sharing, other.sharing}));
++  EXPECT_FALSE(SharedKey::Random().OpenVaults(*sealed));
++  for (size_t i = 0; i < sealed->size(); ++i) {
++    std::vector<uint8_t> changed = *sealed;
++    changed[i] ^= 1;
++    EXPECT_FALSE(key.OpenVaults(changed)) << i;
++  }
++  // An item is not a list.
++  const auto item = key.SealItem({}, std::vector<uint8_t>(80));
++  ASSERT_TRUE(item);
++  EXPECT_FALSE(key.OpenVaults(*item));
++}
++
++TEST(StainlessVaultSharedKeyTest, ListsHaveEachVaultOnce) {
++  const TestVault vault(kVaultId);
++  const SharedKey key = SharedKey::Random();
++  EXPECT_FALSE(key.SealVaults({}));
++  SharingVault other_keys = vault.sharing;
++  other_keys.public_key[0] ^= 1;
++  EXPECT_FALSE(key.SealVaults({vault.sharing, other_keys}));
++
++  std::vector<SharingVault> vaults(kMaxSharingVaults, vault.sharing);
++  for (size_t i = 0; i < vaults.size(); ++i) {
++    vaults[i].vault_id[15] = static_cast<uint8_t>(i);
++  }
++  const auto sealed = key.SealVaults(vaults);
++  ASSERT_TRUE(sealed);
++  EXPECT_EQ(key.OpenVaults(*sealed), vaults);
++  vaults.push_back(vault.sharing);
++  vaults.back().vault_id[15] = kMaxSharingVaults;
++  EXPECT_FALSE(key.SealVaults(vaults));
++}
++
++TEST(StainlessVaultSharedKeyTest, ItemsAreBoundToTheirIdAndKey) {
++  const SharedKey key = SharedKey::Random();
++  const std::vector<uint8_t> content = {1, 2, 3};
++  const auto sealed = key.SealItem(kItemId, content);
++  ASSERT_TRUE(sealed);
++  EXPECT_EQ(SealedWith(*sealed), key.id());
++  const auto opened = key.OpenItem(kItemId, *sealed);
++  ASSERT_TRUE(opened);
++  EXPECT_EQ(base::ToVector(*opened), content);
++
++  EXPECT_FALSE(key.OpenItem({}, *sealed));
++  EXPECT_FALSE(SharedKey::Random().OpenItem(kItemId, *sealed));
++  for (size_t i = 0; i < sealed->size(); ++i) {
++    std::vector<uint8_t> changed = *sealed;
++    changed[i] ^= 1;
++    EXPECT_FALSE(key.OpenItem(kItemId, changed)) << i;
++  }
++  for (size_t size = 0; size < sealed->size(); ++size) {
++    EXPECT_FALSE(key.OpenItem(kItemId, base::span(*sealed).first(size)));
++  }
++}
++
++TEST(StainlessVaultSharedKeyTest, HidesTheExactSizeAndLimitsIt) {
++  const SharedKey key = SharedKey::Random();
++  const auto size_of = [&](size_t size) {
++    const auto sealed = key.SealItem(kItemId, std::vector<uint8_t>(size));
++    return sealed ? sealed->size() : 0;
++  };
++  EXPECT_EQ(size_of(0), size_of(252));
++  EXPECT_EQ(size_of(0) + 256, size_of(253));
++  EXPECT_NE(size_of(kMaxSyncedItemSize), 0u);
++  // What a record of sync can hold.
++  EXPECT_LE(size_of(kMaxSyncedItemSize), 64u * 1024);
++  EXPECT_EQ(size_of(kMaxSyncedItemSize + 1), 0u);
++}
++
++TEST(StainlessVaultSharedKeyTest, UnpadsOnlyWhatPadMakes) {
++  const std::vector<uint8_t> content = {1, 2, 3};
++  const SecretBytes padded = Pad(content);
++  EXPECT_EQ(base::ToVector(*Unpad(padded)), content);
++  SecretBytes changed = padded;
++  changed.back() = 1;
++  EXPECT_FALSE(Unpad(changed));
++  // Larger than needed, too small, and a length beyond the end.
++  changed = padded;
++  changed.resize(2 * kPadding);
++  EXPECT_FALSE(Unpad(changed));
++  changed.resize(kPadding - 1);
++  EXPECT_FALSE(Unpad(changed));
++  EXPECT_FALSE(Unpad({}));
++  changed = padded;
++  changed[0] = 0xff;
++  EXPECT_FALSE(Unpad(changed));
++}
++
++}  // namespace
++}  // namespace stainless_vault
+diff --git a/components/stainless_vault/slot.cc b/components/stainless_vault/slot.cc
+index 34c4f8aabb58a43e69c71bb2b0827900ad88e8ff..40967e2b565315fe3fcca8dcb4bd1ea2983a3e28 100644
+--- a/components/stainless_vault/slot.cc
++++ b/components/stainless_vault/slot.cc
+@@ -7,9 +7,9 @@
+ 
+ #include "base/compiler_specific.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "components/stainless_vault/sealing.h"
+ #include "crypto/aead.h"
+ #include "crypto/hash.h"
+-#include "crypto/hpke.h"
+ #include "crypto/kdf.h"
+ #include "crypto/kex.h"
+ #include "crypto/keypair.h"
+@@ -24,10 +24,6 @@ namespace {
+ 
+ constexpr std::string_view kSlotKeyLabel = "Stainless Vault 1 slot key";
+ constexpr std::string_view kSlotWrapLabel = "Stainless Vault 1 slot wrap";
+-constexpr crypto::hpke::HpkeParams kHpke = {
+-    crypto::hpke::KemType::kX25519HkdfSha256,
+-    crypto::hpke::KdfType::kHkdfSha256, crypto::hpke::AeadType::kAes256Gcm};
+-constexpr size_t kX25519Size = 32;
+ constexpr size_t kP256PointSize = 65;
+ constexpr size_t kNonceSize = 12;
+ constexpr uint64_t kMaxScryptMemory = 1024 * 1024 * 1024;
+@@ -44,11 +40,7 @@ crypto::keypair::PrivateKey SlotPrivateKey(const VaultId& vault_id,
+                                            const SecretKey& slot_secret) {
+   std::vector<uint8_t> info(kSlotKeyLabel.begin(), kSlotKeyLabel.end());
+   info.push_back(static_cast<uint8_t>(type));
+-  auto scalar = crypto::kdf::Hkdf<kX25519Size>(
+-      crypto::hash::kSha256, slot_secret.bytes(), vault_id, info);
+-  auto key = crypto::keypair::PrivateKey::FromX25519PrivateKey(scalar);
+-  crypto::SecureZeroBuffer(scalar);
+-  return key;
++  return DeriveX25519Key(slot_secret, vault_id, info);
+ }
+ 
+ SlotKey MakeX25519SlotKey(const VaultId& vault_id,
+@@ -77,18 +69,6 @@ SecretKey EnclaveWrappingKey(const VaultId& vault_id,
+   return key;
+ }
+ 
+-std::optional<SecretKey> TakeKey(std::optional<std::vector<uint8_t>> bytes) {
+-  if (!bytes) {
+-    return std::nullopt;
+-  }
+-  std::optional<SecretKey> key;
+-  if (bytes->size() == SecretKey::kSize) {
+-    key.emplace(base::span(*bytes).to_fixed_extent<SecretKey::kSize>().value());
+-  }
+-  crypto::SecureZeroBuffer(*bytes);
+-  return key;
+-}
+-
+ // The same passphrase can be typed as different characters, for example é as
+ // one character or as e with an accent. NFC makes them equal.
+ std::optional<std::u16string> Normalize(std::u16string_view text) {
+@@ -173,6 +153,11 @@ SlotKey MakeRecoverySlotKey(const VaultId& vault_id, const SecretKey& key) {
+   return MakeX25519SlotKey(vault_id, SlotType::kRecovery, key);
+ }
+ 
++crypto::keypair::PrivateKey RecoveryPrivateKey(const VaultId& vault_id,
++                                               const SecretKey& key) {
++  return SlotPrivateKey(vault_id, SlotType::kRecovery, key);
++}
++
+ std::optional<SlotKey> MakePassphraseSlotKey(const VaultId& vault_id,
+                                              std::string_view passphrase) {
+   const auto salt = crypto::RandBytesAsArray<16>();
+@@ -216,14 +201,8 @@ std::optional<Slot> WrapVaultKey(const VaultId& vault_id,
+   Slot slot;
+   slot.key = slot_key;
+   if (slot_key.type != SlotType::kEnclave) {
+-    const auto point =
+-        base::span(slot_key.public_key).to_fixed_extent<kX25519Size>();
+-    if (!point) {
+-      return std::nullopt;
+-    }
+-    auto wrapped = crypto::hpke::Seal(
+-        kHpke, crypto::keypair::PublicKey::FromX25519PublicKey(*point),
+-        vault_key.bytes(), base::as_byte_span(kSlotWrapLabel), context);
++    auto wrapped =
++        WrapKey(slot_key.public_key, vault_key, kSlotWrapLabel, context);
+     if (!wrapped) {
+       return std::nullopt;
+     }
+@@ -261,9 +240,8 @@ std::optional<SecretKey> UnwrapVaultKey(const VaultId& vault_id,
+   const std::vector<uint8_t> context = Context(vault_id, slot.key.type);
+   const base::span<const uint8_t> wrapped = slot.wrapped_vault_key;
+   if (slot.key.type != SlotType::kEnclave) {
+-    return TakeKey(crypto::hpke::Open(
+-        kHpke, SlotPrivateKey(vault_id, slot.key.type, slot_secret), wrapped,
+-        base::as_byte_span(kSlotWrapLabel), context));
++    return UnwrapKey(SlotPrivateKey(vault_id, slot.key.type, slot_secret),
++                     wrapped, kSlotWrapLabel, context);
+   }
+   if (wrapped.size() <= kP256PointSize + kNonceSize) {
+     return std::nullopt;
+diff --git a/components/stainless_vault/slot.h b/components/stainless_vault/slot.h
+index 27399766c6a6db57ae5f55c077ee3d6023e7186d..fe946bd42f7a77c6e01141bc34ca2f1cc0dfa9ed 100644
+--- a/components/stainless_vault/slot.h
++++ b/components/stainless_vault/slot.h
+@@ -11,6 +11,7 @@
+ 
+ #include "base/containers/span.h"
+ #include "components/stainless_vault/secret.h"
++#include "crypto/keypair.h"
+ 
+ namespace stainless_vault {
+ 
+@@ -83,6 +84,9 @@ std::optional<SecretKey> PassphraseSecret(std::string_view passphrase,
+                                           const ScryptParams& params);
+ 
+ SlotKey MakeRecoverySlotKey(const VaultId& vault_id, const SecretKey& key);
++// The private half of its public key.
++crypto::keypair::PrivateKey RecoveryPrivateKey(const VaultId& vault_id,
++                                               const SecretKey& key);
+ 
+ // Returns nothing for the same reasons as PassphraseSecret().
+ std::optional<SlotKey> MakePassphraseSlotKey(const VaultId& vault_id,
+diff --git a/components/stainless_vault/vault.cc b/components/stainless_vault/vault.cc
+index 5b8f50a9e94c87964a5fc59ba1678f441afc4670..db951709ef4eae9c68094f86a76e0b75084aefa9 100644
+--- a/components/stainless_vault/vault.cc
++++ b/components/stainless_vault/vault.cc
+@@ -11,11 +11,9 @@
+ #include "components/cbor/reader.h"
+ #include "components/cbor/values.h"
+ #include "components/cbor/writer.h"
+-#include "crypto/aead.h"
++#include "components/stainless_vault/sealing.h"
+ #include "crypto/hash.h"
+ #include "crypto/hmac.h"
+-#include "crypto/kdf.h"
+-#include "crypto/random.h"
+ #include "crypto/secure_util.h"
+ 
+ namespace stainless_vault {
+@@ -30,10 +28,6 @@ constexpr std::string_view kIndexLabel = "Stainless Vault 1 index";
+ constexpr std::string_view kHeaderLabel = "Stainless Vault 1 header";
+ 
+ constexpr size_t kMacSize = crypto::hash::kSha256Size;
+-constexpr size_t kNonceSize = 12;
+-constexpr size_t kTagSize = 16;
+-constexpr size_t kLengthSize = 4;
+-constexpr size_t kPadding = 256;
+ constexpr size_t kMaxHeaderSize = 16 * 1024;
+ constexpr size_t kIndexEntrySize = 24;
+ constexpr size_t kMaxIndexSize = kMaxItems * kIndexEntrySize;
+@@ -51,21 +45,6 @@ enum SlotField {
+   kParallelizationField = 8,
+ };
+ 
+-SecretKey Derive(const SecretKey& vault_key,
+-                 const VaultId& vault_id,
+-                 std::string_view label) {
+-  auto bytes = crypto::kdf::Hkdf<SecretKey::kSize>(crypto::hash::kSha256,
+-                                                   vault_key.bytes(), vault_id,
+-                                                   base::as_byte_span(label));
+-  SecretKey key(bytes);
+-  crypto::SecureZeroBuffer(bytes);
+-  return key;
+-}
+-
+-void Append(std::vector<uint8_t>& out, base::span<const uint8_t> bytes) {
+-  out.insert(out.end(), bytes.begin(), bytes.end());
+-}
+-
+ // What an item's data and key are bound to. All parts after the label have a
+ // fixed size.
+ std::vector<uint8_t> ItemContext(std::string_view label,
+@@ -79,56 +58,6 @@ std::vector<uint8_t> ItemContext(std::string_view label,
+   return context;
+ }
+ 
+-std::vector<uint8_t> Seal(const SecretKey& key,
+-                          base::span<const uint8_t> plaintext,
+-                          base::span<const uint8_t> context) {
+-  std::vector<uint8_t> out(kNonceSize);
+-  crypto::RandBytes(out);
+-  Append(out, crypto::aead::Seal(crypto::aead::AES_256_GCM, key.bytes(),
+-                                 plaintext, out, context));
+-  return out;
+-}
+-
+-std::optional<SecretBytes> Open(const SecretKey& key,
+-                                base::span<const uint8_t> sealed,
+-                                base::span<const uint8_t> context) {
+-  if (sealed.size() < kNonceSize + kTagSize) {
+-    return std::nullopt;
+-  }
+-  auto plaintext = crypto::aead::Open(crypto::aead::AES_256_GCM, key.bytes(),
+-                                      sealed.subspan(kNonceSize),
+-                                      sealed.first(kNonceSize), context);
+-  if (!plaintext) {
+-    return std::nullopt;
+-  }
+-  return TakeSecret(*plaintext);
+-}
+-
+-// Hides the exact size: length, content, zeros up to a multiple of kPadding.
+-SecretBytes Pad(base::span<const uint8_t> content) {
+-  const size_t size = kLengthSize + content.size();
+-  SecretBytes padded((size + kPadding - 1) / kPadding * kPadding);
+-  auto [length, rest] = base::span(padded).split_at<kLengthSize>();
+-  length.copy_from(base::U32ToBigEndian(static_cast<uint32_t>(content.size())));
+-  rest.copy_prefix_from(content);
+-  return padded;
+-}
+-
+-std::optional<SecretBytes> Unpad(const SecretBytes& padded) {
+-  if (padded.size() < kLengthSize || padded.size() % kPadding != 0) {
+-    return std::nullopt;
+-  }
+-  const auto [length, rest] = base::span(padded).split_at<kLengthSize>();
+-  const size_t size = base::U32FromBigEndian(length);
+-  if (size > rest.size() || rest.size() - size >= kPadding ||
+-      std::ranges::any_of(rest.subspan(size),
+-                          [](uint8_t byte) { return byte != 0; })) {
+-    return std::nullopt;
+-  }
+-  const auto content = rest.first(size);
+-  return SecretBytes(content.begin(), content.end());
+-}
+-
+ // `Slots` holds Slot or SlotKey; `type_of` returns the kind of one.
+ template <typename Slots, typename TypeOf>
+ bool AreSlotsAllowed(const Slots& slots, TypeOf type_of) {
+@@ -306,9 +235,9 @@ Vault::Vault(const VaultId& vault_id,
+              SecretKey vault_key)
+     : vault_id_(vault_id),
+       slots_(std::move(slots)),
+-      item_wrapping_key_(Derive(vault_key, vault_id, kItemWrapLabel)),
+-      index_key_(Derive(vault_key, vault_id, kIndexLabel)),
+-      header_key_(Derive(vault_key, vault_id, kHeaderLabel)) {
++      item_wrapping_key_(DeriveKey(vault_key, vault_id, kItemWrapLabel)),
++      index_key_(DeriveKey(vault_key, vault_id, kIndexLabel)),
++      header_key_(DeriveKey(vault_key, vault_id, kHeaderLabel)) {
+   const std::vector<uint8_t> body = EncodeHeader(vault_id_, slots_);
+   Append(header_, crypto::hmac::SignSha256(header_key_.bytes(), body));
+   Append(header_, body);
+diff --git a/components/stainless_vault/vault_fuzz_unittest.cc b/components/stainless_vault/vault_fuzz_unittest.cc
+index 5e60666a33659de55be2a43fbec944b814bf3364..ba325f2d39a69d568664f3151201a4b5a3eebfe3 100644
+--- a/components/stainless_vault/vault_fuzz_unittest.cc
++++ b/components/stainless_vault/vault_fuzz_unittest.cc
+@@ -6,6 +6,7 @@
+ #include "base/containers/span.h"
+ #include "base/no_destructor.h"
+ #include "components/stainless_vault/recovery_key.h"
++#include "components/stainless_vault/shared_key.h"
+ #include "components/stainless_vault/vault.h"
+ #include "components/stainless_vault/worker/import_file.h"
+ #include "components/stainless_vault/worker/item.h"
+@@ -56,6 +57,26 @@ void ReadsAnyItem(const std::vector<uint8_t>& wrapped_key,
+ }
+ FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnyItem);
+ 
++// Comes from the server, though signed by a device of the group.
++void ReadsAnySharedData(const std::vector<uint8_t>& bytes) {
++  static const base::NoDestructor<SharedKey> key(
++      SecretKey(std::array<uint8_t, 32>{8}));
++  std::vector<uint8_t> sealed(key->id().begin(), key->id().end());
++  sealed.insert(sealed.end(), bytes.begin(), bytes.end());
++  EXPECT_FALSE(key->OpenItem({}, sealed));
++  EXPECT_FALSE(key->OpenItem({}, bytes));
++  EXPECT_FALSE(key->OpenVaults(sealed));
++
++  WrappedSharedKey wrapped;
++  wrapped.id = key->id();
++  wrapped.for_vault = bytes;
++  wrapped.for_recovery_key = bytes;
++  const SecretKey& secret = TestVault::Get().recovery;
++  EXPECT_FALSE(SharedKey::Unwrap(kVaultId, secret, wrapped));
++  EXPECT_FALSE(SharedKey::UnwrapWithRecoveryKey(kVaultId, secret, wrapped));
++}
++FUZZ_TEST(StainlessVaultFuzzTest, ReadsAnySharedData);
++
+ void ReadsAnyRecoveryKey(const std::string& text) {
+   const auto key = RecoveryKeyFromText(text);
+   if (key.has_value()) {
+diff --git a/components/stainless_vault/vault_test_vectors.h b/components/stainless_vault/vault_test_vectors.h
+index c5e08fabf56d76cde217a54edf349c344c1f9388..559dab035a7c27542d4b09904db6010db0ec8005 100644
+--- a/components/stainless_vault/vault_test_vectors.h
++++ b/components/stainless_vault/vault_test_vectors.h
+@@ -27,7 +27,8 @@ inline constexpr std::array<std::string_view, 5> kRecoveryParts = {
+ };
+ inline constexpr std::string_view kRecoveryKey =
+     "2158eca459513e6e8831a6c12956c1044d2b3de5d25dbd2f7093936d1c36365e";
+-inline constexpr std::string_view kSalt = "df78e3e5ba90348fbe926b2adb0915d6";
++inline constexpr std::string_view kSalt =
++    "df78e3e5ba90348fbe926b2adb0915d6";
+ inline constexpr std::string_view kPassphraseSecret =
+     "399a1e5b20243eef19a686a623ceebee91cd902b1339b1360c08d038b3012950";
+ inline constexpr std::string_view kEnclaveAgreed =
+@@ -52,7 +53,8 @@ inline constexpr std::string_view kHeader =
+     "028a6cdc6567af3e5d7e14dd3ae13bef14a952f6e90e82fd87ffda6ed249d466baf5305d"
+     "fb0a967d49381b64699dae712b37060550df78e3e5ba90348fbe926b2adb0915d6061a00"
+     "02000007080801";
+-inline constexpr std::string_view kItemId = "127422c6c6a295e85cd436aa55c42127";
++inline constexpr std::string_view kItemId =
++    "127422c6c6a295e85cd436aa55c42127";
+ inline constexpr std::string_view kItemWrappedKey =
+     "c4c50282b27217270f01cc3154703f49f73bab26be00ec7176f73d006ac3fa9a61d5656d"
+     "2c5c4edab8fb3133cd6bf0d566a40f9a88dc0f90b9c830f8";
+@@ -74,6 +76,46 @@ inline constexpr std::string_view kIndex =
+     "0ca7adcd9c5904306efd2b484d2ae7b265a5268ee61dddb3821d7331cf728a29184cd5fe"
+     "9c277a360fcde32bb9b6aeb6c7210f504d195e38dd2fd680e5578a53482875370736828a"
+     "dc9914e7bf4b93210f1f8047156d6d9f4ed8668620a312720bc1e3faad2583f9";
++inline constexpr std::string_view kVaultId =
++    "0755e05379f10adf5a82096e2e089567";
++inline constexpr std::string_view kSharedKey =
++    "d7ddacd365de14745653eab821d3f89846e2606aa182b339e9320f7cb2283bda";
++inline constexpr std::string_view kSharedKeyId =
++    "e7abdeea2555d6c8afd73eca96d97b04";
++inline constexpr std::string_view kVaultSecret =
++    "352f469085f144d66379ee105cfa1870993da0c128cdd9f8cd91416110b5f4a8";
++inline constexpr std::string_view kSharingPublicKey =
++    "4e68e8f34c79a7695b924c8afb7ffdc5e228f9c0e4d9965e2e0696cb65817108";
++inline constexpr std::string_view kRecoveryPublicKey =
++    "ea3d6ba83d85f0786d570141a787c42757740d91d016c049cd478e9b32a60853";
++inline constexpr std::string_view kSharedForVault =
++    "ee00a5c3adb8017b1502914288be4108fb918fdcdff9ced62b6834a4def43b2d35ae5015"
++    "d61f8453c22ad5c4fe4a12ef515b960865b5468ed00af9c55cc88d20b511a8403bb00d0b"
++    "700d60b8911fddb0";
++inline constexpr std::string_view kSharedForRecoveryKey =
++    "63ca480865a8efbc28fd5e8c0ad1819abd3a9de0158f82f9b23b0894849d4501f64b8f39"
++    "ba42320fca19d27ade61471b0384f816a8ddf1eed242dc7e295e5824337d76275f283d88"
++    "7ef57c9713bfbaea";
++inline constexpr std::string_view kSharedVaults =
++    "e7abdeea2555d6c8afd73eca96d97b04dfb0d47edbff0c7a053e371db10f5f7684d8e78a"
++    "1064f40b3cc00cbe5548d1f6bb896def347bb5d996c882eb349d66b4b75d3d8bb840e3b9"
++    "6abe7f174fc3b7c53f1030ff59969714770f209bb950039eb2fa93e84f9b9f1856793829"
++    "82a39f503b7d821a7b5c8242fab53200d5c21be11349f81474cf26c63f2d7b56193e6ca8"
++    "3b575f91e173c8d47b07a62df1f7b869b9650f1446af904604a1f04634fb768216146198"
++    "3662ac5f812c70e82509a2c6706cd8a0f8179db12e2f23a289199e07cb141d0c16b6556f"
++    "cfed027797ef61e9c261ca1eda993a6df4e25fd8c7f4850012ad1a061eb800f83ba825b5"
++    "bc40b53f2cbcd1ffd061ddbb69bca2fb391fa34a9f4e18b1c4cd0a6dc44f3383d1022f98"
++    "066d60815f5362c3ebdcc623";
++inline constexpr std::string_view kSharedItem =
++    "e7abdeea2555d6c8afd73eca96d97b04365e3c5dd7cc52418543aa029071a86ee3ef2b5b"
++    "82e62df4a1fa0c1254675e11d16a1be223c385d6fd6aca8fc131da508c0c52667fca742f"
++    "4d4f9c533a5252bd5feeaa808eb981adef29aedc04a3187021f15c4bacf7d6bf34bf534a"
++    "9d27219f534aadedfdb6170ffefdca1f57e77d3f45094c1e31d0d6963573d8cb6f55fa6c"
++    "2158175f4537e0d3613be433e2a482f3e2f54611e49f82862dbc3aebd6dce8a2a43f11ef"
++    "6be68d75a16a5c8b451a35c53cab289560f62a0b0c4ffc6857b35adac3c1894f6c0059ae"
++    "4bd00bc48f0c22ae6ee0e01b280bbecf5b9255349f1821a4a04be7a9270a84171656cc28"
++    "c12795a4b42f56556b87afd674c6ab080aba9fbc01c843070464a44ff4fd19048f26da45"
++    "7c26472b1adf59d58777b233";
+ 
+ }  // namespace stainless_vault::vectors
+ 
+diff --git a/components/stainless_vault/vault_test_vectors.py b/components/stainless_vault/vault_test_vectors.py
+index 88618fe33d394ec72c3c94f4ea20cd0e2b71ad40..f8bdc977416f5fa304c0dc89e10432ae16854759 100644
+--- a/components/stainless_vault/vault_test_vectors.py
++++ b/components/stainless_vault/vault_test_vectors.py
+@@ -186,6 +186,31 @@ def main():
+   index = nonce + AESGCM(derived(b"index")).encrypt(
+       nonce, pad(item_id + struct.pack(">Q", version)), vault_id)
+ 
++  # Sharing the items with other vaults.
++  shared, secret = fixed("shared key"), fixed("vault secret")
++  key_id = hkdf(shared, b"", b"Stainless Vault sync 1 key ID")[:16]
++  sharing = x25519.X25519PrivateKey.from_private_bytes(
++      hkdf(secret, vault_id, b"Stainless Vault sync 1 vault key"))
++  publics = [sharing.public_key().public_bytes(*RAW), slots[0][2]]
++  shared_wrapped = [
++      hpke_seal(public,
++                x25519.X25519PrivateKey.from_private_bytes(
++                    fixed(f"shared ephemeral {kind}")),
++                b"Stainless Vault sync 1 wrap",
++                vault_id + bytes([kind]) + key_id, shared)
++      for kind, public in enumerate(publics, 1)
++  ]
++
++  def seal_shared(label, nonce, plaintext, item=b""):
++    label = b"Stainless Vault sync 1 " + label
++    return key_id + nonce + AESGCM(hkdf(shared, b"", label)).encrypt(
++        nonce, pad(plaintext), label + key_id + item)
++
++  shared_vaults = seal_shared(b"vaults", fixed("vaults nonce", 12),
++                              vault_id + publics[0] + publics[1])
++  shared_item = seal_shared(b"item", fixed("shared item nonce", 12), content,
++                            item_id)
++
+   out = [
+       "// Copyright 2026 Synctune Open", "",
+       "// Written by vault_test_vectors.py. Every value is made up.", "",
+@@ -204,7 +229,15 @@ def main():
+                       ("PassphraseSecret", scrypt), ("EnclaveAgreed", agreed),
+                       ("EnclavePeer", peer_point), ("Header", header),
+                       ("ItemId", item_id), ("ItemWrappedKey", wrapped_key),
+-                      ("ItemData", data), ("Index", index)):
++                      ("ItemData", data), ("Index", index),
++                      ("VaultId", vault_id), ("SharedKey", shared),
++                      ("SharedKeyId", key_id), ("VaultSecret", secret),
++                      ("SharingPublicKey", publics[0]),
++                      ("RecoveryPublicKey", publics[1]),
++                      ("SharedForVault", shared_wrapped[0]),
++                      ("SharedForRecoveryKey", shared_wrapped[1]),
++                      ("SharedVaults", shared_vaults),
++                      ("SharedItem", shared_item)):
+     text = value.hex()
+     lines = "\n".join(f'    "{text[i:i + 72]}"'
+                       for i in range(0, len(text), 72))
