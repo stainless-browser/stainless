@@ -296,7 +296,9 @@ Only an open vault reads these. For all others they are bytes inside a record. W
 | An item, at most 60 KiB | `hkdf(shared key, "", "Stainless Vault sync 1 item")` | `"Stainless Vault sync 1 item"`, ID of the shared key, ID of the item |
 | The list of vaults that may get the next key, 1 to 64 | `hkdf(shared key, "", "Stainless Vault sync 1 vaults")` | `"Stainless Vault sync 1 vaults"`, ID of the shared key |
 
-An item is a record whose ID is the item's. Field 1 is the sealed content. A device whose vault was changed names the
+The records of the vault have one field each. In field 1 is the sealed content of an item, whose ID the record has. Field
+2 is for the public keys of a vault, with the vault's ID, and field 3 for a wrapped shared key. What is in fields 2 and 3 is
+not decided yet. A device whose vault was changed names the
 write that the vault merged last as the one it saw, so later writes of others stay as conflicts. If the other version
 was changed later, the device writes its own first and then that one again.
 

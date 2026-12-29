@@ -1,0 +1,566 @@
+diff --git a/components/stainless_sync/public/mojom/sync_worker.mojom b/components/stainless_sync/public/mojom/sync_worker.mojom
+index e7b92dda728c52c47f618f4d5206d8eda6d87948..6dc35e925d9ba25465d0784f1efb5e3f4b365887 100644
+--- a/components/stainless_sync/public/mojom/sync_worker.mojom
++++ b/components/stainless_sync/public/mojom/sync_worker.mojom
+@@ -262,6 +262,60 @@ struct SettingConflict {
+   uint64 unix_milliseconds;
+ };
+ 
++struct Stamp {
++  uint64 time;
++  Id device;
++};
++
++// Only an open vault can read what is in it.
++struct VaultItem {
++  Id id;
++  // Nothing if it is deleted.
++  array<uint8>? sealed;
++  Stamp stamp;
++};
++
++// See VaultItemChange in vault_items.h.
++struct VaultItemChange {
++  Id id;
++  // Nothing deletes the item. At most 64 KiB.
++  array<uint8>? sealed;
++  Stamp? seen;
++  bool use_other;
++};
++
++struct VaultKeyRecord {
++  Id id;
++  array<uint8> value;
++  Id device;
++};
++
++// The numbers are part of the format.
++enum VaultKeyField {
++  kVault = 2,
++  kWrappedKey = 3,
++};
++
++struct NewVaultKeyRecord {
++  VaultKeyField field;
++  Id id;
++  // Nothing deletes it. At most 64 KiB.
++  array<uint8>? value;
++};
++
++struct VaultData {
++  array<VaultItem> items;
++  array<VaultKeyRecord> vaults;
++  array<VaultKeyRecord> wrapped_keys;
++};
++
++struct ChangedVault {
++  SyncState state;
++  // One for each item that was given: when the content that is used now was
++  // written. Nothing for a deleted item.
++  array<Stamp?> stamps;
++};
++
+ // What this device knows, encrypted. The browser stores it before it does
+ // anything else.
+ struct SyncState {
+@@ -405,6 +459,12 @@ interface SyncWorker {
+   SetSettings(array<Setting> settings, uint64 unix_milliseconds)
+       => result<SyncState, SyncError>;
+ 
++  GetVault() => result<VaultData, SyncError>;
++  // All of it, or nothing if a part is not possible.
++  ChangeVault(array<VaultItemChange> items,
++              array<NewVaultKeyRecord> keys,
++              uint64 unix_milliseconds) => result<ChangedVault, SyncError>;
++
+   // The same batch until the server took it. If it refuses the batch, read what
+   // is new and ask again.
+   GetNextBatch() => result<NextBatch, SyncError>;
+diff --git a/components/stainless_sync/records.cc b/components/stainless_sync/records.cc
+index cb0be61cf022188083ab0ee3728f2184e04cbc9a..36a59ec0744a78e365302edc527ff8a85d2cc958 100644
+--- a/components/stainless_sync/records.cc
++++ b/components/stainless_sync/records.cc
+@@ -85,6 +85,16 @@ std::map<Id, Stamp> Records::ListDeleted() const {
+   return result;
+ }
+ 
++std::vector<Id> Records::ListAllDeleted() const {
++  std::vector<Id> result;
++  for (const auto& [id, fields] : records_) {
++    if (IsDeleted(fields)) {
++      result.push_back(id);
++    }
++  }
++  return result;
++}
++
+ bool Records::Has(const Id& record) const {
+   const auto found = records_.find(record);
+   return found != records_.end() && !IsDeleted(found->second);
+diff --git a/components/stainless_sync/records.h b/components/stainless_sync/records.h
+index cd39f030cc0d32638228962803f8e861c547ae36..1260098a1e31e28386cb1905f839a527e0fe98af 100644
+--- a/components/stainless_sync/records.h
++++ b/components/stainless_sync/records.h
+@@ -76,6 +76,8 @@ class Records {
+   std::vector<Id> List() const;
+   // Those that are, as long as Restore() can bring them back, and when.
+   std::map<Id, Stamp> ListDeleted() const;
++  // Also those whose content is gone.
++  std::vector<Id> ListAllDeleted() const;
+   // False also for a record that was never there.
+   bool Has(const Id& record) const;
+   // Also of a deleted record. Null if the field was never written.
+diff --git a/components/stainless_sync/store.cc b/components/stainless_sync/store.cc
+index 41197f8d83aae64fe53bca798e42190b9e648f66..a3837fcc2d216a9b82452f312f91de0e15162490 100644
+--- a/components/stainless_sync/store.cc
++++ b/components/stainless_sync/store.cc
+@@ -18,8 +18,8 @@ namespace {
+ 
+ constexpr std::string_view kStateLabel = "Stainless sync state 1";
+ 
+-constexpr std::array kRecordKinds = {Kind::kDevices, Kind::kBookmarks,
+-                                     Kind::kSettings};
++constexpr std::array kKinds = {Kind::kDevices, Kind::kBookmarks,
++                               Kind::kSettings, Kind::kVault};
+ 
+ // Smaller ones are not worth a snapshot.
+ constexpr uint64_t kSmallestSnapshotSize = 1024 * 1024;
+@@ -33,13 +33,8 @@ Store::Pending::Pending(Pending&&) = default;
+ Store::Pending& Store::Pending::operator=(Pending&&) = default;
+ Store::Pending::~Pending() = default;
+ 
+-// static
+-bool Store::HasRecords(Kind kind) {
+-  return std::ranges::contains(kRecordKinds, kind);
+-}
+-
+ Store::Store(const Id& device) : device_(device) {
+-  for (const Kind kind : kRecordKinds) {
++  for (const Kind kind : kKinds) {
+     records_.emplace(kind, Records(device));
+     sizes_.emplace(kind, Sizes());
+   }
+@@ -86,7 +81,7 @@ Result<void> Store::Apply(const OpenedData& data) {
+ }
+ 
+ Result<void> Store::ApplyRecords(const OpenedData& data) {
+-  if (!data.kind || !HasRecords(*data.kind)) {
++  if (!data.kind) {
+     return base::ok();
+   }
+   const Position& position = data.position;
+@@ -269,7 +264,7 @@ Result<Store> Store::Load(const Id& device, base::span<const uint8_t> bytes) {
+   store.last_number_ = reader.Number();
+   const auto read_kind = [&] {
+     const uint64_t number = reader.Number();
+-    for (const Kind kind : kRecordKinds) {
++    for (const Kind kind : kKinds) {
+       if (number == std::to_underlying(kind)) {
+         return kind;
+       }
+@@ -297,7 +292,7 @@ Result<Store> Store::Load(const Id& device, base::span<const uint8_t> bytes) {
+     }
+     ++kinds;
+   }
+-  if (kinds != kRecordKinds.size()) {
++  if (kinds != kKinds.size()) {
+     store.server_position_ = 0;
+   }
+   for (uint64_t left = reader.Array(); left > 0 && reader.ok(); --left) {
+diff --git a/components/stainless_sync/store.h b/components/stainless_sync/store.h
+index 461e2a5f00e8fc99e908f42b2793d427f58e78cd..7ed107d5c1a841547aa56cf06eeee74f2112ed82 100644
+--- a/components/stainless_sync/store.h
++++ b/components/stainless_sync/store.h
+@@ -31,15 +31,11 @@ class Store {
+     std::vector<uint8_t> content;
+   };
+ 
+-  // The kinds that have records. The vault gets a format of its own.
+-  static bool HasRecords(Kind kind);
+-
+   explicit Store(const Id& device);
+   Store(Store&&);
+   Store& operator=(Store&&);
+   ~Store();
+ 
+-  // Only for kinds that have records.
+   Records& records(Kind kind);
+   const Records& records(Kind kind) const;
+ 
+diff --git a/components/stainless_sync/store_unittest.cc b/components/stainless_sync/store_unittest.cc
+index e54ae032f704b7ba26901afc1e528183b330366a..c5330731f03dd289e021e5b5716a8c9e59436449 100644
+--- a/components/stainless_sync/store_unittest.cc
++++ b/components/stainless_sync/store_unittest.cc
+@@ -306,8 +306,7 @@ TEST_F(StainlessSyncStoreTest, KeepsKindsApart) {
+   EXPECT_EQ(Get(b_), "bookmark");
+   EXPECT_EQ(*b_.records(Kind::kSettings).Get(kRecord, 1), V("setting"));
+ 
+-  // The vault is not for here, and unknown kinds are skipped.
+-  EXPECT_FALSE(Store::HasRecords(Kind::kVault));
++  // Unknown kinds are skipped.
+   OpenedData data;
+   data.author = kA;
+   data.position = Position::Batch(9, 8);
+diff --git a/components/stainless_sync/vault_items.cc b/components/stainless_sync/vault_items.cc
+index df9a0d6d56cbddc2e210671b41e364a0044a7485..52363e80f3f3eb461bdad260d830a5a298ed473d 100644
+--- a/components/stainless_sync/vault_items.cc
++++ b/components/stainless_sync/vault_items.cc
+@@ -27,6 +27,14 @@ VaultItemChange& VaultItemChange::operator=(const VaultItemChange&) = default;
+ VaultItemChange& VaultItemChange::operator=(VaultItemChange&&) = default;
+ VaultItemChange::~VaultItemChange() = default;
+ 
++VaultKeyRecord::VaultKeyRecord() = default;
++VaultKeyRecord::VaultKeyRecord(const VaultKeyRecord&) = default;
++VaultKeyRecord::VaultKeyRecord(VaultKeyRecord&&) = default;
++VaultKeyRecord& VaultKeyRecord::operator=(const VaultKeyRecord&) = default;
++VaultKeyRecord& VaultKeyRecord::operator=(VaultKeyRecord&&) = default;
++VaultKeyRecord::~VaultKeyRecord() = default;
++bool VaultKeyRecord::operator==(const VaultKeyRecord&) const = default;
++
+ std::vector<VaultItem> ListVaultItems(const Records& records) {
+   std::vector<VaultItem> items;
+   for (const Id& id : records.List()) {
+@@ -39,7 +47,7 @@ std::vector<VaultItem> ListVaultItems(const Records& records) {
+     item.sealed = *sealed;
+     item.stamp = *records.GetStamp(id, kSealedField);
+   }
+-  for (const auto& [id, stamp] : records.ListDeleted()) {
++  for (const Id& id : records.ListAllDeleted()) {
+     items.emplace_back().id = id;
+   }
+   return items;
+@@ -72,4 +80,19 @@ std::optional<Stamp> ChangeVaultItem(Records& records,
+   return used();
+ }
+ 
++std::vector<VaultKeyRecord> ListVaultKeyRecords(const Records& records,
++                                                VaultKeyField field) {
++  const auto number = static_cast<uint64_t>(field);
++  std::vector<VaultKeyRecord> result;
++  for (const Id& id : records.List()) {
++    if (const Records::Value* value = records.Get(id, number)) {
++      VaultKeyRecord& record = result.emplace_back();
++      record.id = id;
++      record.value = *value;
++      record.device = records.GetStamp(id, number)->device;
++    }
++  }
++  return result;
++}
++
+ }  // namespace stainless_sync
+diff --git a/components/stainless_sync/vault_items.h b/components/stainless_sync/vault_items.h
+index aaa55df8ff64373f6d9c3d38790d63a6f96b62da..0211322826f932d0e93f2999b401b0c08d4a2334 100644
+--- a/components/stainless_sync/vault_items.h
++++ b/components/stainless_sync/vault_items.h
+@@ -50,6 +50,8 @@ struct VaultItemChange {
+   bool use_other = false;
+ };
+ 
++// Deleted ones for as long as sync knows of the deletion, so that a vault that
++// was locked for months does not bring them back.
+ std::vector<VaultItem> ListVaultItems(const Records& records);
+ 
+ // Returns when the content that is used now was written. Returns nothing if the
+@@ -58,6 +60,33 @@ std::optional<Stamp> ChangeVaultItem(Records& records,
+                                      VaultItemChange change,
+                                      uint64_t unix_milliseconds);
+ 
++// How vaults get the shared key. Also records, next to the items.
++enum class VaultKeyField : uint64_t {
++  // The public keys of a vault that takes part, or wants to. The ID of the
++  // record is the vault's.
++  kVault = 2,
++  // A shared key for one vault.
++  kWrappedKey = 3,
++};
++
++struct VaultKeyRecord {
++  VaultKeyRecord();
++  VaultKeyRecord(const VaultKeyRecord&);
++  VaultKeyRecord(VaultKeyRecord&&);
++  VaultKeyRecord& operator=(const VaultKeyRecord&);
++  VaultKeyRecord& operator=(VaultKeyRecord&&);
++  ~VaultKeyRecord();
++  bool operator==(const VaultKeyRecord&) const;
++
++  Id id = {};
++  Records::Value value;
++  // Who wrote it. Its signature was checked.
++  Id device = {};
++};
++
++std::vector<VaultKeyRecord> ListVaultKeyRecords(const Records& records,
++                                                VaultKeyField field);
++
+ }  // namespace stainless_sync
+ 
+ #endif  // COMPONENTS_STAINLESS_SYNC_VAULT_ITEMS_H_
+diff --git a/components/stainless_sync/vault_items_unittest.cc b/components/stainless_sync/vault_items_unittest.cc
+index 6fa21e6def16c77fcd38ca107ef5c6b617f58b8d..a0cbb381f665e83888717e7a3ddb65631b79aff9 100644
+--- a/components/stainless_sync/vault_items_unittest.cc
++++ b/components/stainless_sync/vault_items_unittest.cc
+@@ -292,6 +292,38 @@ TEST_F(StainlessSyncVaultItemsTest, AChangeIsStrongerThanADeletion) {
+   EXPECT_EQ(b_.items[kItem].content, "3:three");
+ }
+ 
++// Sync forgets the content of deleted items after 30 days.
++TEST_F(StainlessSyncVaultItemsTest, ALockedVaultDoesNotBringItemsBack) {
++  constexpr uint64_t kDay = 24 * 60 * 60 * 1000;
++  a_.Edit(kItem, "one", 1);
++  SyncAll();
++  a_.items.erase(kItem);
++  a_.Merge(kDay);
++  a_.Sync(log_);
++  b_.Sync(log_);
++  b_.records.Expire(kDay);
++  b_.records.Expire(32 * kDay);
++  EXPECT_TRUE(b_.records.ListDeleted().empty());
++  EXPECT_TRUE(b_.Merge(32 * kDay));
++  EXPECT_TRUE(b_.items.empty());
++  EXPECT_FALSE(b_.records.HasChanges());
++}
++
++TEST_F(StainlessSyncVaultItemsTest, KeepsKeysApartFromItems) {
++  a_.records.Set({7}, 2, Bytes("vault"), 1);
++  a_.records.Set({8}, 3, Bytes("key"), 1);
++  a_.Edit(kItem, "one", 1);
++  SyncAll();
++  EXPECT_EQ(b_.items.size(), 1u);
++  const auto vaults = ListVaultKeyRecords(b_.records, VaultKeyField::kVault);
++  ASSERT_EQ(vaults.size(), 1u);
++  EXPECT_EQ(vaults[0].id, Id({7}));
++  EXPECT_EQ(vaults[0].value, Bytes("vault"));
++  EXPECT_EQ(vaults[0].device, a_.id);
++  EXPECT_EQ(ListVaultKeyRecords(b_.records, VaultKeyField::kWrappedKey).size(),
++            1u);
++}
++
+ // The records can get newer while the vault decides.
+ TEST_F(StainlessSyncVaultItemsTest, DoesNotDeleteWhatTheVaultDidNotSee) {
+   a_.Edit(kItem, "one", 1);
+diff --git a/components/stainless_sync/worker/sync_worker.cc b/components/stainless_sync/worker/sync_worker.cc
+index 808d3276d9b79c05504ce4277d6b1fe134c0b0e6..e3843d44021e4b70dd7d99ef3217b5afb3305644 100644
+--- a/components/stainless_sync/worker/sync_worker.cc
++++ b/components/stainless_sync/worker/sync_worker.cc
+@@ -14,6 +14,7 @@
+ #include "components/stainless_sync/pairing.h"
+ #include "components/stainless_sync/requests.h"
+ #include "components/stainless_sync/settings.h"
++#include "components/stainless_sync/vault_items.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ 
+ namespace stainless_sync {
+@@ -22,6 +23,11 @@ namespace {
+ 
+ using mojom::SyncError;
+ 
++static_assert(static_cast<int>(VaultKeyField::kVault) ==
++              static_cast<int>(mojom::VaultKeyField::kVault));
++static_assert(static_cast<int>(VaultKeyField::kWrappedKey) ==
++              static_cast<int>(mojom::VaultKeyField::kWrappedKey));
++
+ static_assert(static_cast<int>(Kind::kDevices) ==
+               static_cast<int>(mojom::Kind::kDevices));
+ static_assert(static_cast<int>(Kind::kBookmarks) ==
+@@ -118,7 +124,7 @@ mojom::OpenedDataPtr ToMojom(OpenedData data, uint64_t server_position) {
+   if (data.kind) {
+     result->kind = static_cast<mojom::Kind>(*data.kind);
+   }
+-  if (data.content && !Store::HasRecords(*data.kind)) {
++  if (data.content && *data.kind == Kind::kVault) {
+     result->content.emplace(base::span<const uint8_t>(*data.content));
+   }
+   result->server_position = server_position;
+@@ -448,7 +454,8 @@ void SyncWorker::Seal(mojom::Kind kind,
+                       mojom::PositionPtr position,
+                       mojo_base::BigBuffer content,
+                       SealCallback callback) {
+-  if (Store::HasRecords(static_cast<Kind>(kind))) {
++  // Its numbers would be those of the store's own batches.
++  if (kind != mojom::Kind::kVault || store_) {
+     std::move(callback).Run(base::unexpected(SyncError::kNotAllowed));
+     return;
+   }
+@@ -861,6 +868,81 @@ void SyncWorker::SetSettings(std::vector<mojom::SettingPtr> settings,
+   std::move(callback).Run(SaveState());
+ }
+ 
++void SyncWorker::GetVault(GetVaultCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const Records& records = store_->records(Kind::kVault);
++  auto data = mojom::VaultData::New();
++  for (VaultItem& item : ListVaultItems(records)) {
++    data->items.push_back(mojom::VaultItem::New(
++        item.id, std::move(item.sealed),
++        mojom::Stamp::New(item.stamp.time, item.stamp.device)));
++  }
++  const auto list = [&](VaultKeyField field) {
++    std::vector<mojom::VaultKeyRecordPtr> result;
++    for (VaultKeyRecord& record : ListVaultKeyRecords(records, field)) {
++      result.push_back(mojom::VaultKeyRecord::New(
++          record.id, std::move(record.value), record.device));
++    }
++    return result;
++  };
++  data->vaults = list(VaultKeyField::kVault);
++  data->wrapped_keys = list(VaultKeyField::kWrappedKey);
++  std::move(callback).Run(std::move(data));
++}
++
++void SyncWorker::ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
++                             std::vector<mojom::NewVaultKeyRecordPtr> keys,
++                             uint64_t unix_milliseconds,
++                             ChangeVaultCallback callback) {
++  if (!IsReady()) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotReady));
++    return;
++  }
++  const auto too_large = [](const std::optional<Records::Value>& value) {
++    return value && value->size() > kMaxValueSize;
++  };
++  if (std::ranges::any_of(
++          items, [&](const auto& item) { return too_large(item->sealed); }) ||
++      std::ranges::any_of(
++          keys, [&](const auto& key) { return too_large(key->value); })) {
++    std::move(callback).Run(base::unexpected(SyncError::kNotAllowed));
++    return;
++  }
++  Records& records = store_->records(Kind::kVault);
++  auto changed = mojom::ChangedVault::New();
++  for (mojom::VaultItemChangePtr& item : items) {
++    VaultItemChange change;
++    change.id = item->id;
++    change.sealed = std::move(item->sealed);
++    if (item->seen) {
++      change.seen = {.time = item->seen->time, .device = item->seen->device};
++    }
++    change.use_other = item->use_other;
++    const auto stamp =
++        ChangeVaultItem(records, std::move(change), unix_milliseconds);
++    changed->stamps.push_back(
++        stamp ? mojom::Stamp::New(stamp->time, stamp->device) : nullptr);
++  }
++  for (mojom::NewVaultKeyRecordPtr& key : keys) {
++    if (key->value) {
++      records.Set(key->id, static_cast<uint64_t>(key->field),
++                  std::move(*key->value), unix_milliseconds);
++    } else {
++      records.Delete(key->id, unix_milliseconds);
++    }
++  }
++  auto state = SaveState();
++  if (!state.has_value()) {
++    std::move(callback).Run(base::unexpected(state.error()));
++    return;
++  }
++  changed->state = std::move(*state);
++  std::move(callback).Run(std::move(changed));
++}
++
+ void SyncWorker::GetNextBatch(GetNextBatchCallback callback) {
+   if (!IsReady()) {
+     std::move(callback).Run(base::unexpected(SyncError::kNotReady));
+@@ -914,7 +996,7 @@ void SyncWorker::RequestSnapshots(RequestSnapshotsCallback callback) {
+ 
+ void SyncWorker::MakeSnapshot(mojom::Kind kind, MakeSnapshotCallback callback) {
+   const Kind wanted = static_cast<Kind>(kind);
+-  if (!IsReady() || !Store::HasRecords(wanted)) {
++  if (!IsReady()) {
+     std::move(callback).Run(base::unexpected(SyncError::kNotReady));
+     return;
+   }
+diff --git a/components/stainless_sync/worker/sync_worker.h b/components/stainless_sync/worker/sync_worker.h
+index 399461c7d68d63314a604344207c573c361a0b18..ffedf6a23d4a7dcb13987b59a149566934b1372c 100644
+--- a/components/stainless_sync/worker/sync_worker.h
++++ b/components/stainless_sync/worker/sync_worker.h
+@@ -105,6 +105,11 @@ class SyncWorker : public mojom::SyncWorker {
+   void SetSettings(std::vector<mojom::SettingPtr> settings,
+                    uint64_t unix_milliseconds,
+                    SetSettingsCallback callback) override;
++  void GetVault(GetVaultCallback callback) override;
++  void ChangeVault(std::vector<mojom::VaultItemChangePtr> items,
++                   std::vector<mojom::NewVaultKeyRecordPtr> keys,
++                   uint64_t unix_milliseconds,
++                   ChangeVaultCallback callback) override;
+   void GetNextBatch(GetNextBatchCallback callback) override;
+   void MarkSent(uint64_t number, MarkSentCallback callback) override;
+   void RequestSnapshots(RequestSnapshotsCallback callback) override;
+diff --git a/components/stainless_sync/worker/sync_worker_unittest.cc b/components/stainless_sync/worker/sync_worker_unittest.cc
+index 8dabbc0984619e21b1e9ab152ec1306307af264b..b3d530a5e741953581f77d711ecd774760f7229f 100644
+--- a/components/stainless_sync/worker/sync_worker_unittest.cc
++++ b/components/stainless_sync/worker/sync_worker_unittest.cc
+@@ -707,6 +707,70 @@ TEST_F(StainlessSyncWorkerBookmarksTest, SyncsSettings) {
+   EXPECT_EQ(b_.Titles(), Titles({"One"}));
+ }
+ 
++TEST_F(StainlessSyncWorkerBookmarksTest, SyncsTheVault) {
++  const auto change = [](BookmarkDevice& device,
++                         std::vector<mojom::VaultItemChangePtr> items,
++                         std::vector<mojom::NewVaultKeyRecordPtr> keys) {
++    return Get<mojom::ChangedVaultPtr>([&](auto callback) {
++      device.worker().ChangeVault(std::move(items), std::move(keys),
++                                  kNow * 1000, std::move(callback));
++    });
++  };
++  const auto get = [](BookmarkDevice& device) {
++    return *Get<mojom::VaultDataPtr>(
++        [&](auto callback) { device.worker().GetVault(std::move(callback)); });
++  };
++  const auto item = [](std::optional<Bytes> sealed, mojom::StampPtr seen) {
++    std::vector<mojom::VaultItemChangePtr> items;
++    items.push_back(mojom::VaultItemChange::New(Id{7}, std::move(sealed),
++                                                std::move(seen), false));
++    return items;
++  };
++  // Nothing is changed if a part is too large.
++  std::vector<mojom::NewVaultKeyRecordPtr> large;
++  large.push_back(mojom::NewVaultKeyRecord::New(
++      mojom::VaultKeyField::kVault, Id{8}, Bytes(kMaxValueSize + 1)));
++  EXPECT_EQ(change(a_, item(Bytes{1}, nullptr), std::move(large)).error(),
++            SyncError::kNotAllowed);
++  EXPECT_EQ(change(a_, item(Bytes(kMaxValueSize + 1), nullptr), {}).error(),
++            SyncError::kNotAllowed);
++  EXPECT_TRUE(get(a_)->items.empty());
++
++  std::vector<mojom::NewVaultKeyRecordPtr> keys;
++  keys.push_back(mojom::NewVaultKeyRecord::New(mojom::VaultKeyField::kVault,
++                                               Id{8}, Bytes{2}));
++  keys.push_back(mojom::NewVaultKeyRecord::New(
++      mojom::VaultKeyField::kWrappedKey, Id{9}, Bytes{3}));
++  auto changed = change(a_, item(Bytes{1}, nullptr), std::move(keys));
++  ASSERT_TRUE(changed.has_value());
++  a_.Keep((*changed)->state);
++  ASSERT_EQ((*changed)->stamps.size(), 1u);
++  const mojom::StampPtr stamp = (*changed)->stamps[0].Clone();
++  ASSERT_TRUE(b_.Read(a_.Send()).has_value());
++
++  const mojom::VaultDataPtr data = get(b_);
++  ASSERT_EQ(data->items.size(), 1u);
++  EXPECT_EQ(data->items[0]->id, Id{7});
++  EXPECT_EQ(data->items[0]->sealed, Bytes{1});
++  EXPECT_EQ(data->items[0]->stamp, stamp);
++  ASSERT_EQ(data->vaults.size(), 1u);
++  EXPECT_EQ(data->vaults[0]->value, Bytes{2});
++  EXPECT_EQ(data->vaults[0]->device, stamp->device);
++  ASSERT_EQ(data->wrapped_keys.size(), 1u);
++  EXPECT_EQ(data->wrapped_keys[0]->value, Bytes{3});
++
++  std::vector<mojom::NewVaultKeyRecordPtr> gone;
++  gone.push_back(mojom::NewVaultKeyRecord::New(mojom::VaultKeyField::kVault,
++                                               Id{8}, std::nullopt));
++  changed = change(b_, item(std::nullopt, stamp.Clone()), std::move(gone));
++  ASSERT_TRUE(changed.has_value());
++  EXPECT_FALSE((*changed)->stamps[0]);
++  b_.Keep((*changed)->state);
++  ASSERT_TRUE(a_.Read(b_.Send()).has_value());
++  EXPECT_FALSE(get(a_)->items[0]->sealed);
++  EXPECT_TRUE(get(a_)->vaults.empty());
++}
++
+ TEST_F(StainlessSyncWorkerBookmarksTest, GoesOnAfterARestart) {
+   ASSERT_FALSE(a_.Put({7}, "One"));
+   const auto next = Get<mojom::NextBatchPtr>(
