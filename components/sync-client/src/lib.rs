@@ -199,7 +199,12 @@ impl Device {
         for entry in parse_entries(&self.get(&path)?)? {
             self.add_entry(&entry)?;
         }
-        self.save()
+        self.save()?;
+        ensure!(
+            !self.is_member || self.group.is_member(&self.id()),
+            "Another device removed this one"
+        );
+        Ok(())
     }
 
     fn add_entry(&mut self, entry: &Entry) -> Result<()> {

@@ -1,6 +1,6 @@
 # Sync server
 
-*The app syncs bookmarks through the server, but it cannot remove a device yet. This is for trying it.*
+*The app syncs only bookmarks yet, and no release has it. This is for trying it.*
 
 The server keeps the encrypted data of your devices and passes it on. It cannot read it, reset a key or add a device. The
 [sync design](sync-design.md) explains why, and the [protocol](sync-protocol.md#requests) has the requests.

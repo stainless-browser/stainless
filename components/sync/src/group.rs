@@ -451,6 +451,15 @@ impl Group {
             .map(|record| &record.member)
     }
 
+    pub(crate) fn member_ever(&self, id: &Id) -> Option<&Member> {
+        self.members.get(id).map(|record| &record.member)
+    }
+
+    /// The number of the entry that removed it.
+    pub fn removed_at(&self, id: &Id) -> Option<u64> {
+        self.members.get(id)?.removed.map(|(removed, _)| removed)
+    }
+
     /// The device, if it belonged to the group at that entry. For a removed one, its last batch
     /// that counts as well.
     pub(crate) fn device_at(&self, id: &Id, entry: u64) -> Result<(&Member, Option<u64>)> {

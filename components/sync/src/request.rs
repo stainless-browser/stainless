@@ -71,8 +71,17 @@ impl Authorization {
 
     /// Only a current member can ask for something.
     pub fn check(&self, group: &Group, request: &Request, now: u64) -> Result<()> {
-        group
-            .member(&self.member)
+        self.check_by(group.member(&self.member), request, now)
+    }
+
+    /// Also a member that was removed. It may only ask for the entries up to that one, which tell
+    /// it so.
+    pub fn check_even_removed(&self, group: &Group, request: &Request, now: u64) -> Result<()> {
+        self.check_by(group.member_ever(&self.member), request, now)
+    }
+
+    fn check_by(&self, member: Option<&crate::Member>, request: &Request, now: u64) -> Result<()> {
+        member
             .ok_or(Error::NotAMember)?
             .verify(&request.message(self.unix_seconds), &self.signature)?;
         if self.unix_seconds.abs_diff(now) > MAX_CLOCK_DIFFERENCE {

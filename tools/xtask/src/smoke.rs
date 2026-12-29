@@ -1,7 +1,8 @@
 use crate::{Workspace, output, run};
 use anyhow::{Context, Result, ensure};
-use reqwest::blocking::Client;
+use reqwest::{Method, blocking::Client};
 use serde_json::{Value, json};
+use stainless_sync::{Change, GroupKeys, Role};
 use stainless_sync_client::{Device, Folder, Server};
 use stainless_sync_server::Store;
 use std::collections::BTreeMap;
@@ -1720,6 +1721,14 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         $('new-name').value = 'Renamed Mac';
         submit('rename');
         await until(() => devices()[1].startsWith('Renamed Mac (this Mac)'));
+        // Only asks here, because the yes needs Touch ID.
+        const buttons = document.querySelectorAll('#device-list button');
+        buttons[0].click();
+        if (buttons.length !== 1 || $('removal').hidden ||
+            !$('removal-question').textContent.includes('Device without a name')) {
+            throw new Error('The page cannot remove a device');
+        }
+        $('keep-device').click();
         return {};
     "#,
     )?;
@@ -1727,6 +1736,36 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
         Ok(batches()? > before)
     })?;
     until("the bookmarks after joining", &|| stored(true))?;
+    // The client cannot read bookmarks, so it cannot use its own command here.
+    let own = first.id();
+    drop(first);
+    let state = Folder::open(&folder.path().join("first"))?.load()?;
+    let (keys, group) = (state.keys()?, state.group()?);
+    let (browser, _) = group
+        .members()
+        .find(|(member, _)| member.role == Role::Device && member.id() != own)
+        .context("The browser is not in the group")?;
+    let removal = group.next_entry(
+        &keys,
+        &GroupKeys::unlock(&group, &keys)?,
+        &Change {
+            remove_devices: &[(browser.id(), 0)],
+            ..Change::default()
+        },
+        stainless_sync_server::unix_seconds(),
+    )?;
+    Server::new(&address, None)?
+        .request(&keys, Method::POST, "/v1/entries", removal.to_bytes())?
+        .done()?;
+    run(
+        "being removed",
+        r#"
+        await until(() => document.body.dataset.engine === 'removed');
+        await until(() => $('engine').textContent === 'Another device removed this Mac.');
+        return {};
+    "#,
+    )?;
+    until("the bookmarks after being removed", &|| stored(true))?;
     run(
         "leaving",
         "$('turn-off-now').click(); await until(() => state() === 'off'); return {};",
