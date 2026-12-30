@@ -32,7 +32,7 @@ sources**. The same list stays available under **Sources and privacy**.
 | --- | --- | --- | --- | --- | --- |
 | Wikipedia | On | `<language>.wikipedia.org` (Wikimedia Foundation) | MediaWiki Action API, `action=query&list=search`, 10 results | Each result names Wikipedia and links to the article; text is CC BY-SA 4.0. Follows the [API etiquette](https://www.mediawiki.org/wiki/API:Etiquette): one request per submitted query, an `Api-User-Agent` header naming the client | None |
 | Wiktionary | Off | `<language>.wiktionary.org` (Wikimedia Foundation) | Same API | Same | None |
-| Your SearXNG instance | On, but unused until you enter an address | The instance you entered, and whichever engines its operator enabled | [SearXNG Search API](https://docs.searxng.org/dev/search_api.html), `GET /search?q=...&format=json` | Each result names the instance and the engines it reported | Yours to run |
+| Your SearXNG instance | On, but unused until you enter an address | The instance you entered, and whichever engines its operator enabled | [SearXNG Search API](https://docs.searxng.org/dev/search_api.html), `GET /search?q=...&format=json`, with the [options](#what-to-ask-the-instance-for) you set | Each result names the instance and the engines it reported | Yours to run |
 
 Access methods were checked against the linked official pages on 2026-12-11. The language is a
 Wikimedia language code such as `en` or `it`. A SearXNG address must be `https://`, or
@@ -60,6 +60,16 @@ If the profile uses a proxy, let `127.0.0.1` skip it.
 HTTP 400 if JSON is on and with 403 if it is off. So no search is sent, to nobody. It names what is wrong: nothing answers,
 no answer in 8 seconds, the profile's proxy, the certificate, a redirect, a sign-in, too many requests, not a SearXNG
 instance, or JSON is off.
+
+### What to ask the instance for
+
+Under **What to ask the instance for** you can set the language, safe search, categories, and the only engines to use.
+What you leave empty is not sent, and the instance decides. SearXNG ignores names it does not know and may then use all
+its engines, so the test lists them. If you set categories and engines, SearXNG uses the engines of both.
+
+**Add the instance as a search engine** adds *SearXNG* with the keyword `searxng` to the search engines, with the saved
+address and these options. It opens the instance's own page, so the instance does not need JSON for it. To search there
+from the address bar, make it the default in Settings. Choose the button again after a change.
 
 ### What SearXNG hides
 
@@ -217,7 +227,8 @@ with it; there is no separate compatibility surface.
 ## Stored settings
 
 Profile preferences: `stainless.search.sources`, `stainless.search.wiki_language`,
-`stainless.search.searxng_url`, `stainless.search.sources_reviewed` and
+`stainless.search.searxng_url`, `stainless.search.searxng_options`,
+`stainless.search.sources_reviewed` and
 `stainless.search.engine_installed`. They are not part of
 [settings transfer](settings-transfer.md).
 

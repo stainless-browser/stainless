@@ -100,7 +100,8 @@ fn descendants(root: u32) -> Vec<u32> {
     found
 }
 
-const SEARXNG_CONFIG: &str = r#"{"instance_name":"Synthetic search","version":"1","engines":[]}"#;
+const SEARXNG_CONFIG: &str =
+    r#"{"instance_name":"Synthetic search","version":"1","engines":[{"name":"alpha"}]}"#;
 const SEARXNG_RESULTS: &str = r#"{"results":[{"url":"https://one.example/","title":"Synthetic result","engines":["alpha"]}],"unresponsive_engines":[["beta","timeout"]]}"#;
 
 struct Fixture {
@@ -162,7 +163,7 @@ impl Fixture {
                 };
                 let (body, content_type, extra) = if path.ends_with("/config") && path.starts_with("/searxng") {
                     (SEARXNG_CONFIG, "application/json", "")
-                } else if path.starts_with("/searxng/search?q=") {
+                } else if path.starts_with("/searxng/search?safesearch=2&engines=alpha%2Cmissing&q=") {
                     (SEARXNG_RESULTS, "application/json", "")
                 } else if path == "/download" {
                     (
@@ -1507,11 +1508,21 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()>
         }
         const before = document.querySelector('[data-source=searxng]').closest('li').textContent;
         const wikipedia = () => document.querySelector('[data-source=wikipedia]');
-        wikipedia().click();
-        await until(() => !wikipedia().checked);
         $('searxng').value = address + '/searxng';
+        $('engines').value = 'alpha, missing';
+        // A change of the sources keeps what was typed.
+        const box = wikipedia();
+        box.click();
+        await until(() => wikipedia() !== box && !wikipedia().checked);
+        $('safe-search').value = '2';
+        $('test').click();
+        await until(() => !$('test').disabled);
+        said.push($('saved').textContent);
         $('save').click();
         await until(() => $('saved').textContent === 'Saved.');
+        $('add-engine').click();
+        await until(() => $('saved').textContent.startsWith('Added'));
+        $('add-engine').click();
         $('confirm').click();
         await until(() => $('confirm').hidden);
         return {said, before, nearby: !$('nearby').hidden};
@@ -1524,6 +1535,9 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()>
             && page["said"][2]
                 .as_str()
                 .is_some_and(|said| said.contains("not like a SearXNG instance"))
+            && page["said"][3]
+                .as_str()
+                .is_some_and(|said| said.ends_with("ignores them: missing."))
             && page["before"]
                 .as_str()
                 .is_some_and(|before| before.contains("not set up"))
@@ -1547,6 +1561,30 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()>
                 .as_str()
                 .is_some_and(|reports| reports.contains("No answer from beta")),
         "The search page did not search at the SearXNG instance: {page}"
+    );
+
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "chrome://settings/searchEngines"}),
+    )?;
+    let engines = driver.post(
+        session,
+        "/execute/async",
+        json!({"script": r#"
+            const done = arguments[arguments.length - 1];
+            import('chrome://resources/js/cr.js').then(({sendWithPromise}) => sendWithPromise('getSearchEnginesList'))
+                .then(lists => done(Object.values(lists).flat().filter(engine => engine.keyword === 'searxng')
+                    .map(engine => ({url: engine.url, isDefault: engine.default}))), error => done({error: String(error)}));
+        "#, "args": []}),
+    )?;
+    let expected = format!(
+        "{}?safesearch=2&engines=alpha%2Cmissing&q=%s",
+        fixture.url("/searxng/search")
+    );
+    ensure!(
+        engines == json!([{"url": expected, "isDefault": false}]),
+        "The SearXNG instance is not a search engine once: {engines}"
     );
     Ok(())
 }

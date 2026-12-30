@@ -1,0 +1,995 @@
+diff --git a/chrome/browser/stainless_search/BUILD.gn b/chrome/browser/stainless_search/BUILD.gn
+index 06a8c20c1e0a415520fdf3465337a515409b977b..694af2dd6f6b6153a01f53a99928b36ea5474a0d 100644
+--- a/chrome/browser/stainless_search/BUILD.gn
++++ b/chrome/browser/stainless_search/BUILD.gn
+@@ -39,11 +39,12 @@ source_set("engine") {
+     "search_engine.cc",
+     "search_engine.h",
+   ]
++  public_deps = [ ":core" ]
+   deps = [
+-    ":core",
+     "//base",
+     "//components/prefs",
+     "//components/search_engines",
++    "//url",
+   ]
+ }
+ 
+@@ -60,8 +61,11 @@ source_set("stainless_search") {
+     "//content/public/browser",
+   ]
+   deps = [
++    ":engine",
+     "//chrome/browser/profiles:profile",
++    "//chrome/browser/search_engines",
+     "//components/prefs",
++    "//components/search_engines",
+     "//content/public/common",
+     "//services/network/public/cpp",
+   ]
+@@ -72,9 +76,12 @@ source_set("unit_tests") {
+   sources = [ "search_unittest.cc" ]
+   deps = [
+     ":core",
++    ":engine",
+     "//base",
+     "//base/test:test_support",
+     "//components/prefs:test_support",
++    "//components/search_engines",
++    "//components/search_engines:test_support",
+     "//mojo/core/embedder",
+     "//net",
+     "//services/network:test_support",
+diff --git a/chrome/browser/stainless_search/adapters.cc b/chrome/browser/stainless_search/adapters.cc
+index d266a0b3ddc608d1b07050f145f3985846328c48..8a5d8040da7ad51cad7c6604d69d9bfe4a1b8875 100644
+--- a/chrome/browser/stainless_search/adapters.cc
++++ b/chrome/browser/stainless_search/adapters.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/strings/escape.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "net/base/net_errors.h"
+@@ -15,6 +16,7 @@ namespace stainless_search {
+ namespace {
+ 
+ constexpr size_t kMaximumEngines = 8;
++constexpr size_t kMaximumNamesBytes = 500;
+ constexpr size_t kMaximumEngineBytes = 40;
+ 
+ bool WebUrl(const GURL& url) {
+@@ -136,7 +138,8 @@ ParsedResponse ParseSearxng(const base::DictValue& root) {
+ }
+ 
+ GURL SearxngSearch(const SourceConfig& source, std::string_view query) {
+-  return net::AppendQueryParameter(source.base.Resolve("search"), "q", query);
++  return net::AppendQueryParameter(
++      SearxngSearchUrl(source.base, source.searxng), "q", query);
+ }
+ 
+ }  // namespace
+@@ -265,6 +268,57 @@ std::optional<GURL> NormalizeSearxngBase(std::string_view input) {
+   return url.ReplaceComponents(replacements);
+ }
+ 
++GURL SearxngSearchUrl(const GURL& base, const SearxngOptions& options) {
++  GURL url = base.Resolve("search");
++  const auto add = [&url](std::string_view name, std::string_view value) {
++    if (!value.empty()) {
++      url = net::AppendQueryParameter(url, name, value);
++    }
++  };
++  add("language", options.language);
++  add("safesearch", options.safe_search
++                        ? base::NumberToString(*options.safe_search)
++                        : std::string());
++  add("categories", options.categories);
++  add("engines", options.engines);
++  return url;
++}
++
++bool IsValidSearxngLanguage(std::string_view language) {
++  if (language.empty() || language == "all") {
++    return true;
++  }
++  const size_t dash = language.find('-');
++  const std::string_view main = language.substr(0, dash);
++  const std::string_view region = dash == std::string_view::npos
++                                      ? std::string_view()
++                                      : language.substr(dash + 1);
++  return (main.size() == 2 || main.size() == 3) &&
++         std::ranges::all_of(main, base::IsAsciiLower<char>) &&
++         (dash == std::string_view::npos ||
++          (region.size() == 2 &&
++           std::ranges::all_of(region, base::IsAsciiAlpha<char>)));
++}
++
++std::optional<std::string> NormalizeSearxngNames(std::string_view input) {
++  std::vector<std::string_view> names;
++  for (std::string_view name : base::SplitStringPiece(
++           input, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    if (!std::ranges::all_of(name, [](char character) {
++          return base::IsAsciiAlphaNumeric(character) ||
++                 std::string_view(" ._-&'").contains(character);
++        })) {
++      return std::nullopt;
++    }
++    if (!std::ranges::contains(names, name)) {
++      names.push_back(name);
++    }
++  }
++  const std::string joined = base::JoinString(names, ",");
++  return joined.size() <= kMaximumNamesBytes ? std::optional(joined)
++                                             : std::nullopt;
++}
++
+ bool IsValidWikiLanguage(std::string_view language) {
+   return language.size() >= 2 && language.size() <= 16 &&
+          base::IsAsciiLower(language.front()) &&
+diff --git a/chrome/browser/stainless_search/adapters.h b/chrome/browser/stainless_search/adapters.h
+index 1f1a6ff3f443f96c36e18c8d532e92a8aaed6eae..a0a9a155a400de1c005781d6074330c1665dd42a 100644
+--- a/chrome/browser/stainless_search/adapters.h
++++ b/chrome/browser/stainless_search/adapters.h
+@@ -42,6 +42,16 @@ std::string PlainText(std::string_view html, size_t maximum);
+ // credentials, query or fragment. The path keeps one trailing slash.
+ std::optional<GURL> NormalizeSearxngBase(std::string_view input);
+ 
++// The address of a search at the instance, up to the query.
++GURL SearxngSearchUrl(const GURL& base, const SearxngOptions& options);
++
++// Empty, "all", or a code that SearXNG accepts.
++bool IsValidSearxngLanguage(std::string_view language);
++
++// Names separated by commas, without empty and repeated ones. Returns nothing
++// if one has characters that no engine or category uses, or for too many.
++std::optional<std::string> NormalizeSearxngNames(std::string_view input);
++
+ // A Wikimedia language subdomain such as "en" or "zh-min-nan".
+ bool IsValidWikiLanguage(std::string_view language);
+ 
+diff --git a/chrome/browser/stainless_search/instance_check.cc b/chrome/browser/stainless_search/instance_check.cc
+index c47f789e3c7aeb0f2de0fd3799f1b4193f01c16d..a1354a0faa41c55400e1540580817e4dfea42bea 100644
+--- a/chrome/browser/stainless_search/instance_check.cc
++++ b/chrome/browser/stainless_search/instance_check.cc
+@@ -191,6 +191,19 @@ void InstanceCheck::OnConfig(std::optional<std::string> body) {
+   }
+   report_.name = TextOf(*config, "instance_name");
+   report_.version = TextOf(*config, "version");
++  for (const auto& engine : *config->FindList("engines")) {
++    const auto* entry = engine.GetIfDict();
++    if (const auto* name = entry ? entry->FindString("name") : nullptr) {
++      report_.engines.push_back(*name);
++    }
++  }
++  if (const auto* categories = config->FindList("categories")) {
++    for (const auto& category : *categories) {
++      if (category.is_string()) {
++        report_.categories.push_back(category.GetString());
++      }
++    }
++  }
+   Load(base_.Resolve("search?format=json"), &InstanceCheck::OnFormat);
+ }
+ 
+diff --git a/chrome/browser/stainless_search/instance_check.h b/chrome/browser/stainless_search/instance_check.h
+index e66693d5238376706561d1db6ed123b103c77f90..483e7075d84f518f94953d0503e7f2d1564bc481 100644
+--- a/chrome/browser/stainless_search/instance_check.h
++++ b/chrome/browser/stainless_search/instance_check.h
+@@ -63,6 +63,8 @@ class InstanceCheck {
+     // What the instance says about itself.
+     std::string name;
+     std::string version;
++    std::vector<std::string> engines;
++    std::vector<std::string> categories;
+   };
+   using Callback = base::OnceCallback<void(Report)>;
+ 
+diff --git a/chrome/browser/stainless_search/search_engine.cc b/chrome/browser/stainless_search/search_engine.cc
+index da1ba37a4575ff1f1398ed8ffc46b547351e8b46..0ccd16d0e39f048e032ceb2588bfb0b1e5fdfa00 100644
+--- a/chrome/browser/stainless_search/search_engine.cc
++++ b/chrome/browser/stainless_search/search_engine.cc
+@@ -6,16 +6,21 @@
+ 
+ #include "base/callback_list.h"
+ #include "base/functional/bind.h"
++#include "base/strings/strcat.h"
++#include "chrome/browser/stainless_search/adapters.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
+ #include "chrome/browser/stainless_search/search_url.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/search_engines/template_url.h"
+ #include "components/search_engines/template_url_data.h"
+ #include "components/search_engines/template_url_service.h"
++#include "url/gurl.h"
+ 
+ namespace stainless_search {
+ namespace {
+ 
++constexpr char16_t kInstanceEngineName[] = u"SearXNG";
++
+ void AddEngine(PrefService* prefs,
+                TemplateURLService* service,
+                std::unique_ptr<base::CallbackListSubscription>) {
+@@ -49,4 +54,31 @@ void InstallSearchEngine(PrefService* prefs, TemplateURLService* service) {
+                      base::Unretained(service), std::move(subscription)));
+ }
+ 
++bool AddInstanceEngine(TemplateURLService& service,
++                       const GURL& base,
++                       const SearxngOptions& options) {
++  if (!service.loaded()) {
++    return false;
++  }
++  const std::string found = SearxngSearchUrl(base, options).spec();
++  const std::string address =
++      base::StrCat({found, found.contains('?') ? "&" : "?", "q={searchTerms}"});
++  if (TemplateURL* existing =
++          service.GetTemplateURLForKeyword(kInstanceEngineKeyword)) {
++    if (existing->short_name() != kInstanceEngineName) {
++      return false;
++    }
++    service.ResetTemplateURL(existing, kInstanceEngineName,
++                             kInstanceEngineKeyword, address);
++    return true;
++  }
++  TemplateURLData data;
++  data.SetShortName(kInstanceEngineName);
++  data.SetKeyword(kInstanceEngineKeyword);
++  data.SetURL(address);
++  data.input_encodings = {"UTF-8"};
++  data.is_active = TemplateURLData::ActiveStatus::kTrue;
++  return service.Add(std::make_unique<TemplateURL>(data)) != nullptr;
++}
++
+ }  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/search_engine.h b/chrome/browser/stainless_search/search_engine.h
+index 82d0ad1d542f467cb425d584a3bee711baa505d7..e12b5ca91dbb9440353eaa8ded6490166ac43c26 100644
+--- a/chrome/browser/stainless_search/search_engine.h
++++ b/chrome/browser/stainless_search/search_engine.h
+@@ -3,6 +3,8 @@
+ #ifndef CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_ENGINE_H_
+ #define CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_ENGINE_H_
+ 
++#include "chrome/browser/stainless_search/search_types.h"
++
+ class PrefService;
+ class TemplateURLService;
+ 
+@@ -16,6 +18,15 @@ inline constexpr char16_t kSearchEngineKeyword[] = u"search.stainless";
+ // the user removes it. Both arguments must outlive the service.
+ void InstallSearchEngine(PrefService* prefs, TemplateURLService* service);
+ 
++inline constexpr char16_t kInstanceEngineKeyword[] = u"searxng";
++
++// Offers the user's SearXNG instance as a search engine of its own, whose page
++// opens directly. A second call changes that engine. Returns false if the
++// engines are not loaded yet or the keyword belongs to another one.
++bool AddInstanceEngine(TemplateURLService& service,
++                       const GURL& base,
++                       const SearxngOptions& options);
++
+ }  // namespace stainless_search
+ 
+ #endif  // CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_ENGINE_H_
+diff --git a/chrome/browser/stainless_search/search_page.cc b/chrome/browser/stainless_search/search_page.cc
+index ec273dfc9bdf7abcbc5138c911a6be8825ce83d1..07e235d6a52270061dc50225c4bdfefbb210cc08 100644
+--- a/chrome/browser/stainless_search/search_page.cc
++++ b/chrome/browser/stainless_search/search_page.cc
+@@ -45,11 +45,34 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   its searches through a VPN or Tor.
+   <a href="https://github.com/stainless-browser/searxng-gluetun"
+       target="_blank" rel="noreferrer noopener">How to set that up</a>.</p>
++  <details id="options">
++    <summary>What to ask the instance for</summary>
++    <p>The instance decides about everything you leave empty.</p>
++    <label for="search-language">Language of the results, such as de or
++    de-CH</label>
++    <input id="search-language" type="text" maxlength="6" spellcheck="false">
++    <label for="safe-search">Safe search</label>
++    <select id="safe-search">
++      <option value="">As the instance is set</option>
++      <option value="0">Off</option>
++      <option value="1">Moderate</option>
++      <option value="2">Strict</option>
++    </select>
++    <label for="categories">Categories, separated by commas</label>
++    <input id="categories" type="text" maxlength="500" spellcheck="false"
++        placeholder="general, news">
++    <label for="engines">Only these engines, separated by commas</label>
++    <input id="engines" type="text" maxlength="500" spellcheck="false"
++        placeholder="brave, qwant">
++  </details>
+   <button id="save" type="button">Save</button>
+   <button id="test" type="button">Test the instance</button>
+   <p id="saved" role="status" aria-live="polite"></p>
++  <p id="engine" hidden><button id="add-engine" type="button">Add the instance
++  as a search engine</button> opens its own results page when you search from the
++  address bar, without this page.</p>
+   <button id="confirm" type="button" hidden>Use these sources</button>
+-  <p>Each enabled source receives the query text and fixed result options,
++  <p>Each enabled source receives the query text and the result options,
+   your network address, and the browser's language and user agent headers. No
+   cookies, sign-in, referrer, history or profile data are sent, and no redirect
+   is followed. A query can itself identify you. Results are merged by rank
+@@ -91,7 +114,7 @@ ol, ul { padding: 0; list-style: none; }
+ #reports li.failed { opacity: 1; }
+ details { margin-top: 1.5rem; }
+ details label { display: block; margin-top: .75rem; }
+-details input[type=text], details input[type=url] { font: inherit;
++details input[type=text], details input[type=url], select { font: inherit;
+   padding: .3rem .5rem; max-width: 100%; width: 24rem; }
+ #save, #test, #confirm { margin-top: .75rem; }
+ section { border: 1px solid; border-radius: .5rem; padding: 0 1rem; }
+@@ -175,14 +198,27 @@ function renderSources(state) {
+     item.append(label);
+     return item;
+   }));
+-  $('language').value = state.language;
+-  $('searxng').value = state.searxng;
+   $('nearby').hidden = !state.nearby;
++  $('engine').hidden = !state.searxng;
+   $('review').hidden = state.reviewed;
+   $('confirm').hidden = state.reviewed;
+   if (!state.reviewed) $('settings').open = true;
+ }
+ 
++// Only for what is saved: it replaces what was typed.
++function renderFields(state) {
++  $('language').value = state.language;
++  $('searxng').value = state.searxng;
++  $('search-language').value = state.options.searchLanguage;
++  $('safe-search').value = state.options.safeSearch ?? '';
++  $('categories').value = state.options.categories;
++  $('engines').value = state.options.engines;
++  if (state.options.searchLanguage || state.options.categories ||
++      state.options.engines || 'safeSearch' in state.options) {
++    $('options').open = true;
++  }
++}
++
+ function renderResult(result, names) {
+   const item = element('li', '', 'result');
+   const heading = element('h3');
+@@ -278,19 +314,41 @@ async function search() {
+   }
+ }
+ 
++function fields() {
++  const result = {
++    language: $('language').value.trim(),
++    searxng: $('searxng').value,
++    searchLanguage: $('search-language').value,
++    categories: $('categories').value,
++    engines: $('engines').value,
++  };
++  if ($('safe-search').value) {
++    result.safeSearch = Number($('safe-search').value);
++  }
++  return result;
++}
++
++function unknown(kind, names) {
++  return names.length ? ' But it has no ' + kind + ' with these names, and ' +
++      'ignores them: ' + names.join(', ') + '.' : '';
++}
++
+ $('q').value = query;
+ $('stop').addEventListener('click', () => chrome.send('stop'));
+ $('save').addEventListener('click', async () => {
+-  const reply = await sendWithPromise(
+-      'saveSettings', $('language').value, $('searxng').value);
++  const reply = await sendWithPromise('saveSettings', fields());
+   $('saved').textContent = reply.error || 'Saved.';
+-  renderSources(reply.state);
++  // Keeps what has to be corrected.
++  if (!reply.error) {
++    renderSources(reply.state);
++    renderFields(reply.state);
++  }
+ });
+ $('test').addEventListener('click', async () => {
+   $('test').disabled = true;
+   $('saved').textContent = 'Testing...';
+   try {
+-    const reply = await sendWithPromise('testInstance', $('searxng').value);
++    const reply = await sendWithPromise('testInstance', fields());
+     if (reply.error) {
+       $('saved').textContent = reply.error;
+       return;
+@@ -298,19 +356,27 @@ $('test').addEventListener('click', async () => {
+     $('nearby').hidden = !reply.nearby;
+     $('saved').textContent = reply.problem === 'none' ?
+         'It works: ' + (reply.name || 'SearXNG') + ', version ' +
+-            reply.version + '.' :
++            reply.version + '.' + unknown('categories', reply.unknownCategories) +
++            unknown('engines', reply.unknownEngines) :
+         problems[reply.problem] +
+             (reply.httpStatus ? ' (HTTP ' + reply.httpStatus + ')' : '');
+   } finally {
+     $('test').disabled = false;
+   }
+ });
++$('add-engine').addEventListener('click', async () => {
++  $('saved').textContent = await sendWithPromise('addEngine') ?
++      'Added as SearXNG, keyword searxng. To use it for all searches, make it ' +
++          'the default under Settings, Search engine.' :
++      'Not added: another search engine has the keyword searxng.';
++});
+ $('confirm').addEventListener('click', async () => {
+   renderSources(await sendWithPromise('confirmSources'));
+   search();
+ });
+ sendWithPromise('getState').then(state => {
+   renderSources(state);
++  renderFields(state);
+   document.body.dataset.ready = 'true';
+   search();
+ });
+diff --git a/chrome/browser/stainless_search/search_prefs.cc b/chrome/browser/stainless_search/search_prefs.cc
+index 2fcae107726e1195a9b898bc91de773e7b98230f..5ea16e4763c5a036555fc156daf283d39abae23b 100644
+--- a/chrome/browser/stainless_search/search_prefs.cc
++++ b/chrome/browser/stainless_search/search_prefs.cc
+@@ -4,9 +4,11 @@
+ 
+ #include <array>
+ #include <map>
++#include <utility>
+ 
+ #include "base/no_destructor.h"
+ #include "base/strings/strcat.h"
++#include "base/values.h"
+ #include "chrome/browser/stainless_search/adapters.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/pref_service.h"
+@@ -14,6 +16,11 @@
+ namespace stainless_search {
+ namespace {
+ 
++constexpr char kLanguageKey[] = "language";
++constexpr char kSafeSearchKey[] = "safe_search";
++constexpr char kCategoriesKey[] = "categories";
++constexpr char kEnginesKey[] = "engines";
++
+ struct Builtin {
+   const char* id;
+   const char* name;
+@@ -42,11 +49,48 @@ std::map<std::string, GURL, std::less<>>& TestBases() {
+ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterDictionaryPref(kSourcesPref);
+   registry->RegisterStringPref(kSearxngUrlPref, "");
++  registry->RegisterDictionaryPref(kSearxngOptionsPref);
+   registry->RegisterStringPref(kWikiLanguagePref, "en");
+   registry->RegisterBooleanPref(kSourcesReviewedPref, false);
+   registry->RegisterBooleanPref(kSearchEngineInstalledPref, false);
+ }
+ 
++SearxngOptions ReadSearxngOptions(const PrefService& prefs) {
++  const auto& stored = prefs.GetDict(kSearxngOptionsPref);
++  const auto names = [&stored](std::string_view key) {
++    const std::string* value = stored.FindString(key);
++    return value ? NormalizeSearxngNames(*value).value_or("") : std::string();
++  };
++  SearxngOptions options;
++  if (const std::string* language = stored.FindString(kLanguageKey);
++      language && IsValidSearxngLanguage(*language)) {
++    options.language = *language;
++  }
++  if (const std::optional<int> level = stored.FindInt(kSafeSearchKey);
++      level && *level >= 0 && *level <= 2) {
++    options.safe_search = level;
++  }
++  options.categories = names(kCategoriesKey);
++  options.engines = names(kEnginesKey);
++  return options;
++}
++
++void WriteSearxngOptions(PrefService& prefs, const SearxngOptions& options) {
++  base::DictValue stored;
++  for (const auto& [key, value] :
++       {std::pair(kLanguageKey, &options.language),
++        std::pair(kCategoriesKey, &options.categories),
++        std::pair(kEnginesKey, &options.engines)}) {
++    if (!value->empty()) {
++      stored.Set(key, *value);
++    }
++  }
++  if (options.safe_search) {
++    stored.Set(kSafeSearchKey, *options.safe_search);
++  }
++  prefs.SetDict(kSearxngOptionsPref, std::move(stored));
++}
++
+ std::vector<SourceSetting> SourceSettings(const PrefService& prefs) {
+   const auto& states = prefs.GetDict(kSourcesPref);
+   std::string language = prefs.GetString(kWikiLanguagePref);
+@@ -66,6 +110,9 @@ std::vector<SourceSetting> SourceSettings(const PrefService& prefs) {
+                    NormalizeSearxngBase(prefs.GetString(kSearxngUrlPref))) {
+       setting.config.base = *base;
+     }
++    if (builtin.kind == SourceKind::kSearxng) {
++      setting.config.searxng = ReadSearxngOptions(prefs);
++    }
+     if (auto test = TestBases().find(builtin.id); test != TestBases().end()) {
+       setting.config.base = test->second;
+     }
+diff --git a/chrome/browser/stainless_search/search_prefs.h b/chrome/browser/stainless_search/search_prefs.h
+index 4d51a5e23f9fc0ad070cb3d6305b4be1ed27d408..ade2da8f8489b4faf9af58e644fd89cd4b3fd99a 100644
+--- a/chrome/browser/stainless_search/search_prefs.h
++++ b/chrome/browser/stainless_search/search_prefs.h
+@@ -17,6 +17,10 @@ namespace stainless_search {
+ // Source id to enabled state; a missing id uses the source's default.
+ inline constexpr char kSourcesPref[] = "stainless.search.sources";
+ inline constexpr char kSearxngUrlPref[] = "stainless.search.searxng_url";
++// Language, safe search, categories and engines. Without a key, the instance
++// decides.
++inline constexpr char kSearxngOptionsPref[] =
++    "stainless.search.searxng_options";
+ inline constexpr char kWikiLanguagePref[] = "stainless.search.wiki_language";
+ // No query leaves the browser until the user has confirmed the source list.
+ inline constexpr char kSourcesReviewedPref[] =
+@@ -42,6 +46,10 @@ struct SourceSetting {
+   std::string recipient;
+ };
+ 
++// Leaves out what is not valid any more.
++SearxngOptions ReadSearxngOptions(const PrefService& prefs);
++void WriteSearxngOptions(PrefService& prefs, const SearxngOptions& options);
++
+ // Every known source in its fixed order, enabled or not.
+ std::vector<SourceSetting> SourceSettings(const PrefService& prefs);
+ 
+diff --git a/chrome/browser/stainless_search/search_types.h b/chrome/browser/stainless_search/search_types.h
+index bef222779f2c62f2bff11e9bdbc3910ece5ef4e8..d6681863a411b8741fcb4b3fc626a93c7fbf09f7 100644
+--- a/chrome/browser/stainless_search/search_types.h
++++ b/chrome/browser/stainless_search/search_types.h
+@@ -3,6 +3,7 @@
+ #ifndef CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_TYPES_H_
+ #define CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_TYPES_H_
+ 
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -35,6 +36,18 @@ enum class SourceKind {
+   kSearxng,
+ };
+ 
++// What a SearXNG instance is asked for besides the query. It decides about
++// everything that is empty.
++struct SearxngOptions {
++  // A language such as "de" or "de-CH", or "all".
++  std::string language;
++  // Off, moderate or strict: 0, 1 or 2.
++  std::optional<int> safe_search;
++  // Names, separated by commas.
++  std::string categories;
++  std::string engines;
++};
++
+ // One enabled upstream source for one query.
+ struct SourceConfig {
+   std::string id;
+@@ -42,6 +55,7 @@ struct SourceConfig {
+   SourceKind kind = SourceKind::kMediaWiki;
+   // MediaWiki: the wiki's origin. SearXNG: the instance's base address.
+   GURL base;
++  SearxngOptions searxng;
+ };
+ 
+ // One result as a source returned it, after bounding and text cleanup.
+diff --git a/chrome/browser/stainless_search/search_ui.cc b/chrome/browser/stainless_search/search_ui.cc
+index 4769955931058368c39ff7c24b8982463b30cddd..30cfe88d93b81b5b8473dbd2f6d482e0b6331f0f 100644
+--- a/chrome/browser/stainless_search/search_ui.cc
++++ b/chrome/browser/stainless_search/search_ui.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "chrome/browser/stainless_search/search_ui.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -9,21 +10,26 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/callback_list.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/ref_counted_memory.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/strings/strcat.h"
++#include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/stainless_search/adapters.h"
+ #include "chrome/browser/stainless_search/instance_check.h"
+ #include "chrome/browser/stainless_search/search_aggregator.h"
++#include "chrome/browser/stainless_search/search_engine.h"
+ #include "chrome/browser/stainless_search/search_page.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
+ #include "chrome/browser/stainless_search/search_url.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
++#include "components/search_engines/template_url_service.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+@@ -35,10 +41,6 @@
+ namespace stainless_search {
+ namespace {
+ 
+-constexpr char kBadAddress[] =
+-    "the SearXNG address must be an https:// address, or http:// on this "
+-    "computer, without sign-in details or a query.";
+-
+ bool Failed(SourceStatus status) {
+   return status != SourceStatus::kOk && status != SourceStatus::kNoResults;
+ }
+@@ -111,6 +113,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+     Register("confirmSources", &SearchHandler::ConfirmSources);
+     Register("setSource", &SearchHandler::SetSource);
+     Register("saveSettings", &SearchHandler::SaveSettings);
++    Register("addEngine", &SearchHandler::AddEngine);
+     Register("testInstance", &SearchHandler::TestInstance);
+     Register("search", &SearchHandler::Search);
+     Register("stop", &SearchHandler::Stop);
+@@ -142,6 +145,14 @@ class SearchHandler final : public content::WebUIMessageHandler {
+   base::DictValue State() {
+     const auto instance =
+         NormalizeSearxngBase(prefs()->GetString(kSearxngUrlPref));
++    const SearxngOptions options = ReadSearxngOptions(*prefs());
++    base::DictValue searxng_options;
++    searxng_options.Set("searchLanguage", options.language);
++    searxng_options.Set("categories", options.categories);
++    searxng_options.Set("engines", options.engines);
++    if (options.safe_search) {
++      searxng_options.Set("safeSearch", *options.safe_search);
++    }
+     base::ListValue sources;
+     for (const auto& setting : SourceSettings(*prefs())) {
+       sources.Append(base::DictValue()
+@@ -155,6 +166,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+         .Set("reviewed", prefs()->GetBoolean(kSourcesReviewedPref))
+         .Set("language", prefs()->GetString(kWikiLanguagePref))
+         .Set("searxng", prefs()->GetString(kSearxngUrlPref))
++        .Set("options", std::move(searxng_options))
+         .Set("nearby", instance && IsNearbyInstance(*instance))
+         .Set("sources", std::move(sources));
+   }
+@@ -188,58 +200,141 @@ class SearchHandler final : public content::WebUIMessageHandler {
+     ResolveJavascriptCallback(args[0], State());
+   }
+ 
++  struct Entered {
++    std::optional<GURL> instance;
++    SearxngOptions options;
++    std::string error;
++  };
++
++  // The instance and its options from the page's fields.
++  static Entered ReadFields(const base::DictValue& fields) {
++    const auto text = [&fields](std::string_view key) {
++      const std::string* value = fields.FindString(key);
++      return value ? std::string(
++                         base::TrimWhitespaceASCII(*value, base::TRIM_ALL))
++                   : std::string();
++    };
++    Entered entered;
++    const std::string address = text("searxng");
++    entered.instance = NormalizeSearxngBase(address);
++    entered.options.language = text("searchLanguage");
++    entered.options.safe_search = fields.FindInt("safeSearch");
++    const auto categories = NormalizeSearxngNames(text("categories"));
++    const auto engines = NormalizeSearxngNames(text("engines"));
++    entered.options.categories = categories.value_or("");
++    entered.options.engines = engines.value_or("");
++    if (!address.empty() && !entered.instance) {
++      entered.error =
++          "the SearXNG address must be an https:// address, or http:// on "
++          "this computer, without sign-in details or a query.";
++    } else if (!IsValidSearxngLanguage(entered.options.language)) {
++      entered.error =
++          "use a language such as de or de-CH for the instance, or all.";
++    } else if (!categories || !engines) {
++      entered.error =
++          "enter categories and engines by name, separated by commas.";
++    }
++    return entered;
++  }
++
+   void SaveSettings(const base::ListValue& args) {
+-    if (args.size() != 3 || !args[1].is_string() || !args[2].is_string()) {
++    if (args.size() != 2 || !args[1].is_dict()) {
+       return;
+     }
+     AllowJavascript();
+-    std::string error;
+-    const std::string language(
+-        base::TrimWhitespaceASCII(args[1].GetString(), base::TRIM_ALL));
+-    const std::string address(
+-        base::TrimWhitespaceASCII(args[2].GetString(), base::TRIM_ALL));
+-    const auto instance = NormalizeSearxngBase(address);
+-    if (!IsValidWikiLanguage(language)) {
+-      error = "Not saved: use a Wikimedia language code such as en or it.";
+-    } else if (!address.empty() && !instance) {
+-      error = base::StrCat({"Not saved: ", kBadAddress});
++    Entered entered = ReadFields(args[1].GetDict());
++    const std::string* language = args[1].GetDict().FindString("language");
++    if (!language || !IsValidWikiLanguage(*language)) {
++      entered.error = "use a Wikimedia language code such as en or it.";
++    }
++    if (entered.error.empty()) {
++      prefs()->SetString(kWikiLanguagePref, *language);
++      prefs()->SetString(kSearxngUrlPref,
++                         entered.instance ? entered.instance->spec() : "");
++      WriteSearxngOptions(*prefs(), entered.options);
+     } else {
+-      prefs()->SetString(kWikiLanguagePref, language);
+-      prefs()->SetString(kSearxngUrlPref, instance ? instance->spec() : "");
++      entered.error.insert(0, "Not saved: ");
+     }
+     ResolveJavascriptCallback(
+-        args[0], base::DictValue().Set("error", error).Set("state", State()));
++        args[0],
++        base::DictValue().Set("error", entered.error).Set("state", State()));
+   }
+ 
+-  // Checks the address in the field, saved or not.
++  // Adds what is saved.
++  void AddEngine(const base::ListValue& args) {
++    if (args.size() != 1) {
++      return;
++    }
++    AllowJavascript();
++    TemplateURLService* const service =
++        TemplateURLServiceFactory::GetForProfile(Profile::FromWebUI(web_ui()));
++    if (service && !service->loaded()) {
++      engines_loaded_ = service->RegisterOnLoadedCallback(base::BindOnce(
++          &SearchHandler::AddEngine, weak_.GetWeakPtr(), args.Clone()));
++      service->Load();
++      return;
++    }
++    const auto instance =
++        NormalizeSearxngBase(prefs()->GetString(kSearxngUrlPref));
++    ResolveJavascriptCallback(
++        args[0], base::Value(instance && service &&
++                             AddInstanceEngine(*service, *instance,
++                                               ReadSearxngOptions(*prefs()))));
++  }
++
++  // Checks what the fields say, saved or not.
+   void TestInstance(const base::ListValue& args) {
+-    if (args.size() != 2 || !args[1].is_string()) {
++    if (args.size() != 2 || !args[1].is_dict()) {
+       return;
+     }
+     AllowJavascript();
+-    const auto instance = NormalizeSearxngBase(args[1].GetString());
+-    if (!instance) {
++    Entered entered = ReadFields(args[1].GetDict());
++    if (entered.error.empty() && !entered.instance) {
++      entered.error = "enter the address of an instance.";
++    }
++    if (!entered.error.empty()) {
+       ResolveJavascriptCallback(
+           args[0], base::DictValue().Set(
+-                       "error", base::StrCat({"Not tested: ", kBadAddress})));
++                       "error", base::StrCat({"Not tested: ", entered.error})));
+       return;
+     }
+     // Only one runs. The page does not hear from the one before.
+     check_ = std::make_unique<InstanceCheck>(
+-        LoaderFactory(), *instance,
++        LoaderFactory(), *entered.instance,
+         base::BindOnce(&SearchHandler::Tested, weak_.GetWeakPtr(),
+-                       args[0].Clone(), IsNearbyInstance(*instance)));
++                       args[0].Clone(), IsNearbyInstance(*entered.instance),
++                       entered.options));
++  }
++
++  // SearXNG ignores names that it does not know.
++  static base::ListValue Unknown(const std::string& names,
++                                 const std::vector<std::string>& known) {
++    base::ListValue unknown;
++    for (const std::string& name : base::SplitString(
++             names, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      if (!std::ranges::contains(known, name)) {
++        unknown.Append(name);
++      }
++    }
++    return unknown;
+   }
+ 
+-  void Tested(base::Value callback, bool nearby, InstanceCheck::Report report) {
++  void Tested(base::Value callback,
++              bool nearby,
++              const SearxngOptions& options,
++              InstanceCheck::Report report) {
+     check_.reset();
+     ResolveJavascriptCallback(
+-        callback, base::DictValue()
+-                      .Set("problem", InstanceProblemName(report.problem))
+-                      .Set("httpStatus", report.http_status)
+-                      .Set("name", report.name)
+-                      .Set("version", report.version)
+-                      .Set("nearby", nearby));
++        callback,
++        base::DictValue()
++            .Set("problem", InstanceProblemName(report.problem))
++            .Set("httpStatus", report.http_status)
++            .Set("name", report.name)
++            .Set("version", report.version)
++            .Set("unknownCategories",
++                 Unknown(options.categories, report.categories))
++            .Set("unknownEngines", Unknown(options.engines, report.engines))
++            .Set("nearby", nearby));
+   }
+ 
+   void Search(const base::ListValue& args) {
+@@ -292,6 +387,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+   std::unique_ptr<SearchAggregator> aggregator_;
+   std::optional<base::Value> callback_;
+   std::unique_ptr<InstanceCheck> check_;
++  base::CallbackListSubscription engines_loaded_;
+   base::WeakPtrFactory<SearchHandler> weak_{this};
+ };
+ 
+diff --git a/chrome/browser/stainless_search/search_unittest.cc b/chrome/browser/stainless_search/search_unittest.cc
+index ab6513308b8727006cf78d6a4466d4bbb700b13a..779608e9c8273cb6b44d6be6a319b616858c1b89 100644
+--- a/chrome/browser/stainless_search/search_unittest.cc
++++ b/chrome/browser/stainless_search/search_unittest.cc
+@@ -15,12 +15,17 @@
+ #include "chrome/browser/stainless_search/instance_check.h"
+ #include "chrome/browser/stainless_search/result_merger.h"
+ #include "chrome/browser/stainless_search/search_aggregator.h"
++#include "chrome/browser/stainless_search/search_engine.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
+ #include "chrome/browser/stainless_search/search_types.h"
+ #include "chrome/browser/stainless_search/search_url.h"
+ #include "chrome/browser/stainless_search/url_cleaner.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/prefs/testing_pref_service.h"
++#include "components/search_engines/search_engines_test_environment.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_data.h"
++#include "components/search_engines/template_url_service.h"
+ #include "mojo/core/embedder/embedder.h"
+ #include "net/base/load_flags.h"
+ #include "net/base/net_errors.h"
+@@ -380,6 +385,35 @@ TEST(StainlessSearchMergerTest, OrderIsDeterministicAndBounded) {
+   EXPECT_TRUE(MergeResults({}).empty());
+ }
+ 
++TEST(StainlessSearchOptionsTest, GoIntoEveryAddress) {
++  SourceConfig source = Searx();
++  EXPECT_EQ("https://searx.example/private/search?q=a%26b",
++            BuildOriginalUrl(source, "a&b").spec());
++  source.searxng = {"de-CH", 0, "general,q&a", "docker hub"};
++  const std::string address =
++      "https://searx.example/private/search?language=de-CH&safesearch=0&"
++      "categories=general%2Cq%26a&engines=docker+hub";
++  EXPECT_EQ(address, SearxngSearchUrl(source.base, source.searxng).spec());
++  EXPECT_EQ(address + "&q=x", BuildOriginalUrl(source, "x").spec());
++  EXPECT_EQ(address + "&q=x&format=json", BuildRequestUrl(source, "x").spec());
++}
++
++TEST(StainlessSearchOptionsTest, AcceptsWhatSearxngKnows) {
++  for (const char* language : {"", "all", "de", "fil", "de-CH", "zh-tw"}) {
++    EXPECT_TRUE(IsValidSearxngLanguage(language)) << language;
++  }
++  for (const char* language : {"d", "deutsch", "DE", "de-", "de-CHE", "de_CH",
++                               "de-CH-x", "auto&x=1", "-CH"}) {
++    EXPECT_FALSE(IsValidSearxngLanguage(language)) << language;
++  }
++  EXPECT_EQ("brave,docker hub,q&a",
++            NormalizeSearxngNames(" brave ,, docker hub,brave,q&a,"));
++  EXPECT_EQ("", NormalizeSearxngNames(" , "));
++  EXPECT_FALSE(NormalizeSearxngNames("brave,<b>"));
++  EXPECT_FALSE(NormalizeSearxngNames("brave{searchTerms}"));
++  EXPECT_FALSE(NormalizeSearxngNames(std::string(501, 'a')));
++}
++
+ class StainlessSearchPrefsTest : public testing::Test {
+  protected:
+   StainlessSearchPrefsTest() { RegisterProfilePrefs(prefs_.registry()); }
+@@ -433,6 +467,76 @@ TEST_F(StainlessSearchPrefsTest, UserChoicesSelectTheRecipients) {
+   EXPECT_FALSE(IsKnownSource("elsewhere"));
+ }
+ 
++TEST_F(StainlessSearchPrefsTest, KeepsTheOptionsOfTheInstance) {
++  EXPECT_FALSE(ReadSearxngOptions(prefs_).safe_search);
++  prefs_.SetString(kSearxngUrlPref, "https://searx.example/");
++  WriteSearxngOptions(prefs_, {"it", 0, "news", "brave"});
++  const auto sources = EnabledSources(prefs_);
++  ASSERT_EQ(2u, sources.size());
++  EXPECT_EQ("", sources[0].searxng.language);
++  EXPECT_EQ("it", sources[1].searxng.language);
++  EXPECT_EQ(0, sources[1].searxng.safe_search);
++  EXPECT_EQ("news", sources[1].searxng.categories);
++  EXPECT_EQ("brave", sources[1].searxng.engines);
++  WriteSearxngOptions(prefs_, {});
++  EXPECT_TRUE(prefs_.GetDict(kSearxngOptionsPref).empty());
++
++  // A stored value that is no longer valid is not sent.
++  prefs_.SetDict(kSearxngOptionsPref, base::DictValue()
++                                          .Set("language", "x&y")
++                                          .Set("safe_search", 3)
++                                          .Set("categories", "<b>")
++                                          .Set("engines", 7));
++  const auto options = ReadSearxngOptions(prefs_);
++  EXPECT_EQ("", options.language);
++  EXPECT_FALSE(options.safe_search);
++  EXPECT_EQ("", options.categories);
++  EXPECT_EQ("", options.engines);
++}
++
++class StainlessSearchEngineTest : public testing::Test {
++ protected:
++  TemplateURLService& service() { return *environment_.template_url_service(); }
++
++  base::test::TaskEnvironment task_environment_;
++  search_engines::SearchEnginesTestEnvironment environment_;
++};
++
++TEST_F(StainlessSearchEngineTest, OpensTheInstanceDirectly) {
++  service().Load();
++  ASSERT_TRUE(service().loaded());
++  const auto* before = service().GetDefaultSearchProvider();
++  ASSERT_TRUE(AddInstanceEngine(service(), GURL("http://127.0.0.1:8888/"), {}));
++  const TemplateURL* engine =
++      service().GetTemplateURLForKeyword(kInstanceEngineKeyword);
++  ASSERT_TRUE(engine);
++  EXPECT_EQ("http://127.0.0.1:8888/search?q={searchTerms}", engine->url());
++  EXPECT_EQ(before, service().GetDefaultSearchProvider());
++
++  // Another call changes the same engine.
++  const size_t count = service().GetTemplateURLs().size();
++  ASSERT_TRUE(AddInstanceEngine(service(), GURL("https://searx.example/a/"),
++                                {.engines = "alpha,beta"}));
++  engine = service().GetTemplateURLForKeyword(kInstanceEngineKeyword);
++  EXPECT_EQ(
++      "https://searx.example/a/search?engines=alpha%2Cbeta&q={searchTerms}",
++      engine->url());
++  EXPECT_EQ(count, service().GetTemplateURLs().size());
++}
++
++TEST_F(StainlessSearchEngineTest, LeavesTheEnginesOfTheUserAlone) {
++  service().Load();
++  TemplateURLData data;
++  data.SetShortName(u"Mine");
++  data.SetKeyword(kInstanceEngineKeyword);
++  data.SetURL("https://mine.example/?q={searchTerms}");
++  ASSERT_TRUE(service().Add(std::make_unique<TemplateURL>(data)));
++  EXPECT_FALSE(
++      AddInstanceEngine(service(), GURL("https://searx.example/"), {}));
++  EXPECT_EQ("https://mine.example/?q={searchTerms}",
++            service().GetTemplateURLForKeyword(kInstanceEngineKeyword)->url());
++}
++
+ class StainlessSearchAggregatorTest : public testing::Test {
+  protected:
+   // The shared unit test runner does not start Mojo, which the loader needs.
+@@ -610,7 +714,8 @@ TEST_F(StainlessSearchAggregatorTest, NoSourcesMeansNoRequests) {
+ }
+ 
+ constexpr char kConfig[] = R"json({"instance_name":"<i>Synthetic</i> search",
+-  "version":"2026.12.26","engines":[{"name":"alpha"}]})json";
++  "version":"2026.12.26","engines":[{"name":"alpha"},{},7],
++  "categories":["general","q&a",7]})json";
+ 
+ class StainlessSearchInstanceTest : public testing::Test {
+  protected:
+@@ -654,6 +759,8 @@ TEST_F(StainlessSearchInstanceTest, WorksWithoutSendingASearch) {
+   EXPECT_EQ(InstanceProblem::kNone, report.problem);
+   EXPECT_EQ("Synthetic search", report.name);
+   EXPECT_EQ("2026.12.26", report.version);
++  EXPECT_EQ(std::vector<std::string>{"alpha"}, report.engines);
++  EXPECT_EQ((std::vector<std::string>{"general", "q&a"}), report.categories);
+   ASSERT_EQ(2u, requests_.size());
+   EXPECT_EQ(config_, requests_[0].url.spec());
+   EXPECT_EQ(search_, requests_[1].url.spec());
