@@ -140,7 +140,7 @@ The page also says what a VPN does not do:
 | Risk | What we do |
 | --- | --- |
 | A bad file attacks the parser | It is read in the helper, in Rust, with a size limit and fuzz tests. The browser gets back only what it needs to show |
-| A bad server or site attacks the network code | The helper runs in a macOS sandbox: network only, no files and no other programs |
+| A bad server or site attacks the network code | The helper runs in a macOS sandbox: UDP out, connections from this Mac in, no TCP out, no files and no other programs |
 | Keys end up in logs or crash reports | The types that hold them cannot be printed and are wiped after use. A test searches all output for a known key |
 | Another program uses the VPN | It would need the one-time password |
 | Another program runs as you | Not covered. It can read the browser's memory anyway |
@@ -162,7 +162,8 @@ Not automated: real providers, which need an account, a change of network and sl
 
 1. **Tunnel** (done): the parser, the tunnel and the proxy as a Rust component with its tests, in
    [`components/vpn`](../components/vpn).
-2. **Helper**: the program in the app, its sandbox and its place in signing and the SBOM.
+2. **Helper** (done): the program `stainless-vpn` in the app, its sandbox and its place in signing, the license notices
+   and the SBOM. The browser does not start it yet.
 3. **Profile**: storage, starting and stopping, the proxy rules and the page. From here it can be used.
 4. **Toolbar sign**, and what Stainless Search says about it.
 5. **Instructions**: where providers offer the file, and a Docker Compose setup for an own server.

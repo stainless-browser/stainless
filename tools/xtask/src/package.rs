@@ -14,6 +14,7 @@ use std::time::Duration;
 
 const PRODUCT_COPYRIGHT: &str = "Copyright Synctune Open. All rights reserved.";
 const STATUS_ICON: &str = "stainless-status.png";
+pub(super) const VPN_HELPER: &str = "Contents/Helpers/stainless-vpn";
 const DETACH_ATTEMPTS: u32 = 5;
 const DETACH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
@@ -275,6 +276,7 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
                 .join("Stainless.app/Contents/MacOS/Stainless"),
         ),
         ("updater_executable_sha256", workspace.updater_binary()),
+        ("vpn_executable_sha256", workspace.vpn_binary()),
         (
             "updater_ui_sha256",
             workspace.root.join("target/native/Stainless Updater"),
@@ -405,6 +407,7 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
         helper.join("Contents/Resources/stainless-update"),
     )
     .context("Compile the release updater before packaging")?;
+    stage_vpn_helper(workspace, &app)?;
     let info = serde_json::json!({
         "CFBundleIdentifier": "dev.stainless.browser.updater",
         "CFBundleExecutable": "Stainless Updater",
@@ -797,7 +800,7 @@ fn rust_notices(
         )?
         .stdout,
     )?;
-    let shipped = macos_updater_dependencies(&metadata)?;
+    let shipped = macos_helper_dependencies(&metadata)?;
     let all_sources = work.join("vendor-all-targets");
     let vendor = work.join("updater-dependency-sources");
     run_output(
@@ -875,7 +878,8 @@ fn rust_notices(
     Ok(())
 }
 
-fn macos_updater_dependencies(metadata: &serde_json::Value) -> Result<BTreeSet<String>> {
+/// Of both Rust programs in the app: the updater and the VPN helper.
+fn macos_helper_dependencies(metadata: &serde_json::Value) -> Result<BTreeSet<String>> {
     let packages: BTreeMap<_, _> = metadata["packages"]
         .as_array()
         .context("Missing Cargo packages")?
@@ -893,17 +897,21 @@ fn macos_updater_dependencies(metadata: &serde_json::Value) -> Result<BTreeSet<S
         .iter()
         .map(|node| Ok((node["id"].as_str().context("Missing Cargo node ID")?, node)))
         .collect::<Result<_>>()?;
-    let root = packages
+    let mut pending = ["stainless-updater", "stainless-vpn"]
         .iter()
-        .find(|(_, package)| {
-            package["name"] == "stainless-updater"
-                && package
-                    .get("source")
-                    .is_some_and(serde_json::Value::is_null)
+        .map(|name| {
+            packages
+                .iter()
+                .find(|(_, package)| {
+                    package["name"] == *name
+                        && package
+                            .get("source")
+                            .is_some_and(serde_json::Value::is_null)
+                })
+                .map(|(id, _)| *id)
+                .with_context(|| format!("{name} is missing from Cargo metadata"))
         })
-        .map(|(id, _)| *id)
-        .context("Updater is missing from Cargo metadata")?;
-    let mut pending = vec![root];
+        .collect::<Result<Vec<_>>>()?;
     let mut visited = BTreeSet::new();
     let mut sources = BTreeMap::new();
     while let Some(id) = pending.pop() {
@@ -1072,6 +1080,14 @@ fn validate_macho_dependencies(commands: &str) -> Result<()> {
         !needs_name,
         "Dynamic library load command is missing its path"
     );
+    Ok(())
+}
+
+/// The browser starts it from there, also in an app that is not packaged.
+pub(super) fn stage_vpn_helper(workspace: &Workspace, app: &Path) -> Result<()> {
+    let helper = app.join(VPN_HELPER);
+    fs::create_dir_all(helper.parent().context("The VPN helper has no folder")?)?;
+    fs::copy(workspace.vpn_binary(), &helper).context("Compile the VPN helper before packaging")?;
     Ok(())
 }
 
@@ -1698,10 +1714,12 @@ mod tests {
     }
 
     #[test]
-    fn packages_only_the_updaters_target_and_non_dev_dependency_closure() {
+    fn packages_only_the_helpers_target_and_non_dev_dependency_closure() {
         let metadata = serde_json::json!({
             "packages": [
                 {"id":"root","name":"stainless-updater","version":"0.1.0","source":null},
+                {"id":"vpn","name":"stainless-vpn","version":"0.1.0","source":null},
+                {"id":"tunnel","name":"synthetic-tunnel","version":"1.0.0","source":"registry+https://example.invalid"},
                 {"id":"runtime","name":"synthetic-runtime","version":"1.0.0","source":"registry+https://example.invalid"},
                 {"id":"build","name":"synthetic-build","version":"1.0.0","source":"registry+https://example.invalid"},
                 {"id":"dev","name":"synthetic-test","version":"1.0.0","source":"registry+https://example.invalid"},
@@ -1713,15 +1731,21 @@ mod tests {
                     {"pkg":"build","dep_kinds":[{"kind":"build"}]},
                     {"pkg":"dev","dep_kinds":[{"kind":"dev"}]}
                 ]},
+                {"id":"vpn","deps":[
+                    {"pkg":"runtime","dep_kinds":[{"kind":null}]},
+                    {"pkg":"tunnel","dep_kinds":[{"kind":null}]}
+                ]},
+                {"id":"tunnel","deps":[]},
                 {"id":"runtime","deps":[]},{"id":"build","deps":[]},
                 {"id":"dev","deps":[]},{"id":"other-target","deps":[]}
             ]}
         });
         assert_eq!(
-            macos_updater_dependencies(&metadata).unwrap(),
+            macos_helper_dependencies(&metadata).unwrap(),
             BTreeSet::from([
                 "synthetic-build-1.0.0".into(),
-                "synthetic-runtime-1.0.0".into()
+                "synthetic-runtime-1.0.0".into(),
+                "synthetic-tunnel-1.0.0".into()
             ])
         );
         let mut incomplete = metadata;
@@ -1729,7 +1753,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .remove(1);
-        assert!(macos_updater_dependencies(&incomplete).is_err());
+        assert!(macos_helper_dependencies(&incomplete).is_err());
     }
 
     #[test]

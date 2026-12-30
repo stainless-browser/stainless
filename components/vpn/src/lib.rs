@@ -5,6 +5,7 @@
 
 mod config;
 mod proxy;
+pub mod sandbox;
 mod tunnel;
 
 pub use config::{Config, ConfigError, Endpoint, MAX_CONFIG, Skipped};
