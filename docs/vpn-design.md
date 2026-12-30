@@ -1,6 +1,6 @@
 # Your own VPN: design
 
-*Design from 30 December 2026. Parts 1 to 4 of the [order of work](#order-of-work) are in the source, not in a release
+*Design from 30 December 2026. All parts of the [order of work](#order-of-work) are in the source, not in a release
 yet. How to use it is in [your own VPN](vpn.md).* It covers
 [#212](https://github.com/stainless-browser/stainless/issues/212): a profile connects to a VPN that you already have,
 from a provider or on your own server. Stainless provides, sells and recommends no VPN and runs no VPN servers.
@@ -168,7 +168,7 @@ Not automated: real providers, which need an account, a change of network and sl
    and the SBOM.
 3. **Profile** (done): storage, starting and stopping, the proxy rules and the page. From here it can be used.
 4. **Toolbar sign** (done), and what Stainless Search says about it.
-5. **Instructions**: where providers offer the file, and a Docker Compose setup for an own server.
+5. **Instructions** (done): where providers offer the file, and a Docker Compose setup for an own server.
 
 No release carries it before part 3 has passed the tests above.
 
