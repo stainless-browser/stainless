@@ -13,7 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::thread::JoinHandle;
@@ -230,6 +230,90 @@ impl Drop for Fixture {
         if let Err(error) = self.shutdown() {
             eprintln!("Smoke fixture shutdown failed: {error:#}");
         }
+    }
+}
+
+/// A SOCKS server like the one of Tor. It knows one onion address, which is the fixture.
+struct FakeTor {
+    address: std::net::SocketAddr,
+    stopping: Arc<AtomicBool>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+const ONION_HOST: &str = "synthetic.onion";
+/// Does not exist. Asked for without Tor, so that the log has a lookup of a name to find.
+const DIRECT_HOST: &str = "synthetic-search.invalid";
+
+impl FakeTor {
+    fn start(onion: std::net::SocketAddr) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let tor = Self {
+            address: listener.local_addr()?,
+            stopping: Arc::default(),
+            asked: Arc::default(),
+        };
+        let (stopping, asked) = (tor.stopping.clone(), tor.asked.clone());
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                let asked = asked.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) =
+                        connection.and_then(|client| Self::serve(client, onion, &asked))
+                    {
+                        eprintln!("The synthetic Tor ended a connection: {error}");
+                    }
+                });
+            }
+        });
+        Ok(tor)
+    }
+
+    fn serve(
+        mut client: TcpStream,
+        onion: std::net::SocketAddr,
+        asked: &Mutex<Vec<String>>,
+    ) -> std::io::Result<()> {
+        client.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut methods = [0; 2];
+        client.read_exact(&mut methods)?;
+        client.read_exact(&mut vec![0; methods[1].into()])?;
+        client.write_all(&[5, 0])?;
+        let mut request = [0; 5];
+        client.read_exact(&mut request)?;
+        // Only names: an address would mean that something else looked it up.
+        if request[..4] != [5, 1, 0, 3] {
+            asked.lock().unwrap().push(format!("{request:?}"));
+            return client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
+        let mut name = vec![0; usize::from(request[4]) + 2];
+        client.read_exact(&mut name)?;
+        let port = u16::from_be_bytes([name[name.len() - 2], name[name.len() - 1]]);
+        let host = String::from_utf8_lossy(&name[..name.len() - 2]).into_owned();
+        asked.lock().unwrap().push(format!("{host}:{port}"));
+        if host != ONION_HOST {
+            return client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
+        client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+        let mut server = TcpStream::connect(onion)?;
+        let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
+        std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+        std::io::copy(&mut server, &mut client)?;
+        client.shutdown(std::net::Shutdown::Both)
+    }
+
+    /// Returns once nothing listens at the address any more.
+    fn stop(&self) -> Result<()> {
+        self.stopping.store(true, Ordering::Release);
+        for _ in 0..100 {
+            if TcpStream::connect_timeout(&self.address, Duration::from_secs(1)).is_err() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("The synthetic Tor did not stop")
     }
 }
 
@@ -582,11 +666,15 @@ fn google_service_requests(log: &Value) -> Result<Vec<String>> {
     Ok(requests)
 }
 
-fn check_network_log(profile: &Path) -> Result<()> {
+fn read_network_log(profile: &Path) -> Result<Value> {
     let path = profile.with_extension("netlog.json");
-    let log: Value = serde_json::from_slice(
+    Ok(serde_json::from_slice(
         &fs::read(&path).context("Browser did not write its diagnostic NetLog")?,
-    )?;
+    )?)
+}
+
+fn check_network_log(profile: &Path) -> Result<()> {
+    let log = read_network_log(profile)?;
     let requests = google_service_requests(&log)?;
     ensure!(
         requests.is_empty(),
@@ -598,6 +686,39 @@ fn check_network_log(profile: &Path) -> Result<()> {
         "Opt-in password breach checks ran by default: {pwned:?}"
     );
     Ok(())
+}
+
+/// For the session of `check_search`.
+fn check_tor_lookups(profile: &Path) -> Result<()> {
+    let log = read_network_log(profile)?;
+    let looked_up = looked_up_names(&log)?;
+    ensure!(
+        looked_up.iter().any(|name| name.contains(DIRECT_HOST)),
+        "NetLog does not show a lookup that the browser did: {looked_up:?}"
+    );
+    let leaked: Vec<_> = looked_up
+        .iter()
+        .filter(|name| name.contains(ONION_HOST) || name.contains("wikipedia.org"))
+        .collect();
+    ensure!(
+        leaked.is_empty(),
+        "Searches through Tor also looked up names directly: {leaked:?}"
+    );
+    Ok(())
+}
+
+/// The names that the browser looked up itself. Requests to its resolver do not count: the network
+/// quality estimator asks only the cache about each host.
+fn looked_up_names(log: &Value) -> Result<Vec<String>> {
+    let lookup = &log["constants"]["logEventTypes"]["HOST_RESOLVER_MANAGER_JOB"];
+    ensure!(lookup.is_number(), "NetLog does not know name lookups");
+    Ok(log["events"]
+        .as_array()
+        .context("NetLog has no event array")?
+        .iter()
+        .filter(|event| event["type"] == *lookup)
+        .filter_map(|event| event["params"]["host"].as_str().map(str::to_owned))
+        .collect())
 }
 
 fn requests_to_host(log: &Value, expected: &str) -> Result<Vec<String>> {
@@ -1619,6 +1740,85 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()>
     ensure!(
         engines == json!([{"url": expected, "isDefault": false}]),
         "The SearXNG instance is not a search engine once: {engines}"
+    );
+
+    let tor = FakeTor::start(fixture.address)?;
+    driver.post(session, "/url", json!({"url": "stainless://search/"}))?;
+    let page = run(&format!(
+        r#"
+        const said = [];
+        const test = async () => {{
+            $('test').click();
+            await until(() => !$('test').disabled);
+            said.push($('saved').textContent);
+        }};
+        $('searxng').value = 'https://{DIRECT_HOST}/';
+        await test();
+        $('searxng').value = 'http://{ONION_HOST}/searxng';
+        await test();
+        $('tor').value = '{}';
+        await test();
+        $('save').click();
+        await until(() => $('saved').textContent === 'Saved.');
+        const wikipedia = () => document.querySelector('[data-source=wikipedia]');
+        const box = wikipedia();
+        box.click();
+        await until(() => wikipedia() !== box && wikipedia().checked);
+        return {{said, engine: !$('engine').hidden}};
+    "#,
+        tor.address
+    ))?;
+    ensure!(
+        page["said"][0]
+            .as_str()
+            .is_some_and(|said| said.contains("Nothing answers"))
+            && page["said"][1]
+                .as_str()
+                .is_some_and(|said| said.contains("needs Tor"))
+            && page["said"][2]
+                .as_str()
+                .is_some_and(|said| said.starts_with("It works: Synthetic search"))
+            && page["engine"] == false,
+        "The search page cannot test an instance through Tor: {page}"
+    );
+    let search = || -> Result<Value> {
+        driver.post(
+            session,
+            "/url",
+            json!({"url": "stainless://search/?q=synthetic"}),
+        )?;
+        run(r#"
+            await until(() => ['results', 'all_failed'].includes(document.body.dataset.state));
+            return {
+                state: document.body.dataset.state,
+                sources: Object.fromEntries(Array.from($('reports').children)
+                    .map(report => [report.dataset.source, report.dataset.status])),
+                links: $('reports').querySelectorAll('a').length,
+            };
+        "#)
+    };
+    let page = search()?;
+    ensure!(
+        page == json!({
+            "state": "results",
+            "sources": {"wikipedia": "tor_failed", "searxng": "ok"},
+            "links": 0,
+        }),
+        "The search did not go through Tor: {page}"
+    );
+    tor.stop()?;
+    let page = search()?;
+    ensure!(
+        page["state"] == "all_failed"
+            && page["sources"] == json!({"wikipedia": "tor_failed", "searxng": "tor_failed"}),
+        "A search without a running Tor did not fail: {page}"
+    );
+    let mut asked = tor.asked.lock().unwrap().clone();
+    asked.sort();
+    asked.dedup();
+    ensure!(
+        asked == ["en.wikipedia.org:443", "synthetic.onion:80"],
+        "Tor was asked for something else: {asked:?}"
     );
     Ok(())
 }
@@ -4006,6 +4206,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     );
     session.close()?;
     check_network_log(&profile)?;
+    check_tor_lookups(&profile)?;
     check_vault_storage(&profile)?;
     let saved: Value = serde_json::from_slice(
         &fs::read(profile.join("Default/Bookmarks"))
