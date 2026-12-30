@@ -7,7 +7,7 @@ The vault is an encrypted store of its own in your profile. You open it with Tou
 a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
 
 Open it with **Vault** in the app menu or the [command palette](build-macos.md#browser-command-palette), or go to
-`stainless://vault` (up to preview.18: `chrome://vault`). **Lock Vault** is in the same places. Neither has a shortcut until you
+`stainless://vault` (up to preview.18 only `chrome://vault`). **Lock Vault** is in the same places. Neither has a shortcut until you
 [set one](keymaps.md).
 
 ## Create it

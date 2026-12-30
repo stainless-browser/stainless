@@ -1,0 +1,904 @@
+diff --git a/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc b/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
+index 89a050c458aea331ca36387c4fd1303efdd96f45..6bd7ee9b5df902ef09d96fed772d1e14d0f2f5cd 100644
+--- a/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
++++ b/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
+@@ -14,6 +14,7 @@
+ #include "base/feature_list.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/strings/cstring_view.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
+ #include "chrome/app/chrome_command_ids.h"
+@@ -394,7 +395,7 @@ std::string ChromeAutocompleteProviderClient::GetAcceptLanguages() const {
+ std::string
+ ChromeAutocompleteProviderClient::GetEmbedderRepresentationOfAboutScheme()
+     const {
+-  return content::kChromeUIScheme;
++  return chrome::kStainlessUIScheme;
+ }
+ 
+ std::vector<std::u16string> ChromeAutocompleteProviderClient::GetBuiltinURLs() {
+@@ -410,6 +411,10 @@ std::vector<std::u16string> ChromeAutocompleteProviderClient::GetBuiltinURLs() {
+   for (base::cstring_view chrome_builtin_host : url_hosts) {
+     builtins.push_back(base::ASCIIToUTF16(chrome_builtin_host));
+   }
++#if BUILDFLAG(IS_MAC)
++  builtins.insert(builtins.end(),
++                  {u"certificate-manager", u"sync", u"vault", u"vpn"});
++#endif
+   std::ranges::sort(builtins);
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+@@ -426,12 +431,18 @@ std::vector<std::u16string> ChromeAutocompleteProviderClient::GetBuiltinURLs() {
+ std::vector<std::u16string>
+ ChromeAutocompleteProviderClient::GetBuiltinsToProvideAsUserTypes() {
+   std::vector<std::u16string> builtins_to_provide;
+-  builtins_to_provide.push_back(chrome::kChromeUIChromeURLsURL16);
+-  builtins_to_provide.push_back(chrome::kChromeUIFlagsURL16);
++  for (std::string_view host : {
++           chrome::kChromeUIChromeURLsHost,
++           chrome::kChromeUIFlagsHost,
+ #if !BUILDFLAG(IS_ANDROID)
+-  builtins_to_provide.push_back(chrome::kChromeUISettingsURL16);
++           chrome::kChromeUISettingsHost,
+ #endif
+-  builtins_to_provide.push_back(chrome::kChromeUIVersionURL16);
++           chrome::kChromeUIVersionHost,
++       }) {
++    builtins_to_provide.push_back(base::UTF8ToUTF16(
++        base::StrCat({chrome::kStainlessUIScheme, url::kStandardSchemeSeparator,
++                      host, "/"})));
++  }
+   return builtins_to_provide;
+ }
+ 
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index b5b9dd1e628c6fceafbfed4f315c3905be1efd99..d1300c019fcc9130d99d5f376be851588a9b1f9d 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -890,31 +890,35 @@ namespace {
+ 
+ const char kAIManagerUserDataKey[] = "ai_manager";
+ 
++// Whether the page's own address is stainless:. Other chrome: addresses are
++// only displayed that way, because native code looks for them: the new tab
++// page, print preview and the parts of the window that are pages.
+ bool IsStainlessInternalPage(const GURL& url) {
+-  static constexpr auto kHosts = base::MakeFixedFlatSet<std::string_view>({
+-      "about",
+-      "bookmarks",
++  static constexpr auto kNativeHosts =
++      base::MakeFixedFlatSet<std::string_view>({
++          chrome::kChromeUINewTabHost,
++          chrome::kChromeUINewTabPageHost,
++          chrome::kChromeUINewTabPageThirdPartyHost,
++          chrome::kChromeUIOrganizerPanelHost,
++          chrome::kChromeUIPrintHost,
++          chrome::kChromeUIWebuiBrowserHost,
++      });
++  // Pages that ChromeURLHosts() doesn't list.
++  static constexpr auto kOtherHosts = base::MakeFixedFlatSet<std::string_view>({
+       "certificate-manager",
+-      "chrome-urls",
+-      "components",
+-      "credits",
+-      "downloads",
+-      "extensions",
+-      "help",
+-      "history",
+-      "password-manager",
+-      "policy",
+       "search",
+-      "settings",
+       "sync",
+       "vault",
+-      "version",
+       "vpn",
+-      "whats-new",
+   });
+   return url.is_valid() && url.SchemeIs(content::kChromeUIScheme) &&
+          !url.has_username() && !url.has_password() && !url.has_port() &&
+-         kHosts.contains(url.host());
++         !kNativeHosts.contains(url.host()) &&
++         !url.host().ends_with(".top-chrome") &&
++         (kOtherHosts.contains(url.host()) ||
++          std::ranges::any_of(
++              chrome::ChromeURLHosts(),
++              [&url](std::string_view host) { return host == url.host(); }));
+ }
+ 
+ bool MaybeUseStainlessVirtualURL(GURL* url, content::BrowserContext*) {
+@@ -929,13 +933,10 @@ bool MaybeUseStainlessVirtualURL(GURL* url, content::BrowserContext*) {
+ 
+ bool HandleStainlessURLRewrite(GURL* url,
+                                content::BrowserContext* browser_context) {
+-  if (!url->SchemeIs(chrome::kStainlessUIScheme) || !url->has_host() ||
+-      url->has_username() || url->has_password() || url->has_port()) {
++  if (!url->SchemeIs(chrome::kStainlessUIScheme)) {
+     return false;
+   }
+-  GURL::Replacements replacements;
+-  replacements.SetSchemeStr(content::kChromeUIScheme);
+-  GURL canonical = url->ReplaceComponents(replacements);
++  GURL canonical = chrome::ResolveStainlessURL(*url);
+   if (!IsStainlessInternalPage(canonical)) {
+     return false;
+   }
+@@ -951,7 +952,7 @@ bool HandleStainlessURLReverseRewrite(
+     GURL* url,
+     content::BrowserContext* browser_context) {
+   MaybeUseStainlessVirtualURL(url, browser_context);
+-  // A redirect/override outside this allowlist must display its actual URL,
++  // A redirect/override to anything else must display its actual URL,
+   // never retain the previous Stainless address over unrelated content.
+   return true;
+ }
+diff --git a/chrome/browser/extensions/extension_tab_util.cc b/chrome/browser/extensions/extension_tab_util.cc
+index 263c9d4d7442d337c217310dc8f1c0bee843608d..fca1b48253b126c1f6563e6774567db28f8b3902 100644
+--- a/chrome/browser/extensions/extension_tab_util.cc
++++ b/chrome/browser/extensions/extension_tab_util.cc
+@@ -638,8 +638,9 @@ bool ExtensionTabUtil::GetTabById(int tab_id,
+     *out_tab_index = api::tabs::TAB_INDEX_NONE;
+   }
+ 
+-  if (tab_id == api::tabs::TAB_ID_NONE)
++  if (tab_id == api::tabs::TAB_ID_NONE) {
+     return false;
++  }
+   // `browser_context` can be null during shutdown.
+   if (!browser_context) {
+     return false;
+@@ -1098,8 +1099,9 @@ bool ExtensionTabUtil::IsKillURL(const GURL& url) {
+   // Caller should ensure that |url| is already "fixed up" by
+   // url_formatter::FixupURL, which (among many other things) takes care
+   // of rewriting about:kill into chrome://kill/.
+-  if (url.SchemeIs(url::kAboutScheme))
++  if (url.SchemeIs(url::kAboutScheme)) {
+     DCHECK(url.IsAboutBlank() || url.IsAboutSrcdoc());
++  }
+ #endif
+ 
+   // Disallow common renderer debug URLs.
+@@ -1143,7 +1145,7 @@ base::expected<GURL, std::string> ExtensionTabUtil::PrepareURLForNavigation(
+   // entered into the Omnibox), but some extensions rely on the legacy behavior
+   // where all navigations were subject to the "fixing".  See also
+   // https://crbug.com/40155847.
+-  url = url_formatter::FixupURL(url.spec());
++  url = chrome::ResolveStainlessURL(url_formatter::FixupURL(url.spec()));
+ 
+   // Reject invalid URLs.
+   if (!url.is_valid()) {
+diff --git a/chrome/browser/resources/browser_actuator_internals/app.html.ts b/chrome/browser/resources/browser_actuator_internals/app.html.ts
+index 7f19db6fba24762bc3a3b6444969eaed7a965c5e..7ca261cd740084da9f47825278e0dbe997a91951 100644
+--- a/chrome/browser/resources/browser_actuator_internals/app.html.ts
++++ b/chrome/browser/resources/browser_actuator_internals/app.html.ts
+@@ -12,7 +12,7 @@ export function getHtml(this: BrowserActuatorInternalsAppElement) {
+ <header class="page-header">
+   <div class="header-top">
+     <div>
+-      <h1 class="page-title">chrome://browser-actuator-internals</h1>
++      <h1 class="page-title">stainless://browser-actuator-internals</h1>
+       <p class="subtitle session-count">
+         Total Sessions: ${this.sessions_.length}
+       </p>
+diff --git a/chrome/browser/resources/contextual_tasks/internals/app.html.ts b/chrome/browser/resources/contextual_tasks/internals/app.html.ts
+index cd9f7e2be6fc3373803debdb38d35d5a3aaf35fa..addd77afdf001162aa13598e644f611b90416df9 100644
+--- a/chrome/browser/resources/contextual_tasks/internals/app.html.ts
++++ b/chrome/browser/resources/contextual_tasks/internals/app.html.ts
+@@ -202,14 +202,14 @@ export function getHtml(this: ContextualTasksInternalsAppElement) {
+                   html`
+                 <li>
+                   Feature flag (kContextualTasksRearchitecture) is not enabled.
+-                  <strong>Tip:</strong> Enable it in chrome://flags.
++                  <strong>Tip:</strong> Enable it in stainless://flags.
+                 </li>
+               ` : ''}
+               ${!this.eligibilityState_?.isApiContextualTasksPrivateEnabled ?
+                   html`
+                 <li>
+                   Feature flag (kApiContextualTasksPrivate) is not enabled.
+-                  <strong>Tip:</strong> Enable it in chrome://flags.
++                  <strong>Tip:</strong> Enable it in stainless://flags.
+                 </li>
+               ` : ''}
+               ${!this.eligibilityState_?.isDefaultSearchEngineGoogle ? html`
+@@ -234,7 +234,7 @@ export function getHtml(this: ContextualTasksInternalsAppElement) {
+                   Fusebox. Debug at
+                   <a href="chrome://omnibox-internals/aim-eligibility"
+                       target="_blank">
+-                    chrome://omnibox-internals/aim-eligibility
++                    stainless://omnibox-internals/aim-eligibility
+                   </a>
+                 </li>
+               ` : ''}
+@@ -268,7 +268,7 @@ export function getHtml(this: ContextualTasksInternalsAppElement) {
+                 <li>
+                   Feature flag (kContextualTasksSidePanelRearchitecture) is not
+                   enabled.
+-                  <strong>Tip:</strong> Enable it in chrome://flags.
++                  <strong>Tip:</strong> Enable it in stainless://flags.
+                 </li>
+               ` : ''}
+               ${!this.eligibilityState_
+@@ -276,14 +276,14 @@ export function getHtml(this: ContextualTasksInternalsAppElement) {
+                   html`
+                 <li>
+                   Feature flag (kContextualTasksRearchitecture) is not enabled.
+-                  <strong>Tip:</strong> Enable it in chrome://flags.
++                  <strong>Tip:</strong> Enable it in stainless://flags.
+                 </li>
+               ` : ''}
+               ${!this.eligibilityState_?.isApiContextualTasksPrivateEnabled ?
+                   html`
+                 <li>
+                   Feature flag (kApiContextualTasksPrivate) is not enabled.
+-                  <strong>Tip:</strong> Enable it in chrome://flags.
++                  <strong>Tip:</strong> Enable it in stainless://flags.
+                 </li>
+               ` : ''}
+               ${!this.eligibilityState_?.isDefaultSearchEngineGoogle ? html`
+@@ -308,7 +308,7 @@ export function getHtml(this: ContextualTasksInternalsAppElement) {
+                   Fusebox. Debug at
+                   <a href="chrome://omnibox-internals/aim-eligibility"
+                       target="_blank">
+-                    chrome://omnibox-internals/aim-eligibility
++                    stainless://omnibox-internals/aim-eligibility
+                   </a>
+                 </li>
+               ` : ''}
+@@ -337,7 +337,7 @@ export function getHtml(this: ContextualTasksInternalsAppElement) {
+               ${!this.eligibilityState_?.isContextualTasksEnabled ? html`
+                 <li>
+                   Feature flag (kContextualTasks) is not enabled.
+-                  <strong>Tip:</strong> Enable it in chrome://flags.
++                  <strong>Tip:</strong> Enable it in stainless://flags.
+                 </li>
+               ` : ''}
+               ${!this.eligibilityState_?.isSignedIn ? html`
+@@ -375,7 +375,7 @@ export function getHtml(this: ContextualTasksInternalsAppElement) {
+                   Cobrowsing. Debug at
+                   <a href="chrome://omnibox-internals/aim-eligibility"
+                       target="_blank">
+-                    chrome://omnibox-internals/aim-eligibility
++                    stainless://omnibox-internals/aim-eligibility
+                   </a>
+                 </li>
+               ` : ''}
+diff --git a/chrome/browser/resources/net_internals/index.html b/chrome/browser/resources/net_internals/index.html
+index 6ddb39153724ee9cb71c4fd11361cc430182ccb7..c38e026f154f4be8785c810a155770b78dd91533 100644
+--- a/chrome/browser/resources/net_internals/index.html
++++ b/chrome/browser/resources/net_internals/index.html
+@@ -21,7 +21,7 @@ found in the LICENSE file.
+     <div id="main-tab-contents">
+       <div id="events-view-tab-content" class="content-box">
+         The net-internals events viewer and related functionality has been removed.
+-        Please use <a href="chrome://net-export">chrome://net-export</a> to save netlogs and the external <a href="https://netlog-viewer.appspot.com/">netlog_viewer</a> to view them.
++        Please use <a href="chrome://net-export">stainless://net-export</a> to save netlogs and the external <a href="https://netlog-viewer.appspot.com/">netlog_viewer</a> to view them.
+       </div>
+ 
+       <div id="proxy-view-tab-content" class="content-box">
+@@ -185,19 +185,19 @@ found in the LICENSE file.
+         <h4 class="tab-title">Import ONC file</h4>
+         <div>
+           Import ONC File has moved to
+-          <a href="chrome://network#general">chrome://network#general</a>.
++          <a href="chrome://network#general">stainless://network#general</a>.
+         </div>
+ 
+         <h4>Store system logs</h4>
+         <div>
+           Store system logs has moved to
+-          <a href="chrome://network#logs">chrome://network#logs</a>.
++          <a href="chrome://network#logs">stainless://network#logs</a>.
+         </div>
+ 
+         <h4>Network Debugging</h4>
+         <div>
+           Network Debugging has moved to
+-          <a href="chrome://network#logs">chrome://network#logs</a>.
++          <a href="chrome://network#logs">stainless://network#logs</a>.
+         </div>
+       </div>
+ </if>
+diff --git a/chrome/browser/resources/web_app_internals/app.html.ts b/chrome/browser/resources/web_app_internals/app.html.ts
+index 6c903333b31392640122d209f4046dc16d2c0397..0e53fe1308239bc4b853e045d5a5567f61eafd20 100644
+--- a/chrome/browser/resources/web_app_internals/app.html.ts
++++ b/chrome/browser/resources/web_app_internals/app.html.ts
+@@ -17,7 +17,7 @@ export function getHtml(this: WebAppInternalsAppElement) {
+ 
+ <p ?hidden="${!this.isIwaPolicyInstallEnabled_}">
+   Isolated Web Apps developer tools have moved to
+-  <a href="chrome://iwa-dev">chrome://iwa-dev</a>.
++  <a href="chrome://iwa-dev">stainless://iwa-dev</a>.
+ </p>
+ 
+ <div id="app-index" role="navigation" aria-label="Installed web apps">
+diff --git a/chrome/browser/ui/incognito_allowed_url.cc b/chrome/browser/ui/incognito_allowed_url.cc
+index 94f113e839d6fb8c2b4823854e2dc24f3027e526..72ddf0e7dd2e0053b192c4bf774ffa70db2283ad 100644
+--- a/chrome/browser/ui/incognito_allowed_url.cc
++++ b/chrome/browser/ui/incognito_allowed_url.cc
+@@ -69,9 +69,8 @@ bool IsHostAllowedInIncognito(const GURL& url) {
+ 
+ bool IsURLAllowedInIncognito(const GURL& url) {
+   if (url.SchemeIs(chrome::kStainlessUIScheme)) {
+-    GURL::Replacements replacements;
+-    replacements.SetSchemeStr(content::kChromeUIScheme);
+-    return IsURLAllowedInIncognito(url.ReplaceComponents(replacements));
++    const GURL resolved = chrome::ResolveStainlessURL(url);
++    return resolved != url && IsURLAllowedInIncognito(resolved);
+   }
+   if (url.scheme() == content::kViewSourceScheme) {
+     // A view-source URL is allowed in incognito mode only if the URL itself
+diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
+index a0b70b956954e67a3033193623542d5519972583..fdb09ea91b0b6a3238aae808302a4b88d4310c3b 100644
+--- a/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -691,6 +691,12 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+   }
+   DCHECK(params->initiating_profile);
+ 
++  // Every page and command works with its stainless: address. Web content can't
++  // request either form.
++  if (!params->is_renderer_initiated) {
++    params->url = chrome::ResolveStainlessURL(params->url);
++  }
++
+ #if BUILDFLAG(IS_CHROMEOS)
+   if (params->disposition != ui::mojom::WindowOpenDisposition::kNewPopup &&
+       params->disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
+diff --git a/chrome/browser/ui/views/stainless_internal_urls_browsertest.cc b/chrome/browser/ui/views/stainless_internal_urls_browsertest.cc
+index f4f3d6709aa55be9ce1726ce17a31e57cbd3e2c4..d8da968c813e3dc737272d69f94a123e6d3bef44 100644
+--- a/chrome/browser/ui/views/stainless_internal_urls_browsertest.cc
++++ b/chrome/browser/ui/views/stainless_internal_urls_browsertest.cc
+@@ -231,6 +231,11 @@ IN_PROC_BROWSER_TEST_F(StainlessInternalURLsBrowserTest,
+                       "stainless://vault/"},
+            std::tuple{"STAINLESS://SETTINGS/people", "chrome://settings/people",
+                       "stainless://settings/people"},
++           std::tuple{"stainless://flags/", "chrome://flags/",
++                      "stainless://flags/"},
++           std::tuple{"chrome://gpu/", "chrome://gpu/", "stainless://gpu/"},
++           std::tuple{"stainless://chrome-urls/", "chrome://chrome-urls/",
++                      "stainless://chrome-urls/"},
+        }) {
+     SCOPED_TRACE(input);
+     ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GURL(input)));
+@@ -238,6 +243,15 @@ IN_PROC_BROWSER_TEST_F(StainlessInternalURLsBrowserTest,
+   }
+ }
+ 
++IN_PROC_BROWSER_TEST_F(StainlessInternalURLsBrowserTest,
++                       NewTabPageOpensFromItsAliasWithAnEmptyAddress) {
++  ui_test_utils::SendToOmniboxAndSubmit(browser(), "stainless://newtab");
++  ASSERT_TRUE(content::WaitForLoadStop(contents()));
++  EXPECT_EQ(GURL("chrome://newtab/"), contents()->GetVisibleURL());
++  EXPECT_TRUE(contents()->GetWebUI());
++  EXPECT_FALSE(LocationBarModel::From(browser())->ShouldDisplayURL());
++}
++
+ IN_PROC_BROWSER_TEST_F(StainlessInternalURLsBrowserTest,
+                        RemovedSettingsRoutesStillReturnToTheLocalRoot) {
+   for (const char* path :
+@@ -264,7 +278,6 @@ IN_PROC_BROWSER_TEST_F(StainlessInternalURLsBrowserTest,
+            "stainless://hang/",
+            "stainless://resources/",
+            "stainless://theme/",
+-           "stainless://gpu/",
+            "stainless://untrusted/",
+            "stainless://newtab/",
+            "stainless://settings.example/people",
+diff --git a/chrome/common/BUILD.gn b/chrome/common/BUILD.gn
+index 4d9566dbfcac801876f3698f231a793065343761..7474306efcd95b0630f420e5199870a4fc053b70 100644
+--- a/chrome/common/BUILD.gn
++++ b/chrome/common/BUILD.gn
+@@ -872,6 +872,18 @@ if (!is_android) {
+   }
+ }
+ 
++source_set("stainless_unit_tests") {
++  testonly = true
++  sources = [ "stainless_url_unittest.cc" ]
++  deps = [
++    ":url_constants",
++    "//base",
++    "//components/url_formatter",
++    "//testing/gtest",
++    "//url",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+diff --git a/chrome/common/stainless_url_unittest.cc b/chrome/common/stainless_url_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f63246a867da1efa9840c2421b45c9649d93ba1e
+--- /dev/null
++++ b/chrome/common/stainless_url_unittest.cc
+@@ -0,0 +1,90 @@
++// Copyright 2026 Synctune Open
++
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/common/webui_url_constants.h"
++#include "components/url_formatter/elide_url.h"
++#include "components/url_formatter/url_formatter.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++#include "url/url_util.h"
++
++namespace {
++
++class StainlessURLTest : public testing::Test {
++ public:
++  StainlessURLTest() {
++    url::AddStandardScheme("chrome", url::SCHEME_WITH_HOST);
++  }
++
++ private:
++  url::ScopedSchemeRegistryForTests schemes_;
++};
++
++TEST_F(StainlessURLTest, ResolvesEveryPageAndCommand) {
++  for (const auto& [typed, resolved] : {
++           std::pair{"stainless://vault", "chrome://vault/"},
++           std::pair{"stainless://flags/#example", "chrome://flags/#example"},
++           std::pair{"stainless://newtab/", "chrome://newtab/"},
++           std::pair{"stainless://restart", "chrome://restart/"},
++           std::pair{"STAINLESS://GPU", "chrome://gpu/"},
++           std::pair{"view-source:stainless://version/",
++                     "view-source:chrome://version/"},
++       }) {
++    EXPECT_EQ(chrome::ResolveStainlessURL(GURL(typed)), GURL(resolved))
++        << typed;
++  }
++  for (const char* other : {
++           "chrome://vault/",
++           "https://example.com/?next=stainless://vault",
++           "view-source:https://example.com/",
++           "stainless://user:password@settings/",
++           "stainless://settings:1234/",
++           "about:blank",
++           "",
++       }) {
++    EXPECT_EQ(chrome::ResolveStainlessURL(GURL(other)), GURL(other)) << other;
++  }
++}
++
++TEST_F(StainlessURLTest, ShowsStainlessInsteadOfChrome) {
++  const GURL url("chrome://settings/people?name=a%20b#top");
++  EXPECT_EQ(url_formatter::GetDisplayedURL(url),
++            GURL("stainless://settings/people?name=a%20b#top"));
++  EXPECT_EQ(url_formatter::FormatUrl(url),
++            u"stainless://settings/people?name=a b#top");
++  EXPECT_EQ(url_formatter::FormatUrl(GURL("view-source:chrome://version/")),
++            u"view-source:stainless://version");
++  EXPECT_EQ(url_formatter::FormatUrlForSecurityDisplay(url),
++            u"stainless://settings");
++  EXPECT_EQ(
++      url_formatter::FormatOriginForSecurityDisplay(url::Origin::Create(url)),
++      u"stainless://settings");
++  for (const char* other :
++       {"https://chrome.example/", "chrome-untrusted://print/",
++        "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"}) {
++    EXPECT_EQ(url_formatter::GetDisplayedURL(GURL(other)), GURL(other));
++  }
++}
++
++TEST_F(StainlessURLTest, KeepsOffsetsAndComponentsInPlace) {
++  const GURL url("chrome://settings/a%20b");
++  url::Parsed parsed;
++  size_t prefix_end = 0;
++  // Between the scheme and the host, before "a", after "%20", and the end.
++  std::vector<size_t> offsets = {0, 9, 18, 22, 23};
++  const std::u16string text = url_formatter::FormatUrlWithOffsets(
++      url, url_formatter::kFormatUrlOmitDefaults, base::UnescapeRule::SPACES,
++      &parsed, &prefix_end, &offsets);
++  EXPECT_EQ(text, u"stainless://settings/a b");
++  EXPECT_EQ(text.substr(parsed.scheme.begin, parsed.scheme.len), u"stainless");
++  EXPECT_EQ(text.substr(parsed.host.begin, parsed.host.len), u"settings");
++  EXPECT_EQ(prefix_end, 12u);
++  EXPECT_EQ(offsets, (std::vector<size_t>{0, 12, 21, 23, 24}));
++}
++
++}  // namespace
+diff --git a/chrome/common/webui_url_constants.cc b/chrome/common/webui_url_constants.cc
+index 9a196abd0adea59380ea0ef52146a146410fc829..a6694b428675fb279c881e04964f50608baa7c88 100644
+--- a/chrome/common/webui_url_constants.cc
++++ b/chrome/common/webui_url_constants.cc
+@@ -8,6 +8,7 @@
+ #include <string_view>
+ 
+ #include "base/no_destructor.h"
++#include "base/strings/strcat.h"
+ #include "build/build_config.h"
+ #include "components/commerce/core/commerce_constants.h"
+ #include "components/history_clusters/history_clusters_internals/webui/url_constants.h"
+@@ -79,6 +80,23 @@ static_assert(std::string_view(kSyncSetupSubPage) ==
+               ash::chrome_urls::kSyncSetupSubPage);
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++GURL ResolveStainlessURL(const GURL& url) {
++  if (url.SchemeIs(content::kViewSourceScheme)) {
++    const GURL inner(url.GetContent());
++    return inner.SchemeIs(kStainlessUIScheme)
++               ? GURL(base::StrCat({content::kViewSourceScheme, ":",
++                                    ResolveStainlessURL(inner).spec()}))
++               : url;
++  }
++  if (!url.SchemeIs(kStainlessUIScheme) || !url.has_host() ||
++      url.has_username() || url.has_password() || url.has_port()) {
++    return url;
++  }
++  GURL::Replacements replacements;
++  replacements.SetSchemeStr(content::kChromeUIScheme);
++  return url.ReplaceComponents(replacements);
++}
++
+ // Add hosts here to be suggested by BuiltinProvider.
+ base::span<const base::cstring_view> ChromeURLHosts() {
+   static constexpr auto kChromeURLHosts = std::to_array<base::cstring_view>({
+diff --git a/chrome/common/webui_url_constants.h b/chrome/common/webui_url_constants.h
+index 04f7a194112f86bc9308f45af7af02395b68548b..e5f00681fbc67a7ec44c28aa7030e5c784232b53 100644
+--- a/chrome/common/webui_url_constants.h
++++ b/chrome/common/webui_url_constants.h
+@@ -643,6 +643,11 @@ inline constexpr char kChromeUIUnexportableKeysInternalsHost[] =
+ inline constexpr char kExtensionConfigureCommandsSubPage[] =
+     "configureCommands";
+ 
++// Returns the chrome: address behind a stainless: one, also after view-source:.
++// Any other URL is returned as is. Callers must only pass addresses that the
++// user or the browser chose, never ones from web content.
++GURL ResolveStainlessURL(const GURL& url);
++
+ // Gets the hosts/domains that are shown in chrome://chrome-urls.
+ base::span<const base::cstring_view> ChromeURLHosts();
+ 
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 694b9b005132b1d71948b5ee5576657928bfc297..a3e5d2416ff36c7572ed4dfde557dd9e235e0c30 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1487,6 +1487,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_updates:unit_tests",
+         "//chrome/browser/stainless_vault:unit_tests",
+         "//chrome/browser/stainless_vpn:unit_tests",
++        "//chrome/common:stainless_unit_tests",
+         "//chrome/renderer/stainless_hiding:unit_tests",
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
+diff --git a/components/omnibox/browser/builtin_provider.cc b/components/omnibox/browser/builtin_provider.cc
+index ea54a7ac14fd7450bbcb4cc6409f7b3d8efb637d..226f2966804e8a7cb406493f1cc89d40470ca26f 100644
+--- a/components/omnibox/browser/builtin_provider.cc
++++ b/components/omnibox/browser/builtin_provider.cc
+@@ -64,10 +64,11 @@ void BuiltinProvider::DoBuiltinAutocompletion(const std::u16string& text) {
+     // has input "about:" (with optional slashes), highlight the whole
+     // |embedderAbout|.
+     TermMatches style_matches;
+-    if (starting_about)
++    if (starting_about) {
+       style_matches.emplace_back(0, 0, text.length());
+-    else if (text.length() > kAboutSchemeLength)
++    } else if (text.length() > kAboutSchemeLength) {
+       style_matches.emplace_back(0, 0, embedderAbout.length());
++    }
+     ACMatchClassifications styles =
+         ClassifyTermMatches(style_matches, std::string::npos, kMatch, kUrl);
+     // Include some common builtin URLs as the user types the scheme.
+@@ -82,7 +83,9 @@ void BuiltinProvider::DoBuiltinAutocompletion(const std::u16string& text) {
+         base::EndsWith(text, u"/", base::CompareCase::SENSITIVE);
+     // BuiltinProvider doesn't know how to suggest valid ?query or #fragment
+     // extensions to builtin URLs.
+-    if (url.SchemeIs(client_->GetEmbedderRepresentationOfAboutScheme()) &&
++    // about: becomes chrome:, which can also be typed.
++    if ((url.SchemeIs(client_->GetEmbedderRepresentationOfAboutScheme()) ||
++         url.SchemeIs("chrome")) &&
+         url.has_host() && !url.has_query() && !url.has_ref()) {
+       // Suggest about:blank for substrings, taking URL fixup into account.
+       // Chrome does not support trailing slashes or paths for about:blank.
+@@ -123,8 +126,9 @@ void BuiltinProvider::DoBuiltinAutocompletion(const std::u16string& text) {
+               match_string.substr(match_length));
+           if (text_ends_with_slash &&
+               !base::StartsWith(match_string.substr(match_length), u"/",
+-                                base::CompareCase::INSENSITIVE_ASCII))
++                                base::CompareCase::INSENSITIVE_ASCII)) {
+             inline_autocompletion = std::u16string();
++          }
+           AddBuiltinMatch(match_string, inline_autocompletion, styles);
+         }
+       }
+@@ -171,8 +175,9 @@ void BuiltinProvider::AddBuiltinMatch(const std::u16string& match_string,
+ }
+ 
+ bool BuiltinProvider::HasMatchThatShouldBeDefault(size_t* index) const {
+-  if (matches_.size() == 0)
++  if (matches_.size() == 0) {
+     return false;
++  }
+ 
+   // If there's only one possible completion of the user's input and it's not
+   // empty, it should be allowed to be the default match.
+@@ -185,11 +190,13 @@ bool BuiltinProvider::HasMatchThatShouldBeDefault(size_t* index) const {
+   // it should be allowed to be the default match.
+   size_t shortest = 0;
+   for (size_t i = 1; i < matches_.size(); ++i) {
+-    if (matches_[i].contents.length() < matches_[shortest].contents.length())
++    if (matches_[i].contents.length() < matches_[shortest].contents.length()) {
+       shortest = i;
++    }
+   }
+-  if (matches_[shortest].inline_autocompletion.empty())
++  if (matches_[shortest].inline_autocompletion.empty()) {
+     return false;
++  }
+ 
+   for (size_t i = 0; i < matches_.size(); ++i) {
+     if (!base::StartsWith(matches_[i].contents, matches_[shortest].contents,
+diff --git a/components/omnibox/browser/omnibox_text_util.cc b/components/omnibox/browser/omnibox_text_util.cc
+index 8203a5a643ecfb0afc41ba04a6322ace6821b7af..b54e2a5b1fd9fa4fce475bea9269916741a6a0ad 100644
+--- a/components/omnibox/browser/omnibox_text_util.cc
++++ b/components/omnibox/browser/omnibox_text_util.cc
+@@ -15,6 +15,7 @@
+ #include "components/omnibox/browser/location_bar_model_util.h"
+ #include "components/omnibox/browser/omnibox_client.h"
+ #include "components/strings/grit/components_strings.h"
++#include "components/url_formatter/url_formatter.h"
+ #include "components/web_distiller/core/url_constants.h"
+ #include "components/web_distiller/core/url_utils.h"
+ #include "content/public/common/url_constants.h"
+@@ -164,7 +165,7 @@ GURL GetUrlForCopyOfUnmodifiedText(
+   if (!contextual_tasks_inner_frame_url.is_empty()) {
+     url = contextual_tasks_inner_frame_url;
+   }
+-  return url;
++  return url_formatter::GetDisplayedURL(url);
+ }
+ 
+ void AdjustTextForCopy(
+diff --git a/components/url_formatter/elide_url.cc b/components/url_formatter/elide_url.cc
+index 078a95390f2c43b3d20ffe5de0de84a43d1f9637..1082c5aae3d5e7c085ab917ce82516f4aacb23b7 100644
+--- a/components/url_formatter/elide_url.cc
++++ b/components/url_formatter/elide_url.cc
+@@ -121,6 +121,11 @@ bool ShouldShowScheme(std::string_view scheme,
+   return true;
+ }
+ 
++// See url_formatter::GetDisplayedURL().
++std::string_view DisplayedScheme(std::string_view scheme) {
++  return scheme == "chrome" ? "stainless" : scheme;
++}
++
+ // TODO(jshin): Come up with a way to show Bidi URLs 'safely' (e.g. wrap up
+ // the entire url with {LSI, PDI} and individual domain labels with {FSI, PDI}).
+ // See http://crbug.com/650760 . For now, fall back to punycode if there's a
+@@ -152,8 +157,8 @@ std::u16string FormatOriginForSecurityDisplayWithOptions(
+ 
+   std::u16string result;
+   if (ShouldShowScheme(scheme, scheme_display)) {
+-    result = base::StrCat(
+-        {base::UTF8ToUTF16(scheme), url::kStandardSchemeSeparator16});
++    result = base::StrCat({base::UTF8ToUTF16(DisplayedScheme(scheme)),
++                           url::kStandardSchemeSeparator16});
+   }
+   result += HostForDisplay(host, omit_trivial_subdomains);
+ 
+@@ -413,8 +418,8 @@ std::u16string FormatUrlForSecurityDisplay(const GURL& url,
+ 
+   std::u16string result;
+   if (ShouldShowScheme(scheme, scheme_display)) {
+-    result = base::StrCat(
+-        {base::UTF8ToUTF16(scheme), url::kStandardSchemeSeparator16});
++    result = base::StrCat({base::UTF8ToUTF16(DisplayedScheme(scheme)),
++                           url::kStandardSchemeSeparator16});
+   }
+   result += HostForDisplay(host, /*omit_trivial_subdomains=*/false);
+ 
+diff --git a/components/url_formatter/url_formatter.cc b/components/url_formatter/url_formatter.cc
+index 2f6cb317900b93a5f2be9e687bff34f031381c63..401e7db30ddd64102b01ffa52fa16c1e3563f6d7 100644
+--- a/components/url_formatter/url_formatter.cc
++++ b/components/url_formatter/url_formatter.cc
+@@ -615,6 +615,23 @@ std::u16string FormatUrlWithAdjustments(
+                                prefix_end, adjustments);
+   }
+ 
++  const GURL displayed_url = GetDisplayedURL(url);
++  if (displayed_url != url) {
++    std::u16string result =
++        FormatUrlWithAdjustments(displayed_url, format_types, unescape_rules,
++                                 new_parsed, prefix_end, adjustments);
++    // Offsets count from the scheme that |url| has.
++    const size_t scheme_length = url.scheme().size();
++    const size_t displayed_scheme_length = displayed_url.scheme().size();
++    for (auto& adjustment : *adjustments) {
++      adjustment.original_offset -= displayed_scheme_length - scheme_length;
++    }
++    adjustments->insert(adjustments->begin(),
++                        base::OffsetAdjuster::Adjustment(
++                            0, scheme_length, displayed_scheme_length));
++    return result;
++  }
++
+   // We handle both valid and invalid URLs (this will give us the spec
+   // regardless of validity).
+   const std::string& spec = url.possibly_invalid_spec();
+@@ -793,11 +810,22 @@ std::u16string FormatUrlWithAdjustments(
+   return url_string;
+ }
+ 
++GURL GetDisplayedURL(const GURL& url) {
++  // Hardcoded to avoid dependencies on //chrome and //content.
++  if (!url.is_valid() || !url.SchemeIs("chrome")) {
++    return url;
++  }
++  GURL::Replacements replacements;
++  replacements.SetSchemeStr("stainless");
++  return url.ReplaceComponents(replacements);
++}
++
+ bool CanStripTrailingSlash(const GURL& url) {
+   // Omit the path only for standard, non-file URLs with nothing but "/" after
+   // the hostname.
+-  return url.IsStandard() && !url.SchemeIsFile() && !url.SchemeIsFileSystem() &&
+-         !url.has_query() && !url.has_ref() && url.path() == "/";
++  return (url.IsStandard() || url.SchemeIs("stainless")) &&
++         !url.SchemeIsFile() && !url.SchemeIsFileSystem() && !url.has_query() &&
++         !url.has_ref() && url.path() == "/";
+ }
+ 
+ void AppendFormattedHost(const GURL& url, std::u16string* output) {
+diff --git a/components/url_formatter/url_formatter.h b/components/url_formatter/url_formatter.h
+index 7787376c152493e948f2b56df480449908de8877..51be88422423ba344e2c255e83aad9c8366e29d9 100644
+--- a/components/url_formatter/url_formatter.h
++++ b/components/url_formatter/url_formatter.h
+@@ -101,6 +101,11 @@ extern const FormatUrlType kFormatUrlOmitMobilePrefix;
+ // removal, or experimental flags.
+ extern const FormatUrlType kFormatUrlOmitDefaults;
+ 
++// Returns the address to show and copy for |url|: the browser's own pages are
++// stainless: to people and chrome: inside. Any other URL is returned as is. The
++// functions below do this themselves.
++GURL GetDisplayedURL(const GURL& url);
++
+ // Creates a string representation of |url|. The IDN host name is turned to
+ // Unicode if the Unicode representation is deemed safe. |format_type| is a
+ // bitmask of FormatUrlTypes, see it for details. |unescape_rules| defines how
+diff --git a/components/webui/chrome_urls/resources/app.html.ts b/components/webui/chrome_urls/resources/app.html.ts
+index 2a4387b59e00c0f2edc415e53fdb0033607a9aa9..c9bc163feef4e9d7b241b3c9e47154dd4f820680 100644
+--- a/components/webui/chrome_urls/resources/app.html.ts
++++ b/components/webui/chrome_urls/resources/app.html.ts
+@@ -8,20 +8,20 @@ import type {ChromeUrlsAppElement} from './app.js';
+ 
+ export function getHtml(this: ChromeUrlsAppElement) {
+   return html`
+-<h2>List of Chrome URLs</h2>
++<h2>List of Stainless URLs</h2>
+ <ul>
+   ${this.webuiUrlInfos_.map(item => html`
+     ${this.isChromeUrlsUrl_(item) ? html`
+       <li>
+-        <a href="#">chrome://chrome-urls</a>
++        <a href="#">stainless://chrome-urls</a>
+       </li>
+     ` : html`
+       ${item.enabled ? html`
+         <li>
+-          <a href="${item.url}">${item.url}</a>
++          <a href="${item.url}">${this.getDisplayedUrl_(item.url)}</a>
+         </li>
+       ` : html`
+-        <li>${item.url}</li>
++        <li>${this.getDisplayedUrl_(item.url)}</li>
+       `}
+     `}
+   `)}
+@@ -40,10 +40,10 @@ ${this.internalUrlInfos_.length ? html`
+     ${this.internalUrlInfos_.map(item => html`
+       ${this.isInternalUiEnabled_(item) ? html`
+         <li>
+-          <a href="${item.url}">${item.url}</a>
++          <a href="${item.url}">${this.getDisplayedUrl_(item.url)}</a>
+         </li>
+       ` : html`
+-        <li>${item.url}</li>
++        <li>${this.getDisplayedUrl_(item.url)}</li>
+       `}
+     `)}
+   </ul>
+@@ -57,7 +57,7 @@ ${this.commandUrls_.length ? html`
+   </p>
+   <ul>
+     ${this.commandUrls_.map(item => html`
+-      <li>${item}</li>
++      <li>${this.getDisplayedUrl_(item)}</li>
+     `)}
+   </ul>
+ ` : ''}`;
+diff --git a/components/webui/chrome_urls/resources/app.ts b/components/webui/chrome_urls/resources/app.ts
+index 1fbdbc2e156a2e058c26367a5864d203240bfadd..a41a03263957887a746186b29312bdf4f311dc96 100644
+--- a/components/webui/chrome_urls/resources/app.ts
++++ b/components/webui/chrome_urls/resources/app.ts
+@@ -132,6 +132,11 @@ export class ChromeUrlsAppElement extends CrLitElement {
+     });
+   }
+ 
++  // Links keep the chrome: address, the only one that pages can request.
++  protected getDisplayedUrl_(url: Url): string {
++    return url.replace(/^chrome:/, 'stainless:');
++  }
++
+   private onHashChanged_(hash: string) {
+     if (hash !== INTERNAL_DEBUG_PAGES_HASH ||
+         this.internalUrlInfos_.length === 0) {
+diff --git a/components/webui/flags/flags_state.cc b/components/webui/flags/flags_state.cc
+index 2f621e7437886b1dbc9aadb3ec49c78d07a1fac2..f91482ef1d010f0da120e10d48d983dedb78b4f1 100644
+--- a/components/webui/flags/flags_state.cc
++++ b/components/webui/flags/flags_state.cc
+@@ -700,8 +700,13 @@ void FlagsState::GetFlagFeatureEntries(
+ 
+     base::DictValue data;
+     data.Set("internal_name", entry.internal_name);
+-    data.Set("name", entry.visible_name);
+-    data.Set("description", entry.visible_description);
++    std::string name(entry.visible_name);
++    std::string description(entry.visible_description);
++    for (std::string* text : {&name, &description}) {
++      base::ReplaceSubstringsAfterOffset(text, 0, "chrome://", "stainless://");
++    }
++    data.Set("name", std::move(name));
++    data.Set("description", std::move(description));
+ 
+     base::ListValue supported_platforms;
+     AddOsStrings(entry.supported_platforms, &supported_platforms);
+diff --git a/content/browser/resources/service_worker/serviceworker_internals.html b/content/browser/resources/service_worker/serviceworker_internals.html
+index c0eeab1cc892ccae48778221d075fb292484bee5..fc6dcbd212a11b2425ffff366c4341373e5cac9f 100644
+--- a/content/browser/resources/service_worker/serviceworker_internals.html
++++ b/content/browser/resources/service_worker/serviceworker_internals.html
+@@ -2,7 +2,7 @@
+ <html dir="ltr" lang="en">
+ <head>
+   <meta charset="utf-8">
+-  <title>chrome://serviceworker-internals</title>
++  <title>stainless://serviceworker-internals</title>
+   <link rel="stylesheet" href="chrome://resources/css/md_colors.css">
+   <link rel="stylesheet" href="chrome://resources/css/text_defaults.css">
+   <link rel="stylesheet" href="chrome://resources/css/widgets.css">
+diff --git a/tools/grit/grit/format/data_pack.py b/tools/grit/grit/format/data_pack.py
+index d6a180fe07987c88dc5a9fd64b6657e9260d1516..3e68cd5b24b6d64e782860ae206eb229e7eeae0e 100755
+--- a/tools/grit/grit/format/data_pack.py
++++ b/tools/grit/grit/format/data_pack.py
+@@ -152,6 +152,8 @@ def _StainlessMessage(source, name, value):
+       r'(?<![A-Za-z0-9_])Chromium(?!OS)|'
+       r'(?<![A-Za-z0-9_])Chrome(?![A-Za-z0-9_]| Web Store)',
+       'Stainless', text)
++  # Displayed addresses only: links go to the chrome: origin.
++  text = re.sub(r'(?<!["\'])chrome://', 'stainless://', text)
+   return text.encode('utf-8') if binary else text
+ 
+ 
+diff --git a/tools/grit/grit/format/data_pack_unittest.py b/tools/grit/grit/format/data_pack_unittest.py
+index 0721b22b5532f53bd806db69693fe08582e62b91..cce25044cc27b9d713b7f45442fd754756f52d99 100755
+--- a/tools/grit/grit/format/data_pack_unittest.py
++++ b/tools/grit/grit/format/data_pack_unittest.py
+@@ -67,6 +67,19 @@ class FormatDataPackUnittest(unittest.TestCase):
+             grd, 'en', constants.DEFAULT_GENDER).values()),
+         ['About Stainless', 'AI in Stainless', 'Google Chrome'])
+ 
++  def testStainlessAddressesAreShownButNotLinked(self):
++    rebrand = data_pack._StainlessMessage
++    self.assertEqual(
++        rebrand('components/components_strings.grd', 'IDS_POLICIES',
++                'Visit <strong>chrome://policy</strong> to see them.'),
++        'Visit <strong>stainless://policy</strong> to see them.')
++    self.assertEqual(
++        rebrand('components/components_strings.grd', 'IDS_LINKS',
++                b'<a href="chrome://management">chrome://management</a> '
++                b"<a href='chrome://settings/'>"),
++        b'<a href="chrome://management">stainless://management</a> '
++        b"<a href='chrome://settings/'>")
++
+   def testStainlessBrandingPreservesIdsAndNotices(self):
+     xml = '''<grit latest_public_release="0" current_release="1">
+       <outputs><output filename="strings.pak" type="data_package" /></outputs>

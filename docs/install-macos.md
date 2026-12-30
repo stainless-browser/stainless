@@ -230,6 +230,11 @@ Checks run on browser startup and every four hours while the updater is
 running (preview.8 and earlier only after authorization). A matching newer preview is downloaded and staged automatically. The menu exposes
 current/staged/error status, details on hover, a manual check and **Restart to Update**.
 Checks failing offline or with denied access never prevent browsing.
+
+In *current source*, an update always goes straight to the newest version, also if you missed several. It
+replaces an older update that was waiting for a restart. The updater downloads only
+[what changed](update-signing.md#patches) if it can, and the whole version otherwise.
+
 Previously verified staged updates remain available after relaunch even if the next check
 is offline or denied. Installation failures remain visible in the menu without repeatedly
 retrying on a timer; use **Restart to Update** to retry after fixing the reported problem.

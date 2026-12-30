@@ -51,12 +51,11 @@ impl Mirror {
         Ok(self.0.join(name)?)
     }
 
-    /// Validating the feed first keeps both path parts plain file names.
-    pub fn payload_url(&self, feed: &UpdateFeed) -> Result<Url> {
+    /// The address of one of a release's files. Validating the feed first keeps its tag a
+    /// plain folder name; `name` must come from checked release metadata.
+    pub fn file_url(&self, feed: &UpdateFeed, name: &str) -> Result<Url> {
         feed.validate()?;
-        Ok(self
-            .0
-            .join(&format!("{}/{}", feed.release_tag, feed.asset.name))?)
+        Ok(self.0.join(&format!("{}/{name}", feed.release_tag))?)
     }
 }
 

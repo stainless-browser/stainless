@@ -3,7 +3,7 @@
 use crate::write_json;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use stainless_release::signing::{Keys, Policy, Statement};
+use stainless_release::signing::{Keys, Patch, Patches, Policy, Statement};
 use stainless_release::{FEED_NAME, SIGNED_FEED_NAME, UpdateFeed};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -136,6 +136,16 @@ impl Trust {
                 .context("Cannot save the update trust record")?;
         }
         Ok(statement.feed)
+    }
+
+    /// Reads the downloaded list of patches for the release that `feed` described. Updaters
+    /// without pinned keys use only full packages.
+    pub fn read_patches(&self, bytes: &[u8], feed: &UpdateFeed) -> Result<Vec<Patch>> {
+        let Some(keys) = &self.keys else {
+            return Ok(Vec::new());
+        };
+        let seen = Seen::load(&self.state)?;
+        Ok(Patches::verify(bytes, keys, &seen.revoked_keys, feed)?.patches)
     }
 }
 

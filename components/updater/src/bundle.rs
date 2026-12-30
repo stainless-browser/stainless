@@ -4,8 +4,11 @@ use stainless_release::Product;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+
+pub(crate) const MAX_ENTRIES: usize = 50_000;
+pub(crate) const MAX_EXPANDED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 pub fn validate(app: &Path, expected: &Product) -> Result<()> {
     ensure!(
@@ -89,7 +92,7 @@ pub fn unpack(archive: &Path, destination: &Path) -> Result<()> {
         "Extraction directory must be empty"
     );
     let mut zip = zip::ZipArchive::new(File::open(archive)?).context("Invalid update ZIP")?;
-    ensure!(zip.len() <= 50_000, "Update ZIP has too many entries");
+    ensure!(zip.len() <= MAX_ENTRIES, "Update ZIP has too many entries");
     let mut total = 0u64;
     let mut links = Vec::new();
     for index in 0..zip.len() {
@@ -99,10 +102,7 @@ pub fn unpack(archive: &Path, destination: &Path) -> Result<()> {
         total = total
             .checked_add(entry.size())
             .context("ZIP size overflow")?;
-        ensure!(
-            total <= 8 * 1024 * 1024 * 1024,
-            "Expanded update exceeds 8 GiB"
-        );
+        ensure!(total <= MAX_EXPANDED_BYTES, "Expanded update exceeds 8 GiB");
         if Path::new(&name).starts_with("__MACOSX") {
             continue;
         }
@@ -128,7 +128,11 @@ pub fn unpack(archive: &Path, destination: &Path) -> Result<()> {
             file.sync_all()?;
         }
     }
-    // Install links last: archive entries can never write through an earlier symlink.
+    create_links(links, destination)
+}
+
+/// Call this last: files can then never be written through an earlier symlink.
+pub(crate) fn create_links(links: Vec<(PathBuf, String)>, destination: &Path) -> Result<()> {
     for (path, _) in &links {
         fs::create_dir_all(path.parent().context("Missing symlink parent")?)?;
     }
@@ -136,8 +140,7 @@ pub fn unpack(archive: &Path, destination: &Path) -> Result<()> {
         symlink(target, path)?;
     }
     let app = fs::canonicalize(destination.join("Stainless.app"))?;
-    check_links(&app, &app)?;
-    Ok(())
+    check_links(&app, &app)
 }
 
 pub fn validate_entry(name: &str) -> Result<()> {
@@ -158,7 +161,7 @@ pub fn validate_entry(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_link(name: &str, target: &str) -> Result<()> {
+pub(crate) fn validate_link(name: &str, target: &str) -> Result<()> {
     ensure!(
         name.starts_with("Stainless.app/"),
         "Metadata entries cannot contain symlinks"

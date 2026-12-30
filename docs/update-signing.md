@@ -14,6 +14,8 @@ then no longer supply a changed or invented build. The updater also refuses:
 - **An older feed than one it has already accepted**, even if the signature is genuine.
 - **An unsigned release.** There is no fallback to the unsigned feed.
 
+[Patches](#patches) are covered as well: only those that one of the keys signed are used.
+
 It does not prove that the build is free of bugs or matches the source, and it does not replace
 Apple's Developer ID signature or notarization. It cannot protect a first download, so check
 that as described in [Install Stainless](install-macos.md).
@@ -24,12 +26,15 @@ update has nothing to compare and gets no such warning.
 
 ## Files
 
-Each signed release has both feeds. Previews without pinned keys read the first and keep updating.
+Each signed release has both feeds, and its patches if it has any. Previews without pinned keys read the first and keep updating.
 
 | File | Content |
 | --- | --- |
 | `stainless-preview.json` | The unsigned feed, unchanged |
 | `stainless-preview.signed.json` | `signed`: the statement as JSON text. `signatures`: public keys and Ed25519 signatures as hex |
+
+| `stainless-preview.patches.signed.json` | The signed list of patches, in the same form |
+| `Stainless-NEW-from-OLD-macos-arm64.patch` | What changed between two versions |
 
 The statement holds the feed, `issued` and `expires` in Unix seconds, `security_floor` and
 `revoked_keys`. The signature covers `stainless-update-statement-v1`, a line feed and the exact
@@ -37,6 +42,26 @@ The statement holds the feed, `issued` and `expires` in Unix seconds, `security_
 
 The updater keeps what it has seen in
 `~/Library/Application Support/Stainless Updater/update-trust.json`.
+
+## Patches
+
+*From preview.20: the first update that can use one is the update after preview.20.* A patch lets an
+installed browser download only what changed since its own version. Between preview.18 and preview.19
+that is 19.5 MB instead of 219 MB.
+
+- The updater always goes to the newest version, never through the ones between. If an older update is
+  waiting for a restart, it is replaced.
+- It looks for a patch from the installed version in the signed list. The list names the feed it
+  belongs to, and each patch's size and SHA-256. Its signature covers `stainless-update-patches-v1`,
+  a line feed and the list, so it cannot stand in for a feed or the other way round.
+- It builds the new app in a new folder from the installed app and the patch. The installed app is not
+  changed. Every file of the result must have the size and SHA-256 that the patch names, and the app
+  then passes the same checks as one from a ZIP, including its code signature.
+- **Without a usable patch it downloads the whole ZIP.** That happens if the installed version is too
+  old, the installed app was changed, or a download or check fails. The status details say why.
+
+A patch is a ZIP with `patch.json`, which lists every file of the new app, and the data: new files
+whole, changed ones as a bsdiff difference.
 
 ## Set up the keys
 
@@ -90,13 +115,14 @@ the package is built:
 For a key in another place, add `--update-key PATH`. The default key is then not used, so name every
 key that must sign.
 
-By hand, between `package` and `publish`:
+By hand, between `package` and `publish`, with [patches](#patches) from the packages of older versions:
 
 ```sh
+./tools/stainless update-patches dist/VERSION dist/OLDER...
 ./tools/stainless sign-update dist/VERSION ~/.signing/stainless/release.key
 ```
 
-This adds the signed feed to the package and to `SHA256SUMS`. `publish` and release CI refuse a
+`sign-update` adds the signed feed and the signed list of patches to the package and to `SHA256SUMS`. `publish` and release CI refuse a
 package whose signature is missing, expired or does not match the source's policy.
 
 The first release with pinned keys is installed by the old updater, which cannot check the

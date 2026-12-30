@@ -15,6 +15,9 @@ checks as an automatic update.
    Stainless Updates can open that folder.
 4. When it says the update is ready, choose **Restart to Update**.
 
+A file update always needs the whole ZIP. The `.patch` files of a release are only for
+[automatic updates](update-signing.md#patches).
+
 The JSON file may be renamed, for example to `stainless-preview.signed (1).json`. The ZIP must keep
 its name.
 

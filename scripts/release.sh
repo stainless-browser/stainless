@@ -8,7 +8,10 @@ HELPER="$ROOT/scripts/release_helper.py"
 MANIFEST=chromium/manifest.json
 NOTES=chromium/release-notes.json
 WORKFLOW=release.yml
+FEED=stainless-preview.json
 SIGNED_FEED=stainless-preview.signed.json
+# Older releases that get a patch. Others download the whole package.
+PATCHED_RELEASES=3
 
 usage() {
     cat <<'EOF'
@@ -24,8 +27,9 @@ Release Stainless VERSION (MAJOR.MINOR.PATCH-preview.N, optional leading "v"):
      test and package launch AppKit helpers and the full browser smoke, so this
      stage requires --isolated-host or --this-mac
      (docs/build-macos.md#native-macos-gui-test-isolation).
-  4. Sign the update feed when the source pins update keys (asks for each key's
-     passphrase; docs/update-signing.md), stage a draft prerelease
+  4. When the source pins update keys, create patches from the last 3 published
+     releases, so their users download only what changed, and sign the update
+     feed (asks for each key's passphrase; docs/update-signing.md). Then stage a draft prerelease
      (./tools/stainless publish) and push the
      annotated stainless-preview-vVERSION tag.
   5. Watch the tag-triggered release workflow that re-verifies and publishes.
@@ -46,6 +50,8 @@ Options:
                   maintainer's own Mac, which is not isolated
       --keep-artifacts
                   Keep other Chromium revision caches and older dist packages
+      --no-patches
+                  Skip the patches; every update downloads the whole package
       --jobs N    Chromium build parallelism, 1-64 (default 8)
       --update-key PATH
                   Update signing key file; repeat it to sign with several keys
@@ -72,6 +78,7 @@ die() {
 DRY_RUN=0
 HOST_CONFIRMED=0
 KEEP_ARTIFACTS=0
+PATCHES=1
 JOBS=8
 REMOTE=origin
 BASE=main
@@ -110,6 +117,7 @@ parse_args() {
         -n | --dry-run) DRY_RUN=1 ;;
         --isolated-host | --this-mac) HOST_CONFIRMED=1 ;;
         --keep-artifacts) KEEP_ARTIFACTS=1 ;;
+        --no-patches) PATCHES=0 ;;
         --jobs | --remote | --base | --update-key)
             (($# >= 2)) || die "$1 needs a value"
             case $1 in
@@ -667,6 +675,45 @@ build_package() {
     log "Package kept at $PKG"
 }
 
+# Prints the folder with the published package of VERSION: the local one if it is identical,
+# otherwise a download.
+published_package() {
+    local version=$1 folder="$WORK/previous/$1" archive
+    gh release download "stainless-preview-v$version" --repo "$REPOSITORY" --pattern "$FEED" \
+        --dir "$folder" >&2 || return 1
+    if cmp -s "$folder/$FEED" "$ROOT/dist/$version/$FEED"; then
+        printf '%s\n' "$ROOT/dist/$version"
+        return
+    fi
+    archive=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["asset"]["name"])' \
+        <"$folder/$FEED") || return 1
+    [[ $archive =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+    log "Downloading $archive to create a patch from it"
+    gh release download "stainless-preview-v$version" --repo "$REPOSITORY" --pattern "$archive" \
+        --dir "$folder" >&2 || return 1
+    printf '%s\n' "$folder"
+}
+
+# Patches are part of what is signed, so a signed package keeps the ones it has.
+add_patches() {
+    local versions version folder
+    local -a folders=()
+    ((SIGNING && PATCHES)) || return 0
+    [[ ! -f $PKG/$SIGNED_FEED ]] || return 0
+    versions=$(python3 "$HELPER" previous "$PLAN_VERSION" --releases "$WORK/releases.tsv" \
+        --count "$PATCHED_RELEASES") || exit $?
+    while IFS= read -r version; do
+        [[ -n $version ]] || continue
+        folder=$(published_package "$version") ||
+            die "Cannot get the published package of $version; rerun, or pass --no-patches"
+        interrupted
+        folders+=("$folder")
+    done <<<"$versions"
+    ((${#folders[@]})) || return 0
+    run_long_in "$1" ./tools/stainless update-patches "$PKG" "${folders[@]}" ||
+        die "Creating patches failed; the package is kept, so rerun, or pass --no-patches"
+}
+
 # Signing runs in the foreground, not through run_long_in, because it asks for a passphrase.
 sign_package() {
     ((SIGNING)) || return 0
@@ -734,6 +781,7 @@ stage_draft() {
     fi
     add_owned_worktree "$worktree" "$RC"
     build_package "$worktree"
+    add_patches "$worktree"
     sign_package "$worktree"
     ! gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1 ||
         die "A release for $TAG appeared during the build; rerun to reconcile it"
@@ -881,6 +929,10 @@ dry_run_report() {
     printf 'Would run security-status, cargo audit, test, build --jobs %s and package at the release\n' "$JOBS"
     if needs_build && ((!HOST_CONFIRMED)); then
         printf 'The build stage needs --isolated-host (dedicated host or VM) or --this-mac.\n'
+    fi
+    if ((SIGNING && PATCHES)); then
+        printf 'Would create patches from: %s\n' "$(python3 "$HELPER" previous "$PLAN_VERSION" \
+            --releases "$WORK/releases.tsv" --count "$PATCHED_RELEASES" | paste -sd' ' -)"
     fi
     if ((SIGNING)); then
         printf 'Would sign the update feed with %s and the passphrase of each key.\n' "${UPDATE_KEYS[*]:-the --update-key files}"

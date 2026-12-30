@@ -13,7 +13,7 @@ per line, up to eight. Leave the list empty to use GitHub only. The list is stor
 2. If GitHub cannot be reached or its download fails, mirrors are tried in order until one answers.
    A mirror that offers the installed version counts as an answer, so later ones are not asked.
 3. If GitHub announced a release but its download failed, a mirror can supply only that exact
-   file: size and SHA-256 come from GitHub.
+   version: sizes and SHA-256 come from GitHub or a Stainless signature.
 
 Every source gets the same checks: HTTPS with normal certificate validation, limited redirects,
 newer version and build, channel, macOS, architecture, profile schema, size and SHA-256. A mirror
@@ -40,6 +40,8 @@ stainless-preview-vVERSION/stainless-preview.json       the same feed, kept per 
 stainless-preview-vVERSION/stainless-preview.signed.json
 stainless-preview-vVERSION/SHA256SUMS
 stainless-preview-vVERSION/Stainless-VERSION-macos-arm64.zip
+stainless-preview-vVERSION/stainless-preview.patches.signed.json          if the release has patches
+stainless-preview-vVERSION/Stainless-VERSION-from-OLDER-macos-arm64.patch
 ```
 
 To add a release, download it, check it, and replace the top-level feeds last:
@@ -47,10 +49,15 @@ To add a release, download it, check it, and replace the top-level feeds last:
 ```sh
 TAG=stainless-preview-vVERSION
 gh release download "$TAG" --repo stainless-browser/stainless --dir "mirror/$TAG" \
-  --pattern 'stainless-preview*.json' --pattern SHA256SUMS --pattern '*-macos-arm64.zip'
+  --pattern 'stainless-preview*.json' --pattern SHA256SUMS --pattern '*-macos-arm64.zip' \
+  --pattern '*-macos-arm64.patch'
 (cd "mirror/$TAG" && shasum -a 256 -c --ignore-missing SHA256SUMS)
 cp "mirror/$TAG"/stainless-preview*.json mirror/
 ```
+
+[Patches](update-signing.md#patches) are optional. A mirror without them works, but its users
+download the whole ZIP. The last command also copies the list of patches to the top level, where
+nothing reads it.
 
 Upload the release folder before the top-level feeds, so that no client reads a feed whose payload
 is missing. Stainless does not run or endorse a public mirror.

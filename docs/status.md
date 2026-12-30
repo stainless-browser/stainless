@@ -182,6 +182,12 @@ Open for the current source:
   The smoke uses a synthetic SOCKS server. Tried by hand on 2026-12-30: Wikipedia through the real Tor network, an onion
   address that is not SearXNG, and [stainless-searxng](https://github.com/stainless-browser/stainless-searxng) on the same Mac
   with its Tor route, also with Tor stopped.
+- Updating with a [patch](update-signing.md#patches) of the app in `/Applications`, and between two real versions with
+  different Chromium versions. Copies of preview.16 and preview.18 were updated to preview.19 this way, in a folder of their own,
+  from a synthetic server; a changed Chromium version is covered with synthetic apps.
+- [`stainless://` addresses](internal-urls.md) in the address bar of a real window: suggestions, copying, link previews, and
+  commands such as `stainless://restart`. The smoke opens the pages and compares the address that they get; browser tests cover the
+  rest but open windows.
 - The VPN's sign in the toolbar of a real window. Tests cover when it shows and what it says.
 - The [VPN](vpn.md) with a real provider, a change of network, sleep, and in real windows. The program was tried by hand with
   the [WireGuard server from the docs](vpn-server.md), in Docker on the same Mac, also with a restart of the server. The smoke

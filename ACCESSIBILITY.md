@@ -50,7 +50,7 @@ When you add or change UI:
   [local services](docs/local-services.md).
 - **Updater fixtures.** The offscreen AppKit checks in `./tools/stainless test` verify the
   updater menu icon's accessible label and help text across its normal and error states
-  ([details](docs/internal-urls.md#verification-boundaries)).
+  ([details](docs/internal-urls.md#verified-in-november-2026)).
 - **CI.** [CI](.github/workflows/ci.yml) runs the source and native helper checks on a hosted
   macOS runner. It does not build Chromium or run the browser test targets.
 - **Manual checks.** Before merging UI changes, check keyboard-only operation and VoiceOver

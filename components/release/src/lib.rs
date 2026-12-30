@@ -23,6 +23,8 @@ pub const RELEASE_TAG_PREFIX: &str = "stainless-preview-v";
 pub const FEED_NAME: &str = "stainless-preview.json";
 /// The same feed inside a signed statement. Previews without pinned keys read only FEED_NAME.
 pub const SIGNED_FEED_NAME: &str = "stainless-preview.signed.json";
+/// The signed list of patches from older versions. A release without it has only the full ZIP.
+pub const PATCHES_NAME: &str = "stainless-preview.patches.signed.json";
 pub const MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 
@@ -320,7 +322,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn product(build: u64) -> Product {
+    pub(crate) fn product(build: u64) -> Product {
         Product {
             version: Version::parse(&format!("0.1.0-preview.{build}")).unwrap(),
             build,

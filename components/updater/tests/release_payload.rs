@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use stainless_release::{FEED_NAME, Product, UpdateFeed, verify_asset};
+use stainless_updater::network::Payload;
 use stainless_updater::{Locations, bundle, install};
 use std::fs;
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ struct UpgradeFixture {
     locations: Locations,
     previous: Product,
     update: UpdateFeed,
-    archive: PathBuf,
+    payload: Payload,
 }
 
 impl UpgradeFixture {
@@ -52,13 +53,13 @@ impl UpgradeFixture {
             _directory: directory,
             locations,
             previous: old_feed.release,
-            archive: new_package.join(&update.asset.name),
+            payload: Payload::Package(new_package.join(&update.asset.name)),
             update,
         })
     }
 
     fn stage_and_install(&self) -> Result<()> {
-        install::stage(&self.locations, &self.update, &self.archive)?;
+        install::stage(&self.locations, &self.update, &self.payload)?;
         ensure!(
             install::install(&self.locations)?.state == "awaiting_launch",
             "Installed payload did not enter launch confirmation"
@@ -160,7 +161,7 @@ fn real_payload_failed_launch_restores_the_previous_app_and_profile() -> Result<
 #[ignore = "Requires actual consecutive release payloads"]
 fn real_payload_replacement_is_blocked_while_the_browser_lock_is_held() -> Result<()> {
     let fixture = UpgradeFixture::new()?;
-    install::stage(&fixture.locations, &fixture.update, &fixture.archive)?;
+    install::stage(&fixture.locations, &fixture.update, &fixture.payload)?;
     let lock = fixture.locations.lock("install.lock")?;
     FileExt::lock_shared(&lock)?;
     ensure!(
@@ -178,13 +179,13 @@ fn real_payload_bad_hash_and_wrong_target_leave_the_installation_untouched() -> 
     let mut corrupt = fixture.update.clone();
     corrupt.asset.sha256 = "0".repeat(64);
     ensure!(
-        install::stage(&fixture.locations, &corrupt, &fixture.archive).is_err(),
+        install::stage(&fixture.locations, &corrupt, &fixture.payload).is_err(),
         "The updater accepted a mismatched final asset hash"
     );
     let mut wrong_target = fixture.update.clone();
     wrong_target.arch = "x86_64".into();
     ensure!(
-        install::stage(&fixture.locations, &wrong_target, &fixture.archive).is_err(),
+        install::stage(&fixture.locations, &wrong_target, &fixture.payload).is_err(),
         "The updater accepted a payload for another architecture"
     );
     ensure!(

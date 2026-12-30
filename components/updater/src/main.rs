@@ -136,8 +136,12 @@ fn execute() -> Result<Status> {
                     Err(error) => (Vec::new(), Some(format!("Mirrors: {error:#}"))),
                 };
                 let mut check = client.check(
-                    &current,
-                    &install::os_version()?,
+                    &network::Installed {
+                        product: &current,
+                        app: &locations.app,
+                        os_version: &install::os_version()?,
+                        staged: install::staged(&locations).as_ref(),
+                    },
                     &mirrors,
                     download.path(),
                     |build| install::reject_failed_build(&locations, build),
@@ -150,7 +154,9 @@ fn execute() -> Result<Status> {
                 let mut status = match &check.update {
                     Some(update) => {
                         let mut status = install::stage(&locations, &update.feed, &update.payload)?;
-                        if let Some(mirror) = &update.mirror {
+                        if let Some(mirror) = &update.mirror
+                            && !matches!(update.payload, network::Payload::Staged)
+                        {
                             status.message =
                                 format!("{} Downloaded from {}.", status.message, mirror.as_str());
                         }

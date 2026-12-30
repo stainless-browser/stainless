@@ -1,6 +1,6 @@
 //! Updates from files that the user downloaded, for Macs without a connection to GitHub.
 
-use crate::network::{Update, offered, save};
+use crate::network::{Payload, Update, offered, save};
 use crate::trust::Trust;
 use anyhow::{Context, Result, ensure};
 use stainless_release::{MAX_METADATA_BYTES, Product, verify_asset};
@@ -78,7 +78,7 @@ pub fn read(
         .with_context(|| format!("{} is damaged or was changed", feed.asset.name))?;
     Ok(Some(Update {
         feed,
-        payload,
+        payload: Payload::Package(payload),
         mirror: None,
     }))
 }
@@ -168,7 +168,7 @@ mod tests {
         let update = files.read(&installed(1))?.context("No update")?;
         assert_eq!(update.feed.release.build, 2);
         fs::write(files.package(), b"changed afterwards")?;
-        assert_eq!(fs::read(update.payload)?, PACKAGE);
+        assert_eq!(fs::read(update.payload.package())?, PACKAGE);
         Ok(())
     }
 

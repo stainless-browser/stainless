@@ -1,12 +1,13 @@
 //! Creates passphrase-protected update keys and signs packages. See docs/update-signing.md.
 
+use crate::update_patches;
 use anyhow::{Context, Result, ensure};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::pbkdf2;
 use aws_lc_rs::signature::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
-use stainless_release::signing::{Keys, Policy, Statement, from_hex, hex, public_key};
-use stainless_release::{FEED_NAME, SIGNED_FEED_NAME, UpdateFeed, sha256};
+use stainless_release::signing::{Keys, Patches, Policy, Statement, from_hex, hex, public_key};
+use stainless_release::{FEED_NAME, PATCHES_NAME, SIGNED_FEED_NAME, UpdateFeed, sha256};
 use std::ffi::{CString, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -284,6 +285,15 @@ fn verify_with(policy: &Policy, directory: &Path, feed: &UpdateFeed, now: u64) -
             && statement.revoked_keys == policy.revoked_keys,
         "{SIGNED_FEED_NAME} does not match components/release/update-trust.json"
     );
+    let patches = update_patches::find(directory, feed)?;
+    let path = directory.join(PATCHES_NAME);
+    if path.exists() || !patches.is_empty() {
+        let bytes = fs::read(&path).with_context(|| format!("Package lacks {PATCHES_NAME}"))?;
+        ensure!(
+            Patches::verify(&bytes, &keys, &[], feed)?.patches == patches,
+            "{PATCHES_NAME} does not match the package's patches"
+        );
+    }
     Ok(true)
 }
 
@@ -328,6 +338,15 @@ fn sign_with(policy: &Policy, directory: &Path, pairs: &[Ed25519KeyPair], now: u
     let feed: UpdateFeed = serde_json::from_slice(&fs::read(directory.join(FEED_NAME))?)?;
     feed.validate()?;
     stainless_release::verify_asset(&directory.join(&feed.asset.name), &feed.asset)?;
+    // The signed feed comes last, because its presence means that signing was completed.
+    let patches = update_patches::find(directory, &feed)?;
+    let signed_patches = directory.join(PATCHES_NAME);
+    if !patches.is_empty() {
+        replace(
+            &signed_patches,
+            &Patches::new(feed.clone(), patches.clone()).sign(pairs)?,
+        )?;
+    }
     let signed = directory.join(SIGNED_FEED_NAME);
     let bytes = Statement::new(feed.clone(), policy, now).sign(pairs)?;
     replace(&signed, &bytes)?;
@@ -335,15 +354,22 @@ fn sign_with(policy: &Policy, directory: &Path, pairs: &[Ed25519KeyPair], now: u
         fs::remove_file(&signed)?;
         return Err(error).context("The new signature does not verify, so it was removed");
     }
+    if !patches.is_empty() {
+        record_checksum(directory, PATCHES_NAME)?;
+    }
+    record_checksum(directory, SIGNED_FEED_NAME)
+}
 
+/// Adds or replaces a file's line in the package's SHA256SUMS.
+pub(super) fn record_checksum(directory: &Path, file: &str) -> Result<()> {
     let sums = directory.join("SHA256SUMS");
-    let name = format!("  {SIGNED_FEED_NAME}");
+    let name = format!("  {file}");
     let mut lines: Vec<_> = fs::read_to_string(&sums)?
         .lines()
         .filter(|line| !line.ends_with(&name))
         .map(str::to_owned)
         .collect();
-    lines.push(format!("{}{name}", sha256(&signed)?));
+    lines.push(format!("{}{name}", sha256(&directory.join(file))?));
     lines.sort_by(|left, right| left[64..].cmp(&right[64..]));
     replace(&sums, (lines.join("\n") + "\n").as_bytes())
 }

@@ -1,4 +1,5 @@
 use crate::mirrors::Mirror;
+use crate::patch;
 use crate::trust::Trust;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::{Client, Response};
@@ -6,9 +7,9 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use stainless_release::{
-    API_ROOT, MAX_METADATA_BYTES, Product, REPOSITORY_ID, SIGNED_FEED_NAME, UpdateFeed, WEB_ROOT,
-    preview_tag_version, validate_api_url, validate_asset_url, validate_redirect, validate_web_url,
-    verify_asset, web_download_url,
+    API_ROOT, MAX_METADATA_BYTES, PATCHES_NAME, Product, REPOSITORY_ID, SIGNED_FEED_NAME,
+    UpdateFeed, WEB_ROOT, preview_tag_version, validate_api_url, validate_asset_url,
+    validate_redirect, validate_web_url, verify_asset, web_download_url,
 };
 use std::fs::File;
 use std::io::{Read, Write};
@@ -45,11 +46,38 @@ pub struct PreviewClient {
     trust: Trust,
 }
 
-/// A downloaded payload that matches its feed.
+/// What this Mac already has.
+pub struct Installed<'a> {
+    pub product: &'a Product,
+    pub app: &'a Path,
+    pub os_version: &'a str,
+    /// An intact update that waits for a restart.
+    pub staged: Option<&'a UpdateFeed>,
+}
+
+/// A newer preview, and where its files are.
+#[derive(Debug)]
+struct Found {
+    feed: UpdateFeed,
+    asset: ReleaseAsset,
+    /// Set by the REST API, which gives every file its own address.
+    assets: Option<Vec<ReleaseAsset>>,
+}
+
+#[derive(Debug)]
+pub enum Payload {
+    /// The full ZIP, which matches its feed.
+    Package(PathBuf),
+    /// A folder with the new app, built from the installed one, and the size of the download.
+    Patched(PathBuf, u64),
+    /// Nothing was downloaded, because this update is already waiting for a restart.
+    Staged,
+}
+
 #[derive(Debug)]
 pub struct Update {
     pub feed: UpdateFeed,
-    pub payload: PathBuf,
+    pub payload: Payload,
     pub mirror: Option<Mirror>,
 }
 
@@ -213,11 +241,7 @@ impl PreviewClient {
     /// Finds the newest preview. Anonymous checks use github.com's release feed so that
     /// other anonymous API clients on the network cannot exhaust the updater's quota; a
     /// token selects the REST API, which private forks need.
-    pub fn discover(
-        &self,
-        current: &Product,
-        os_version: &str,
-    ) -> Result<Option<(UpdateFeed, ReleaseAsset)>> {
+    fn discover(&self, current: &Product, os_version: &str) -> Result<Option<Found>> {
         if self.token.is_some() {
             self.discover_api(current, os_version)
         } else {
@@ -225,11 +249,7 @@ impl PreviewClient {
         }
     }
 
-    fn discover_web(
-        &self,
-        current: &Product,
-        os_version: &str,
-    ) -> Result<Option<(UpdateFeed, ReleaseAsset)>> {
+    fn discover_web(&self, current: &Product, os_version: &str) -> Result<Option<Found>> {
         let url = Url::parse(&format!("{WEB_ROOT}/releases.atom"))?;
         let atom = String::from_utf8(bounded_body(self.get(&url, false)?)?)
             .context("Malformed or incomplete update metadata")?;
@@ -246,83 +266,148 @@ impl PreviewClient {
             name: feed.asset.name.clone(),
             size: feed.asset.size,
         };
-        Ok(Some((feed, asset)))
+        Ok(Some(Found {
+            feed,
+            asset,
+            assets: None,
+        }))
     }
 
-    fn discover_api(
-        &self,
-        current: &Product,
-        os_version: &str,
-    ) -> Result<Option<(UpdateFeed, ReleaseAsset)>> {
+    fn discover_api(&self, current: &Product, os_version: &str) -> Result<Option<Found>> {
         let url = Url::parse(&format!("{API_ROOT}/releases?per_page=100"))?;
         let releases: Vec<GitHubRelease> = bounded_json(self.get(&url, false)?)?;
-        for release in releases {
-            if release.draft || !release.prerelease {
-                continue;
-            }
-            let Some(version) = preview_tag_version(&release.tag_name) else {
-                continue;
-            };
-            if version <= current.version {
-                continue;
-            }
-            let metadata = release
-                .assets
-                .iter()
-                .find(|asset| asset.name == self.trust.feed_name())
-                .context(
-                    "Newer preview is missing its update feed; publisher must repair the release",
-                )?;
-            ensure!(
-                metadata.size <= MAX_METADATA_BYTES,
-                "Update feed is too large"
-            );
-            let feed = self
-                .trust
-                .read(&bounded_body(self.get(&metadata.url, true)?)?)?;
-            accept_feed(&feed, &release.tag_name, current, os_version)?;
-            let asset = release
-                .assets
-                .into_iter()
-                .find(|asset| asset.name == feed.asset.name)
-                .context("Update payload is missing from the release")?;
-            validate_asset_url(&asset.url)?;
-            ensure!(
-                asset.size == feed.asset.size,
-                "Release asset size does not match the feed"
-            );
-            return Ok(Some((feed, asset)));
-        }
-        Ok(None)
+        // The API does not promise an order, and versions in between are skipped.
+        let Some(release) = releases
+            .into_iter()
+            .filter(|release| !release.draft && release.prerelease)
+            .filter_map(|release| Some((preview_tag_version(&release.tag_name)?, release)))
+            .filter(|(version, _)| *version > current.version)
+            .max_by(|left, right| left.0.cmp(&right.0))
+            .map(|(_, release)| release)
+        else {
+            return Ok(None);
+        };
+        let metadata = find_asset(&release.assets, self.trust.feed_name()).context(
+            "Newer preview is missing its update feed; publisher must repair the release",
+        )?;
+        ensure!(
+            metadata.size <= MAX_METADATA_BYTES,
+            "Update feed is too large"
+        );
+        let feed = self
+            .trust
+            .read(&bounded_body(self.get(&metadata.url, true)?)?)?;
+        accept_feed(&feed, &release.tag_name, current, os_version)?;
+        let asset = find_asset(&release.assets, &feed.asset.name)
+            .context("Update payload is missing from the release")?
+            .clone();
+        validate_asset_url(&asset.url)?;
+        ensure!(
+            asset.size == feed.asset.size,
+            "Release asset size does not match the feed"
+        );
+        Ok(Some(Found {
+            feed,
+            asset,
+            assets: Some(release.assets),
+        }))
     }
 
-    pub fn download(&self, asset: &ReleaseAsset, destination: &Path) -> Result<()> {
-        save(self.get(&asset.url, true)?, asset.size, destination)
+    /// Fetches one of a release's files from GitHub.
+    fn get_file(&self, found: &Found, name: &str) -> Result<Response> {
+        let url = match &found.assets {
+            Some(assets) => find_asset(assets, name)
+                .with_context(|| format!("The release has no {name}"))?
+                .url
+                .clone(),
+            None => web_download_url(&found.feed.release_tag, name)?,
+        };
+        self.get(&url, true)
+    }
+
+    /// Builds the new app from the installed one, or returns `None` if the release has no
+    /// patch for this version. `fetch` gets one of the release's files by its name.
+    fn patched(
+        &self,
+        installed: &Installed,
+        feed: &UpdateFeed,
+        directory: &Path,
+        fetch: impl Fn(&str) -> Result<Response>,
+    ) -> Result<Option<Payload>> {
+        if !self.trust.requires_signature() {
+            return Ok(None);
+        }
+        let patches = self
+            .trust
+            .read_patches(&bounded_body(fetch(PATCHES_NAME)?)?, feed)?;
+        let Some(patch) = patches
+            .into_iter()
+            .find(|patch| patch.from == *installed.product)
+        else {
+            return Ok(None);
+        };
+        let work = tempfile::tempdir_in(directory)?;
+        let download = work.path().join("update.patch");
+        save(fetch(&patch.asset.name)?, patch.asset.size, &download)?;
+        verify_asset(&download, &patch.asset)?;
+        let app = tempfile::tempdir_in(directory)?;
+        patch::apply(installed.app, &feed.release, &download, app.path())?;
+        Ok(Some(Payload::Patched(app.keep(), patch.asset.size)))
+    }
+
+    /// Prefers what is already staged, then a patch, then the full package `payload`.
+    fn obtain(
+        &self,
+        installed: &Installed,
+        feed: &UpdateFeed,
+        payload: PathBuf,
+        fetch: impl Fn(&str) -> Result<Response>,
+        fetch_package: impl FnOnce() -> Result<Response>,
+    ) -> Result<Payload> {
+        if installed.staged == Some(feed) {
+            return Ok(Payload::Staged);
+        }
+        let directory = payload.parent().context("Missing download folder")?;
+        match self.patched(installed, feed, directory, fetch) {
+            Ok(Some(patched)) => return Ok(patched),
+            Ok(None) => {}
+            // The full package does not depend on anything that can go wrong with a patch.
+            Err(error) => {
+                eprintln!("Stainless updater: downloading the full update, not a patch: {error:#}");
+            }
+        }
+        save(fetch_package()?, feed.asset.size, &payload)?;
+        verify_asset(&payload, &feed.asset)?;
+        Ok(Payload::Package(payload))
     }
 
     /// Checks GitHub first and tries each mirror in order only if the sources before it
     /// failed. Once GitHub has announced a release, a mirror can supply only that payload.
     pub fn check(
         &self,
-        current: &Product,
-        os_version: &str,
+        installed: &Installed,
         mirrors: &[Mirror],
         directory: &Path,
         accept_build: impl Fn(u64) -> Result<()>,
     ) -> Result<Check> {
+        let (current, os_version) = (installed.product, installed.os_version);
         let mut announced = None;
         let github = self
             .discover(current, os_version)
             .and_then(|found| match found {
                 None => Ok(None),
-                Some((feed, asset)) => {
-                    announced = Some(feed.clone());
-                    accept_build(feed.release.build)?;
-                    let payload = directory.join("update.zip");
-                    self.download(&asset, &payload)?;
-                    verify_asset(&payload, &feed.asset)?;
+                Some(found) => {
+                    announced = Some(found.feed.clone());
+                    accept_build(found.feed.release.build)?;
+                    let payload = self.obtain(
+                        installed,
+                        &found.feed,
+                        directory.join("update.zip"),
+                        |name| self.get_file(&found, name),
+                        || self.get(&found.asset.url, true),
+                    )?;
                     Ok(Some(Update {
-                        feed,
+                        feed: found.feed,
                         payload,
                         mirror: None,
                     }))
@@ -345,15 +430,19 @@ impl PreviewClient {
         }
         let mut failures = vec![format!("GitHub: {error:#}")];
         for (index, mirror) in mirrors.iter().enumerate() {
-            let payload = directory.join(format!("mirror-{index}.zip"));
             let result = self
                 .mirror_feed(mirror, announced.as_ref(), current, os_version)
                 .and_then(|feed| {
                     let Some(feed) = feed else { return Ok(None) };
                     accept_build(feed.release.build)?;
-                    let response = self.get_mirror(&mirror.payload_url(&feed)?)?;
-                    save(response, feed.asset.size, &payload)?;
-                    verify_asset(&payload, &feed.asset)?;
+                    let fetch = |name: &str| self.get_mirror(&mirror.file_url(&feed, name)?);
+                    let payload = self.obtain(
+                        installed,
+                        &feed,
+                        directory.join(format!("mirror-{index}.zip")),
+                        fetch,
+                        || fetch(&feed.asset.name),
+                    )?;
                     Ok(Some(Update {
                         feed,
                         payload,
@@ -435,6 +524,10 @@ pub(crate) fn save(source: impl Read, size: u64, destination: &Path) -> Result<(
     file.flush()?;
     file.sync_all()?;
     Ok(())
+}
+
+fn find_asset<'a>(assets: &'a [ReleaseAsset], name: &str) -> Option<&'a ReleaseAsset> {
+    assets.iter().find(|asset| asset.name == name)
 }
 
 fn accept_feed(feed: &UpdateFeed, tag: &str, current: &Product, os_version: &str) -> Result<()> {

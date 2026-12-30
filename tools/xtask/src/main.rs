@@ -11,6 +11,7 @@ mod release_notes;
 mod sbom;
 mod smoke;
 mod update_keys;
+mod update_patches;
 
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
@@ -978,6 +979,7 @@ fn execute() -> Result<()> {
             package         Bundle the app, DMG, update ZIP/feed, notices/manifests\n\
             smoke PATH      Exercise a full browser with synthetic local fixtures\n\
             update-key create|check PATH  Make or test an update signing key (terminal only)\n\
+            update-patches PACKAGE PREVIOUS...  Add patches from older packages, before signing\n\
             sign-update PACKAGE KEY...  Sign a package's update feed with key files\n\
             publish PATH    Upload a verified package to a draft prerelease for release CI\n\
             verify-release PATH  Re-verify downloaded release assets (release CI)\n\
@@ -1000,7 +1002,13 @@ fn execute() -> Result<()> {
     let workspace = Workspace::load()?;
     if !matches!(
         command.as_str(),
-        "publish" | "smoke" | "verify-release" | "security-status" | "update-key" | "sign-update"
+        "publish"
+            | "smoke"
+            | "verify-release"
+            | "security-status"
+            | "update-key"
+            | "update-patches"
+            | "sign-update"
     ) {
         ensure!(
             args.len() == 1,
@@ -1056,6 +1064,14 @@ fn execute() -> Result<()> {
             smoke::check(&workspace, Path::new(&args[1]), &report)
         }
         "update-key" => update_keys::execute(&args[1..]),
+        "update-patches" => {
+            ensure!(
+                args.len() >= 3,
+                "update-patches requires a package directory and at least one older package"
+            );
+            let previous: Vec<_> = args[2..].iter().map(PathBuf::from).collect();
+            update_patches::create(Path::new(&args[1]), &previous)
+        }
         "sign-update" => {
             ensure!(
                 args.len() >= 3,
