@@ -1,31 +1,25 @@
 # Stainless internal addresses
 
-Current source accepts **`stainless://settings/people`** in the address bar.
-Settings navigation, reload, back/forward and native Settings/library commands
-keep the Stainless address visible. The local Profiles roster and explicit
-import remain the existing native Settings features, not a second settings app.
-Older installed previews do not acquire this behavior automatically.
+Every page of the browser opens at a `stainless://` address and shows that address, for example
+`stainless://settings`, `stainless://vault`, `stainless://flags` or `stainless://gpu`. You never have to
+type `chrome://`. If you do, it still works and turns into `stainless://`.
 
-## Supported pages
+Older previews know fewer addresses. Preview.19 opens the main pages, including `stainless://vault`, but
+refuses others such as `stainless://flags`. Preview.18 opens the vault only at `chrome://vault`.
 
-The browser-side alias supports these hosts, including their native paths,
-queries and fragments:
+## Pages
 
-`settings`, `password-manager`, `history`, `downloads`, `bookmarks`,
-`extensions`, `version`, `policy`, `components`, `credits`,
-`certificate-manager`, `chrome-urls`, `about`, `help`, `search`, `sync`, `vault`, `vpn`
-and `whats-new`.
+`stainless://chrome-urls` lists all pages, and the address bar suggests them while you type.
 
-`stainless://search` is the optional [Stainless Search](search-aggregator.md) page. Unlike
-most other hosts it is a Stainless page, not a renamed Chromium one.
-`stainless://whats-new` is also a Stainless page: the
-[release notes](install-macos.md#whats-new) built into the browser.
-`stainless://vault` opens the [vault](vault.md) and `stainless://sync` the page for
-[sync](sync-server.md). preview.18 and older know the vault only as `chrome://vault`, which still works.
-`stainless://vpn` connects the profile to [your own VPN](vpn.md).
+These are pages of Stainless itself: `stainless://search` ([Stainless Search](search-aggregator.md)),
+`stainless://vault` ([vault](vault.md)), `stainless://sync` ([sync](sync-server.md)),
+`stainless://vpn` ([VPN](vpn.md)) and `stainless://whats-new`
+([release notes](install-macos.md#whats-new)). The others come with Chromium. An address does not turn
+on a page that is off.
 
-Availability still follows the canonical native page; aliases do not enable
-disabled or unavailable features.
+Commands work too when you type them: `stainless://restart`, `stainless://quit` and the
+debugging commands at the end of the list. `stainless://newtab` opens a new tab page, whose address bar
+stays empty.
 
 Native redirects still apply. For example, `stainless://help/` displays
 `stainless://settings/help`, and `/settings/addresses` becomes
@@ -34,13 +28,11 @@ local Settings root. No sync, account, cloud-import or removed extension
 capability is restored. Incognito and managed forced-private routing retain
 the same restrictions as their canonical addresses.
 
-Legacy **`chrome://` addresses still work**. Supported native pages display the
-Stainless spelling after navigation commits. Browser-owned links can retain
-canonical `chrome://` destinations internally; their resulting address uses
-the same alias. A Stainless alias resolving to an extension override or a
-destination outside the supported native pages displays its actual destination,
-not a Stainless label over unrelated content. Existing `chrome://` extension
-overrides retain their native compatibility behavior.
+Texts, link previews, dialogs, copied addresses and the address bar all say `stainless://`. An address
+that resolves to an extension's own page shows that page's address, not a Stainless one.
+
+`chrome://` remains visible in tools for developers, such as DevTools, and to scripts and extensions,
+because it is the origin of these pages.
 
 ## Origins and restrictions
 
@@ -65,18 +57,30 @@ content through it.
 Existing canonical WebUI links and same-document Settings routes remain the
 renderer navigation path.
 
-Other hosts, resource-only endpoints, debug/action URLs, credentials and ports
-are not aliased. In particular, hosts `crash`, `quit`, `restart`,
-`resources`, `theme`, `gpu` and `newtab` do not invoke those native handlers.
-Unsupported addresses fail locally instead of opening an external handler,
-resolving a network host or falling back to search. Syntactically malformed
-addresses typed in the address bar use the local error destination
-`stainless://invalid/`.
-No `stainless-untrusted` scheme or `view-source:stainless` support is added;
-developer/resource/debug compatibility remains under its existing canonical
-schemes.
+Code uses three steps:
 
-## Verification boundaries
+| Step | Where |
+| --- | --- |
+| An address that the user or the browser opens is resolved to `chrome:` | `ResolveStainlessURL()` in `Navigate()` |
+| A page's own (virtual) address becomes `stainless:` | `IsStainlessInternalPage()`, for all listed pages except the new tab page, print preview and parts of the window, which native code finds by address |
+| Any `chrome:` address left is shown and copied as `stainless:` | `url_formatter::GetDisplayedURL()`, used by `FormatUrl()` and the omnibox; for texts, `_StainlessMessage()` in grit |
+
+Only addresses that the user or the browser chose are resolved. Websites can't open either form,
+and extensions get the same refusals for `stainless://quit` as for `chrome://quit`.
+
+Addresses with credentials or a port are not resolved. They and unknown addresses fail locally instead of
+opening an external handler, resolving a network host or falling back to search. Malformed
+addresses typed in the address bar use the local error destination `stainless://invalid/`.
+`chrome-untrusted://` and `devtools://` have no Stainless form.
+
+## Checks
+
+The headless smoke test opens pages with both addresses and compares what they show.
+`stainless_privacy_unittests --gtest_filter='StainlessURL*'` covers resolving and showing. The browser
+tests in `stainless_internal_urls_browsertest.cc` need a Mac that nobody is using, see
+[build guide](build-macos.md#native-macos-gui-test-isolation).
+
+## Verified in November 2026
 
 **Verified source, 2026-11-15:** clean commit
 `1ee39fc28381b04c09ba77838b6effe05390852e` builds the complete fourteen-patch

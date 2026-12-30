@@ -165,6 +165,13 @@ def plan(requested, manifest, releases):
     }
 
 
+def previous(requested, releases, count):
+    """Return the newest published versions older than VERSION, newest first."""
+    target = parse_requested(requested)
+    older = [version for version in read_releases(releases)[0] if version < target]
+    return sorted(older, key=Version.key, reverse=True)[:count]
+
+
 def bump(manifest, requested, build):
     path = Path(manifest)
     text, _, current, current_build = read_manifest(manifest)
@@ -455,6 +462,10 @@ def main(argv=None):
     command.add_argument("version")
     command.add_argument("--manifest", required=True)
     command.add_argument("--releases", help="TAG<TAB>isDraft lines")
+    command = commands.add_parser("previous", help="list the published versions before VERSION")
+    command.add_argument("version")
+    command.add_argument("--releases", required=True, help="TAG<TAB>isDraft lines")
+    command.add_argument("--count", type=int, required=True)
     command = commands.add_parser("bump", help="set the product version/build in place")
     command.add_argument("--manifest", required=True)
     command.add_argument("--version", required=True)
@@ -483,6 +494,10 @@ def main(argv=None):
     try:
         if args.command == "plan":
             result = plan(args.version, args.manifest, args.releases)
+        elif args.command == "previous":
+            for version in previous(args.version, args.releases, args.count):
+                print(version)
+            return 0
         elif args.command == "bump":
             result = bump(args.manifest, args.version, args.build)
         elif args.command == "manifest":

@@ -21,9 +21,26 @@ MAX_METADATA_BYTES = 1024 * 1024
 PAYLOAD = b"abc"
 # Written by a test to add a signed feed to every source.
 SIGNED = Path("signed.json")
+# Other files that a test adds to the release on every source, such as patches.
+FILES = Path("files")
 # Update mirrors chosen by the user. The backup mirror is always healthy.
 MIRROR = "mirror.example"
 BACKUP = "backup.example"
+
+
+def extra_files():
+    return sorted(FILES.iterdir()) if FILES.is_dir() else []
+
+
+def extra_urls(prefix):
+    return {prefix + str(index + 10): path for index, path in enumerate(extra_files())}
+
+
+def package_size():
+    if not SIGNED.is_file():
+        return len(PAYLOAD)
+    statement = json.loads(json.loads(SIGNED.read_text())["signed"])
+    return statement["feed"]["asset"]["size"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -69,13 +86,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def feed(self):
         scenario = self.server.scenario
+        build = 10 if scenario == "skips_versions" else 2
+        version = "0.1.0-preview.{}".format(build)
         return {
             "schema_version": 1,
             "product": "stainless",
-            "release_tag": "stainless-preview-v0.1.0-preview.2",
+            "release_tag": "stainless-preview-v" + version,
             "release": {
-                "version": "0.1.0-preview.2",
-                "build": 1 if scenario == "stale_build" else 2,
+                "version": version,
+                "build": 1 if scenario == "stale_build" else build,
                 "channel": "preview",
                 "profile_schema": 2 if scenario == "wrong_schema" else 1,
             },
@@ -85,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
             "chromium_revision": "a" * 40,
             "chromium_version": "156.0.8000.1",
             "asset": {
-                "name": "Stainless-0.1.0-preview.2-macos-arm64.zip",
+                "name": "Stainless-{}-macos-arm64.zip".format(version),
                 "size": len(PAYLOAD),
                 "sha256": (
                     "0" * 64
@@ -175,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "name": feed["asset"]["name"],
                         "url": api + "/assets/2",
-                        "size": len(PAYLOAD),
+                        "size": package_size(),
                     },
                 ],
             }
@@ -187,7 +206,16 @@ class Handler(BaseHTTPRequestHandler):
                         "size": SIGNED.stat().st_size,
                     }
                 )
-            body = json.dumps([release]).encode()
+            for url, path in extra_urls(api + "/assets/").items():
+                release["assets"].append(
+                    {"name": path.name, "url": url, "size": path.stat().st_size}
+                )
+            releases = [release]
+            if scenario == "skips_versions":
+                # An unusable release between the installed and the newest one, listed first.
+                between = "stainless-preview-v0.1.0-preview.9"
+                releases.insert(0, dict(release, tag_name=between, assets=[]))
+            body = json.dumps(releases).encode()
             if scenario == "bad_json":
                 body = b"{"
             elif scenario.startswith("metadata_"):
@@ -198,6 +226,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(metadata)
         elif path == ROOT + "/assets/3" and SIGNED.is_file():
             self.reply(SIGNED.read_bytes())
+        elif path in extra_urls(ROOT + "/assets/"):
+            self.reply(extra_urls(ROOT + "/assets/")[path].read_bytes())
         elif path == ROOT + "/assets/2":
             if scenario == "redirect":
                 self.reply(
@@ -247,8 +277,11 @@ class Handler(BaseHTTPRequestHandler):
             if scenario == "replaced":
                 feed["asset"]["sha256"] = hashlib.sha256(payload).hexdigest()
         path = "/stainless/{}/{}".format(feed["release_tag"], feed["asset"]["name"])
+        extra = FILES / self.path.removeprefix("/stainless/{}/".format(feed["release_tag"]))
         if scenario == "down":
             self.reply(b"Synthetic mirror outage", 503)
+        elif extra in extra_files():
+            self.reply(extra.read_bytes())
         elif self.path == "/stainless/stainless-preview.json":
             self.reply(json.dumps(feed).encode())
         elif self.path == "/stainless/stainless-preview.signed.json" and SIGNED.is_file():
@@ -279,6 +312,8 @@ class Handler(BaseHTTPRequestHandler):
                 (1305167953, "v9.0.0"),
                 (1305167953, tag),
             ]
+            if scenario == "skips_versions":
+                entries.append((1305167953, "stainless-preview-v0.1.0-preview.9"))
             body = '<?xml version="1.0"?>\n<feed xmlns="http://www.w3.org/2005/Atom">\n'
             for repository, name in entries:
                 body += "<entry><id>{}</id><title>Synthetic</title></entry>\n".format(
@@ -292,6 +327,10 @@ class Handler(BaseHTTPRequestHandler):
             and SIGNED.is_file()
         ):
             self.reply(SIGNED.read_bytes())
+        elif (
+            extra := FILES / path.removeprefix("{}/download/{}/".format(WEB_ROOT, tag))
+        ) in extra_files():
+            self.reply(extra.read_bytes())
         elif path == "{}/download/{}/{}".format(WEB_ROOT, tag, feed["asset"]["name"]):
             self.reply(
                 b"", 302,

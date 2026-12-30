@@ -1,3 +1,4 @@
+use crate::network::Payload;
 use crate::trust::security_warning;
 use crate::{Locations, Status, bundle, write_json};
 use anyhow::{Context, Result, ensure};
@@ -134,17 +135,10 @@ pub fn status(locations: &Locations) -> Result<Status> {
             &transaction.new,
         ));
     }
-    let ready = locations.state.join("ready.json");
-    if ready.exists() {
-        let feed: UpdateFeed = serde_json::from_slice(&fs::read(ready)?)?;
+    if let Some(feed) = ready_feed(locations)? {
         feed.validate_upgrade(&bundle::product(&locations.app)?, &os_version()?)?;
-        let app = locations
-            .state
-            .join("staged")
-            .join(feed.release.build.to_string())
-            .join("Stainless.app");
         ensure!(
-            bundle::product(&app)? == feed.release,
+            bundle::product(&staged_app(locations, &feed))? == feed.release,
             "Cached update identity does not match its feed"
         );
         let mut message =
@@ -177,43 +171,122 @@ pub fn status(locations: &Locations) -> Result<Status> {
     Ok(previous)
 }
 
+fn staged_app(locations: &Locations, feed: &UpdateFeed) -> PathBuf {
+    locations
+        .state
+        .join("staged")
+        .join(feed.release.build.to_string())
+        .join("Stainless.app")
+}
+
+/// Returns the update that waits for a restart. One that the installed app has caught up
+/// with, for example because the user installed a newer one by hand, is discarded.
+fn ready_feed(locations: &Locations) -> Result<Option<UpdateFeed>> {
+    let ready = locations.state.join("ready.json");
+    if !ready.exists() {
+        return Ok(None);
+    }
+    let feed: UpdateFeed = serde_json::from_slice(&fs::read(&ready)?)?;
+    if feed.release.build > bundle::product(&locations.app)?.build {
+        return Ok(Some(feed));
+    }
+    fs::remove_file(ready)?;
+    discard_staged(locations, None);
+    Ok(None)
+}
+
+/// Returns the update that waits for a restart, if it is complete and unchanged. Otherwise
+/// the next check has to download it again.
+pub fn staged(locations: &Locations) -> Option<UpdateFeed> {
+    let checked = ready_feed(locations).and_then(|feed| {
+        if let Some(feed) = &feed {
+            bundle::validate(&staged_app(locations, feed), &feed.release)?;
+        }
+        Ok(feed)
+    });
+    checked.unwrap_or_else(|error| {
+        eprintln!("Stainless updater: the staged update is not usable: {error:#}");
+        None
+    })
+}
+
+/// Deletes staged apps other than build `keep`. Each one is as large as the browser.
+fn discard_staged(locations: &Locations, keep: Option<u64>) {
+    let staging = locations.state.join("staged");
+    let discard = || -> Result<()> {
+        for entry in fs::read_dir(&staging)? {
+            let entry = entry?;
+            let build = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u64>().ok());
+            if build.is_some() && build != keep && entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = discard() {
+        eprintln!("Stainless updater: cannot delete a superseded update: {error:#}");
+    }
+}
+
 fn save_recovery_status(locations: &Locations, status: Status) -> Result<Status> {
     write_json(&locations.state.join("status.json"), &status)?;
     Ok(status)
 }
 
-pub fn stage(locations: &Locations, feed: &UpdateFeed, archive: &Path) -> Result<Status> {
-    stage_with(locations, feed, archive, bundle::validate)
+/// Makes a downloaded update ready to install, in place of any other one.
+pub fn stage(locations: &Locations, feed: &UpdateFeed, payload: &Payload) -> Result<Status> {
+    stage_with(locations, feed, payload, bundle::validate)
 }
 
 fn stage_with(
     locations: &Locations,
     feed: &UpdateFeed,
-    archive: &Path,
+    payload: &Payload,
     validate: impl Fn(&Path, &Product) -> Result<()>,
 ) -> Result<Status> {
-    verify_asset(archive, &feed.asset)?;
+    let message = match payload {
+        Payload::Staged => {
+            "This update is already verified and staged. Restart Stainless when ready.".into()
+        }
+        Payload::Package(archive) => {
+            verify_asset(archive, &feed.asset)?;
+            "Update verified and staged. Restart Stainless when ready.".into()
+        }
+        Payload::Patched(_, size) => format!(
+            "Update verified and staged. Only the changes were downloaded: {:.1} MB, not {:.1} MB. Restart Stainless when ready.",
+            *size as f64 / 1e6,
+            feed.asset.size as f64 / 1e6
+        ),
+    };
     let current = bundle::product(&locations.app)?;
     feed.validate_upgrade(&current, &os_version()?)?;
     let staging = locations.state.join("staged");
     fs::create_dir_all(&staging)?;
     let destination = staging.join(feed.release.build.to_string());
     let temporary = tempfile::tempdir_in(&staging)?;
-    bundle::unpack(archive, temporary.path())?;
-    validate(&temporary.path().join("Stainless.app"), &feed.release)?;
-    if destination.exists() {
-        swap(temporary.path(), &destination)?;
-    } else {
-        fs::rename(temporary.path(), &destination)?;
+    let folder = match payload {
+        Payload::Staged => None,
+        Payload::Package(archive) => {
+            bundle::unpack(archive, temporary.path())?;
+            Some(temporary.path())
+        }
+        Payload::Patched(folder, _) => Some(folder.as_path()),
+    };
+    if let Some(folder) = folder {
+        validate(&folder.join("Stainless.app"), &feed.release)?;
+        if destination.exists() {
+            swap(folder, &destination)?;
+        } else {
+            fs::rename(folder, &destination)?;
+        }
+        File::open(&staging)?.sync_all()?;
+        write_json(&locations.state.join("ready.json"), feed)?;
     }
-    File::open(&staging)?.sync_all()?;
-    write_json(&locations.state.join("ready.json"), feed)?;
-    let status = Status::for_release(
-        "staged",
-        "Update verified and staged. Restart Stainless when ready.",
-        &feed.release,
-    );
-    Ok(status)
+    discard_staged(locations, Some(feed.release.build));
+    Ok(Status::for_release("staged", message, &feed.release))
 }
 
 pub fn install(locations: &Locations) -> Result<Status> {
@@ -242,11 +315,7 @@ fn install_with(
     )?;
     let current = app::browser(&locations.app)?;
     feed.validate_upgrade(&current.product, &os_version()?)?;
-    let staged = locations
-        .state
-        .join("staged")
-        .join(feed.release.build.to_string())
-        .join("Stainless.app");
+    let staged = staged_app(locations, &feed);
     validate(&staged, &feed.release)?;
     let next = app::browser(&staged)?;
     let id = SystemTime::now()
@@ -712,13 +781,58 @@ mod tests {
             serde_json::from_slice(&fs::read(locations.state.join("ready.json")).unwrap()).unwrap();
         feed.asset.size = archive.metadata().unwrap().len();
         feed.asset.sha256 = stainless_release::sha256(&archive).unwrap();
-        stage_with(&locations, &feed, &archive, fake_validation).unwrap();
+        stage_with(
+            &locations,
+            &feed,
+            &Payload::Package(archive),
+            fake_validation,
+        )
+        .unwrap();
         assert_eq!(bundle::product(&staged).unwrap(), product(2));
         assert_eq!(bundle::product(&locations.app).unwrap(), product(1));
         assert_eq!(
             fs::read(locations.profile.join("Bookmarks")).unwrap(),
             b"synthetic bookmarks"
         );
+    }
+
+    #[test]
+    fn a_newer_update_replaces_the_staged_one_and_installs_directly() {
+        let root = tempfile::tempdir().unwrap();
+        let locations = fixture(root.path());
+        let mut feed = ready_feed(&locations).unwrap().unwrap();
+        assert_eq!(feed.release, product(2));
+        feed.release = product(4);
+        feed.release_tag = product(4).release_tag();
+        feed.asset.name = "Stainless-0.1.0-preview.4-macos-arm64.zip".into();
+        let folder = locations.state.join("download");
+        fake_app(&folder.join("Stainless.app"), 4);
+
+        // A refused update leaves the staged one ready.
+        let refuse = |_: &Path, _: &Product| anyhow::bail!("synthetic refusal");
+        let payload = Payload::Patched(folder, 1);
+        assert!(stage_with(&locations, &feed, &payload, refuse).is_err());
+        assert_eq!(ready_feed(&locations).unwrap().unwrap().release, product(2));
+
+        let status = stage_with(&locations, &feed, &payload, fake_validation).unwrap();
+        assert_eq!(status.version.as_deref(), Some("0.1.0-preview.4"));
+        assert!(!locations.state.join("staged/2").exists());
+        let again = stage_with(&locations, &feed, &Payload::Staged, fake_validation).unwrap();
+        assert_eq!(again.state, "staged");
+
+        install_with(&locations, fake_validation).unwrap();
+        assert_eq!(bundle::product(&locations.app).unwrap(), product(4));
+    }
+
+    #[test]
+    fn a_staged_update_is_discarded_when_the_app_is_already_newer() {
+        let root = tempfile::tempdir().unwrap();
+        let locations = fixture(root.path());
+        fs::remove_dir_all(&locations.app).unwrap();
+        fake_app(&locations.app, 3);
+        assert_eq!(status(&locations).unwrap().state, "idle");
+        assert!(!locations.state.join("ready.json").exists());
+        assert!(!locations.state.join("staged/2").exists());
     }
 
     fn fake_validation(app: &Path, expected: &Product) -> Result<()> {

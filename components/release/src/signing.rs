@@ -1,12 +1,13 @@
 //! Publisher signatures for the update feed. See docs/update-signing.md.
 
-use crate::{UpdateFeed, is_hex};
+use crate::{Asset, Product, UpdateFeed, is_hex};
 use anyhow::{Context, Result, ensure};
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 
-/// Keeps these signatures from being valid for any other kind of document.
+/// These keep a signature from being valid for any other kind of document.
 const DOMAIN: &[u8] = b"stainless-update-statement-v1\n";
+const PATCHES_DOMAIN: &[u8] = b"stainless-update-patches-v1\n";
 const SOURCE_POLICY: &str = include_str!("../update-trust.json");
 const MAX_SIGNATURES: usize = 4;
 const DAY: u64 = 24 * 60 * 60;
@@ -117,42 +118,35 @@ pub fn public_key(pair: &Ed25519KeyPair) -> String {
     hex(pair.public_key().as_ref())
 }
 
-fn message(text: &str) -> Vec<u8> {
-    [DOMAIN, text.as_bytes()].concat()
+fn message(domain: &[u8], text: &str) -> Vec<u8> {
+    [domain, text.as_bytes()].concat()
 }
 
-impl Statement {
-    pub fn new(feed: UpdateFeed, policy: &Policy, now: u64) -> Self {
-        Self {
-            schema_version: 1,
-            issued: now,
-            expires: now + VALIDITY,
-            security_floor: policy.security_floor,
-            revoked_keys: policy.revoked_keys.clone(),
-            feed,
-        }
-    }
-
-    pub fn sign(&self, pairs: &[Ed25519KeyPair]) -> Result<Vec<u8>> {
-        let signed = serde_json::to_string(self)?;
+impl Envelope {
+    fn seal(domain: &[u8], signed: String, pairs: &[Ed25519KeyPair]) -> Result<Vec<u8>> {
         let signatures = pairs
             .iter()
             .map(|pair| Signature {
                 public_key: public_key(pair),
-                signature: hex(pair.sign(&message(&signed)).as_ref()),
+                signature: hex(pair.sign(&message(domain, &signed)).as_ref()),
             })
             .collect();
-        Ok(serde_json::to_vec_pretty(&Envelope {
+        Ok(serde_json::to_vec_pretty(&Self {
             schema_version: 1,
             signed,
             signatures,
         })?)
     }
 
-    /// Returns the statement only if a pinned key that is not in `revoked` signed it, and it
-    /// is valid at `now`.
-    pub fn verify(bytes: &[u8], keys: &Keys, revoked: &[String], now: u64) -> Result<Self> {
-        let envelope: Envelope =
+    /// Returns the text only if a pinned key that is not in `revoked` signed it, and whether
+    /// that was the recovery key.
+    fn open(
+        domain: &[u8],
+        bytes: &[u8],
+        keys: &Keys,
+        revoked: &[String],
+    ) -> Result<(String, bool)> {
+        let envelope: Self =
             serde_json::from_slice(bytes).context("Malformed signed update feed")?;
         ensure!(
             envelope.schema_version == 1,
@@ -162,7 +156,7 @@ impl Statement {
             envelope.signatures.len() <= MAX_SIGNATURES,
             "Too many update signatures"
         );
-        let message = message(&envelope.signed);
+        let message = message(domain, &envelope.signed);
         let signed_by = |key: &String| {
             !revoked.contains(key)
                 && envelope.signatures.iter().any(|entry| {
@@ -180,8 +174,32 @@ impl Statement {
             recovery || signed_by(&keys.release),
             "The update is not signed by a trusted Stainless key"
         );
+        Ok((envelope.signed, recovery))
+    }
+}
+
+impl Statement {
+    pub fn new(feed: UpdateFeed, policy: &Policy, now: u64) -> Self {
+        Self {
+            schema_version: 1,
+            issued: now,
+            expires: now + VALIDITY,
+            security_floor: policy.security_floor,
+            revoked_keys: policy.revoked_keys.clone(),
+            feed,
+        }
+    }
+
+    pub fn sign(&self, pairs: &[Ed25519KeyPair]) -> Result<Vec<u8>> {
+        Envelope::seal(DOMAIN, serde_json::to_string(self)?, pairs)
+    }
+
+    /// Returns the statement only if a pinned key that is not in `revoked` signed it, and it
+    /// is valid at `now`.
+    pub fn verify(bytes: &[u8], keys: &Keys, revoked: &[String], now: u64) -> Result<Self> {
+        let (signed, recovery) = Envelope::open(DOMAIN, bytes, keys, revoked)?;
         let statement: Self =
-            serde_json::from_str(&envelope.signed).context("Malformed signed update statement")?;
+            serde_json::from_str(&signed).context("Malformed signed update statement")?;
         ensure!(
             statement.schema_version == 1,
             "Unsupported signed update statement"
@@ -215,6 +233,81 @@ impl Statement {
             "The signed update has an invalid key revocation"
         );
         Ok(statement)
+    }
+}
+
+/// A smaller download that turns one older version into the newest one.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    pub from: Product,
+    pub asset: Asset,
+}
+
+pub fn patch_name(from: &Product, to: &Product) -> String {
+    format!(
+        "Stainless-{}-from-{}-macos-arm64.patch",
+        to.version, from.version
+    )
+}
+
+/// The signed list of patches for one release. It is a file of its own because installed
+/// versions refuse a feed with fields that they do not know.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Patches {
+    schema_version: u32,
+    /// Binds the list to one release and its exact full package.
+    feed: UpdateFeed,
+    pub patches: Vec<Patch>,
+}
+
+impl Patches {
+    pub fn new(feed: UpdateFeed, patches: Vec<Patch>) -> Self {
+        Self {
+            schema_version: 1,
+            feed,
+            patches,
+        }
+    }
+
+    pub fn sign(&self, pairs: &[Ed25519KeyPair]) -> Result<Vec<u8>> {
+        self.validate()?;
+        Envelope::seal(PATCHES_DOMAIN, serde_json::to_string(self)?, pairs)
+    }
+
+    /// `feed` must already be verified: its statement decides whether the release is current.
+    pub fn verify(
+        bytes: &[u8],
+        keys: &Keys,
+        revoked: &[String],
+        feed: &UpdateFeed,
+    ) -> Result<Self> {
+        let (signed, _) = Envelope::open(PATCHES_DOMAIN, bytes, keys, revoked)?;
+        let patches: Self =
+            serde_json::from_str(&signed).context("Malformed signed update patches")?;
+        ensure!(
+            patches.feed == *feed,
+            "The update patches belong to a different release"
+        );
+        patches.validate()?;
+        Ok(patches)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.schema_version == 1, "Unsupported update patches");
+        self.feed.validate()?;
+        for patch in &self.patches {
+            patch.from.validate()?;
+            ensure!(
+                patch.from.build < self.feed.release.build
+                    && patch.asset.name == patch_name(&patch.from, &self.feed.release)
+                    && (1..self.feed.asset.size).contains(&patch.asset.size)
+                    && is_hex(&patch.asset.sha256, 64),
+                "Invalid update patch"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -308,6 +401,64 @@ mod tests {
         assert!(Statement::verify(&statement().sign(&[pair(2)])?, &keys(), &revoked, NOW).is_ok());
         revoking.revoked_keys = vec![keys().recovery];
         assert!(refusal(&revoking.sign(&[pair(2)])?, &[], NOW).contains("invalid key revocation"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_patch_list_counts_only_for_its_own_release_and_signature() -> Result<()> {
+        let feed = crate::tests::feed();
+        let from = crate::tests::product(1);
+        let patch = Patch {
+            asset: Asset {
+                name: patch_name(&from, &feed.release),
+                size: 2,
+                sha256: "b".repeat(64),
+            },
+            from,
+        };
+        let list = Patches::new(feed.clone(), vec![patch.clone()]);
+        let good = list.sign(&[pair(1)])?;
+        let refusal = |bytes: &[u8], revoked: &[String], feed: &UpdateFeed| {
+            format!(
+                "{:#}",
+                Patches::verify(bytes, &keys(), revoked, feed).unwrap_err()
+            )
+        };
+        assert_eq!(
+            Patches::verify(&good, &keys(), &[], &feed)?.patches,
+            std::slice::from_ref(&patch)
+        );
+
+        let untrusted = "not signed by a trusted";
+        assert!(refusal(&list.sign(&[pair(9)])?, &[], &feed).contains(untrusted));
+        assert!(refusal(&good, &[keys().release], &feed).contains(untrusted));
+        // A signature for one kind of document never covers the other.
+        assert!(refusal(&statement().sign(&[pair(1)])?, &[], &feed).contains(untrusted));
+        assert!(
+            format!(
+                "{:#}",
+                Statement::verify(&good, &keys(), &[], NOW).unwrap_err()
+            )
+            .contains(untrusted)
+        );
+        let mut other = feed.clone();
+        other.asset.sha256 = "c".repeat(64);
+        assert!(refusal(&good, &[], &other).contains("different release"));
+
+        for change in [
+            |patch: &mut Patch| patch.asset.name = "../other.patch".into(),
+            |patch: &mut Patch| patch.asset.size = 3,
+            |patch: &mut Patch| patch.asset.size = 0,
+            |patch: &mut Patch| patch.from = crate::tests::product(2),
+        ] {
+            let mut bad = patch.clone();
+            change(&mut bad);
+            assert!(
+                Patches::new(feed.clone(), vec![bad])
+                    .sign(&[pair(1)])
+                    .is_err()
+            );
+        }
         Ok(())
     }
 

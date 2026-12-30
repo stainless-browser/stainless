@@ -1606,7 +1606,7 @@ fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
         ("stainless://vault/", "vault.css", true),
         ("stainless://sync/", "sync.css", true),
         ("stainless://vpn/", "vpn.css", true),
-        ("chrome://whats-new/", "whats_new.css", false),
+        ("stainless://whats-new/", "whats_new.css", false),
     ] {
         driver.post(session, "/url", json!({"url": address}))?;
         let page = driver.post(
@@ -1633,6 +1633,70 @@ fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
             "{address} does not have the look of Stainless: {page}"
         );
     }
+    Ok(())
+}
+
+/// Every page opens from its stainless: address and shows it, also when chrome: was used.
+fn check_internal_addresses(driver: &Driver, session: &str) -> Result<()> {
+    for page in [
+        "chrome-urls",
+        "components",
+        "credits",
+        "extensions",
+        "flags",
+        "gpu",
+        "management",
+        "net-internals",
+        "policy",
+        "settings",
+        "sync",
+        "vault",
+        "version",
+        "vpn",
+    ] {
+        for scheme in ["stainless", "chrome"] {
+            driver.post(
+                session,
+                "/url",
+                json!({"url": format!("{scheme}://{page}/")}),
+            )?;
+            let origin = driver.post(
+                session,
+                "/execute/sync",
+                json!({"script": "return location.origin;", "args": []}),
+            )?;
+            // The navigation history would name the internal address instead of the visible one.
+            let target = driver.post(
+                session,
+                "/goog/cdp/execute",
+                json!({"cmd": "Target.getTargetInfo", "params": {}}),
+            )?;
+            let shown = target["targetInfo"]["url"].as_str().unwrap_or_default();
+            ensure!(
+                origin == format!("chrome://{page}")
+                    && shown.starts_with(&format!("stainless://{page}")),
+                "{scheme}://{page} opened {origin} and shows {shown:?}"
+            );
+        }
+    }
+    driver.post(session, "/url", json!({"url": "stainless://chrome-urls/"}))?;
+    let text = driver.post(
+        session,
+        "/execute/async",
+        json!({"script": r#"
+            const done = arguments[0];
+            const read = () => {
+                const text = document.querySelector('chrome-urls-app')?.shadowRoot?.textContent ?? '';
+                text.includes('://vault') ? done(text) : setTimeout(read, 50);
+            };
+            read();
+        "#, "args": []}),
+    )?;
+    ensure!(
+        text.as_str()
+            .is_some_and(|text| text.contains("stainless://vault") && !text.contains("chrome://")),
+        "The list of pages shows other addresses: {text}"
+    );
     Ok(())
 }
 
@@ -4143,6 +4207,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_settings_ui(&driver, &session)?;
     check_dashboard(&driver, &session)?;
     check_page_style(&driver, &session)?;
+    check_internal_addresses(&driver, &session)?;
     check_search(&driver, &session, &fixture, tls_port)?;
     check_permission_list(&driver, &session)?;
     check_vault(

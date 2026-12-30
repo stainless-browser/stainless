@@ -1,6 +1,8 @@
 use super::*;
+use crate::patch::tests::{Sample, sample};
 use aws_lc_rs::signature::Ed25519KeyPair;
-use stainless_release::signing::{Statement, VALIDITY, public_key};
+use stainless_release::Asset;
+use stainless_release::signing::{Patch, Patches, Statement, VALIDITY, patch_name, public_key};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TOKEN: Option<&str> = Some("synthetic-update-authorization");
@@ -86,8 +88,7 @@ fn check_with(
     }
     let download = tempfile::tempdir()?;
     let result = server.client_trusting(keys, true, token)?.check(
-        &current(),
-        "26.6",
+        &installed(&current()),
         &mirrors()[..1],
         download.path(),
         |_| Ok(()),
@@ -100,7 +101,7 @@ fn check_with(
         .update
         .map(|update| {
             Ok(Installable {
-                payload: fs::read(update.payload)?,
+                payload: fs::read(update.payload.package())?,
                 from_mirror: update.mirror.is_some(),
             })
         })
@@ -163,5 +164,121 @@ fn a_mirror_cannot_offer_a_changed_build_while_github_is_down() -> Result<()> {
     serve(&server, &statement(2, now()), &[pair(1)])?;
     let message = refusal(&server, None);
     assert!(message.contains("SHA-256 mismatch"), "{message}");
+    Ok(())
+}
+
+/// Publishes a patch from build 1 beside the fixture's signed release.
+fn publish_patch(server: &TestServer, sample: &Sample, signer: u8) -> Result<UpdateFeed> {
+    let mut statement = statement(2, now());
+    // A patch must be smaller than the full package.
+    statement.feed.asset.size = 1_000_000;
+    serve(server, &statement, &[pair(1)])?;
+    let files = server.directory.path().join("files");
+    fs::create_dir_all(&files)?;
+    let name = patch_name(&sample.from, &sample.to);
+    let path = files.join(&name);
+    fs::copy(&sample.patch, &path)?;
+    let patch = Patch {
+        from: sample.from.clone(),
+        asset: Asset {
+            name,
+            size: path.metadata()?.len(),
+            sha256: stainless_release::sha256(&path)?,
+        },
+    };
+    let patches = Patches::new(statement.feed.clone(), vec![patch]);
+    fs::write(files.join(PATCHES_NAME), patches.sign(&[pair(signer)])?)?;
+    Ok(statement.feed)
+}
+
+#[test]
+fn a_patch_replaces_the_full_download_from_any_source() -> Result<()> {
+    let sample = sample()?;
+    for (scenario, token) in [("healthy", TOKEN), ("public_only", None), ("offline", None)] {
+        let server = TestServer::start(scenario)?;
+        let feed = publish_patch(&server, &sample, 1)?;
+        let check = |staged: Option<&UpdateFeed>, directory: &Path| {
+            server.client_trusting(Some(keys()), true, token)?.check(
+                &Installed {
+                    product: &sample.from,
+                    app: &sample.installed,
+                    os_version: "26.6",
+                    staged,
+                },
+                &mirrors()[..1],
+                directory,
+                |_| Ok(()),
+            )
+        };
+        let directory = tempfile::tempdir()?;
+        let update = check(None, directory.path())?.update.context("No update")?;
+        assert_eq!(update.mirror.is_some(), scenario == "offline");
+        let Payload::Patched(folder, _) = &update.payload else {
+            panic!(
+                "{scenario}: expected a patched app, not {:?}",
+                update.payload
+            );
+        };
+        assert_eq!(
+            crate::bundle::product(&folder.join("Stainless.app"))?,
+            sample.to
+        );
+        let log = || fs::read_to_string(server.directory.path().join("requests.log"));
+        assert!(!log()?.contains(".zip") && !log()?.contains("/assets/2\n"));
+
+        // Once it is staged, later checks download nothing.
+        let patches = log()?.matches(".patch").count();
+        let update = check(Some(&feed), directory.path())?.update.unwrap();
+        assert!(matches!(update.payload, Payload::Staged));
+        assert_eq!(log()?.matches(".patch").count(), patches);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unusable_patch_falls_back_to_the_full_package() -> Result<()> {
+    let sample = sample()?;
+    for problem in ["signature", "content", "installed app", "other version"] {
+        let server = TestServer::start("public_only")?;
+        let signer = if problem == "signature" { 9 } else { 1 };
+        publish_patch(&server, &sample, signer)?;
+        let mut from = sample.from.clone();
+        let mut app = sample.installed.clone();
+        let copy = tempfile::tempdir()?;
+        match problem {
+            "content" => {
+                let name = patch_name(&sample.from, &sample.to);
+                fs::write(server.directory.path().join("files").join(name), b"changed")?;
+            }
+            "installed app" => {
+                app = copy.path().join("Stainless.app");
+                crate::bundle::copy_tree(&sample.installed, &app)?;
+                fs::write(app.join("Contents/unchanged"), b"modified by the user")?;
+            }
+            "other version" => from.version = "0.0.9-preview.1".parse()?,
+            _ => {}
+        }
+        let directory = tempfile::tempdir()?;
+        let message = format!(
+            "{:#}",
+            server
+                .client_trusting(Some(keys()), true, None)?
+                .check(
+                    &Installed {
+                        product: &from,
+                        app: &app,
+                        os_version: "26.6",
+                        staged: None,
+                    },
+                    &[],
+                    directory.path(),
+                    |_| Ok(()),
+                )
+                .unwrap_err()
+        );
+        // The fixture's package has 3 bytes, not the announced 1,000,000.
+        assert!(message.contains("truncated"), "{problem}: {message}");
+        assert!(requested(&server, "release-assets.githubusercontent.com"));
+    }
     Ok(())
 }

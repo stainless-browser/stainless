@@ -217,6 +217,29 @@ impl TestServer {
     }
 }
 
+fn download_package(client: &PreviewClient, asset: &ReleaseAsset, path: &Path) -> Result<()> {
+    save(client.get(&asset.url, true)?, asset.size, path)
+}
+
+/// An installed version without an app that a patch could use.
+fn installed(product: &Product) -> Installed<'_> {
+    Installed {
+        product,
+        app: Path::new("/nonexistent/Stainless.app"),
+        os_version: "26.6",
+        staged: None,
+    }
+}
+
+impl Payload {
+    pub(crate) fn package(&self) -> &Path {
+        match self {
+            Self::Package(path) => path,
+            _ => panic!("Expected the full package, not {self:?}"),
+        }
+    }
+}
+
 fn current() -> Product {
     Product {
         version: "0.1.0-preview.1".parse().unwrap(),
@@ -231,12 +254,12 @@ fn discovers_and_downloads_over_validated_https_without_forwarding_credentials()
     for scenario in ["download", "redirect"] {
         let server = TestServer::start(scenario)?;
         let client = server.client(true)?;
-        let (feed, asset) = client
+        let Found { feed, asset, .. } = client
             .discover(&current(), "26.6")?
             .context("Synthetic newer preview was not discovered")?;
         assert_eq!(feed.release.build, 2);
         let download = server.directory.path().join("update.zip");
-        client.download(&asset, &download)?;
+        download_package(&client, &asset, &download)?;
         verify_asset(&download, &feed.asset)?;
         assert_eq!(fs::read(download)?, b"abc");
         assert!(client.discover(&feed.release, "26.6")?.is_none());
@@ -245,14 +268,27 @@ fn discovers_and_downloads_over_validated_https_without_forwarding_credentials()
 }
 
 #[test]
+fn versions_between_the_installed_and_the_newest_one_are_skipped() -> Result<()> {
+    for token in [None, Some("synthetic-update-authorization")] {
+        let server = TestServer::start("skips_versions")?;
+        let found = server
+            .client_with(true, token)?
+            .discover(&current(), "26.6")?
+            .context("The newest preview was not discovered")?;
+        assert_eq!(found.feed.release.build, 10);
+    }
+    Ok(())
+}
+
+#[test]
 fn public_releases_update_anonymously_without_sending_credentials() -> Result<()> {
     let server = TestServer::start("public_only")?;
     let client = server.client_with(true, None)?;
-    let (feed, asset) = client
+    let Found { feed, asset, .. } = client
         .discover(&current(), "26.6")?
         .context("Synthetic public preview was not discovered anonymously")?;
     let download = server.directory.path().join("update.zip");
-    client.download(&asset, &download)?;
+    download_package(&client, &asset, &download)?;
     verify_asset(&download, &feed.asset)?;
     let error = server
         .client(true)?
@@ -266,13 +302,13 @@ fn public_releases_update_anonymously_without_sending_credentials() -> Result<()
 fn anonymous_checks_use_the_release_feed_not_the_exhausted_api() -> Result<()> {
     let server = TestServer::start("api_rate_limited")?;
     let client = server.client_with(true, None)?;
-    let (feed, asset) = client
+    let Found { feed, asset, .. } = client
         .discover(&current(), "26.6")?
         .context("Anonymous check did not find the newest preview in the release feed")?;
     assert_eq!(feed.release.build, 2);
     assert_eq!(asset.url.host_str(), Some("github.com"));
     let download = server.directory.path().join("update.zip");
-    client.download(&asset, &download)?;
+    download_package(&client, &asset, &download)?;
     verify_asset(&download, &feed.asset)?;
     assert!(client.discover(&feed.release, "26.6")?.is_none());
     let message = format!(
@@ -385,11 +421,14 @@ fn interrupted_or_oversized_downloads_and_untrusted_redirects_fail() -> Result<(
     ] {
         let server = TestServer::start(scenario)?;
         let client = server.client(true)?;
-        let (_, asset) = client
+        let Found { asset, .. } = client
             .discover(&current(), "26.6")?
             .context("Missing synthetic release")?;
         let download = server.directory.path().join("update.zip");
-        let message = format!("{:#}", client.download(&asset, &download).unwrap_err());
+        let message = format!(
+            "{:#}",
+            download_package(&client, &asset, &download).unwrap_err()
+        );
         assert!(message.contains(expected), "{scenario}: {message}");
         if download.exists() {
             assert!(download.metadata()?.len() <= asset.size + 1);
@@ -402,7 +441,7 @@ fn interrupted_or_oversized_downloads_and_untrusted_redirects_fail() -> Result<(
 fn downloaded_bad_hash_is_rejected_without_changing_the_app_or_profile() -> Result<()> {
     let server = TestServer::start("bad_hash")?;
     let client = server.client(true)?;
-    let (feed, asset) = client
+    let Found { feed, asset, .. } = client
         .discover(&current(), "26.6")?
         .context("Missing synthetic release")?;
     let root = server.directory.path();
@@ -417,8 +456,8 @@ fn downloaded_bad_hash_is_rejected_without_changing_the_app_or_profile() -> Resu
     fs::write(locations.app.join("sentinel"), b"synthetic installed app")?;
     fs::write(locations.profile.join("Bookmarks"), b"synthetic bookmarks")?;
     let download = root.join("update.zip");
-    client.download(&asset, &download)?;
-    let error = crate::install::stage(&locations, &feed, &download).unwrap_err();
+    download_package(&client, &asset, &download)?;
+    let error = crate::install::stage(&locations, &feed, &Payload::Package(download)).unwrap_err();
     assert!(format!("{error:#}").contains("SHA-256 mismatch"));
     assert_eq!(
         fs::read(locations.app.join("sentinel"))?,
@@ -443,8 +482,7 @@ fn mirrors() -> Vec<Mirror> {
 
 fn check(server: &TestServer, token: Option<&str>, mirrors: &[Mirror]) -> Result<Check> {
     server.client_with(true, token)?.check(
-        &current(),
-        "26.6",
+        &installed(&current()),
         mirrors,
         server.directory.path(),
         |_| Ok(()),
@@ -464,11 +502,10 @@ fn mirrors_are_not_contacted_while_github_works() -> Result<()> {
     let result = check(&server, None, &mirrors())?;
     let update = result.update.context("Missing GitHub update")?;
     assert!(update.mirror.is_none() && result.failures.is_empty());
-    assert_eq!(fs::read(update.payload)?, b"abc");
+    assert_eq!(fs::read(update.payload.package())?, b"abc");
     let newest = update.feed.release;
     let result = server.client_with(true, None)?.check(
-        &newest,
-        "26.6",
+        &installed(&newest),
         &mirrors(),
         server.directory.path(),
         |_| Ok(()),
@@ -486,7 +523,7 @@ fn a_mirror_updates_when_github_is_down_and_never_gets_the_token() -> Result<()>
         let result = check(&server, Some("synthetic-update-authorization"), &mirrors())?;
         let update = result.update.context("Missing mirror update")?;
         assert_eq!(update.mirror.as_ref(), mirrors().first());
-        assert_eq!(fs::read(update.payload)?, b"abc");
+        assert_eq!(fs::read(update.payload.package())?, b"abc");
         assert_eq!(result.failures.len(), 1);
         assert!(result.failures[0].starts_with("GitHub: "));
         assert!(!requested(&server, "backup.example"));
@@ -557,8 +594,7 @@ fn a_rolled_back_build_is_refused_from_every_source() -> Result<()> {
         let error = server
             .client_with(true, None)?
             .check(
-                &current(),
-                "26.6",
+                &installed(&current()),
                 &mirrors(),
                 server.directory.path(),
                 |build| bail!("Build {build} was rolled back"),
@@ -602,6 +638,33 @@ fn real_app_updates_from_a_mirror_while_github_is_unreachable() -> Result<()> {
         release.join(&feed.asset.name),
     )?;
 
+    // Patches from `update-patches`, if the package has them.
+    let mut patches = Vec::new();
+    for entry in fs::read_dir(&package)? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "patch")
+        {
+            let from = patch::open(&path)?.1.from;
+            let name = stainless_release::signing::patch_name(&from, &feed.release);
+            fs::copy(&path, release.join(&name))?;
+            let asset = stainless_release::Asset {
+                name,
+                size: path.metadata()?.len(),
+                sha256: stainless_release::sha256(&path)?,
+            };
+            patches.push(stainless_release::signing::Patch { from, asset });
+        }
+    }
+    if !patches.is_empty() {
+        let patches = stainless_release::signing::Patches::new(feed.clone(), patches.clone());
+        fs::write(
+            release.join(PATCHES_NAME),
+            patches.sign(&[signed::pair(1)])?,
+        )?;
+    }
+
     let applications = directory.path().join("Applications");
     let locations = crate::Locations {
         app: applications.join("Stainless.app"),
@@ -629,8 +692,12 @@ fn real_app_updates_from_a_mirror_while_github_is_unreachable() -> Result<()> {
         fs::create_dir(&download)?;
         let client = server.client_trusting(Some(signed::keys()), true, None)?;
         client.check(
-            installed,
-            &os_version,
+            &Installed {
+                product: installed,
+                app: &locations.app,
+                os_version: &os_version,
+                staged: None,
+            },
             &mirrors()[..1],
             &download,
             |build| crate::install::reject_failed_build(&locations, build),
@@ -643,7 +710,15 @@ fn real_app_updates_from_a_mirror_while_github_is_unreachable() -> Result<()> {
         update.mirror.as_ref() == mirrors().first(),
         "The update did not come from the mirror"
     );
-    crate::install::stage(&locations, &update.feed, &update.payload)?;
+    let has_patch = patches.iter().any(|patch| patch.from == installed);
+    ensure!(
+        matches!(update.payload, Payload::Patched(..)) == has_patch,
+        "Unexpected payload: {:?}",
+        update.payload
+    );
+    let status = crate::install::stage(&locations, &update.feed, &update.payload)?;
+    println!("{}", status.message);
+    ensure!(crate::install::staged(&locations).as_ref() == Some(&feed));
     ensure!(crate::install::install(&locations)?.state == "awaiting_launch");
     crate::bundle::validate(&locations.app, &feed.release)?;
     ensure!(fs::read(locations.profile.join("Bookmarks"))? == b"synthetic bookmarks");

@@ -76,9 +76,20 @@ package)
     cp "$root/LICENSE" "$out/LICENSE"
     printf '{"product_revision": "%s", "dirty": false}\n' "$(git -C "$root" rev-parse HEAD)" \
         >"$out/stainless-build.json"
-    printf '{"release_tag": "stainless-preview-v%s", "release": {"version": "%s"}}\n' \
-        "$version" "$version" >"$out/stainless-preview.json"
+    printf '{"release_tag": "stainless-preview-v%s", "release": {"version": "%s"}, "asset": {"name": "%s.zip"}}\n' \
+        "$version" "$version" "$version" >"$out/stainless-preview.json"
     (cd "$out" && shasum -a 256 * >SHA256SUMS)
+    ;;
+update-patches)
+    [[ ${FAKE_FAIL:-} != update-patches ]] || exit 1
+    new=$2
+    shift 2
+    for old; do
+        archive=$(field "$old/stainless-preview.json" asset name)
+        [[ -f $old/$archive ]]
+        printf 'synthetic patch\n' >"$new/$archive.patch"
+        (cd "$new" && shasum -a 256 "$archive.patch" >>SHA256SUMS)
+    done
     ;;
 sign-update)
     [[ ${FAKE_FAIL:-} != sign-update ]] || exit 1
@@ -155,6 +166,15 @@ class HelperTest(unittest.TestCase):
                         "0.1.0-beta.9", "0.1.0-preview.7", "01.1.0-preview.9"]:
             with self.subTest(version=version), self.assertRaises(helper.ReleaseError):
                 self.plan(version)
+
+    def test_lists_the_newest_published_versions_before_a_release(self):
+        self.releases.write_text("".join(
+            f"stainless-preview-v0.1.0-preview.{number}\t{draft}\n"
+            for number, draft in [(2, "false"), (10, "false"), (9, "false"), (11, "true"), (8, "false"), (12, "false")]
+        ))
+        versions = helper.previous("0.1.0-preview.12", str(self.releases), 3)
+        self.assertEqual([str(version) for version in versions],
+                         [f"0.1.0-preview.{number}" for number in (10, 9, 8)])
 
     def test_bump_changes_only_the_product_version_and_build(self):
         original = self.manifest.read_text()
@@ -468,6 +488,64 @@ class ReleaseScriptTest(unittest.TestCase):
         self.assertFalse(release["isDraft"])
         self.assertIn("stainless-preview.signed.json", json.dumps(release))
         self.assert_clean()
+
+    def publish_older(self, number, archive=b"synthetic package"):
+        """Adds a published release and returns its files by name."""
+        version = f"0.1.0-preview.{number}"
+        tag = f"stainless-preview-v{version}"
+        files = {
+            "stainless-preview.json": json.dumps({"asset": {"name": f"{version}.zip"}}).encode(),
+            f"{version}.zip": archive,
+        }
+        folder = self.state_file.parent / "assets" / tag
+        folder.mkdir(parents=True)
+        for name, data in files.items():
+            (folder / name).write_bytes(data)
+        self.load_state()["releases"][tag] = {
+            "isDraft": False, "isPrerelease": True, "targetCommitish": "main", "assets": {},
+        }
+        self.save_state()
+        return files
+
+    def test_patches_come_from_published_packages_before_signing(self):
+        key = self.pin_update_keys()
+        for number in range(3, 7):
+            files = self.publish_older(number)
+            if number in (5, 6):
+                local = self.checkout / f"dist/0.1.0-preview.{number}"
+                local.mkdir(parents=True)
+                for name, data in files.items():
+                    (local / name).write_bytes(data)
+        # A local package that differs from the published one is not what users have.
+        (self.checkout / "dist/0.1.0-preview.5/stainless-preview.json").write_text("{}")
+        arguments = ["--update-key", str(key), "0.1.0-preview.9"]
+        result = self.release("--dry-run", *arguments)
+        self.assertIn("patches from: 0.1.0-preview.6 0.1.0-preview.5 0.1.0-preview.4\n", result.stdout)
+
+        result = self.release(*arguments, FAKE_FAIL="update-patches")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--no-patches", result.stderr)
+        self.assert_clean()
+        before = len(self.logged())
+        result = self.release(*arguments)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        steps = [line for line in self.logged()[before:] if line.startswith("stainless")]
+        self.assertEqual([step.split()[1] for step in steps], ["update-patches", "sign-update", "publish"])
+        self.assertEqual(steps[0].split()[3], str(self.checkout / "dist/0.1.0-preview.6"))
+        downloads = [line for line in self.logged()[before:] if "download" in line and ".zip" in line]
+        self.assertEqual([line.split()[3] for line in downloads],
+                         ["stainless-preview-v0.1.0-preview.5", "stainless-preview-v0.1.0-preview.4"])
+        assets = self.load_state()["releases"]["stainless-preview-v0.1.0-preview.9"]["assets"]
+        self.assertEqual(sorted(name for name in assets if name.endswith(".patch")),
+                         [f"0.1.0-preview.{number}.zip.patch" for number in (4, 5, 6)])
+        self.assert_clean()
+
+    def test_patches_can_be_skipped(self):
+        key = self.pin_update_keys()
+        self.publish_older(6)
+        result = self.release("--no-patches", "--update-key", str(key), "0.1.0-preview.9")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse([line for line in self.logged() if "update-patches" in line])
 
     def test_failed_checks_leave_the_pull_request_open_and_untagged(self):
         self.configure(checks="fail")
