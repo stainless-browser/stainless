@@ -19,7 +19,7 @@ from which preview a newer feature is available.
 | [Risky downloads](risky-downloads.md) | Programs, installers and scripts wait until you keep them, and every file's checksum |
 | [Ad and tracker blocking](ad-tracker-blocking.md) | Built-in EasyList and EasyPrivacy rules, regional lists, your own rules, 30-day site exceptions, and which rule blocked a request |
 | [Allowed permissions](permission-list.md) | What you allowed sites to do, with dates, in one list with a Remove button |
-| [Your own VPN](vpn.md) | Connecting a profile to a VPN that you already have |
+| [Your own VPN](vpn.md) | Connecting a profile to a VPN that you already have. Experimental |
 | [Your own VPN server](vpn-server.md) | Running a WireGuard server for your own devices with Docker Compose |
 | [Proxy and DNS](proxy-dns.md) | Your own proxy for a profile, what does not use it, and encrypted DNS |
 | [Firewall](firewall.md) | Your own rules for what a profile may connect to, by name, address, port and site |
@@ -56,10 +56,10 @@ from which preview a newer feature is available.
 | [Phase 1 contract](phase-one.md) | Baseline architecture, process and storage boundaries, release evidence |
 | [Architecture and threat model](architecture-threat-model.md) | Versioned map of processes, IPC, keys and data stores; threats with mitigations, tests and residual risks |
 | [Vault checklist](vault-checklist.md) | What a person checks in real windows, about 20 minutes |
-| [Sync design](sync-design.md) | Reviewed design of encrypted sync between your own devices through a server you run. Partly in the app |
+| [Sync design](sync-design.md) | Reviewed design of encrypted sync between your own devices through a server you run. In the app as an experiment |
 | [VPN design](vpn-design.md) | Design for connecting a profile to your own VPN |
 | [Sync protocol](sync-protocol.md) | The bytes of members, keys, batches and snapshots, for other clients and servers |
-| [Sync server](sync-server.md) | Run your own server with Docker Compose. Only for trying it, as the app syncs only bookmarks yet |
+| [Sync server](sync-server.md) | Run your own server with Docker Compose. Experimental |
 | [Vault design](vault-design.md) | Reviewed design, threat model and order of work of the [vault](vault.md) |
 | [Update verification](update-verification.md) | Clean-user procedure for installed automatic updates |
 | [Local services](local-services.md) | Local runtime integration, including page and search-result summaries, model status and build-only probes (*experimental*) |

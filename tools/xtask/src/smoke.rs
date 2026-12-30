@@ -1599,13 +1599,14 @@ fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
-/// Every page of Stainless has the shared look, and its own styles after it.
+/// Every page of Stainless has the shared look, its own styles after it, and says what is experimental.
 fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
-    for (address, own) in [
-        ("stainless://search/", "search.css"),
-        ("stainless://vault/", "vault.css"),
-        ("stainless://sync/", "sync.css"),
-        ("chrome://whats-new/", "whats_new.css"),
+    for (address, own, experimental) in [
+        ("stainless://search/", "search.css", false),
+        ("stainless://vault/", "vault.css", true),
+        ("stainless://sync/", "sync.css", true),
+        ("stainless://vpn/", "vpn.css", true),
+        ("chrome://whats-new/", "whats_new.css", false),
     ] {
         driver.post(session, "/url", json!({"url": address}))?;
         let page = driver.post(
@@ -1618,6 +1619,7 @@ fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
                         [new URL(sheet.href).pathname.slice(1), sheet.cssRules.length > 0]),
                     accent: style.getPropertyValue('--accent').trim(),
                     band: getComputedStyle(document.body, '::before').height,
+                    experimental: !!document.querySelector('.experimental'),
                 };
             "#, "args": []}),
         )?;
@@ -1626,6 +1628,7 @@ fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
                 "sheets": [["stainless.css", true], [own, true]],
                 "accent": "#38b8c0",
                 "band": "10px",
+                "experimental": experimental,
             }),
             "{address} does not have the look of Stainless: {page}"
         );

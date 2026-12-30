@@ -625,7 +625,7 @@ host paths. These backups contain sensitive plaintext. For a copy that leaves th
 
 ## Encrypted backup files
 
-*After preview.18.* One file holds a whole profile, encrypted with a passphrase you choose.
+*From preview.19.* One file holds a whole profile, encrypted with a passphrase you choose.
 
 In the app, open **Managed Profiles... > Backup / Restore...** and quit every Stainless browser:
 

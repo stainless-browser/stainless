@@ -197,7 +197,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
 - A separate Stainless profile and Keychain identity.
 - [Ad and tracker blocking](docs/ad-tracker-blocking.md) on every site by default, with your own rules.
 - For each profile: [firewall rules](docs/firewall.md), [your own proxy](docs/proxy-dns.md) or
-  [WireGuard VPN](docs/vpn.md), a [list of what you allowed sites to do](docs/permission-list.md) and an encrypted, local
+  [WireGuard VPN](docs/vpn.md) (experimental, from preview.19), a [list of what you allowed sites to do](docs/permission-list.md) and an encrypted, local
   [audit log](docs/audit-log.md) of changes.
 - [Connection details and warnings](docs/connection-details.md), and [risky downloads](docs/risky-downloads.md)
   that wait until you keep them.
