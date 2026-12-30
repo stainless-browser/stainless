@@ -20,6 +20,7 @@ from which preview a newer feature is available.
 | [Ad and tracker blocking](ad-tracker-blocking.md) | Built-in EasyList and EasyPrivacy rules, regional lists, your own rules, 30-day site exceptions, and which rule blocked a request |
 | [Allowed permissions](permission-list.md) | What you allowed sites to do, with dates, in one list with a Remove button |
 | [Your own VPN](vpn.md) | Connecting a profile to a VPN that you already have |
+| [Your own VPN server](vpn-server.md) | Running a WireGuard server for your own devices with Docker Compose |
 | [Proxy and DNS](proxy-dns.md) | Your own proxy for a profile, what does not use it, and encrypted DNS |
 | [Firewall](firewall.md) | Your own rules for what a profile may connect to, by name, address, port and site |
 | [Certificate and connection details](connection-details.md) | Who vouches for a site, how it is encrypted, what was not checked, and warnings when a connection gets weaker |

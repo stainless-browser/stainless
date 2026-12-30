@@ -176,7 +176,8 @@ Open for the current source:
 - A SOCKS5 or HTTPS proxy, and a proxy that asks for a password. The smoke uses an HTTP proxy.
 - Stainless Search with a real Tor and a real onion address. The smoke uses a synthetic SOCKS server.
 - The VPN's sign in the toolbar of a real window. Tests cover when it shows and what it says.
-- The [VPN](vpn.md) with a real provider or server, a change of network, sleep, its speed, and in real windows. The smoke
+- The [VPN](vpn.md) with a real provider, a change of network, sleep, and in real windows. The program was tried by hand with
+  the [WireGuard server from the docs](vpn-server.md), in Docker on the same Mac, also with a restart of the server. The smoke
   runs a WireGuard server on the same Mac. It covers pages, Incognito, WebRTC, a server that stops answering, a program
   that ends, and a restart. Two profiles at the same time are tested only without windows.
 - That WebRTC calls stay inside the proxy. A test covers the setting, not a call.

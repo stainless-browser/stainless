@@ -15,6 +15,23 @@ of its own, sells none and recommends none. It needs no administrator rights and
 
 The file contains a key: whoever has it can use your VPN. Stainless does not change or delete it.
 
+## Where to get the file
+
+Use a provider that you already have, or [your own server](vpn-server.md). Stainless recommends none and earns nothing from
+any. These offer WireGuard files, according to their own pages on 30 December 2026. Nobody has tried them with Stainless yet:
+
+| Provider | Where |
+| --- | --- |
+| AirVPN | [Config Generator](https://airvpn.org/macos/wireguard/appstore/), after signing in |
+| IVPN | [Account area](https://www.ivpn.net/knowledgebase/general/do-you-offer-openvpn-wireguard-config-files/). Unpack the archive |
+| Mullvad | [WireGuard configuration generator](https://mullvad.net/en/help/wireguard-macos-app), after signing in |
+| NordVPN | [Set up NordVPN manually](https://support.nordvpn.com/hc/en-us/articles/51499280685457-How-to-set-up-a-manual-NordVPN-connection-on-macOS-using-WireGuard) in your account. Choose WireGuard |
+| Proton VPN | [Downloads, WireGuard configuration](https://protonvpn.com/support/wireguard-configurations), after signing in |
+| Surfshark | [VPN, Manual Setup](https://support.surfshark.com/hc/en-us/articles/6589668178706-How-to-set-up-a-manual-WireGuard-connection-on-macOS), Desktop or mobile, WireGuard |
+| Windscribe | [Config Generator](https://windscribe.com/knowledge-base/articles/where-do-i-access-my-wireguard-configs), only on paid plans |
+
+Another provider works too if it gives out a WireGuard file for other apps. One that only has its own app does not.
+
 ## While it is on
 
 | | |
