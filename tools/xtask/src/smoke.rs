@@ -100,6 +100,9 @@ fn descendants(root: u32) -> Vec<u32> {
     found
 }
 
+const SEARXNG_CONFIG: &str = r#"{"instance_name":"Synthetic search","version":"1","engines":[]}"#;
+const SEARXNG_RESULTS: &str = r#"{"results":[{"url":"https://one.example/","title":"Synthetic result","engines":["alpha"]}],"unresponsive_engines":[["beta","timeout"]]}"#;
+
 struct Fixture {
     address: std::net::SocketAddr,
     stopping: Arc<AtomicBool>,
@@ -152,7 +155,16 @@ impl Fixture {
                 if path == "/extension-background" {
                     startups.fetch_add(1, Ordering::AcqRel);
                 }
-                let (body, content_type, extra) = if path == "/download" {
+                let status = match path {
+                    "/searxng/search?format=json" => "400 Bad Request",
+                    "/searxng-html/search?format=json" => "403 Forbidden",
+                    _ => "200 OK",
+                };
+                let (body, content_type, extra) = if path.ends_with("/config") && path.starts_with("/searxng") {
+                    (SEARXNG_CONFIG, "application/json", "")
+                } else if path.starts_with("/searxng/search?q=") {
+                    (SEARXNG_RESULTS, "application/json", "")
+                } else if path == "/download" {
                     (
                         "synthetic Stainless download\n",
                         "application/octet-stream",
@@ -173,7 +185,7 @@ impl Fixture {
                 };
                 write!(
                     reader.get_mut(),
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )?;
                 Ok(())
@@ -1457,6 +1469,84 @@ fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
     ensure!(
         disabled["before"] == false,
         "The dashboard's own button did not turn it off: {disabled}"
+    );
+    Ok(())
+}
+
+/// Tests addresses on the search page, and searches only at a synthetic SearXNG instance.
+fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()> {
+    let run = |script: &str| -> Result<Value> {
+        driver.post(
+            session,
+            "/execute/async",
+            json!({
+                "script": format!(r#"
+                    const [address, done] = arguments;
+                    const $ = id => document.getElementById(id);
+                    const deadline = Date.now() + 15000;
+                    const until = ready => new Promise((resolve, reject) => (function check() {{
+                        if (ready()) resolve();
+                        else if (Date.now() > deadline) reject(new Error('Waited for ' + ready + ': ' + $('saved').textContent + $('status').textContent));
+                        else setTimeout(check, 50);
+                    }})());
+                    (async () => {{ await until(() => document.body.dataset.ready); {script} }})()
+                        .then(done, error => done({{error: String(error)}}));
+                "#),
+                "args": [fixture.url("")]
+            }),
+        )
+    };
+    driver.post(session, "/url", json!({"url": "stainless://search/"}))?;
+    let page = run(r#"
+        const said = [];
+        for (const path of ['/searxng', '/searxng-html', '/other']) {
+            $('searxng').value = address + path;
+            $('test').click();
+            await until(() => !$('test').disabled);
+            said.push($('saved').textContent);
+        }
+        const before = document.querySelector('[data-source=searxng]').closest('li').textContent;
+        const wikipedia = () => document.querySelector('[data-source=wikipedia]');
+        wikipedia().click();
+        await until(() => !wikipedia().checked);
+        $('searxng').value = address + '/searxng';
+        $('save').click();
+        await until(() => $('saved').textContent === 'Saved.');
+        $('confirm').click();
+        await until(() => $('confirm').hidden);
+        return {said, before, nearby: !$('nearby').hidden};
+    "#)?;
+    ensure!(
+        page["said"][0] == "It works: Synthetic search, version 1."
+            && page["said"][1]
+                .as_str()
+                .is_some_and(|said| said.contains("does not give results as JSON"))
+            && page["said"][2]
+                .as_str()
+                .is_some_and(|said| said.contains("not like a SearXNG instance"))
+            && page["before"]
+                .as_str()
+                .is_some_and(|before| before.contains("not set up"))
+            && page["nearby"] == true,
+        "The search page cannot test a SearXNG instance: {page}"
+    );
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "stainless://search/?q=synthetic"}),
+    )?;
+    let page = run(r#"
+        await until(() => document.body.dataset.state === 'results');
+        return {results: $('results').textContent, reports: $('reports').textContent};
+    "#)?;
+    ensure!(
+        page["results"]
+            .as_str()
+            .is_some_and(|results| results.contains("Synthetic result"))
+            && page["reports"]
+                .as_str()
+                .is_some_and(|reports| reports.contains("No answer from beta")),
+        "The search page did not search at the SearXNG instance: {page}"
     );
     Ok(())
 }
@@ -3678,6 +3768,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_component_delivery(&driver, &session)?;
     check_settings_ui(&driver, &session)?;
     check_dashboard(&driver, &session)?;
+    check_search(&driver, &session, &fixture)?;
     check_permission_list(&driver, &session)?;
     check_vault(
         &driver,

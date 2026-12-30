@@ -1,0 +1,1268 @@
+diff --git a/chrome/browser/stainless_search/BUILD.gn b/chrome/browser/stainless_search/BUILD.gn
+index 325b51787e7a209b1651f40edc26c4af8cc8e5d9..06a8c20c1e0a415520fdf3465337a515409b977b 100644
+--- a/chrome/browser/stainless_search/BUILD.gn
++++ b/chrome/browser/stainless_search/BUILD.gn
+@@ -4,12 +4,16 @@ source_set("core") {
+   sources = [
+     "adapters.cc",
+     "adapters.h",
++    "instance_check.cc",
++    "instance_check.h",
+     "result_merger.cc",
+     "result_merger.h",
+     "search_aggregator.cc",
+     "search_aggregator.h",
+     "search_prefs.cc",
+     "search_prefs.h",
++    "search_request.cc",
++    "search_request.h",
+     "search_types.cc",
+     "search_types.h",
+     "search_url.cc",
+diff --git a/chrome/browser/stainless_search/adapters.cc b/chrome/browser/stainless_search/adapters.cc
+index 33bf1b003cbef69dd171df0852457c249f78ebde..d266a0b3ddc608d1b07050f145f3985846328c48 100644
+--- a/chrome/browser/stainless_search/adapters.cc
++++ b/chrome/browser/stainless_search/adapters.cc
+@@ -14,6 +14,9 @@
+ namespace stainless_search {
+ namespace {
+ 
++constexpr size_t kMaximumEngines = 8;
++constexpr size_t kMaximumEngineBytes = 40;
++
+ bool WebUrl(const GURL& url) {
+   return url.is_valid() && url.SchemeIsHTTPOrHTTPS() && !url.host().empty() &&
+          !url.has_username() && !url.has_password() &&
+@@ -54,8 +57,7 @@ ParsedResponse ParseMediaWiki(const SourceConfig& source,
+   if (const auto* error = root.FindDict("error")) {
+     const auto* code = error->FindString("code");
+     ParsedResponse parsed;
+-    parsed.status = code && *code == "ratelimited"
+-                        ? SourceStatus::kRateLimited
++    parsed.status = code && *code == "ratelimited" ? SourceStatus::kRateLimited
+                     : code && (code->find("denied") != std::string::npos ||
+                                code->find("blocked") != std::string::npos)
+                         ? SourceStatus::kAccessDenied
+@@ -83,6 +85,24 @@ ParsedResponse ParseMediaWiki(const SourceConfig& source,
+   return Finish(std::move(results), list->size());
+ }
+ 
++// SearXNG lists each as [name, reason].
++std::vector<std::string> SilentEngines(const base::DictValue& root) {
++  std::vector<std::string> engines;
++  const auto* list = root.FindList("unresponsive_engines");
++  if (!list) {
++    return engines;
++  }
++  for (const auto& item : *list) {
++    const auto* entry = item.GetIfList();
++    if (entry && !entry->empty() && entry->front().is_string() &&
++        engines.size() < kMaximumEngines) {
++      engines.push_back(
++          PlainText(entry->front().GetString(), kMaximumEngineBytes));
++    }
++  }
++  return engines;
++}
++
+ ParsedResponse ParseSearxng(const base::DictValue& root) {
+   const auto* list = root.FindList("results");
+   if (!list) {
+@@ -98,15 +118,21 @@ ParsedResponse ParseSearxng(const base::DictValue& root) {
+     std::vector<std::string> engines;
+     if (const auto* names = entry->FindList("engines")) {
+       for (const auto& name : *names) {
+-        if (name.is_string() && engines.size() < 8) {
+-          engines.push_back(PlainText(name.GetString(), 40));
++        if (name.is_string() && engines.size() < kMaximumEngines) {
++          engines.push_back(PlainText(name.GetString(), kMaximumEngineBytes));
+         }
+       }
+     }
+     AddResult(results, entry->FindString("title"), GURL(*address),
+               entry->FindString("content"), std::move(engines));
+   }
+-  return Finish(std::move(results), list->size());
++  ParsedResponse parsed = Finish(std::move(results), list->size());
++  parsed.silent_engines = SilentEngines(root);
++  if (parsed.status == SourceStatus::kNoResults &&
++      !parsed.silent_engines.empty()) {
++    parsed.status = SourceStatus::kEnginesFailed;
++  }
++  return parsed;
+ }
+ 
+ GURL SearxngSearch(const SourceConfig& source, std::string_view query) {
+@@ -214,8 +240,7 @@ std::string PlainText(std::string_view html, size_t maximum) {
+ }
+ 
+ std::optional<GURL> NormalizeSearxngBase(std::string_view input) {
+-  const std::string trimmed(
+-      base::TrimWhitespaceASCII(input, base::TRIM_ALL));
++  const std::string trimmed(base::TrimWhitespaceASCII(input, base::TRIM_ALL));
+   if (trimmed.empty() || trimmed.size() > kMaximumUrlBytes) {
+     return std::nullopt;
+   }
+diff --git a/chrome/browser/stainless_search/adapters.h b/chrome/browser/stainless_search/adapters.h
+index 4e25578f26a98c37118970a081b3498e06aa15cb..1f1a6ff3f443f96c36e18c8d532e92a8aaed6eae 100644
+--- a/chrome/browser/stainless_search/adapters.h
++++ b/chrome/browser/stainless_search/adapters.h
+@@ -24,6 +24,7 @@ GURL BuildOriginalUrl(const SourceConfig& source, std::string_view query);
+ struct ParsedResponse {
+   SourceStatus status = SourceStatus::kMalformed;
+   std::vector<SourceResult> results;
++  std::vector<std::string> silent_engines;
+ };
+ 
+ // Reads a decoded JSON response. Entries without a usable title or web address
+diff --git a/chrome/browser/stainless_search/instance_check.cc b/chrome/browser/stainless_search/instance_check.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c47f789e3c7aeb0f2de0fd3799f1b4193f01c16d
+--- /dev/null
++++ b/chrome/browser/stainless_search/instance_check.cc
+@@ -0,0 +1,214 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_search/instance_check.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_search/adapters.h"
++#include "chrome/browser/stainless_search/search_request.h"
++#include "chrome/browser/stainless_search/search_types.h"
++#include "net/base/ip_address.h"
++#include "net/base/net_errors.h"
++#include "net/base/url_util.h"
++#include "net/http/http_response_headers.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "net/url_request/redirect_info.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++
++namespace stainless_search {
++namespace {
++
++constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
++    net::DefineNetworkTrafficAnnotation("stainless_search_instance_check", R"(
++      semantics {
++        sender: "Stainless Search"
++        description:
++          "Checks whether an address belongs to a SearXNG instance that gives "
++          "its results as JSON."
++        trigger: "The user chooses Test on the Stainless Search page."
++        data:
++          "Two fixed requests without a search, cookies, credentials or "
++          "referrer."
++        destination: OTHER
++        destination_other: "The address that the user entered."
++        internal { contacts { email: "security@stainless.invalid" } }
++        user_data { type: NONE }
++        last_reviewed: "2026-12-30"
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Runs only when the user chooses Test."
++        policy_exception_justification: "Not implemented."
++      })");
++
++constexpr size_t kMaximumNameBytes = 100;
++
++bool IsProxyError(int net_error) {
++  switch (net_error) {
++    case net::ERR_PROXY_CONNECTION_FAILED:
++    case net::ERR_TUNNEL_CONNECTION_FAILED:
++    case net::ERR_SOCKS_CONNECTION_FAILED:
++    case net::ERR_SOCKS_CONNECTION_HOST_UNREACHABLE:
++    case net::ERR_PROXY_AUTH_REQUESTED:
++    case net::ERR_PROXY_AUTH_UNSUPPORTED:
++    case net::ERR_PROXY_CERTIFICATE_INVALID:
++    case net::ERR_NO_SUPPORTED_PROXIES:
++    case net::ERR_MANDATORY_PROXY_CONFIGURATION_FAILED:
++      return true;
++    default:
++      return false;
++  }
++}
++
++std::string TextOf(const base::DictValue& config, std::string_view key) {
++  const std::string* text = config.FindString(key);
++  return text ? PlainText(*text, kMaximumNameBytes) : std::string();
++}
++
++}  // namespace
++
++const char* InstanceProblemName(InstanceProblem problem) {
++  switch (problem) {
++    case InstanceProblem::kNone:
++      return "none";
++    case InstanceProblem::kUnreachable:
++      return "unreachable";
++    case InstanceProblem::kTimeout:
++      return "timeout";
++    case InstanceProblem::kProxy:
++      return "proxy";
++    case InstanceProblem::kBadCertificate:
++      return "bad_certificate";
++    case InstanceProblem::kRedirected:
++      return "redirected";
++    case InstanceProblem::kNeedsSignIn:
++      return "needs_sign_in";
++    case InstanceProblem::kRateLimited:
++      return "rate_limited";
++    case InstanceProblem::kNotSearxng:
++      return "not_searxng";
++    case InstanceProblem::kJsonOff:
++      return "json_off";
++    case InstanceProblem::kUnexpectedAnswer:
++      return "unexpected_answer";
++  }
++}
++
++bool IsNearbyInstance(const GURL& base) {
++  if (net::IsLocalhost(base)) {
++    return true;
++  }
++  net::IPAddress address;
++  if (address.AssignFromIPLiteral(base.HostNoBrackets())) {
++    return !address.IsPubliclyRoutable();
++  }
++  const std::string_view host = base.host();
++  // Names that public DNS does not have.
++  return host.find('.') == std::string_view::npos || host.ends_with(".local") ||
++         host.ends_with(".home.arpa") || host.ends_with(".internal") ||
++         host.ends_with(".lan");
++}
++
++InstanceCheck::InstanceCheck(
++    scoped_refptr<network::SharedURLLoaderFactory> factory,
++    const GURL& base,
++    Callback callback)
++    : factory_(std::move(factory)),
++      base_(base),
++      callback_(std::move(callback)) {
++  Load(base_.Resolve("config"), &InstanceCheck::OnConfig);
++}
++
++InstanceCheck::~InstanceCheck() = default;
++
++void InstanceCheck::Load(const GURL& url, Next next) {
++  loader_ =
++      network::SimpleURLLoader::Create(BareRequest(url), kTrafficAnnotation);
++  loader_->SetTimeoutDuration(kTimeout);
++  loader_->SetOnRedirectCallback(
++      base::BindRepeating(&InstanceCheck::OnRedirect, base::Unretained(this)));
++  loader_->DownloadToString(factory_.get(),
++                            base::BindOnce(next, base::Unretained(this)),
++                            kMaximumResponseBytes);
++}
++
++void InstanceCheck::OnRedirect(
++    const GURL& url_before_redirect,
++    const net::RedirectInfo& redirect_info,
++    const network::mojom::URLResponseHead& response_head,
++    std::vector<std::string>* removed_headers) {
++  // Searches do not follow it either.
++  report_.http_status = redirect_info.status_code;
++  Finish(InstanceProblem::kRedirected);
++}
++
++bool InstanceCheck::FailedToAnswer() {
++  const auto* info = loader_->ResponseInfo();
++  report_.http_status =
++      info && info->headers ? info->headers->response_code() : 0;
++  const int net_error = loader_->NetError();
++  InstanceProblem problem = InstanceProblem::kNone;
++  if (net_error == net::ERR_TIMED_OUT) {
++    problem = InstanceProblem::kTimeout;
++  } else if (net::IsCertificateError(net_error) ||
++             net_error == net::ERR_SSL_PROTOCOL_ERROR ||
++             net_error == net::ERR_SSL_VERSION_OR_CIPHER_MISMATCH) {
++    problem = InstanceProblem::kBadCertificate;
++  } else if (IsProxyError(net_error) || report_.http_status == 407) {
++    problem = InstanceProblem::kProxy;
++  } else if (report_.http_status == 0) {
++    problem = InstanceProblem::kUnreachable;
++  } else if (report_.http_status == 401) {
++    problem = InstanceProblem::kNeedsSignIn;
++  } else if (report_.http_status == 429) {
++    problem = InstanceProblem::kRateLimited;
++  } else if (report_.http_status >= 500) {
++    problem = InstanceProblem::kUnexpectedAnswer;
++  }
++  if (problem == InstanceProblem::kNone) {
++    return false;
++  }
++  Finish(problem);
++  return true;
++}
++
++void InstanceCheck::OnConfig(std::optional<std::string> body) {
++  if (FailedToAnswer()) {
++    return;
++  }
++  const auto config =
++      body ? base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC)
++           : std::nullopt;
++  if (!config || !config->FindString("version") ||
++      !config->FindList("engines")) {
++    Finish(InstanceProblem::kNotSearxng);
++    return;
++  }
++  report_.name = TextOf(*config, "instance_name");
++  report_.version = TextOf(*config, "version");
++  Load(base_.Resolve("search?format=json"), &InstanceCheck::OnFormat);
++}
++
++void InstanceCheck::OnFormat(std::optional<std::string>) {
++  if (FailedToAnswer()) {
++    return;
++  }
++  // 400 says that the query is missing.
++  Finish(report_.http_status == 400   ? InstanceProblem::kNone
++         : report_.http_status == 403 ? InstanceProblem::kJsonOff
++                                      : InstanceProblem::kUnexpectedAnswer);
++}
++
++void InstanceCheck::Finish(InstanceProblem problem) {
++  loader_.reset();
++  report_.problem = problem;
++  // The owner may destroy this object from the callback.
++  std::move(callback_).Run(std::move(report_));
++}
++
++}  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/instance_check.h b/chrome/browser/stainless_search/instance_check.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e66693d5238376706561d1db6ed123b103c77f90
+--- /dev/null
++++ b/chrome/browser/stainless_search/instance_check.h
+@@ -0,0 +1,103 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SEARCH_INSTANCE_CHECK_H_
++#define CHROME_BROWSER_STAINLESS_SEARCH_INSTANCE_CHECK_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/time/time.h"
++#include "url/gurl.h"
++
++namespace net {
++struct RedirectInfo;
++}
++
++namespace network {
++class SharedURLLoaderFactory;
++class SimpleURLLoader;
++namespace mojom {
++class URLResponseHead;
++}
++}  // namespace network
++
++namespace stainless_search {
++
++enum class InstanceProblem {
++  kNone,
++  // Nothing answered at the address.
++  kUnreachable,
++  kTimeout,
++  // The profile's proxy did not make the connection.
++  kProxy,
++  kBadCertificate,
++  kRedirected,
++  kNeedsSignIn,
++  kRateLimited,
++  kNotSearxng,
++  // A SearXNG instance that answers only with web pages.
++  kJsonOff,
++  kUnexpectedAnswer,
++};
++
++// The stable name the page and tests use for a problem.
++const char* InstanceProblemName(InstanceProblem problem);
++
++// Whether search engines are likely to see the user's own address: the instance
++// is on this computer or in its network. Looks nothing up.
++bool IsNearbyInstance(const GURL& base);
++
++// Asks a SearXNG instance who it is, and whether it gives results as JSON.
++// Sends no search: SearXNG refuses a request without a query only after it has
++// checked the format. Destroying the object cancels it.
++class InstanceCheck {
++ public:
++  struct Report {
++    InstanceProblem problem = InstanceProblem::kNone;
++    // Zero without an answer.
++    int http_status = 0;
++    // What the instance says about itself.
++    std::string name;
++    std::string version;
++  };
++  using Callback = base::OnceCallback<void(Report)>;
++
++  static constexpr base::TimeDelta kTimeout = base::Seconds(8);
++
++  // `base` comes from NormalizeSearxngBase().
++  InstanceCheck(scoped_refptr<network::SharedURLLoaderFactory> factory,
++                const GURL& base,
++                Callback callback);
++  ~InstanceCheck();
++
++  InstanceCheck(const InstanceCheck&) = delete;
++  InstanceCheck& operator=(const InstanceCheck&) = delete;
++
++ private:
++  using Next = void (InstanceCheck::*)(std::optional<std::string>);
++
++  void Load(const GURL& url, Next next);
++  void OnRedirect(const GURL& url_before_redirect,
++                  const net::RedirectInfo& redirect_info,
++                  const network::mojom::URLResponseHead& response_head,
++                  std::vector<std::string>* removed_headers);
++  void OnConfig(std::optional<std::string> body);
++  void OnFormat(std::optional<std::string> body);
++  // Sets the status. Returns whether that already says what is wrong.
++  bool FailedToAnswer();
++  void Finish(InstanceProblem problem);
++
++  const scoped_refptr<network::SharedURLLoaderFactory> factory_;
++  const GURL base_;
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++  Report report_;
++  Callback callback_;
++};
++
++}  // namespace stainless_search
++
++#endif  // CHROME_BROWSER_STAINLESS_SEARCH_INSTANCE_CHECK_H_
+diff --git a/chrome/browser/stainless_search/result_merger.cc b/chrome/browser/stainless_search/result_merger.cc
+index 4641965fe7358803dd6ea7dfb24f1805df314c5e..a9584437145e768bee2cf696c4a500b87e57ae0f 100644
+--- a/chrome/browser/stainless_search/result_merger.cc
++++ b/chrome/browser/stainless_search/result_merger.cc
+@@ -41,11 +41,10 @@ std::vector<MergedResult> MergeResults(
+         candidate.first_source = source;
+       } else {
+         // A source lists a document once: its later duplicates add nothing.
+-        if (std::ranges::any_of(candidate.result.sources,
+-                                [&](const Attribution& attribution) {
+-                                  return attribution.source ==
+-                                         response.report.id;
+-                                })) {
++        if (std::ranges::any_of(
++                candidate.result.sources, [&](const Attribution& attribution) {
++                  return attribution.source == response.report.id;
++                })) {
+           continue;
+         }
+         if (candidate.result.snippet.empty()) {
+diff --git a/chrome/browser/stainless_search/search_aggregator.cc b/chrome/browser/stainless_search/search_aggregator.cc
+index 004f0df2a621bd51ba9968f69b9f7027968cea43..84436846d84a013d774bdda11acccad2feeddb22 100644
+--- a/chrome/browser/stainless_search/search_aggregator.cc
++++ b/chrome/browser/stainless_search/search_aggregator.cc
+@@ -8,16 +8,12 @@
+ #include "base/json/json_reader.h"
+ #include "chrome/browser/stainless_search/adapters.h"
+ #include "chrome/browser/stainless_search/result_merger.h"
+-#include "net/base/load_flags.h"
+-#include "net/http/http_request_headers.h"
++#include "chrome/browser/stainless_search/search_request.h"
+ #include "net/http/http_response_headers.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "net/url_request/redirect_info.h"
+-#include "net/url_request/referrer_policy.h"
+-#include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+ #include "services/network/public/cpp/simple_url_loader.h"
+-#include "services/network/public/mojom/fetch_api.mojom.h"
+ #include "services/network/public/mojom/url_response_head.mojom.h"
+ 
+ namespace stainless_search {
+@@ -97,14 +93,7 @@ SearchAggregator::SearchAggregator(
+     pending->response.report.original =
+         BuildOriginalUrl(pending->config, query_);
+ 
+-    auto request = std::make_unique<network::ResourceRequest>();
+-    request->url = BuildRequestUrl(pending->config, query_);
+-    request->method = net::HttpRequestHeaders::kGetMethod;
+-    request->credentials_mode = network::mojom::CredentialsMode::kOmit;
+-    request->load_flags = net::LOAD_DISABLE_CACHE;
+-    request->referrer_policy = net::ReferrerPolicy::NO_REFERRER;
+-    request->headers.SetHeader(net::HttpRequestHeaders::kAccept,
+-                               "application/json");
++    auto request = BareRequest(BuildRequestUrl(pending->config, query_));
+     if (pending->config.kind == SourceKind::kMediaWiki) {
+       // Wikimedia asks clients that send a browser User-Agent to name
+       // themselves here.
+@@ -112,8 +101,8 @@ SearchAggregator::SearchAggregator(
+           "Api-User-Agent",
+           "StainlessSearch/1 (https://github.com/stainless-browser/stainless)");
+     }
+-    pending->loader =
+-        network::SimpleURLLoader::Create(std::move(request), kTrafficAnnotation);
++    pending->loader = network::SimpleURLLoader::Create(std::move(request),
++                                                       kTrafficAnnotation);
+     pending->loader->SetTimeoutDuration(
+         TestTimeout().is_zero() ? kSourceTimeout : TestTimeout());
+     pending->loader->SetOnRedirectCallback(base::BindRepeating(
+@@ -167,6 +156,7 @@ void SearchAggregator::OnBody(size_t index, std::optional<std::string> body) {
+     return;
+   }
+   ParsedResponse parsed = ParseResponse(request.config, *json);
++  request.response.report.silent_engines = std::move(parsed.silent_engines);
+   Finish(index, parsed.status, std::move(parsed.results));
+ }
+ 
+diff --git a/chrome/browser/stainless_search/search_page.cc b/chrome/browser/stainless_search/search_page.cc
+index 06f35bb5fb70697d4c063209c33b99198f02f967..ec273dfc9bdf7abcbc5138c911a6be8825ce83d1 100644
+--- a/chrome/browser/stainless_search/search_page.cc
++++ b/chrome/browser/stainless_search/search_page.cc
+@@ -40,7 +40,13 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   <label for="searxng">Address of your own SearXNG instance</label>
+   <input id="searxng" type="url" maxlength="2048" spellcheck="false"
+       placeholder="https://searx.example/">
++  <p id="nearby" hidden>This instance is on your computer or in your network, so
++  search engines still see your own network address, unless the instance sends
++  its searches through a VPN or Tor.
++  <a href="https://github.com/stainless-browser/searxng-gluetun"
++      target="_blank" rel="noreferrer noopener">How to set that up</a>.</p>
+   <button id="save" type="button">Save</button>
++  <button id="test" type="button">Test the instance</button>
+   <p id="saved" role="status" aria-live="polite"></p>
+   <button id="confirm" type="button" hidden>Use these sources</button>
+   <p>Each enabled source receives the query text and fixed result options,
+@@ -49,7 +55,13 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   is followed. A query can itself identify you. Results are merged by rank
+   only: there is no search profile, and Stainless keeps no query log.</p>
+   <p>A SearXNG instance forwards your query to the engines its operator
+-  enabled. Use one you run or trust, with its JSON format enabled.</p>
++  enabled. Use one you run or trust, with its JSON format enabled. The test
++  asks the instance for its name and whether it gives JSON. It sends no
++  search.</p>
++  <p>You have no instance yet? <a
++      href="https://github.com/stainless-browser/searxng-gluetun"
++      target="_blank" rel="noreferrer noopener">searxng-gluetun</a> runs one on
++  this Mac with Docker and sends its searches through Tor or your VPN.</p>
+ </details>
+ </main>
+ <script type="module" src="search.js"></script>
+@@ -81,7 +93,7 @@ details { margin-top: 1.5rem; }
+ details label { display: block; margin-top: .75rem; }
+ details input[type=text], details input[type=url] { font: inherit;
+   padding: .3rem .5rem; max-width: 100%; width: 24rem; }
+-#save, #confirm { margin-top: .75rem; }
++#save, #test, #confirm { margin-top: .75rem; }
+ section { border: 1px solid; border-radius: .5rem; padding: 0 1rem; }
+ )CSS";
+ 
+@@ -98,9 +110,33 @@ const failures = {
+   http_error: 'answered with an error',
+   network_error: 'could not be reached',
+   malformed: 'sent a response that could not be read',
++  engines_failed: 'found nothing, but not all of its engines answered',
+   cancelled: 'was stopped',
+ };
+ 
++const problems = {
++  unreachable: 'Nothing answers at that address. Is the instance running?',
++  timeout: 'The instance did not answer within 8 seconds.',
++  proxy: 'The proxy of this profile could not reach the instance. For an ' +
++      'instance on this computer, add its address to the sites that skip ' +
++      'the proxy.',
++  bad_certificate: 'The connection is not secure: Stainless does not accept ' +
++      'the certificate of that address.',
++  redirected: 'The instance sends requests on to another address. Enter that ' +
++      'one instead.',
++  needs_sign_in: 'That address asks for a sign-in, which Stainless Search ' +
++      'does not send.',
++  rate_limited: 'The instance refuses requests because it got too many, or ' +
++      'because it takes Stainless for a bot. If it is yours, look at its ' +
++      'limiter setting.',
++  not_searxng: 'That address answers, but not like a SearXNG instance.',
++  json_off: 'This is a SearXNG instance, but it does not give results as ' +
++      'JSON. If it is yours, add json to search.formats in settings.yml and ' +
++      'restart it.',
++  unexpected_answer: 'The instance answered in a way that Stainless does not ' +
++      'expect.',
++};
++
+ function element(tag, text, className) {
+   const node = document.createElement(tag);
+   if (text) node.textContent = text;
+@@ -141,6 +177,7 @@ function renderSources(state) {
+   }));
+   $('language').value = state.language;
+   $('searxng').value = state.searxng;
++  $('nearby').hidden = !state.nearby;
+   $('review').hidden = state.reviewed;
+   $('confirm').hidden = state.reviewed;
+   if (!state.reviewed) $('settings').open = true;
+@@ -172,10 +209,13 @@ function renderReports(response) {
+   $('reports').replaceChildren(...response.reports.map(report => {
+     const failed = report.status in failures;
+     const text = failed ? report.name + ' ' + failures[report.status] +
+-        (report.httpStatus ? ' (HTTP ' + report.httpStatus + ')' : '') :
++        (report.httpStatus && report.httpStatus !== 200 ?
++            ' (HTTP ' + report.httpStatus + ')' : '') :
+         report.name + ': ' + report.results +
+         (report.results === 1 ? ' result' : ' results');
+-    const item = element('li', text + '. ', failed ? 'failed' : '');
++    const silent = report.silentEngines.length ?
++        '. No answer from ' + report.silentEngines.join(', ') : '';
++    const item = element('li', text + silent + '. ', failed ? 'failed' : '');
+     item.dataset.source = report.id;
+     item.dataset.status = report.status;
+     item.append(link(report.original, 'Open this search at ' + report.name));
+@@ -246,6 +286,25 @@ $('save').addEventListener('click', async () => {
+   $('saved').textContent = reply.error || 'Saved.';
+   renderSources(reply.state);
+ });
++$('test').addEventListener('click', async () => {
++  $('test').disabled = true;
++  $('saved').textContent = 'Testing...';
++  try {
++    const reply = await sendWithPromise('testInstance', $('searxng').value);
++    if (reply.error) {
++      $('saved').textContent = reply.error;
++      return;
++    }
++    $('nearby').hidden = !reply.nearby;
++    $('saved').textContent = reply.problem === 'none' ?
++        'It works: ' + (reply.name || 'SearXNG') + ', version ' +
++            reply.version + '.' :
++        problems[reply.problem] +
++            (reply.httpStatus ? ' (HTTP ' + reply.httpStatus + ')' : '');
++  } finally {
++    $('test').disabled = false;
++  }
++});
+ $('confirm').addEventListener('click', async () => {
+   renderSources(await sendWithPromise('confirmSources'));
+   search();
+diff --git a/chrome/browser/stainless_search/search_request.cc b/chrome/browser/stainless_search/search_request.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..250569e3a107450b558d08e5d6337c84b6bb822f
+--- /dev/null
++++ b/chrome/browser/stainless_search/search_request.cc
+@@ -0,0 +1,25 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_search/search_request.h"
++
++#include "net/base/load_flags.h"
++#include "net/http/http_request_headers.h"
++#include "net/url_request/referrer_policy.h"
++#include "services/network/public/mojom/fetch_api.mojom.h"
++#include "url/gurl.h"
++
++namespace stainless_search {
++
++std::unique_ptr<network::ResourceRequest> BareRequest(const GURL& url) {
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = url;
++  request->method = net::HttpRequestHeaders::kGetMethod;
++  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++  request->load_flags = net::LOAD_DISABLE_CACHE;
++  request->referrer_policy = net::ReferrerPolicy::NO_REFERRER;
++  request->headers.SetHeader(net::HttpRequestHeaders::kAccept,
++                             "application/json");
++  return request;
++}
++
++}  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/search_request.h b/chrome/browser/stainless_search/search_request.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5641ac4d10e3265b9da715d70cf2fc9ef70a6107
+--- /dev/null
++++ b/chrome/browser/stainless_search/search_request.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_REQUEST_H_
++#define CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_REQUEST_H_
++
++#include <memory>
++
++#include "services/network/public/cpp/resource_request.h"
++
++class GURL;
++
++namespace stainless_search {
++
++// A request for JSON without cookies, stored credentials, a referrer or a cache
++// entry.
++std::unique_ptr<network::ResourceRequest> BareRequest(const GURL& url);
++
++}  // namespace stainless_search
++
++#endif  // CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_REQUEST_H_
+diff --git a/chrome/browser/stainless_search/search_types.cc b/chrome/browser/stainless_search/search_types.cc
+index 4871c301edce1c0a310a069908c712e53616c94f..7a671300fffa051d626415931993b5ee3ea9345e 100644
+--- a/chrome/browser/stainless_search/search_types.cc
++++ b/chrome/browser/stainless_search/search_types.cc
+@@ -10,6 +10,8 @@ const char* SourceStatusName(SourceStatus status) {
+       return "ok";
+     case SourceStatus::kNoResults:
+       return "no_results";
++    case SourceStatus::kEnginesFailed:
++      return "engines_failed";
+     case SourceStatus::kTimeout:
+       return "timeout";
+     case SourceStatus::kRateLimited:
+diff --git a/chrome/browser/stainless_search/search_types.h b/chrome/browser/stainless_search/search_types.h
+index f0e9b8f0927453ea4e0231b80a9495b2a5a43bb3..bef222779f2c62f2bff11e9bdbc3910ece5ef4e8 100644
+--- a/chrome/browser/stainless_search/search_types.h
++++ b/chrome/browser/stainless_search/search_types.h
+@@ -15,6 +15,8 @@ namespace stainless_search {
+ enum class SourceStatus {
+   kOk,
+   kNoResults,
++  // Nothing found, but some engines of a SearXNG instance did not answer it.
++  kEnginesFailed,
+   kTimeout,
+   kRateLimited,
+   kAccessDenied,
+@@ -57,6 +59,8 @@ struct SourceReport {
+   SourceStatus status = SourceStatus::kOk;
+   int http_status = 0;
+   size_t results = 0;
++  // Engines of a SearXNG instance that did not answer it.
++  std::vector<std::string> silent_engines;
+   // The source's own results page for the same query.
+   GURL original;
+ };
+diff --git a/chrome/browser/stainless_search/search_ui.cc b/chrome/browser/stainless_search/search_ui.cc
+index d043d005b01c9b9fa34ce373de4dd589f3359eb2..4769955931058368c39ff7c24b8982463b30cddd 100644
+--- a/chrome/browser/stainless_search/search_ui.cc
++++ b/chrome/browser/stainless_search/search_ui.cc
+@@ -12,10 +12,12 @@
+ #include "base/functional/bind.h"
+ #include "base/memory/ref_counted_memory.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/stainless_search/adapters.h"
++#include "chrome/browser/stainless_search/instance_check.h"
+ #include "chrome/browser/stainless_search/search_aggregator.h"
+ #include "chrome/browser/stainless_search/search_page.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
+@@ -33,6 +35,10 @@
+ namespace stainless_search {
+ namespace {
+ 
++constexpr char kBadAddress[] =
++    "the SearXNG address must be an https:// address, or http:// on this "
++    "computer, without sign-in details or a query.";
++
+ bool Failed(SourceStatus status) {
+   return status != SourceStatus::kOk && status != SourceStatus::kNoResults;
+ }
+@@ -71,16 +77,21 @@ base::DictValue OutcomeValue(const SearchAggregator::Outcome& outcome) {
+   size_t failed = 0;
+   for (const auto& report : outcome.reports) {
+     failed += Failed(report.status);
++    base::ListValue silent;
++    for (const auto& engine : report.silent_engines) {
++      silent.Append(engine);
++    }
+     reports.Append(base::DictValue()
+                        .Set("id", report.id)
+                        .Set("name", report.name)
+                        .Set("status", SourceStatusName(report.status))
+                        .Set("httpStatus", report.http_status)
+                        .Set("results", static_cast<int>(report.results))
++                       .Set("silentEngines", std::move(silent))
+                        .Set("original", report.original.spec()));
+   }
+   // Every source failing is a failed search, never an empty result.
+-  const char* state = !outcome.results.empty()        ? "results"
++  const char* state = !outcome.results.empty()           ? "results"
+                       : failed == outcome.reports.size() ? "all_failed"
+                                                          : "no_results";
+   return base::DictValue()
+@@ -100,6 +111,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+     Register("confirmSources", &SearchHandler::ConfirmSources);
+     Register("setSource", &SearchHandler::SetSource);
+     Register("saveSettings", &SearchHandler::SaveSettings);
++    Register("testInstance", &SearchHandler::TestInstance);
+     Register("search", &SearchHandler::Search);
+     Register("stop", &SearchHandler::Stop);
+   }
+@@ -107,6 +119,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+   void OnJavascriptDisallowed() override {
+     aggregator_.reset();
+     callback_.reset();
++    check_.reset();
+     weak_.InvalidateWeakPtrs();
+   }
+ 
+@@ -120,7 +133,15 @@ class SearchHandler final : public content::WebUIMessageHandler {
+ 
+   PrefService* prefs() { return Profile::FromWebUI(web_ui())->GetPrefs(); }
+ 
++  scoped_refptr<network::SharedURLLoaderFactory> LoaderFactory() {
++    return Profile::FromWebUI(web_ui())
++        ->GetDefaultStoragePartition()
++        ->GetURLLoaderFactoryForBrowserProcess();
++  }
++
+   base::DictValue State() {
++    const auto instance =
++        NormalizeSearxngBase(prefs()->GetString(kSearxngUrlPref));
+     base::ListValue sources;
+     for (const auto& setting : SourceSettings(*prefs())) {
+       sources.Append(base::DictValue()
+@@ -134,6 +155,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+         .Set("reviewed", prefs()->GetBoolean(kSourcesReviewedPref))
+         .Set("language", prefs()->GetString(kWikiLanguagePref))
+         .Set("searxng", prefs()->GetString(kSearxngUrlPref))
++        .Set("nearby", instance && IsNearbyInstance(*instance))
+         .Set("sources", std::move(sources));
+   }
+ 
+@@ -180,16 +202,44 @@ class SearchHandler final : public content::WebUIMessageHandler {
+     if (!IsValidWikiLanguage(language)) {
+       error = "Not saved: use a Wikimedia language code such as en or it.";
+     } else if (!address.empty() && !instance) {
+-      error =
+-          "Not saved: the SearXNG address must be an https:// address, or "
+-          "http:// on this computer, without sign-in details or a query.";
++      error = base::StrCat({"Not saved: ", kBadAddress});
+     } else {
+       prefs()->SetString(kWikiLanguagePref, language);
+       prefs()->SetString(kSearxngUrlPref, instance ? instance->spec() : "");
+     }
+     ResolveJavascriptCallback(
+-        args[0],
+-        base::DictValue().Set("error", error).Set("state", State()));
++        args[0], base::DictValue().Set("error", error).Set("state", State()));
++  }
++
++  // Checks the address in the field, saved or not.
++  void TestInstance(const base::ListValue& args) {
++    if (args.size() != 2 || !args[1].is_string()) {
++      return;
++    }
++    AllowJavascript();
++    const auto instance = NormalizeSearxngBase(args[1].GetString());
++    if (!instance) {
++      ResolveJavascriptCallback(
++          args[0], base::DictValue().Set(
++                       "error", base::StrCat({"Not tested: ", kBadAddress})));
++      return;
++    }
++    // Only one runs. The page does not hear from the one before.
++    check_ = std::make_unique<InstanceCheck>(
++        LoaderFactory(), *instance,
++        base::BindOnce(&SearchHandler::Tested, weak_.GetWeakPtr(),
++                       args[0].Clone(), IsNearbyInstance(*instance)));
++  }
++
++  void Tested(base::Value callback, bool nearby, InstanceCheck::Report report) {
++    check_.reset();
++    ResolveJavascriptCallback(
++        callback, base::DictValue()
++                      .Set("problem", InstanceProblemName(report.problem))
++                      .Set("httpStatus", report.http_status)
++                      .Set("name", report.name)
++                      .Set("version", report.version)
++                      .Set("nearby", nearby));
+   }
+ 
+   void Search(const base::ListValue& args) {
+@@ -211,15 +261,13 @@ class SearchHandler final : public content::WebUIMessageHandler {
+       refusal = "no_sources";
+     }
+     if (refusal) {
+-      ResolveJavascriptCallback(args[0], base::DictValue().Set("state", refusal));
++      ResolveJavascriptCallback(args[0],
++                                base::DictValue().Set("state", refusal));
+       return;
+     }
+     callback_ = args[0].Clone();
+     aggregator_ = std::make_unique<SearchAggregator>(
+-        Profile::FromWebUI(web_ui())
+-            ->GetDefaultStoragePartition()
+-            ->GetURLLoaderFactoryForBrowserProcess(),
+-        query, std::move(sources),
++        LoaderFactory(), query, std::move(sources),
+         base::BindOnce(&SearchHandler::Finished, weak_.GetWeakPtr()));
+   }
+ 
+@@ -243,6 +291,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+ 
+   std::unique_ptr<SearchAggregator> aggregator_;
+   std::optional<base::Value> callback_;
++  std::unique_ptr<InstanceCheck> check_;
+   base::WeakPtrFactory<SearchHandler> weak_{this};
+ };
+ 
+diff --git a/chrome/browser/stainless_search/search_unittest.cc b/chrome/browser/stainless_search/search_unittest.cc
+index 108b1a84b78df9aadb931f6894a140dd533bc95c..ab6513308b8727006cf78d6a4466d4bbb700b13a 100644
+--- a/chrome/browser/stainless_search/search_unittest.cc
++++ b/chrome/browser/stainless_search/search_unittest.cc
+@@ -8,9 +8,11 @@
+ #include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/test/bind.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_future.h"
+ #include "chrome/browser/stainless_search/adapters.h"
++#include "chrome/browser/stainless_search/instance_check.h"
+ #include "chrome/browser/stainless_search/result_merger.h"
+ #include "chrome/browser/stainless_search/search_aggregator.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
+@@ -106,12 +108,18 @@ TEST(StainlessSearchUrlTest, RemovesOnlyTrackingParameters) {
+ TEST(StainlessSearchUrlTest, UnwrapsOnlyKnownRedirectLinks) {
+   const GURL target("https://news.example/varnel?id=7");
+   for (const char* wrapped : {
+-           "https://www.google.com/url?sa=t&q=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7&usg=x",
+-           "https://google.com/url?url=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7",
+-           "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7&rut=abc",
+-           "https://www.bing.com/ck/a?p=x&u=a1aHR0cHM6Ly9uZXdzLmV4YW1wbGUvdmFybmVsP2lkPTc&ntb=1",
+-           "https://www.youtube.com/redirect?event=x&q=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7",
+-           "https://l.facebook.com/l.php?u=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7&h=x",
++           "https://www.google.com/"
++           "url?sa=t&q=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7&usg=x",
++           "https://google.com/"
++           "url?url=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7",
++           "https://duckduckgo.com/l/"
++           "?uddg=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7&rut=abc",
++           "https://www.bing.com/ck/"
++           "a?p=x&u=a1aHR0cHM6Ly9uZXdzLmV4YW1wbGUvdmFybmVsP2lkPTc&ntb=1",
++           "https://www.youtube.com/"
++           "redirect?event=x&q=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7",
++           "https://l.facebook.com/"
++           "l.php?u=https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7&h=x",
+        }) {
+     const auto unwrapped = UnwrapRedirect(GURL(wrapped));
+     ASSERT_TRUE(unwrapped) << wrapped;
+@@ -123,22 +131,24 @@ TEST(StainlessSearchUrlTest, UnwrapsOnlyKnownRedirectLinks) {
+            "https://www.google.com/search?q=https%3A%2F%2Fnews.example%2F",
+            "https://duckduckgo.com/?q=https%3A%2F%2Fnews.example%2F",
+            // Look-alike hosts and paths.
+-           "https://google.com.attacker.example/url?q=https%3A%2F%2Fnews.example%2F",
++           "https://google.com.attacker.example/"
++           "url?q=https%3A%2F%2Fnews.example%2F",
+            "https://attacker.example/l/?uddg=https%3A%2F%2Fnews.example%2F",
+            "https://duckduckgo.com/l/extra?uddg=https%3A%2F%2Fnews.example%2F",
+            // Destinations that are not plain web addresses.
+            "https://www.google.com/url?q=javascript%3Aalert(1)",
+            "https://www.google.com/url?q=%2Frelative",
+-           "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fuser%3Asecret%40login.example%2F",
++           "https://duckduckgo.com/l/"
++           "?uddg=https%3A%2F%2Fuser%3Asecret%40login.example%2F",
+            "https://www.bing.com/ck/a?u=aHR0cHM6Ly9uZXdzLmV4YW1wbGUv",
+            "https://www.bing.com/ck/a?u=a1!!!!",
+        }) {
+     EXPECT_FALSE(UnwrapRedirect(GURL(kept))) << kept;
+   }
+ 
+-  const auto cleaned = CleanResultUrl(GURL(
+-      "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fnews.example%2Fvarnel"
+-      "%3Futm_source%3Dfeed%26id%3D7&rut=abc"));
++  const auto cleaned = CleanResultUrl(
++      GURL("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fnews.example%2Fvarnel"
++           "%3Futm_source%3Dfeed%26id%3D7&rut=abc"));
+   EXPECT_EQ(target, cleaned.url);
+   EXPECT_EQ("duckduckgo.com", cleaned.unwrapped_from);
+   EXPECT_EQ((std::vector<std::string>{"utm_source"}), cleaned.removed);
+@@ -220,17 +230,33 @@ TEST(StainlessSearchAdapterTest, EmptyAndBrokenResponsesAreDifferent) {
+         << broken;
+   }
+   // Entries were listed but none is usable: broken, not empty.
+-  EXPECT_EQ(SourceStatus::kMalformed,
+-            ParseResponse(Searx(), Json(R"({"results":[{"url":"x"}]})")).status);
++  EXPECT_EQ(
++      SourceStatus::kMalformed,
++      ParseResponse(Searx(), Json(R"({"results":[{"url":"x"}]})")).status);
+   EXPECT_EQ(SourceStatus::kRateLimited,
+             ParseResponse(Wiki(), Json(R"({"error":{"code":"ratelimited"}})"))
+                 .status);
+   EXPECT_EQ(SourceStatus::kAccessDenied,
+             ParseResponse(Wiki(), Json(R"({"error":{"code":"readapidenied"}})"))
+                 .status);
+-  EXPECT_EQ(SourceStatus::kMalformed,
+-            ParseResponse(Wiki(), Json(R"({"error":{"code":"badvalue"}})"))
+-                .status);
++  EXPECT_EQ(
++      SourceStatus::kMalformed,
++      ParseResponse(Wiki(), Json(R"({"error":{"code":"badvalue"}})")).status);
++}
++
++TEST(StainlessSearchAdapterTest, NamesTheEnginesThatDidNotAnswer) {
++  auto parsed = ParseResponse(Searx(), Json(R"json({"results":[
++      {"url":"https://one.example/","title":"One"}],"unresponsive_engines":[
++      ["<b>alpha</b>","timeout"],["beta","CAPTCHA"],[],"gamma",[7]]})json"));
++  // The others found something.
++  EXPECT_EQ(SourceStatus::kOk, parsed.status);
++  EXPECT_EQ((std::vector<std::string>{"alpha", "beta"}), parsed.silent_engines);
++  parsed = ParseResponse(
++      Searx(), Json(R"({"results":[],"unresponsive_engines":[["beta",""]]})"));
++  EXPECT_EQ(SourceStatus::kEnginesFailed, parsed.status);
++  parsed = ParseResponse(Searx(),
++                         Json(R"({"results":[],"unresponsive_engines":[]})"));
++  EXPECT_EQ(SourceStatus::kNoResults, parsed.status);
+ }
+ 
+ TEST(StainlessSearchAdapterTest, BoundsResultsAndText) {
+@@ -270,9 +296,9 @@ TEST(StainlessSearchAdapterTest, ClassifiesTransportFailures) {
+ TEST(StainlessSearchAdapterTest, ValidatesUserSettings) {
+   EXPECT_EQ("https://searx.example/",
+             NormalizeSearxngBase(" https://searx.example ")->spec());
+-  EXPECT_EQ("https://searx.example/private/",
+-            NormalizeSearxngBase("https://searx.example/private/search")
+-                ->spec());
++  EXPECT_EQ(
++      "https://searx.example/private/",
++      NormalizeSearxngBase("https://searx.example/private/search")->spec());
+   EXPECT_EQ("http://127.0.0.1:8888/",
+             NormalizeSearxngBase("http://127.0.0.1:8888")->spec());
+   EXPECT_EQ("http://localhost:8080/",
+@@ -324,9 +350,9 @@ TEST(StainlessSearchMergerTest, MergesDuplicatesWithAttribution) {
+ 
+ TEST(StainlessSearchMergerTest, OrderIsDeterministicAndBounded) {
+   auto first = Response("a", {"https://one.example/", "https://two.example/"});
+-  auto second = Response("b", {"https://three.example/",
+-                               "https://one.example/?utm_campaign=x",
+-                               "https://one.example"});
++  auto second = Response(
++      "b", {"https://three.example/", "https://one.example/?utm_campaign=x",
++            "https://one.example"});
+   const auto merged = MergeResults({first, second});
+   ASSERT_EQ(3u, merged.size());
+   EXPECT_EQ("https://one.example/", merged[0].url.spec());
+@@ -492,6 +518,9 @@ TEST_F(StainlessSearchAggregatorTest, ReportsEachFailureWithoutHidingIt) {
+            Case{net::HTTP_OK, "<html>Are you a robot?</html>",
+                 SourceStatus::kMalformed},
+            Case{net::HTTP_OK, R"({"results":[]})", SourceStatus::kNoResults},
++           Case{net::HTTP_OK,
++                R"({"results":[],"unresponsive_engines":[["alpha","denied"]]})",
++                SourceStatus::kEnginesFailed},
+        }) {
+     factory_.ClearResponses();
+     factory_.AddResponse(WikiRequest(), kWikiBody);
+@@ -508,10 +537,9 @@ TEST_F(StainlessSearchAggregatorTest, ReportsEachFailureWithoutHidingIt) {
+ }
+ 
+ TEST_F(StainlessSearchAggregatorTest, NetworkFailureIsNotAnEmptyResult) {
+-  factory_.AddResponse(GURL(WikiRequest()), network::mojom::URLResponseHead::New(),
+-                       "",
+-                       network::URLLoaderCompletionStatus(
+-                           net::ERR_INTERNET_DISCONNECTED));
++  factory_.AddResponse(
++      GURL(WikiRequest()), network::mojom::URLResponseHead::New(), "",
++      network::URLLoaderCompletionStatus(net::ERR_INTERNET_DISCONNECTED));
+   auto search = Start({Wiki()});
+   const auto outcome = outcome_.Take();
+   ASSERT_EQ(1u, outcome.reports.size());
+@@ -526,9 +554,9 @@ TEST_F(StainlessSearchAggregatorTest, DoesNotFollowRedirects) {
+   redirect.new_url = GURL("https://elsewhere.example/collect");
+   network::TestURLLoaderFactory::Redirects redirects;
+   redirects.emplace_back(redirect, network::mojom::URLResponseHead::New());
+-  factory_.AddResponse(GURL(SearxRequest()),
+-                       network::CreateURLResponseHead(net::HTTP_OK), kSearxBody,
+-                       network::URLLoaderCompletionStatus(), std::move(redirects));
++  factory_.AddResponse(
++      GURL(SearxRequest()), network::CreateURLResponseHead(net::HTTP_OK),
++      kSearxBody, network::URLLoaderCompletionStatus(), std::move(redirects));
+   auto search = Start({Searx()});
+   const auto outcome = outcome_.Take();
+   ASSERT_EQ(1u, outcome.reports.size());
+@@ -581,5 +609,165 @@ TEST_F(StainlessSearchAggregatorTest, NoSourcesMeansNoRequests) {
+   EXPECT_TRUE(outcome.results.empty());
+ }
+ 
++constexpr char kConfig[] = R"json({"instance_name":"<i>Synthetic</i> search",
++  "version":"2026.12.26","engines":[{"name":"alpha"}]})json";
++
++class StainlessSearchInstanceTest : public testing::Test {
++ protected:
++  static void SetUpTestSuite() { mojo::core::Init(); }
++
++  StainlessSearchInstanceTest() {
++    factory_.SetInterceptor(base::BindLambdaForTesting(
++        [this](const network::ResourceRequest& request) {
++          requests_.push_back(request);
++        }));
++  }
++
++  std::unique_ptr<InstanceCheck> Start() {
++    return std::make_unique<InstanceCheck>(factory_.GetSafeWeakWrapper(),
++                                           Searx().base, report_.GetCallback());
++  }
++  InstanceCheck::Report Check() {
++    const auto check = Start();
++    return report_.Take();
++  }
++  void Fail(const std::string& url, net::Error error) {
++    factory_.AddResponse(GURL(url), network::mojom::URLResponseHead::New(), "",
++                         network::URLLoaderCompletionStatus(error));
++  }
++
++  const std::string config_ = "https://searx.example/private/config";
++  const std::string search_ =
++      "https://searx.example/private/search?format=json";
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  network::TestURLLoaderFactory factory_;
++  std::vector<network::ResourceRequest> requests_;
++  base::test::TestFuture<InstanceCheck::Report> report_;
++};
++
++TEST_F(StainlessSearchInstanceTest, WorksWithoutSendingASearch) {
++  factory_.AddResponse(config_, kConfig);
++  factory_.AddResponse(search_, R"({"error": "No query"})",
++                       net::HTTP_BAD_REQUEST);
++  const auto report = Check();
++  EXPECT_EQ(InstanceProblem::kNone, report.problem);
++  EXPECT_EQ("Synthetic search", report.name);
++  EXPECT_EQ("2026.12.26", report.version);
++  ASSERT_EQ(2u, requests_.size());
++  EXPECT_EQ(config_, requests_[0].url.spec());
++  EXPECT_EQ(search_, requests_[1].url.spec());
++  for (const auto& request : requests_) {
++    EXPECT_EQ(network::mojom::CredentialsMode::kOmit, request.credentials_mode);
++    EXPECT_TRUE(request.referrer.is_empty());
++    EXPECT_FALSE(request.request_body);
++  }
++}
++
++TEST_F(StainlessSearchInstanceTest, SaysWhatTheFirstAnswerMeans) {
++  struct Case {
++    net::HttpStatusCode code;
++    const char* body;
++    InstanceProblem expected;
++  };
++  for (const auto& test : {
++           Case{net::HTTP_UNAUTHORIZED, "", InstanceProblem::kNeedsSignIn},
++           Case{net::HTTP_PROXY_AUTHENTICATION_REQUIRED, "",
++                InstanceProblem::kProxy},
++           Case{net::HTTP_TOO_MANY_REQUESTS, "", InstanceProblem::kRateLimited},
++           Case{net::HTTP_BAD_GATEWAY, "", InstanceProblem::kUnexpectedAnswer},
++           Case{net::HTTP_NOT_FOUND, "", InstanceProblem::kNotSearxng},
++           Case{net::HTTP_OK, "<html>", InstanceProblem::kNotSearxng},
++           Case{net::HTTP_OK, "[]", InstanceProblem::kNotSearxng},
++           Case{net::HTTP_OK, R"({"version":"1"})",
++                InstanceProblem::kNotSearxng},
++           Case{net::HTTP_OK, R"({"engines":[]})",
++                InstanceProblem::kNotSearxng},
++       }) {
++    requests_.clear();
++    factory_.AddResponse(config_, test.body, test.code);
++    const auto report = Check();
++    EXPECT_EQ(test.expected, report.problem) << test.code << test.body;
++    EXPECT_EQ(test.code, report.http_status);
++    EXPECT_EQ(1u, requests_.size());
++  }
++}
++
++TEST_F(StainlessSearchInstanceTest, SaysWhatTheSecondAnswerMeans) {
++  factory_.AddResponse(config_, kConfig);
++  for (const auto& [code, expected] :
++       std::vector<std::pair<net::HttpStatusCode, InstanceProblem>>{
++           {net::HTTP_FORBIDDEN, InstanceProblem::kJsonOff},
++           {net::HTTP_TOO_MANY_REQUESTS, InstanceProblem::kRateLimited},
++           {net::HTTP_OK, InstanceProblem::kUnexpectedAnswer},
++           {net::HTTP_NOT_FOUND, InstanceProblem::kUnexpectedAnswer}}) {
++    factory_.AddResponse(search_, "", code);
++    const auto report = Check();
++    EXPECT_EQ(expected, report.problem) << code;
++    EXPECT_EQ(code, report.http_status);
++  }
++}
++
++TEST_F(StainlessSearchInstanceTest, SaysWhyThereIsNoConnection) {
++  for (const auto& [error, expected] :
++       std::vector<std::pair<net::Error, InstanceProblem>>{
++           {net::ERR_CONNECTION_REFUSED, InstanceProblem::kUnreachable},
++           {net::ERR_NAME_NOT_RESOLVED, InstanceProblem::kUnreachable},
++           {net::ERR_CERT_AUTHORITY_INVALID, InstanceProblem::kBadCertificate},
++           {net::ERR_SSL_PROTOCOL_ERROR, InstanceProblem::kBadCertificate},
++           {net::ERR_PROXY_CONNECTION_FAILED, InstanceProblem::kProxy},
++           {net::ERR_SOCKS_CONNECTION_FAILED, InstanceProblem::kProxy}}) {
++    Fail(config_, error);
++    const auto report = Check();
++    EXPECT_EQ(expected, report.problem) << error;
++    EXPECT_EQ(0, report.http_status);
++  }
++}
++
++TEST_F(StainlessSearchInstanceTest, DoesNotFollowRedirects) {
++  net::RedirectInfo redirect;
++  redirect.status_code = 301;
++  redirect.new_url = GURL("https://elsewhere.example/config");
++  network::TestURLLoaderFactory::Redirects redirects;
++  redirects.emplace_back(redirect, network::mojom::URLResponseHead::New());
++  factory_.AddResponse(
++      GURL(config_), network::CreateURLResponseHead(net::HTTP_OK), kConfig,
++      network::URLLoaderCompletionStatus(), std::move(redirects));
++  const auto report = Check();
++  EXPECT_EQ(InstanceProblem::kRedirected, report.problem);
++  EXPECT_EQ(301, report.http_status);
++  EXPECT_EQ(1u, requests_.size());
++}
++
++TEST_F(StainlessSearchInstanceTest, StopsWaiting) {
++  auto check = Start();
++  environment_.FastForwardBy(InstanceCheck::kTimeout - base::Seconds(1));
++  EXPECT_FALSE(report_.IsReady());
++  environment_.FastForwardBy(base::Seconds(2));
++  EXPECT_EQ(InstanceProblem::kTimeout, report_.Take().problem);
++
++  check = Start();
++  EXPECT_EQ(1, factory_.NumPending());
++  check.reset();
++  environment_.RunUntilIdle();
++  EXPECT_EQ(0, factory_.NumPending());
++  EXPECT_FALSE(report_.IsReady());
++}
++
++TEST(StainlessSearchNearbyTest, KnowsAddressesOfTheOwnNetwork) {
++  for (const char* near :
++       {"http://127.0.0.1:21010/", "http://localhost/", "http://[::1]/",
++        "https://192.168.1.4/", "https://10.0.0.2/", "https://[fd00::1]/",
++        "https://100.100.1.2/", "https://nas/", "https://nas.local/",
++        "https://search.home.arpa/", "https://search.lan/"}) {
++    EXPECT_TRUE(IsNearbyInstance(GURL(near))) << near;
++  }
++  for (const char* far :
++       {"https://searx.example/", "https://9.9.9.9/", "https://[2620:fe::fe]/",
++        "https://local.example/", "https://notlocal.example/"}) {
++    EXPECT_FALSE(IsNearbyInstance(GURL(far))) << far;
++  }
++}
++
+ }  // namespace
+ }  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/url_cleaner.cc b/chrome/browser/stainless_search/url_cleaner.cc
+index c69246a2e39f6e4271a6fb2fd6ab2e3daf047041..3e5ee66459d307733e12f94e9e8d18a102add2f7 100644
+--- a/chrome/browser/stainless_search/url_cleaner.cc
++++ b/chrome/browser/stainless_search/url_cleaner.cc
+@@ -16,11 +16,10 @@ namespace {
+ // Widely documented campaign and click identifiers. Names are matched exactly
+ // and case-insensitively; "utm_" is the only prefix rule.
+ constexpr auto kTrackingParameters = std::to_array<std::string_view>({
+-    "_hsenc",    "_hsmi",     "dclid",        "fbclid",      "gbraid",
+-    "gclid",     "gclsrc",    "igshid",       "mc_cid",      "mc_eid",
+-    "mkt_tok",   "msclkid",   "oly_anon_id",  "oly_enc_id",  "s_cid",
+-    "srsltid",   "twclid",    "vero_conv",    "vero_id",     "wbraid",
+-    "wickedid",  "yclid",
++    "_hsenc",      "_hsmi",      "dclid",    "fbclid",  "gbraid",  "gclid",
++    "gclsrc",      "igshid",     "mc_cid",   "mc_eid",  "mkt_tok", "msclkid",
++    "oly_anon_id", "oly_enc_id", "s_cid",    "srsltid", "twclid",  "vero_conv",
++    "vero_id",     "wbraid",     "wickedid", "yclid",
+ });
+ 
+ struct RedirectRule {

@@ -44,6 +44,39 @@ Adding a source means adding an adapter in
 `chrome/browser/stainless_search/adapters.cc` (request address, response parser) and an entry
 in `search_prefs.cc`. No source is added without a row in the table above.
 
+## Set up SearXNG
+
+1. Run an instance, or use one you trust. [searxng-gluetun](https://github.com/stainless-browser/searxng-gluetun)
+   runs one on your Mac with Docker, with JSON on. Its searches leave only through Tor or your own VPN, and fail if that
+   connection drops.
+2. Open `stainless://search`, then **Sources and privacy**, and enter the address. For searxng-gluetun it is
+   `http://127.0.0.1:21010`.
+3. Choose **Test the instance**, then **Save**.
+4. Turn off Wikipedia and Wiktionary if they should not see your address: Stainless asks them directly.
+
+If the profile uses a proxy, let `127.0.0.1` skip it.
+
+**Test the instance** asks for `/config` and then for `/search?format=json` without a query, which SearXNG refuses with
+HTTP 400 if JSON is on and with 403 if it is off. So no search is sent, to nobody. It names what is wrong: nothing answers,
+no answer in 8 seconds, the profile's proxy, the certificate, a redirect, a sign-in, too many requests, not a SearXNG
+instance, or JSON is off.
+
+### What SearXNG hides
+
+Search engines get no cookies, sign-ins or browser fingerprint from you, but always the full query. Whether they see your
+address depends on where the instance runs:
+
+| Instance | Address the engines see | Who shares it |
+| --- | --- | --- |
+| On your Mac or at home | Yours | Your household |
+| At home, through a VPN | The VPN's | Its other customers on that server |
+| At home, through Tor | A Tor exit | Other Tor users |
+| On your own server | The server's | Nobody else, if only you search there |
+| A busy shared one | The instance's | Its other users, but whoever runs it can read your searches |
+
+The page reminds you of this if the instance is on this Mac or in your network. None of this is anonymity: a query can
+identify you.
+
 ## What each source receives
 
 One `GET` request per enabled source per submitted query. Nothing is sent while you type.
@@ -67,7 +100,7 @@ that without a proxy, and Stainless does not operate one.
 
 | Technique | Local Stainless Search | With your own SearXNG instance | With Tor ([#14](https://github.com/stainless-browser/stainless/issues/14), not implemented) |
 | --- | --- | --- | --- |
-| Source sees the proxy, not you | No: each source sees your address | Engines see the instance; the instance operator sees you | Sources would see an exit relay |
+| Source sees the proxy, not you | No: each source sees your address | Only if the instance has [another address](#what-searxng-hides) than you; its operator sees you | Sources would see an exit relay |
 | No unique identifiers passed | Yes for cookies, sign-ins and referrer; the address remains | Same toward the instance | Not available yet |
 | Only generic browser information | The ordinary user agent and language headers are sent | The instance chooses what it forwards | Not available yet |
 | Random nearby location | No location is sent at all | No location is sent by Stainless | Not available yet |
@@ -138,6 +171,9 @@ make up for one.
 | Nothing was sent | No source is on and set up, or the source list is not confirmed yet |
 | Search stopped | You pressed Stop; running requests were cancelled |
 
+A SearXNG instance names the engines that did not answer it, and the page lists them. If it found nothing and some engines
+did not answer, that counts as a failure, not as no results.
+
 Per-source reasons: no answer in 8 seconds, rate limit (HTTP 429 or the API's `ratelimited`
 error), refusal (HTTP 401, 403, 407, 451 or a denied API error), refused redirect, other HTTP
 error, network failure, and an unreadable response. A CAPTCHA or other challenge page is not
@@ -194,13 +230,14 @@ use synthetic data only and contact no real source.
 - `stainless_privacy_unittests --gtest_filter='StainlessSearch*'`: cleanup, deduplication,
   ranking, both adapters, settings validation, request contents, failures, redirects,
   timeout, size limit and cancellation.
+- The headless smoke tests three addresses of a synthetic instance and searches there, with Wikipedia off.
 - `stainless_command_palette_tests --gtest_filter='StainlessSearchBrowserTest.*'`, in an
   [isolated VM](build-macos.md#native-macos-gui-test-isolation): the confirmation gate, request headers and
   absence of cookies seen by local test servers, disabled and unconfigured sources, every
   failure state, Stop, settings validation, the address bar flow and the summary evidence.
   All 8 pass, and the complete `Stainless*` suite passes with them (166 tests).
 
-All 23 unit tests pass.
+All 23 unit tests passed then.
 
 ### Live check
 
