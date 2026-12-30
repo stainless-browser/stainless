@@ -1,0 +1,1142 @@
+diff --git a/chrome/browser/stainless_search/BUILD.gn b/chrome/browser/stainless_search/BUILD.gn
+index 9452fe8b382e6a86f04ebec22d2871ea1d208e23..aac7e6b7d3a9c2ef7f93c4003eaa54f569877d37 100644
+--- a/chrome/browser/stainless_search/BUILD.gn
++++ b/chrome/browser/stainless_search/BUILD.gn
+@@ -18,16 +18,18 @@ source_set("core") {
+     "search_types.h",
+     "search_url.cc",
+     "search_url.h",
++    "tor.cc",
++    "tor.h",
+     "url_cleaner.cc",
+     "url_cleaner.h",
+   ]
+   public_deps = [
+     "//base",
++    "//net",
+     "//url",
+   ]
+   deps = [
+     "//components/prefs",
+-    "//net",
+     "//net/traffic_annotation",
+     "//services/network/public/cpp",
+     "//services/network/public/mojom",
+@@ -54,21 +56,28 @@ source_set("stainless_search") {
+     "search_page.h",
+     "search_ui.cc",
+     "search_ui.h",
++    "tor_connection.cc",
++    "tor_connection.h",
+   ]
+   public_deps = [
+     ":core",
+     "//base",
+     "//content/public/browser",
++    "//mojo/public/cpp/bindings",
++    "//net",
+   ]
+   deps = [
+     ":engine",
++    "//chrome/browser/net",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/search_engines",
+     "//chrome/browser/stainless_pages:style",
+     "//components/prefs",
+     "//components/search_engines",
+     "//content/public/common",
++    "//services/cert_verifier/public/mojom",
+     "//services/network/public/cpp",
++    "//services/network/public/mojom",
+   ]
+ }
+ 
+@@ -87,6 +96,7 @@ source_set("unit_tests") {
+     "//net",
+     "//services/network:test_support",
+     "//services/network/public/cpp",
++    "//services/network/public/mojom",
+     "//testing/gtest",
+     "//url",
+   ]
+diff --git a/chrome/browser/stainless_search/adapters.cc b/chrome/browser/stainless_search/adapters.cc
+index 8a5d8040da7ad51cad7c6604d69d9bfe4a1b8875..c9a854844a0b7d810cf8d0ab280d39a1fedfc109 100644
+--- a/chrome/browser/stainless_search/adapters.cc
++++ b/chrome/browser/stainless_search/adapters.cc
+@@ -9,6 +9,7 @@
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/stainless_search/tor.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/url_util.h"
+ 
+@@ -253,7 +254,7 @@ std::optional<GURL> NormalizeSearxngBase(std::string_view input) {
+     return std::nullopt;
+   }
+   if (!url.SchemeIs("https") &&
+-      !(url.SchemeIs("http") && net::IsLocalhost(url))) {
++      !(url.SchemeIs("http") && (net::IsLocalhost(url) || IsOnion(url)))) {
+     return std::nullopt;
+   }
+   std::string path(url.path());
+diff --git a/chrome/browser/stainless_search/instance_check.cc b/chrome/browser/stainless_search/instance_check.cc
+index a1354a0faa41c55400e1540580817e4dfea42bea..23844209016f474274112ce5955d04c2503310f8 100644
+--- a/chrome/browser/stainless_search/instance_check.cc
++++ b/chrome/browser/stainless_search/instance_check.cc
+@@ -48,23 +48,6 @@ constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
+ 
+ constexpr size_t kMaximumNameBytes = 100;
+ 
+-bool IsProxyError(int net_error) {
+-  switch (net_error) {
+-    case net::ERR_PROXY_CONNECTION_FAILED:
+-    case net::ERR_TUNNEL_CONNECTION_FAILED:
+-    case net::ERR_SOCKS_CONNECTION_FAILED:
+-    case net::ERR_SOCKS_CONNECTION_HOST_UNREACHABLE:
+-    case net::ERR_PROXY_AUTH_REQUESTED:
+-    case net::ERR_PROXY_AUTH_UNSUPPORTED:
+-    case net::ERR_PROXY_CERTIFICATE_INVALID:
+-    case net::ERR_NO_SUPPORTED_PROXIES:
+-    case net::ERR_MANDATORY_PROXY_CONFIGURATION_FAILED:
+-      return true;
+-    default:
+-      return false;
+-  }
+-}
+-
+ std::string TextOf(const base::DictValue& config, std::string_view key) {
+   const std::string* text = config.FindString(key);
+   return text ? PlainText(*text, kMaximumNameBytes) : std::string();
+@@ -117,9 +100,11 @@ bool IsNearbyInstance(const GURL& base) {
+ InstanceCheck::InstanceCheck(
+     scoped_refptr<network::SharedURLLoaderFactory> factory,
+     const GURL& base,
++    base::TimeDelta timeout,
+     Callback callback)
+     : factory_(std::move(factory)),
+       base_(base),
++      timeout_(timeout),
+       callback_(std::move(callback)) {
+   Load(base_.Resolve("config"), &InstanceCheck::OnConfig);
+ }
+@@ -129,7 +114,7 @@ InstanceCheck::~InstanceCheck() = default;
+ void InstanceCheck::Load(const GURL& url, Next next) {
+   loader_ =
+       network::SimpleURLLoader::Create(BareRequest(url), kTrafficAnnotation);
+-  loader_->SetTimeoutDuration(kTimeout);
++  loader_->SetTimeoutDuration(timeout_);
+   loader_->SetOnRedirectCallback(
+       base::BindRepeating(&InstanceCheck::OnRedirect, base::Unretained(this)));
+   loader_->DownloadToString(factory_.get(),
+diff --git a/chrome/browser/stainless_search/instance_check.h b/chrome/browser/stainless_search/instance_check.h
+index 483e7075d84f518f94953d0503e7f2d1564bc481..eee4e363d040a835faa884cc084826f34f516d2c 100644
+--- a/chrome/browser/stainless_search/instance_check.h
++++ b/chrome/browser/stainless_search/instance_check.h
+@@ -73,6 +73,7 @@ class InstanceCheck {
+   // `base` comes from NormalizeSearxngBase().
+   InstanceCheck(scoped_refptr<network::SharedURLLoaderFactory> factory,
+                 const GURL& base,
++                base::TimeDelta timeout,
+                 Callback callback);
+   ~InstanceCheck();
+ 
+@@ -95,6 +96,7 @@ class InstanceCheck {
+ 
+   const scoped_refptr<network::SharedURLLoaderFactory> factory_;
+   const GURL base_;
++  const base::TimeDelta timeout_;
+   std::unique_ptr<network::SimpleURLLoader> loader_;
+   Report report_;
+   Callback callback_;
+diff --git a/chrome/browser/stainless_search/search_aggregator.cc b/chrome/browser/stainless_search/search_aggregator.cc
+index 84436846d84a013d774bdda11acccad2feeddb22..8439c42e286ffc1e6cc7373a15ca45a12067e391 100644
+--- a/chrome/browser/stainless_search/search_aggregator.cc
++++ b/chrome/browser/stainless_search/search_aggregator.cc
+@@ -64,6 +64,13 @@ struct SearchAggregator::Request {
+   SourceResponse response;
+ };
+ 
++SearchAggregator::Connections::Connections(
++    scoped_refptr<network::SharedURLLoaderFactory> direct,
++    scoped_refptr<network::SharedURLLoaderFactory> tor)
++    : direct(std::move(direct)), tor(std::move(tor)) {}
++SearchAggregator::Connections::Connections(Connections&&) = default;
++SearchAggregator::Connections::~Connections() = default;
++
+ SearchAggregator::Outcome::Outcome() = default;
+ SearchAggregator::Outcome::~Outcome() = default;
+ SearchAggregator::Outcome::Outcome(Outcome&&) = default;
+@@ -75,11 +82,10 @@ void SearchAggregator::SetTimeoutForTesting(base::TimeDelta timeout) {
+   TestTimeout() = timeout;
+ }
+ 
+-SearchAggregator::SearchAggregator(
+-    scoped_refptr<network::SharedURLLoaderFactory> factory,
+-    std::string query,
+-    std::vector<SourceConfig> sources,
+-    Callback callback)
++SearchAggregator::SearchAggregator(Connections connections,
++                                   std::string query,
++                                   std::vector<SourceConfig> sources,
++                                   Callback callback)
+     : query_(std::move(query)), callback_(std::move(callback)) {
+   if (sources.size() > kMaximumSources) {
+     sources.resize(kMaximumSources);
+@@ -90,8 +96,10 @@ SearchAggregator::SearchAggregator(
+     pending->config = std::move(sources[index]);
+     pending->response.report.id = pending->config.id;
+     pending->response.report.name = pending->config.name;
+-    pending->response.report.original =
+-        BuildOriginalUrl(pending->config, query_);
++    if (!pending->config.through_tor) {
++      pending->response.report.original =
++          BuildOriginalUrl(pending->config, query_);
++    }
+ 
+     auto request = BareRequest(BuildRequestUrl(pending->config, query_));
+     if (pending->config.kind == SourceKind::kMediaWiki) {
+@@ -103,8 +111,10 @@ SearchAggregator::SearchAggregator(
+     }
+     pending->loader = network::SimpleURLLoader::Create(std::move(request),
+                                                        kTrafficAnnotation);
+-    pending->loader->SetTimeoutDuration(
+-        TestTimeout().is_zero() ? kSourceTimeout : TestTimeout());
++    pending->loader->SetTimeoutDuration(!TestTimeout().is_zero() ? TestTimeout()
++                                        : pending->config.through_tor
++                                            ? kTorTimeout
++                                            : kSourceTimeout);
+     pending->loader->SetOnRedirectCallback(base::BindRepeating(
+         &SearchAggregator::OnRedirect, base::Unretained(this), index));
+     requests_.push_back(std::move(pending));
+@@ -113,7 +123,9 @@ SearchAggregator::SearchAggregator(
+   // in tests, and completion reads `requests_`.
+   for (size_t index = 0; index < requests_.size(); ++index) {
+     requests_[index]->loader->DownloadToString(
+-        factory.get(),
++        (requests_[index]->config.through_tor ? connections.tor
++                                              : connections.direct)
++            .get(),
+         base::BindOnce(&SearchAggregator::OnBody, base::Unretained(this),
+                        index),
+         kMaximumResponseBytes);
+@@ -147,7 +159,11 @@ void SearchAggregator::OnBody(size_t index, std::optional<std::string> body) {
+   request.response.report.http_status = http_status;
+   request.loader.reset();
+   if (!body || http_status < 200 || http_status >= 300) {
+-    Finish(index, ClassifyFailure(net_error, http_status), {});
++    Finish(index,
++           request.config.through_tor && IsProxyError(net_error)
++               ? SourceStatus::kTorFailed
++               : ClassifyFailure(net_error, http_status),
++           {});
+     return;
+   }
+   auto json = base::JSONReader::Read(*body, base::JSON_PARSE_RFC);
+diff --git a/chrome/browser/stainless_search/search_aggregator.h b/chrome/browser/stainless_search/search_aggregator.h
+index 595d43e1b19f4b447d2d7189968cd1d17a2fa5a1..f69a7597e71929884ad533f3ca2b6fdf6f9052c5 100644
+--- a/chrome/browser/stainless_search/search_aggregator.h
++++ b/chrome/browser/stainless_search/search_aggregator.h
+@@ -32,6 +32,17 @@ namespace stainless_search {
+ // redirect is followed. Destroying the object cancels what is still running.
+ class SearchAggregator {
+  public:
++  struct Connections {
++    Connections(scoped_refptr<network::SharedURLLoaderFactory> direct,
++                scoped_refptr<network::SharedURLLoaderFactory> tor);
++    Connections(Connections&&);
++    ~Connections();
++
++    scoped_refptr<network::SharedURLLoaderFactory> direct;
++    // Needed if a source is searched through Tor.
++    scoped_refptr<network::SharedURLLoaderFactory> tor;
++  };
++
+   struct Outcome {
+     Outcome();
+     ~Outcome();
+@@ -44,7 +55,7 @@ class SearchAggregator {
+   };
+   using Callback = base::OnceCallback<void(Outcome)>;
+ 
+-  SearchAggregator(scoped_refptr<network::SharedURLLoaderFactory> factory,
++  SearchAggregator(Connections connections,
+                    std::string query,
+                    std::vector<SourceConfig> sources,
+                    Callback callback);
+diff --git a/chrome/browser/stainless_search/search_page.cc b/chrome/browser/stainless_search/search_page.cc
+index 6e60256f91d99bae6a4070ddb8c502d5dd13da16..7e7eb119fecf314c372fc1afbdd57bac40eb0c92 100644
+--- a/chrome/browser/stainless_search/search_page.cc
++++ b/chrome/browser/stainless_search/search_page.cc
+@@ -68,6 +68,19 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <input id="engines" type="text" maxlength="500" spellcheck="false"
+         placeholder="brave, qwant">
+   </details>
++  <details id="tor-settings">
++    <summary>Search through Tor</summary>
++    <label for="tor">Address of your Tor, such as 127.0.0.1:9050</label>
++    <input id="tor" type="text" maxlength="255" spellcheck="false"
++        placeholder="Not used">
++    <p>Tor has to run already. Tor Browser offers it at 127.0.0.1:9150 while it
++    is open. Each source then sees a Tor exit instead of your network address,
++    and may refuse it. Without Tor the search fails, and is never sent another
++    way. An instance on your computer or in your network is still reached
++    directly.</p>
++    <p><b>Only searches on this page use Tor.</b> Results that you open do not.
++    A query can still identify you, and Stainless is not Tor Browser.</p>
++  </details>
+   <button id="save" class="main" type="button">Save</button>
+   <button id="test" type="button">Test the instance</button>
+   <p id="saved" role="status" aria-live="polite"></p>
+@@ -131,6 +144,8 @@ const failures = {
+   redirected: 'redirected elsewhere; the redirect was not followed',
+   http_error: 'answered with an error',
+   network_error: 'could not be reached',
++  tor_failed: 'was not asked, because Tor does not run at its address or ' +
++      'could not reach it. Nothing was sent another way',
+   malformed: 'sent a response that could not be read',
+   engines_failed: 'found nothing, but not all of its engines answered',
+   cancelled: 'was stopped',
+@@ -138,10 +153,12 @@ const failures = {
+ 
+ const problems = {
+   unreachable: 'Nothing answers at that address. Is the instance running?',
+-  timeout: 'The instance did not answer within 8 seconds.',
++  timeout: 'The instance did not answer in time.',
+   proxy: 'The proxy of this profile could not reach the instance. For an ' +
+       'instance on this computer, add its address to the sites that skip ' +
+       'the proxy.',
++  tor: 'Tor does not run at its address, or could not reach the instance. ' +
++      'Nothing was sent another way.',
+   bad_certificate: 'The connection is not secure: Stainless does not accept ' +
+       'the certificate of that address.',
+   redirected: 'The instance sends requests on to another address. Enter that ' +
+@@ -198,7 +215,7 @@ function renderSources(state) {
+     return item;
+   }));
+   $('nearby').hidden = !state.nearby;
+-  $('engine').hidden = !state.searxng;
++  $('engine').hidden = !state.searxng || state.instanceThroughTor;
+   $('review').hidden = state.reviewed;
+   $('confirm').hidden = state.reviewed;
+   if (!state.reviewed) $('settings').open = true;
+@@ -212,6 +229,8 @@ function renderFields(state) {
+   $('safe-search').value = state.options.safeSearch ?? '';
+   $('categories').value = state.options.categories;
+   $('engines').value = state.options.engines;
++  $('tor').value = state.tor;
++  if (state.tor) $('tor-settings').open = true;
+   if (state.options.searchLanguage || state.options.categories ||
+       state.options.engines || 'safeSearch' in state.options) {
+     $('options').open = true;
+@@ -253,7 +272,9 @@ function renderReports(response) {
+     const item = element('li', text + silent + '. ', failed ? 'failed' : '');
+     item.dataset.source = report.id;
+     item.dataset.status = report.status;
+-    item.append(link(report.original, 'Open this search at ' + report.name));
++    if (report.original) {
++      item.append(link(report.original, 'Open this search at ' + report.name));
++    }
+     return item;
+   }));
+ }
+@@ -320,6 +341,7 @@ function fields() {
+     searchLanguage: $('search-language').value,
+     categories: $('categories').value,
+     engines: $('engines').value,
++    tor: $('tor').value,
+   };
+   if ($('safe-search').value) {
+     result.safeSearch = Number($('safe-search').value);
+@@ -357,7 +379,8 @@ $('test').addEventListener('click', async () => {
+         'It works: ' + (reply.name || 'SearXNG') + ', version ' +
+             reply.version + '.' + unknown('categories', reply.unknownCategories) +
+             unknown('engines', reply.unknownEngines) :
+-        problems[reply.problem] +
++        problems[reply.throughTor && reply.problem === 'proxy' ? 'tor' :
++            reply.problem] +
+             (reply.httpStatus ? ' (HTTP ' + reply.httpStatus + ')' : '');
+   } finally {
+     $('test').disabled = false;
+diff --git a/chrome/browser/stainless_search/search_prefs.cc b/chrome/browser/stainless_search/search_prefs.cc
+index 5ea16e4763c5a036555fc156daf283d39abae23b..74123afb883650d70447f5ae08f9fc85f033d661 100644
+--- a/chrome/browser/stainless_search/search_prefs.cc
++++ b/chrome/browser/stainless_search/search_prefs.cc
+@@ -10,6 +10,7 @@
+ #include "base/strings/strcat.h"
+ #include "base/values.h"
+ #include "chrome/browser/stainless_search/adapters.h"
++#include "chrome/browser/stainless_search/tor.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/pref_service.h"
+ 
+@@ -50,6 +51,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterDictionaryPref(kSourcesPref);
+   registry->RegisterStringPref(kSearxngUrlPref, "");
+   registry->RegisterDictionaryPref(kSearxngOptionsPref);
++  registry->RegisterStringPref(kTorPref, "");
+   registry->RegisterStringPref(kWikiLanguagePref, "en");
+   registry->RegisterBooleanPref(kSourcesReviewedPref, false);
+   registry->RegisterBooleanPref(kSearchEngineInstalledPref, false);
+@@ -91,12 +93,22 @@ void WriteSearxngOptions(PrefService& prefs, const SearxngOptions& options) {
+   prefs.SetDict(kSearxngOptionsPref, std::move(stored));
+ }
+ 
++std::optional<net::HostPortPair> ReadTorAddress(const PrefService& prefs) {
++  const std::string& stored = prefs.GetString(kTorPref);
++  if (stored.empty()) {
++    return std::nullopt;
++  }
++  // Something unreadable must not turn Tor off. Nothing answers there.
++  return ParseTorAddress(stored).value_or(net::HostPortPair("127.0.0.1", 1));
++}
++
+ std::vector<SourceSetting> SourceSettings(const PrefService& prefs) {
+   const auto& states = prefs.GetDict(kSourcesPref);
+   std::string language = prefs.GetString(kWikiLanguagePref);
+   if (!IsValidWikiLanguage(language)) {
+     language = "en";
+   }
++  const bool tor = ReadTorAddress(prefs).has_value();
+   std::vector<SourceSetting> settings;
+   for (const auto& builtin : kBuiltins) {
+     SourceSetting setting;
+@@ -116,7 +128,9 @@ std::vector<SourceSetting> SourceSettings(const PrefService& prefs) {
+     if (auto test = TestBases().find(builtin.id); test != TestBases().end()) {
+       setting.config.base = test->second;
+     }
+-    setting.configured = setting.config.base.is_valid();
++    setting.config.through_tor = tor && GoesThroughTor(setting.config.base);
++    setting.configured = setting.config.base.is_valid() &&
++                         (tor || !IsOnion(setting.config.base));
+     setting.recipient = setting.configured ? setting.config.base.host() : "";
+     setting.enabled =
+         states.FindBool(builtin.id).value_or(builtin.enabled_by_default);
+diff --git a/chrome/browser/stainless_search/search_prefs.h b/chrome/browser/stainless_search/search_prefs.h
+index ade2da8f8489b4faf9af58e644fd89cd4b3fd99a..29bcfeb9edceab9b4d2cc21039576ff8a87709bb 100644
+--- a/chrome/browser/stainless_search/search_prefs.h
++++ b/chrome/browser/stainless_search/search_prefs.h
+@@ -3,11 +3,13 @@
+ #ifndef CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_PREFS_H_
+ #define CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_PREFS_H_
+ 
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+ 
+ #include "chrome/browser/stainless_search/search_types.h"
++#include "net/base/host_port_pair.h"
+ 
+ class PrefRegistrySimple;
+ class PrefService;
+@@ -21,6 +23,8 @@ inline constexpr char kSearxngUrlPref[] = "stainless.search.searxng_url";
+ // decides.
+ inline constexpr char kSearxngOptionsPref[] =
+     "stainless.search.searxng_options";
++// The address of Tor's SOCKS port. Empty: searches do not use Tor.
++inline constexpr char kTorPref[] = "stainless.search.tor";
+ inline constexpr char kWikiLanguagePref[] = "stainless.search.wiki_language";
+ // No query leaves the browser until the user has confirmed the source list.
+ inline constexpr char kSourcesReviewedPref[] =
+@@ -50,6 +54,9 @@ struct SourceSetting {
+ SearxngOptions ReadSearxngOptions(const PrefService& prefs);
+ void WriteSearxngOptions(PrefService& prefs, const SearxngOptions& options);
+ 
++// Where Tor is, if searches use it.
++std::optional<net::HostPortPair> ReadTorAddress(const PrefService& prefs);
++
+ // Every known source in its fixed order, enabled or not.
+ std::vector<SourceSetting> SourceSettings(const PrefService& prefs);
+ 
+diff --git a/chrome/browser/stainless_search/search_request.cc b/chrome/browser/stainless_search/search_request.cc
+index 250569e3a107450b558d08e5d6337c84b6bb822f..8d074375b51bc96c0eeee3ea83fcbfb017d528a1 100644
+--- a/chrome/browser/stainless_search/search_request.cc
++++ b/chrome/browser/stainless_search/search_request.cc
+@@ -3,6 +3,7 @@
+ #include "chrome/browser/stainless_search/search_request.h"
+ 
+ #include "net/base/load_flags.h"
++#include "net/base/net_errors.h"
+ #include "net/http/http_request_headers.h"
+ #include "net/url_request/referrer_policy.h"
+ #include "services/network/public/mojom/fetch_api.mojom.h"
+@@ -22,4 +23,21 @@ std::unique_ptr<network::ResourceRequest> BareRequest(const GURL& url) {
+   return request;
+ }
+ 
++bool IsProxyError(int net_error) {
++  switch (net_error) {
++    case net::ERR_PROXY_CONNECTION_FAILED:
++    case net::ERR_TUNNEL_CONNECTION_FAILED:
++    case net::ERR_SOCKS_CONNECTION_FAILED:
++    case net::ERR_SOCKS_CONNECTION_HOST_UNREACHABLE:
++    case net::ERR_PROXY_AUTH_REQUESTED:
++    case net::ERR_PROXY_AUTH_UNSUPPORTED:
++    case net::ERR_PROXY_CERTIFICATE_INVALID:
++    case net::ERR_NO_SUPPORTED_PROXIES:
++    case net::ERR_MANDATORY_PROXY_CONFIGURATION_FAILED:
++      return true;
++    default:
++      return false;
++  }
++}
++
+ }  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/search_request.h b/chrome/browser/stainless_search/search_request.h
+index 5641ac4d10e3265b9da715d70cf2fc9ef70a6107..3a6b4747b74fd06a2a54ca3bb75d890bcceabfce 100644
+--- a/chrome/browser/stainless_search/search_request.h
++++ b/chrome/browser/stainless_search/search_request.h
+@@ -5,6 +5,7 @@
+ 
+ #include <memory>
+ 
++#include "base/time/time.h"
+ #include "services/network/public/cpp/resource_request.h"
+ 
+ class GURL;
+@@ -15,6 +16,12 @@ namespace stainless_search {
+ // entry.
+ std::unique_ptr<network::ResourceRequest> BareRequest(const GURL& url);
+ 
++// Whether the proxy, and not the source, is why there was no answer.
++bool IsProxyError(int net_error);
++
++// Tor builds its way to a source first.
++inline constexpr base::TimeDelta kTorTimeout = base::Seconds(30);
++
+ }  // namespace stainless_search
+ 
+ #endif  // CHROME_BROWSER_STAINLESS_SEARCH_SEARCH_REQUEST_H_
+diff --git a/chrome/browser/stainless_search/search_types.cc b/chrome/browser/stainless_search/search_types.cc
+index 7a671300fffa051d626415931993b5ee3ea9345e..5eed45d75b1f75d09ffc672d78205b9a72b9d09e 100644
+--- a/chrome/browser/stainless_search/search_types.cc
++++ b/chrome/browser/stainless_search/search_types.cc
+@@ -24,6 +24,8 @@ const char* SourceStatusName(SourceStatus status) {
+       return "http_error";
+     case SourceStatus::kNetworkError:
+       return "network_error";
++    case SourceStatus::kTorFailed:
++      return "tor_failed";
+     case SourceStatus::kMalformed:
+       return "malformed";
+     case SourceStatus::kCancelled:
+diff --git a/chrome/browser/stainless_search/search_types.h b/chrome/browser/stainless_search/search_types.h
+index d6681863a411b8741fcb4b3fc626a93c7fbf09f7..ef6add98de93d973507c00ee29f909190be35281 100644
+--- a/chrome/browser/stainless_search/search_types.h
++++ b/chrome/browser/stainless_search/search_types.h
+@@ -24,6 +24,8 @@ enum class SourceStatus {
+   kRedirected,
+   kHttpError,
+   kNetworkError,
++  // Tor does not run at its address, or could not reach the source.
++  kTorFailed,
+   kMalformed,
+   kCancelled,
+ };
+@@ -56,6 +58,7 @@ struct SourceConfig {
+   // MediaWiki: the wiki's origin. SearXNG: the instance's base address.
+   GURL base;
+   SearxngOptions searxng;
++  bool through_tor = false;
+ };
+ 
+ // One result as a source returned it, after bounding and text cleanup.
+@@ -75,7 +78,8 @@ struct SourceReport {
+   size_t results = 0;
+   // Engines of a SearXNG instance that did not answer it.
+   std::vector<std::string> silent_engines;
+-  // The source's own results page for the same query.
++  // The source's own results page for the same query. Empty for a source that
++  // is searched through Tor, because opening it would not use Tor.
+   GURL original;
+ };
+ 
+diff --git a/chrome/browser/stainless_search/search_ui.cc b/chrome/browser/stainless_search/search_ui.cc
+index 30cfe88d93b81b5b8473dbd2f6d482e0b6331f0f..e49e7d56fae4939bc7eaef0512836ee0d0f4b464 100644
+--- a/chrome/browser/stainless_search/search_ui.cc
++++ b/chrome/browser/stainless_search/search_ui.cc
+@@ -26,7 +26,10 @@
+ #include "chrome/browser/stainless_search/search_engine.h"
+ #include "chrome/browser/stainless_search/search_page.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
++#include "chrome/browser/stainless_search/search_request.h"
+ #include "chrome/browser/stainless_search/search_url.h"
++#include "chrome/browser/stainless_search/tor.h"
++#include "chrome/browser/stainless_search/tor_connection.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/search_engines/template_url_service.h"
+@@ -121,8 +124,10 @@ class SearchHandler final : public content::WebUIMessageHandler {
+ 
+   void OnJavascriptDisallowed() override {
+     aggregator_.reset();
++    search_tor_.reset();
+     callback_.reset();
+     check_.reset();
++    check_tor_.reset();
+     weak_.InvalidateWeakPtrs();
+   }
+ 
+@@ -136,6 +141,16 @@ class SearchHandler final : public content::WebUIMessageHandler {
+ 
+   PrefService* prefs() { return Profile::FromWebUI(web_ui())->GetPrefs(); }
+ 
++  // Makes a new connection to Tor, so that it follows the current settings.
++  // Whoever uses it has to end first.
++  scoped_refptr<network::SharedURLLoaderFactory> ThroughTor(
++      std::unique_ptr<TorConnection>& connection,
++      const net::HostPortPair& tor) {
++    connection =
++        std::make_unique<TorConnection>(*Profile::FromWebUI(web_ui()), tor);
++    return connection->factory();
++  }
++
+   scoped_refptr<network::SharedURLLoaderFactory> LoaderFactory() {
+     return Profile::FromWebUI(web_ui())
+         ->GetDefaultStoragePartition()
+@@ -167,6 +182,9 @@ class SearchHandler final : public content::WebUIMessageHandler {
+         .Set("language", prefs()->GetString(kWikiLanguagePref))
+         .Set("searxng", prefs()->GetString(kSearxngUrlPref))
+         .Set("options", std::move(searxng_options))
++        .Set("tor", prefs()->GetString(kTorPref))
++        .Set("instanceThroughTor",
++             ReadTorAddress(*prefs()) && instance && GoesThroughTor(*instance))
+         .Set("nearby", instance && IsNearbyInstance(*instance))
+         .Set("sources", std::move(sources));
+   }
+@@ -202,6 +220,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+ 
+   struct Entered {
+     std::optional<GURL> instance;
++    std::optional<net::HostPortPair> tor;
+     SearxngOptions options;
+     std::string error;
+   };
+@@ -223,10 +242,19 @@ class SearchHandler final : public content::WebUIMessageHandler {
+     const auto engines = NormalizeSearxngNames(text("engines"));
+     entered.options.categories = categories.value_or("");
+     entered.options.engines = engines.value_or("");
++    const std::string tor = text("tor");
++    entered.tor = ParseTorAddress(tor);
+     if (!address.empty() && !entered.instance) {
+       entered.error =
+           "the SearXNG address must be an https:// address, or http:// on "
+-          "this computer, without sign-in details or a query.";
++          "this computer or for .onion, without sign-in details or a query.";
++    } else if (!tor.empty() && !entered.tor) {
++      entered.error =
++          "the address of Tor must be a name or IP address with a port, such "
++          "as 127.0.0.1:9050.";
++    } else if (entered.instance && IsOnion(*entered.instance) && !entered.tor) {
++      entered.error =
++          "an .onion address needs Tor. Enter the address of Tor too.";
+     } else if (!IsValidSearxngLanguage(entered.options.language)) {
+       entered.error =
+           "use a language such as de or de-CH for the instance, or all.";
+@@ -252,6 +280,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+       prefs()->SetString(kSearxngUrlPref,
+                          entered.instance ? entered.instance->spec() : "");
+       WriteSearxngOptions(*prefs(), entered.options);
++      prefs()->SetString(kTorPref, entered.tor ? entered.tor->ToString() : "");
+     } else {
+       entered.error.insert(0, "Not saved: ");
+     }
+@@ -277,9 +306,12 @@ class SearchHandler final : public content::WebUIMessageHandler {
+     const auto instance =
+         NormalizeSearxngBase(prefs()->GetString(kSearxngUrlPref));
+     ResolveJavascriptCallback(
+-        args[0], base::Value(instance && service &&
+-                             AddInstanceEngine(*service, *instance,
+-                                               ReadSearxngOptions(*prefs()))));
++        args[0],
++        base::Value(instance && service &&
++                    // Pages do not use Tor.
++                    !(ReadTorAddress(*prefs()) && GoesThroughTor(*instance)) &&
++                    AddInstanceEngine(*service, *instance,
++                                      ReadSearxngOptions(*prefs()))));
+   }
+ 
+   // Checks what the fields say, saved or not.
+@@ -299,11 +331,14 @@ class SearchHandler final : public content::WebUIMessageHandler {
+       return;
+     }
+     // Only one runs. The page does not hear from the one before.
++    check_.reset();
++    const bool through_tor = entered.tor && GoesThroughTor(*entered.instance);
+     check_ = std::make_unique<InstanceCheck>(
+-        LoaderFactory(), *entered.instance,
++        through_tor ? ThroughTor(check_tor_, *entered.tor) : LoaderFactory(),
++        *entered.instance, through_tor ? kTorTimeout : InstanceCheck::kTimeout,
+         base::BindOnce(&SearchHandler::Tested, weak_.GetWeakPtr(),
+                        args[0].Clone(), IsNearbyInstance(*entered.instance),
+-                       entered.options));
++                       through_tor, entered.options));
+   }
+ 
+   // SearXNG ignores names that it does not know.
+@@ -321,9 +356,11 @@ class SearchHandler final : public content::WebUIMessageHandler {
+ 
+   void Tested(base::Value callback,
+               bool nearby,
++              bool through_tor,
+               const SearxngOptions& options,
+               InstanceCheck::Report report) {
+     check_.reset();
++    check_tor_.reset();
+     ResolveJavascriptCallback(
+         callback,
+         base::DictValue()
+@@ -334,7 +371,8 @@ class SearchHandler final : public content::WebUIMessageHandler {
+             .Set("unknownCategories",
+                  Unknown(options.categories, report.categories))
+             .Set("unknownEngines", Unknown(options.engines, report.engines))
+-            .Set("nearby", nearby));
++            .Set("nearby", nearby)
++            .Set("throughTor", through_tor));
+   }
+ 
+   void Search(const base::ListValue& args) {
+@@ -361,8 +399,11 @@ class SearchHandler final : public content::WebUIMessageHandler {
+       return;
+     }
+     callback_ = args[0].Clone();
++    const auto tor = ReadTorAddress(*prefs());
+     aggregator_ = std::make_unique<SearchAggregator>(
+-        LoaderFactory(), query, std::move(sources),
++        SearchAggregator::Connections(
++            LoaderFactory(), tor ? ThroughTor(search_tor_, *tor) : nullptr),
++        query, std::move(sources),
+         base::BindOnce(&SearchHandler::Finished, weak_.GetWeakPtr()));
+   }
+ 
+@@ -371,6 +412,7 @@ class SearchHandler final : public content::WebUIMessageHandler {
+   // Ends a running search: its requests stop and the page hears "cancelled".
+   void Cancel() {
+     aggregator_.reset();
++    search_tor_.reset();
+     if (auto callback = std::exchange(callback_, std::nullopt)) {
+       ResolveJavascriptCallback(*callback,
+                                 base::DictValue().Set("state", "cancelled"));
+@@ -379,13 +421,16 @@ class SearchHandler final : public content::WebUIMessageHandler {
+ 
+   void Finished(SearchAggregator::Outcome outcome) {
+     aggregator_.reset();
++    search_tor_.reset();
+     if (auto callback = std::exchange(callback_, std::nullopt)) {
+       ResolveJavascriptCallback(*callback, OutcomeValue(outcome));
+     }
+   }
+ 
++  std::unique_ptr<TorConnection> search_tor_;
+   std::unique_ptr<SearchAggregator> aggregator_;
+   std::optional<base::Value> callback_;
++  std::unique_ptr<TorConnection> check_tor_;
+   std::unique_ptr<InstanceCheck> check_;
+   base::CallbackListSubscription engines_loaded_;
+   base::WeakPtrFactory<SearchHandler> weak_{this};
+diff --git a/chrome/browser/stainless_search/search_unittest.cc b/chrome/browser/stainless_search/search_unittest.cc
+index 779608e9c8273cb6b44d6be6a319b616858c1b89..d162825bcd5ab2c8cf5bbb86c58a6af4c6800781 100644
+--- a/chrome/browser/stainless_search/search_unittest.cc
++++ b/chrome/browser/stainless_search/search_unittest.cc
+@@ -17,8 +17,10 @@
+ #include "chrome/browser/stainless_search/search_aggregator.h"
+ #include "chrome/browser/stainless_search/search_engine.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
++#include "chrome/browser/stainless_search/search_request.h"
+ #include "chrome/browser/stainless_search/search_types.h"
+ #include "chrome/browser/stainless_search/search_url.h"
++#include "chrome/browser/stainless_search/tor.h"
+ #include "chrome/browser/stainless_search/url_cleaner.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/prefs/testing_pref_service.h"
+@@ -31,10 +33,14 @@
+ #include "net/base/net_errors.h"
+ #include "net/http/http_request_headers.h"
+ #include "net/http/http_status_code.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/proxy_resolution/proxy_info.h"
+ #include "net/url_request/redirect_info.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
+ #include "services/network/public/mojom/fetch_api.mojom.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/proxy_config_with_annotation.mojom.h"
+ #include "services/network/test/test_url_loader_factory.h"
+ #include "services/network/test/test_utils.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -537,6 +543,75 @@ TEST_F(StainlessSearchEngineTest, LeavesTheEnginesOfTheUserAlone) {
+             service().GetTemplateURLForKeyword(kInstanceEngineKeyword)->url());
+ }
+ 
++TEST(StainlessSearchTorTest, ReadsAnAddressWithPort) {
++  EXPECT_EQ("127.0.0.1:9050", ParseTorAddress(" 127.0.0.1:9050 ")->ToString());
++  EXPECT_EQ("localhost:9150", ParseTorAddress("localhost:9150")->ToString());
++  EXPECT_EQ("[::1]:9050", ParseTorAddress("[::1]:9050")->ToString());
++  for (const char* bad :
++       {"", "127.0.0.1", "127.0.0.1:0", ":9050", "127.0.0.1:99999",
++        "a:1,direct://", "socks5://127.0.0.1:9050", "user@127.0.0.1:9050",
++        "a b:9050"}) {
++    EXPECT_FALSE(ParseTorAddress(bad)) << bad;
++  }
++}
++
++TEST(StainlessSearchTorTest, KnowsWhatNeedsIt) {
++  EXPECT_TRUE(IsOnion(GURL("http://synthetic.onion/")));
++  EXPECT_TRUE(IsOnion(GURL("http://a.synthetic.onion./")));
++  EXPECT_FALSE(IsOnion(GURL("https://onion.example/")));
++  EXPECT_FALSE(IsOnion(GURL("http://synthetic-onion/")));
++  EXPECT_TRUE(GoesThroughTor(GURL("https://en.wikipedia.org/")));
++  EXPECT_TRUE(GoesThroughTor(GURL("http://synthetic.onion/")));
++  EXPECT_FALSE(GoesThroughTor(GURL("http://127.0.0.1:8888/")));
++  EXPECT_FALSE(GoesThroughTor(GURL("https://192.168.1.4/")));
++
++  EXPECT_EQ("http://synthetic.onion/",
++            NormalizeSearxngBase("http://synthetic.onion")->spec());
++  EXPECT_FALSE(NormalizeSearxngBase("http://onion.example"));
++}
++
++TEST(StainlessSearchTorTest, LeavesNoOtherWayOut) {
++  mojo::core::Init();
++  auto params = network::mojom::NetworkContextParams::New();
++  mojo::PendingRemote<network::mojom::ProxyConfigClient> profile_proxy;
++  params->proxy_config_client_receiver =
++      profile_proxy.InitWithNewPipeAndPassReceiver();
++  params->initial_proxy_config = net::ProxyConfigWithAnnotation::CreateDirect();
++  UseOnlyTor(net::HostPortPair("127.0.0.1", 9050), *params);
++  EXPECT_FALSE(params->proxy_config_client_receiver);
++  EXPECT_FALSE(params->http_cache_enabled);
++  ASSERT_TRUE(params->initial_proxy_config);
++  const auto& rules = params->initial_proxy_config->value().proxy_rules();
++  for (const char* url : {"https://searx.example/", "http://synthetic.onion/",
++                          "http://127.0.0.1/", "http://localhost/"}) {
++    net::ProxyInfo info;
++    rules.Apply(GURL(url), &info);
++    EXPECT_EQ("SOCKS5 127.0.0.1:9050", info.ToDebugString()) << url;
++  }
++}
++
++TEST_F(StainlessSearchPrefsTest, SearchesThroughTorOnlyIfSet) {
++  prefs_.SetString(kSearxngUrlPref, "http://127.0.0.1:8888/");
++  for (const auto& source : EnabledSources(prefs_)) {
++    EXPECT_FALSE(source.through_tor);
++  }
++  prefs_.SetString(kTorPref, "127.0.0.1:9050");
++  auto sources = EnabledSources(prefs_);
++  ASSERT_EQ(2u, sources.size());
++  EXPECT_TRUE(sources[0].through_tor);
++  EXPECT_FALSE(sources[1].through_tor);
++
++  // Something unreadable is not the same as off.
++  prefs_.SetString(kTorPref, "nonsense");
++  EXPECT_EQ("127.0.0.1:1", ReadTorAddress(prefs_)->ToString());
++  EXPECT_TRUE(EnabledSources(prefs_)[0].through_tor);
++
++  prefs_.SetString(kSearxngUrlPref, "http://synthetic.onion/");
++  EXPECT_EQ(2u, EnabledSources(prefs_).size());
++  prefs_.ClearPref(kTorPref);
++  EXPECT_EQ(1u, EnabledSources(prefs_).size());
++}
++
+ class StainlessSearchAggregatorTest : public testing::Test {
+  protected:
+   // The shared unit test runner does not start Mojo, which the loader needs.
+@@ -553,8 +628,9 @@ class StainlessSearchAggregatorTest : public testing::Test {
+ 
+   std::unique_ptr<SearchAggregator> Start(std::vector<SourceConfig> sources) {
+     return std::make_unique<SearchAggregator>(
+-        factory_.GetSafeWeakWrapper(), "tidal library", std::move(sources),
+-        outcome_.GetCallback());
++        SearchAggregator::Connections(factory_.GetSafeWeakWrapper(),
++                                      tor_.GetSafeWeakWrapper()),
++        "tidal library", std::move(sources), outcome_.GetCallback());
+   }
+ 
+   std::string WikiRequest() {
+@@ -567,10 +643,40 @@ class StainlessSearchAggregatorTest : public testing::Test {
+   base::test::TaskEnvironment environment_{
+       base::test::TaskEnvironment::TimeSource::MOCK_TIME};
+   network::TestURLLoaderFactory factory_;
++  network::TestURLLoaderFactory tor_;
+   std::vector<network::ResourceRequest> requests_;
+   base::test::TestFuture<SearchAggregator::Outcome> outcome_;
+ };
+ 
++TEST_F(StainlessSearchAggregatorTest, KeepsSearchesForTorOffTheDirectWay) {
++  SourceConfig wiki = Wiki();
++  wiki.through_tor = true;
++  tor_.AddResponse(
++      GURL(WikiRequest()), network::mojom::URLResponseHead::New(), "",
++      network::URLLoaderCompletionStatus(net::ERR_SOCKS_CONNECTION_FAILED));
++  factory_.AddResponse(SearxRequest(), kSearxBody);
++  auto search = Start({wiki, Searx()});
++  const auto outcome = outcome_.Take();
++  ASSERT_EQ(1u, requests_.size());
++  EXPECT_EQ(SearxRequest(), requests_[0].url.spec());
++  ASSERT_EQ(2u, outcome.reports.size());
++  EXPECT_EQ(SourceStatus::kTorFailed, outcome.reports[0].status);
++  // Its own page would open without Tor.
++  EXPECT_TRUE(outcome.reports[0].original.is_empty());
++  EXPECT_EQ(SourceStatus::kOk, outcome.reports[1].status);
++  EXPECT_FALSE(outcome.reports[1].original.is_empty());
++}
++
++TEST_F(StainlessSearchAggregatorTest, GivesTorMoreTime) {
++  SourceConfig wiki = Wiki();
++  wiki.through_tor = true;
++  auto search = Start({wiki});
++  environment_.FastForwardBy(kTorTimeout - base::Seconds(1));
++  EXPECT_FALSE(outcome_.IsReady());
++  tor_.AddResponse(WikiRequest(), kWikiBody);
++  EXPECT_EQ(SourceStatus::kOk, outcome_.Take().reports[0].status);
++}
++
+ TEST_F(StainlessSearchAggregatorTest, SendsOneBareRequestPerSource) {
+   factory_.AddResponse(WikiRequest(), kWikiBody);
+   factory_.AddResponse(SearxRequest(), kSearxBody);
+@@ -729,8 +835,9 @@ class StainlessSearchInstanceTest : public testing::Test {
+   }
+ 
+   std::unique_ptr<InstanceCheck> Start() {
+-    return std::make_unique<InstanceCheck>(factory_.GetSafeWeakWrapper(),
+-                                           Searx().base, report_.GetCallback());
++    return std::make_unique<InstanceCheck>(
++        factory_.GetSafeWeakWrapper(), Searx().base, InstanceCheck::kTimeout,
++        report_.GetCallback());
+   }
+   InstanceCheck::Report Check() {
+     const auto check = Start();
+diff --git a/chrome/browser/stainless_search/tor.cc b/chrome/browser/stainless_search/tor.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..235b93a0e13f225bad05e921f063751d0e0023b1
+--- /dev/null
++++ b/chrome/browser/stainless_search/tor.cc
+@@ -0,0 +1,93 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_search/tor.h"
++
++#include <algorithm>
++#include <string>
++
++#include "base/strings/string_util.h"
++#include "chrome/browser/stainless_search/instance_check.h"
++#include "net/base/proxy_chain.h"
++#include "net/base/proxy_server.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "url/gurl.h"
++
++namespace stainless_search {
++namespace {
++
++constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
++    net::DefineNetworkTrafficAnnotation("stainless_search_tor", R"(
++      semantics {
++        sender: "Stainless Search"
++        description:
++          "Connects to the SOCKS port of the user's own Tor, to send searches "
++          "through it."
++        trigger:
++          "The user searches or tests an instance on the Stainless Search "
++          "page, after entering the address of Tor there."
++        data: "The searches, addressed to the sources."
++        destination: OTHER
++        destination_other: "The SOCKS address that the user entered."
++        internal { contacts { email: "security@stainless.invalid" } }
++        user_data { type: USER_CONTENT }
++        last_reviewed: "2026-12-30"
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Off until the user enters an address."
++        policy_exception_justification: "Not implemented."
++      })");
++
++}  // namespace
++
++std::optional<net::HostPortPair> ParseTorAddress(std::string_view input) {
++  const std::string_view text =
++      base::TrimWhitespaceASCII(input, base::TRIM_ALL);
++  if (text.size() > 255 || !std::ranges::all_of(text, [](char c) {
++        return base::IsAsciiAlphaNumeric(c) ||
++               std::string_view(".-:[]").contains(c);
++      })) {
++    return std::nullopt;
++  }
++  const auto tor = net::HostPortPair::FromString(text);
++  if (tor.host().empty() || tor.port() == 0 ||
++      !net::ProxyServer(net::ProxyServer::SCHEME_SOCKS5, tor).is_valid()) {
++    return std::nullopt;
++  }
++  return tor;
++}
++
++bool IsOnion(const GURL& url) {
++  return base::TrimString(url.host(), ".", base::TRIM_TRAILING)
++      .ends_with(".onion");
++}
++
++bool GoesThroughTor(const GURL& source) {
++  return !IsNearbyInstance(source);
++}
++
++void UseOnlyTor(const net::HostPortPair& tor,
++                network::mojom::NetworkContextParams& params) {
++  net::ProxyConfig config;
++  config.proxy_rules().type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
++  config.proxy_rules().single_proxies.SetSingleProxyChain(
++      net::ProxyChain(net::ProxyServer(net::ProxyServer::SCHEME_SOCKS5, tor)));
++  config.proxy_rules().bypass_rules.AddRulesToSubtractImplicit();
++  params.initial_proxy_config =
++      net::ProxyConfigWithAnnotation(config, kTrafficAnnotation);
++  // Changes of the profile's own proxy must not replace it.
++  params.proxy_config_client_receiver.reset();
++  params.proxy_config_poller_client.reset();
++  params.proxy_error_client.reset();
++  params.initial_custom_proxy_config.reset();
++  params.custom_proxy_config_client_receiver.reset();
++
++  params.http_cache_enabled = false;
++  params.enable_certificate_reporting = false;
++  params.enable_domain_reliability = false;
++}
++
++}  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/tor.h b/chrome/browser/stainless_search/tor.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b922c8463295d81741e2b56f9bf1c511f988f35
+--- /dev/null
++++ b/chrome/browser/stainless_search/tor.h
+@@ -0,0 +1,33 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SEARCH_TOR_H_
++#define CHROME_BROWSER_STAINLESS_SEARCH_TOR_H_
++
++#include <optional>
++#include <string_view>
++
++#include "net/base/host_port_pair.h"
++#include "services/network/public/mojom/network_context.mojom-forward.h"
++
++class GURL;
++
++namespace stainless_search {
++
++// Reads the address of Tor's SOCKS port, such as "127.0.0.1:9050".
++std::optional<net::HostPortPair> ParseTorAddress(std::string_view input);
++
++// Only Tor knows these names.
++bool IsOnion(const GURL& url);
++
++// With Tor on, only a source on this computer or in its network is reached
++// without it.
++bool GoesThroughTor(const GURL& source);
++
++// Leaves this SOCKS server as the only way out, which also looks up the names.
++// There is no exception and no direct connection if it fails.
++void UseOnlyTor(const net::HostPortPair& tor,
++                network::mojom::NetworkContextParams& params);
++
++}  // namespace stainless_search
++
++#endif  // CHROME_BROWSER_STAINLESS_SEARCH_TOR_H_
+diff --git a/chrome/browser/stainless_search/tor_connection.cc b/chrome/browser/stainless_search/tor_connection.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..51afb491f1496730506f9c9db936bdbffd0ca396
+--- /dev/null
++++ b/chrome/browser/stainless_search/tor_connection.cc
+@@ -0,0 +1,45 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_search/tor_connection.h"
++
++#include <utility>
++
++#include "base/files/file_path.h"
++#include "chrome/browser/net/profile_network_context_service.h"
++#include "chrome/browser/net/profile_network_context_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_search/tor.h"
++#include "content/public/browser/network_service_instance.h"
++#include "services/cert_verifier/public/mojom/cert_verifier_service_factory.mojom.h"
++#include "services/network/public/cpp/originating_process_id.h"
++#include "services/network/public/cpp/wrapper_shared_url_loader_factory.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
++
++namespace stainless_search {
++
++TorConnection::TorConnection(Profile& profile, const net::HostPortPair& tor) {
++  auto params = network::mojom::NetworkContextParams::New();
++  auto certificates = cert_verifier::mojom::CertVerifierCreationParams::New();
++  ProfileNetworkContextServiceFactory::GetForContext(&profile)
++      ->ConfigureNetworkContextParams(/*in_memory=*/true, base::FilePath(),
++                                      params.get(), certificates.get());
++  UseOnlyTor(tor, *params);
++  params->cert_verifier_params =
++      content::GetCertVerifierParams(std::move(certificates));
++  content::CreateNetworkContextInNetworkService(
++      context_.BindNewPipeAndPassReceiver(), std::move(params));
++
++  auto factory_params = network::mojom::URLLoaderFactoryParams::New();
++  factory_params->process_id = network::OriginatingProcessId::browser();
++  factory_params->is_orb_enabled = false;
++  factory_params->is_trusted = true;
++  mojo::PendingRemote<network::mojom::URLLoaderFactory> factory;
++  context_->CreateURLLoaderFactory(factory.InitWithNewPipeAndPassReceiver(),
++                                   std::move(factory_params));
++  factory_ = base::MakeRefCounted<network::WrapperSharedURLLoaderFactory>(
++      std::move(factory));
++}
++
++TorConnection::~TorConnection() = default;
++
++}  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/tor_connection.h b/chrome/browser/stainless_search/tor_connection.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e4900c78f3a8b63078143cbf2971b05678f67fc
+--- /dev/null
++++ b/chrome/browser/stainless_search/tor_connection.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SEARCH_TOR_CONNECTION_H_
++#define CHROME_BROWSER_STAINLESS_SEARCH_TOR_CONNECTION_H_
++
++#include "base/memory/scoped_refptr.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "net/base/host_port_pair.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++
++class Profile;
++
++namespace network {
++class SharedURLLoaderFactory;
++}
++
++namespace stainless_search {
++
++// A network of its own for a profile's searches, which has the profile's
++// firewall and certificates, but shares no connection, cookie or cache with its
++// pages. Requests end when it is destroyed.
++class TorConnection {
++ public:
++  TorConnection(Profile& profile, const net::HostPortPair& tor);
++  ~TorConnection();
++
++  TorConnection(const TorConnection&) = delete;
++  TorConnection& operator=(const TorConnection&) = delete;
++
++  scoped_refptr<network::SharedURLLoaderFactory> factory() { return factory_; }
++
++ private:
++  mojo::Remote<network::mojom::NetworkContext> context_;
++  scoped_refptr<network::SharedURLLoaderFactory> factory_;
++};
++
++}  // namespace stainless_search
++
++#endif  // CHROME_BROWSER_STAINLESS_SEARCH_TOR_CONNECTION_H_

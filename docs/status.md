@@ -174,6 +174,7 @@ Open for the current source:
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
 - A SOCKS5 or HTTPS proxy, and a proxy that asks for a password. The smoke uses an HTTP proxy.
+- Stainless Search with a real Tor and a real onion address. The smoke uses a synthetic SOCKS server.
 - That WebRTC calls stay inside the proxy. A test covers the setting, not a call.
 - Firewall rules with a real call, a WebTransport server, a WebSocket or an extension. The smoke covers
   pages, requests of pages and whether a call finds addresses.
