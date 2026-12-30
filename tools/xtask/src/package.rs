@@ -819,7 +819,13 @@ fn rust_notices(
         );
         run(Command::new("/usr/bin/ditto")
             .arg(source)
-            .arg(vendor.join(package)))?;
+            .arg(vendor.join(&package)))?;
+        let added = workspace.root.join(ADDED_LICENSES).join(&package);
+        if added.is_dir() {
+            run(Command::new("/usr/bin/ditto")
+                .arg(added)
+                .arg(vendor.join(package)))?;
+        }
     }
     let mut notice = File::create(release.join("UPDATER-NOTICES.txt"))?;
     writeln!(
@@ -828,35 +834,21 @@ fn rust_notices(
     )?;
     for dependency in fs::read_dir(&vendor)? {
         let dependency = dependency?;
-        let mut found = false;
-        visit(&dependency.path(), &mut |path| {
-            let name = path
-                .file_name()
-                .context("Missing notice filename")?
-                .to_string_lossy()
-                .to_ascii_uppercase();
-            if (name.starts_with("LICENSE")
-                || name.starts_with("LICENCE")
-                || name.starts_with("COPYING")
-                || name.starts_with("NOTICE"))
-                && path.is_file()
-            {
-                writeln!(
-                    notice,
-                    "\n===== {} =====\n",
-                    path.strip_prefix(&vendor)?.display()
-                )?;
-                std::io::copy(&mut File::open(path)?, &mut notice)?;
-                writeln!(notice)?;
-                found = true;
-            }
-            Ok(())
-        })?;
+        let files = notice_files(&dependency.path())?;
         ensure!(
-            found,
+            !files.is_empty(),
             "Dependency {} has no discoverable license notice; review before redistribution",
             dependency.file_name().to_string_lossy()
         );
+        for path in files {
+            writeln!(
+                notice,
+                "\n===== {} =====\n",
+                path.strip_prefix(&vendor)?.display()
+            )?;
+            std::io::copy(&mut File::open(path)?, &mut notice)?;
+            writeln!(notice)?;
+        }
     }
     notice.sync_all()?;
     fs::copy(
@@ -876,6 +868,29 @@ fn rust_notices(
         .arg(work)
         .arg("updater-dependency-sources"))?;
     Ok(())
+}
+
+/// Licenses that crates.io packages leave out, from the exact commit each was published from.
+const ADDED_LICENSES: &str = "tools/xtask/licenses";
+
+fn notice_files(directory: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    visit(directory, &mut |path| {
+        let name = path
+            .file_name()
+            .context("Missing notice filename")?
+            .to_string_lossy()
+            .to_ascii_uppercase();
+        if ["LICENSE", "LICENCE", "COPYING", "NOTICE"]
+            .iter()
+            .any(|start| name.starts_with(start))
+            && path.is_file()
+        {
+            files.push(path.to_owned());
+        }
+        Ok(())
+    })?;
+    Ok(files)
 }
 
 /// Of both Rust programs in the app: the updater and the VPN helper.
@@ -1396,6 +1411,46 @@ pub(super) fn publish(workspace: &Workspace, directory: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_library_in_the_app_has_a_license_notice() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let metadata: serde_json::Value = serde_json::from_str(&output(
+            Command::new(env!("CARGO")).current_dir(&root).args([
+                "metadata",
+                "--locked",
+                "--format-version",
+                "1",
+                "--filter-platform",
+                "aarch64-apple-darwin",
+            ]),
+        )?)?;
+        let shipped = macos_helper_dependencies(&metadata)?;
+        let mut missing = Vec::new();
+        for package in metadata["packages"]
+            .as_array()
+            .context("Missing packages")?
+        {
+            let text = |key: &str| package[key].as_str().context("Invalid Cargo package");
+            let name = format!("{}-{}", text("name")?, text("version")?);
+            let source = Path::new(text("manifest_path")?)
+                .parent()
+                .context("Missing package directory")?;
+            let added = root.join(ADDED_LICENSES).join(&name);
+            if shipped.contains(&name)
+                && notice_files(source)?.is_empty()
+                && !(added.is_dir() && !notice_files(&added)?.is_empty())
+            {
+                missing.push(name);
+            }
+        }
+        assert!(missing.is_empty(), "No license notice: {missing:?}");
+        for added in fs::read_dir(root.join(ADDED_LICENSES))? {
+            let name = added?.file_name().to_string_lossy().into_owned();
+            assert!(shipped.contains(&name), "{name} is not in the app any more");
+        }
+        Ok(())
+    }
 
     #[test]
     fn lists_what_was_merged_since_the_previous_release() -> Result<()> {
