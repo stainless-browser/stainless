@@ -1,6 +1,6 @@
 # Your own VPN: design
 
-*Design from 30 December 2026. Nothing of it is in the app yet.* It covers
+*Design from 30 December 2026. The [tunnel](#order-of-work) is in the source. Nothing of it is in the app yet.* It covers
 [#212](https://github.com/stainless-browser/stainless/issues/212): a profile connects to a VPN that you already have,
 from a provider or on your own server. Stainless provides, sells and recommends no VPN and runs no VPN servers.
 
@@ -112,6 +112,9 @@ Rules:
   out.
 - `Table`, `FwMark`, `ListenPort` and `SaveConfig` do not apply and are ignored.
 - Anything else that is unknown or unreadable is refused with the line number, never with the line itself.
+- `PersistentKeepalive` is 25 seconds if the file has none or turns it off. The tunnel sits behind your router, and
+  without it the server could not answer after a pause.
+- At most two DNS servers are used. Names in `DNS` are search domains and are ignored.
 - At most 64 KiB. The file is not changed or deleted. The page reminds you that it contains a key.
 
 Stainless stores it encrypted in the profile, with the same key in the macOS Keychain as cookies. A program that runs as you
@@ -123,6 +126,7 @@ and may use that key can read it. It is not in the vault, because the VPN has to
   state, and the last reason for a failure.
 - **A sign in the toolbar** of the profile's windows while the VPN is turned on: connecting, on or failed. It opens the page.
 - **On** means that the server answered a handshake in the last three minutes, not only that the helper runs.
+  The tunnel asks for one every two minutes, also when no page is open.
 - Without a configuration, the page says that you need a VPN of your own, and links to neutral instructions.
 
 The page also says what a VPN does not do:
@@ -156,13 +160,21 @@ Not automated: real providers, which need an account, a change of network and sl
 
 ## Order of work
 
-1. **Tunnel**: the parser, the tunnel and the proxy as a Rust component with its tests.
+1. **Tunnel** (done): the parser, the tunnel and the proxy as a Rust component with its tests, in
+   [`components/vpn`](../components/vpn).
 2. **Helper**: the program in the app, its sandbox and its place in signing and the SBOM.
 3. **Profile**: storage, starting and stopping, the proxy rules and the page. From here it can be used.
 4. **Toolbar sign**, and what Stainless Search says about it.
 5. **Instructions**: where providers offer the file, and a Docker Compose setup for an own server.
 
 No release carries it before part 3 has passed the tests above.
+
+## Limits of the proxy
+
+- A request without encryption (`http://`) gets a connection of its own. Uploads of unknown length are refused for such
+  requests.
+- Names are looked up again for each connection, and only over UDP.
+- If a name has both kinds of address, IPv4 is used.
 
 ## Left out for now
 
