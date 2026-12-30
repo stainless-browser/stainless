@@ -1,7 +1,7 @@
 # Sync: design and threat model
 
-*Design reviewed on 27 December 2026. The source syncs bookmarks, but no release does yet. The
-[order of work](#order-of-work) says what is there.* It covers the sync part of
+*Design reviewed on 27 December 2026. In releases from preview.19, as an
+experiment. The [order of work](#order-of-work) says what is there.* It covers the sync part of
 [#12](https://github.com/stainless-browser/stainless/issues/12). The [decisions](#decisions-from-the-review) are at the
 end. Backups are separate and already started:
 [encrypted backup files](profile-isolation.md#encrypted-backup-files). The exact bytes are in the
@@ -319,7 +319,9 @@ The cost is one more key, and one recovery key to keep for each Mac.
 5. New keys after a removal, and recovery with both keys
 6. Other versions and deleted items on the vault's page
 
-This part needs its own review of the code, by someone other than its author, before a release has it.
+This part needs its own review of the code, by someone other than its author. That has not happened. The maintainer decided on
+30 December 2026 to release it from preview.19 anyway, marked as experimental on its page and in the release notes. The review
+stays required before it loses that mark.
 
 ## Protocol
 

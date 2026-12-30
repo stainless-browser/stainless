@@ -22,7 +22,7 @@ enabled.
 
 Preview.18 is published on [Releases](https://github.com/stainless-browser/stainless/releases);
 see [project status](status.md) for what it adds. The default branch is versioned
-0.1.0-preview.18 until the next one is prepared. A local package from it is a development
+0.1.0-preview.19, which is prepared for release. A local package from it is a development
 build, not a release; publishing follows the [release process](releasing.md).
 
 Local preview.5 to preview.7 candidates were built and checked locally but never published.
@@ -412,7 +412,7 @@ keep the profile untouched and install the latest working DMG instead.
 
 If staging is corrupt, use **Check for Updates** to retry. Keep copies of releases/build
 manifests and do not delete the previous app or snapshots until you have a healthy replacement.
-Backups contain sensitive plaintext Chromium profile data. After preview.18, **Save Encrypted File...** in the
+Backups contain sensitive plaintext Chromium profile data. From preview.19, **Save Encrypted File...** in the
 same window saves a whole profile to one [encrypted file](profile-isolation.md#encrypted-backup-files) that also works on another Mac.
 
 ## Trust and current limitations

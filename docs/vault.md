@@ -22,7 +22,7 @@ passphrase. Nobody can reset a vault: **if you lose every way to unlock it, its 
 
 ### A recovery key in parts
 
-*After preview.18.* Instead of one key you can get 3 parts, of which any 2 open the vault, or 5 parts, of which any 3
+*From preview.19.* Instead of one key you can get 3 parts, of which any 2 open the vault, or 5 parts, of which any 3
 do. Then no single place or person can open it, and you can lose a part.
 
 - Keep each part in another place, or give it to someone you trust. A single part tells nothing about the key.
@@ -327,7 +327,8 @@ unlock it; click the field again afterwards.
 - Checkup in the password manager looks only at Chromium's own passwords, and the vault's check only at its own. A
   password that is in both is not reported as used twice.
 - One-time codes for a field inside a frame, or for a field that Stainless does not recognize, are copied by hand.
-- Sync between devices. It is [being built](sync-design.md#the-vault), and needs a review of its own before a release.
+- A finished sync between devices. It is in preview.19 as an [experiment](sync-design.md#the-vault), without a review by
+  someone outside the project.
 - Handles for agents. They wait until Stainless has agents.
 - Signing Stainless with an Apple Developer ID, which would make attacks by other programs on this Mac harder. To be
   decided before a stable release.

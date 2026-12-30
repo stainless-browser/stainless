@@ -1,6 +1,7 @@
 # Your own VPN
 
-*In the source, not in a release yet.*
+*From preview.19, experimental: tried only with a WireGuard server of our own, not with a provider yet. Check that websites see
+the address of the VPN before you rely on it.*
 
 A profile can send everything through a VPN that you already have, from a provider or on your own server. Stainless has no VPN
 of its own, sells none and recommends none. It needs no administrator rights and changes nothing in macOS.

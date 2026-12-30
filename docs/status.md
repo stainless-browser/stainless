@@ -143,19 +143,21 @@ A Homebrew cask is planned but not available yet; install from Releases.
 
 ## Current source
 
-The default branch is versioned **0.1.0-preview.18, build 18**
-([`chromium/manifest.json`](../chromium/manifest.json)), the same as the newest preview.
+The default branch is versioned **0.1.0-preview.19, build 19**
+([`chromium/manifest.json`](../chromium/manifest.json)), prepared for release.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 
 New since preview.18:
 
 - The vault [fills one-time codes](vault.md#one-time-codes-on-websites) into the pages of the item's exact address.
+- Experimental: [your own VPN](vpn.md) for a profile, and [sync](sync-design.md) of bookmarks, some settings, shortcuts and the
+  vault through [your own server](sync-server.md). Neither has a finished check: see [tests not run](#tests-not-run).
 - Incognito windows can [fill from the vault](vault.md#in-incognito) if you turn that on. They never save to it.
 - The vault's recovery key can be [split into parts](vault.md#a-recovery-key-in-parts): any 2 of 3, or any 3 of 5.
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
-27 December 2026, and unlocking the vault with Touch ID was checked by hand. What was not run is
+30 December 2026, and unlocking the vault with Touch ID was checked by hand. What was not run is
 listed under [tests not run](#tests-not-run).
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an

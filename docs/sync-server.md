@@ -1,6 +1,7 @@
 # Sync server
 
-*The app syncs bookmarks, ten settings and shortcuts, and no release has it. This is for trying it.*
+*From preview.19, experimental. The app syncs bookmarks, ten settings, shortcuts and, if you turn it on, the vault. Nobody
+outside the project has reviewed it, and it was never tried between two real Macs. Keep a backup.*
 
 The server keeps the encrypted data of your devices and passes it on. It cannot read it, reset a key or add a device. The
 [sync design](sync-design.md) explains why, and the [protocol](sync-protocol.md#requests) has the requests.
