@@ -30,7 +30,8 @@ The file contains a key: whoever has it can use your VPN. Stainless does not cha
 | The profile's [proxy](proxy-dns.md) | Not used, but kept for later. An extension cannot replace the VPN either |
 | A proxy from a policy | Wins. The VPN then cannot be turned on |
 
-The page says how it is going:
+A key in the toolbar shows that the VPN is on, with *VPN connecting* or *VPN failed* next to it when pages have to wait. It
+opens the page, which says more:
 
 | State | Meaning |
 | --- | --- |
