@@ -1,0 +1,283 @@
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index 61fc16e9add22f88df21c71416f5fc5477f99680..941c2005549b2489a1ee137085e35238d497d526 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -519,6 +519,58 @@ bool GetHttpCacheBackendResetParam(
+   return current_field_trial_status != previous_field_trial_status;
+ }
+ 
++#if BUILDFLAG(CHROME_ROOT_STORE_CERT_MANAGEMENT_UI)
++void AddUserAddedCerts(
++    const std::vector<net::ServerCertificateDatabase::CertInformation>&
++        cert_infos,
++    cert_verifier::mojom::AdditionalCertificates& additional_certs) {
++  for (const auto& cert_info : cert_infos) {
++    std::optional<bssl::CertificateTrustType> trust =
++        net::ServerCertificateDatabase::GetUserCertificateTrust(cert_info);
++    if (!trust) {
++      continue;
++    }
++    switch (trust.value()) {
++      case bssl::CertificateTrustType::UNSPECIFIED:
++        additional_certs.all_certificates.push_back(cert_info.der_cert);
++        break;
++
++      case bssl::CertificateTrustType::DISTRUSTED: {
++        std::string_view spki_piece;
++        bool success = net::asn1::ExtractSPKIFromDERCert(
++            base::as_string_view(cert_info.der_cert), &spki_piece);
++        if (success) {
++          additional_certs.distrusted_spkis.push_back(
++              base::ToVector(base::as_byte_span(spki_piece)));
++        }
++        break;
++      }
++
++      case bssl::CertificateTrustType::TRUSTED_ANCHOR:
++        if (!cert_info.cert_metadata.has_constraints() ||
++            (cert_info.cert_metadata.constraints().dns_names_size() == 0 &&
++             cert_info.cert_metadata.constraints().cidrs_size() == 0)) {
++          additional_certs.trust_anchors_with_enforced_constraints.push_back(
++              cert_info.der_cert);
++        } else {
++          MaybeAddCertWithConstraints(
++              cert_info,
++              &additional_certs.trust_anchors_with_additional_constraints);
++        }
++        break;
++
++      case bssl::CertificateTrustType::TRUSTED_ANCHOR_OR_LEAF:
++        MaybeAddCertWithConstraints(cert_info,
++                                    &additional_certs.trust_anchors_and_leafs);
++        break;
++      case bssl::CertificateTrustType::TRUSTED_LEAF:
++        MaybeAddCertWithConstraints(cert_info, &additional_certs.trust_leafs);
++        break;
++    }
++  }
++}
++#endif  // BUILDFLAG(CHROME_ROOT_STORE_CERT_MANAGEMENT_UI)
++
+ }  // namespace
+ 
+ ProfileNetworkContextService::ProfileNetworkContextService(Profile* profile)
+@@ -985,64 +1037,44 @@ void ProfileNetworkContextService::UpdateAdditionalCertificates() {
+       });
+ }
+ 
++void ProfileNetworkContextService::GetAdditionalCertificates(
++    base::OnceCallback<void(cert_verifier::mojom::AdditionalCertificatesPtr)>
++        callback) {
++  auto policy =
++      GetCertificatePolicy(profile_->GetDefaultStoragePartition()->GetPath());
++#if BUILDFLAG(CHROME_ROOT_STORE_CERT_MANAGEMENT_UI)
++  if (auto* database =
++          net::ServerCertificateDatabaseServiceFactory::GetForBrowserContext(
++              profile_)) {
++    database->GetAllCertificates(base::BindOnce(
++        [](cert_verifier::mojom::AdditionalCertificatesPtr additional_certs,
++           base::OnceCallback<void(
++               cert_verifier::mojom::AdditionalCertificatesPtr)> callback,
++           std::vector<net::ServerCertificateDatabase::CertInformation>
++               cert_infos) {
++          AddUserAddedCerts(cert_infos, *additional_certs);
++          std::move(callback).Run(std::move(additional_certs));
++        },
++        std::move(policy), std::move(callback)));
++    return;
++  }
++#endif
++  std::move(callback).Run(std::move(policy));
++}
++
+ #if BUILDFLAG(CHROME_ROOT_STORE_CERT_MANAGEMENT_UI)
+ void ProfileNetworkContextService::
+     UpdateAdditionalCertificatesWithUserAddedCerts(
+         std::vector<net::ServerCertificateDatabase::CertInformation>
+             cert_infos) {
+-  profile_->ForEachLoadedStoragePartition([&](content::StoragePartition*
+-                                                  storage_partition) {
+-    cert_verifier::mojom::AdditionalCertificatesPtr additional_certs =
+-        GetCertificatePolicy(storage_partition->GetPath());
+-
+-    for (const auto& cert_info : cert_infos) {
+-      std::optional<bssl::CertificateTrustType> trust =
+-          net::ServerCertificateDatabase::GetUserCertificateTrust(cert_info);
+-      if (!trust) {
+-        continue;
+-      }
+-      switch (trust.value()) {
+-        case bssl::CertificateTrustType::UNSPECIFIED:
+-          additional_certs->all_certificates.push_back(cert_info.der_cert);
+-          break;
+-
+-        case bssl::CertificateTrustType::DISTRUSTED: {
+-          std::string_view spki_piece;
+-          bool success = net::asn1::ExtractSPKIFromDERCert(
+-              base::as_string_view(cert_info.der_cert), &spki_piece);
+-          if (success) {
+-            additional_certs->distrusted_spkis.push_back(
+-                base::ToVector(base::as_byte_span(spki_piece)));
+-          }
+-          break;
+-        }
+-
+-        case bssl::CertificateTrustType::TRUSTED_ANCHOR:
+-          if (!cert_info.cert_metadata.has_constraints() ||
+-              (cert_info.cert_metadata.constraints().dns_names_size() == 0 &&
+-               cert_info.cert_metadata.constraints().cidrs_size() == 0)) {
+-            additional_certs->trust_anchors_with_enforced_constraints.push_back(
+-                cert_info.der_cert);
+-          } else {
+-            MaybeAddCertWithConstraints(
+-                cert_info,
+-                &additional_certs->trust_anchors_with_additional_constraints);
+-          }
+-          break;
+-
+-        case bssl::CertificateTrustType::TRUSTED_ANCHOR_OR_LEAF:
+-          MaybeAddCertWithConstraints(
+-              cert_info, &additional_certs->trust_anchors_and_leafs);
+-          break;
+-        case bssl::CertificateTrustType::TRUSTED_LEAF:
+-          MaybeAddCertWithConstraints(cert_info,
+-                                      &additional_certs->trust_leafs);
+-          break;
+-      }
+-    }
+-    storage_partition->GetCertVerifierServiceUpdater()
+-        ->UpdateAdditionalCertificates(std::move(additional_certs));
+-  });
++  profile_->ForEachLoadedStoragePartition(
++      [&](content::StoragePartition* storage_partition) {
++        cert_verifier::mojom::AdditionalCertificatesPtr additional_certs =
++            GetCertificatePolicy(storage_partition->GetPath());
++        AddUserAddedCerts(cert_infos, *additional_certs);
++        storage_partition->GetCertVerifierServiceUpdater()
++            ->UpdateAdditionalCertificates(std::move(additional_certs));
++      });
+ }
+ #endif  // BUILDFLAG(CHROME_ROOT_STORE_CERT_MANAGEMENT_UI)
+ 
+diff --git a/chrome/browser/net/profile_network_context_service.h b/chrome/browser/net/profile_network_context_service.h
+index 811f904a7a66b8f78d94922ea07de09ba10706f4..1cde49599f7d147d2c2bd2b6ed601e18f0ce5d6a 100644
+--- a/chrome/browser/net/profile_network_context_service.h
++++ b/chrome/browser/net/profile_network_context_service.h
+@@ -92,6 +92,12 @@ class ProfileNetworkContextService
+   // enterprise policies, and any user-added certificates if present.
+   void UpdateAdditionalCertificates();
+ 
++  // Gets the same certificates, for a network context that is not one of the
++  // profile_'s storage partitions.
++  void GetAdditionalCertificates(
++      base::OnceCallback<void(cert_verifier::mojom::AdditionalCertificatesPtr)>
++          callback);
++
+   struct CertificatePoliciesForView {
+     CertificatePoliciesForView();
+     ~CertificatePoliciesForView();
+diff --git a/chrome/browser/stainless_search/search_page.cc b/chrome/browser/stainless_search/search_page.cc
+index e864a8799b8c84b5d6f8fc6775ea95e85b4ebb85..ba85c872632cf6add1eb9dde0c676d586bec69f6 100644
+--- a/chrome/browser/stainless_search/search_page.cc
++++ b/chrome/browser/stainless_search/search_page.cc
+@@ -47,7 +47,7 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   search engines still see your own network address, unless the instance sends
+   its searches through a VPN or Tor. A VPN of this profile covers only the
+   browser, not the instance.
+-  <a href="https://github.com/stainless-browser/searxng-gluetun"
++  <a href="https://github.com/stainless-browser/stainless-searxng"
+       target="_blank" rel="noreferrer noopener">How to set that up</a>.</p>
+   <details id="options">
+     <summary>What to ask the instance for</summary>
+@@ -99,8 +99,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   asks the instance for its name and whether it gives JSON. It sends no
+   search.</p>
+   <p>You have no instance yet? <a
+-      href="https://github.com/stainless-browser/searxng-gluetun"
+-      target="_blank" rel="noreferrer noopener">searxng-gluetun</a> runs one on
++      href="https://github.com/stainless-browser/stainless-searxng"
++      target="_blank" rel="noreferrer noopener">stainless-searxng</a> runs one on
+   this Mac with Docker and sends its searches through Tor or your VPN.</p>
+ </details>
+ </main>
+diff --git a/chrome/browser/stainless_search/tor_connection.cc b/chrome/browser/stainless_search/tor_connection.cc
+index 51afb491f1496730506f9c9db936bdbffd0ca396..231c575531d97197e5801b9b13b06ca5ba1fa3e4 100644
+--- a/chrome/browser/stainless_search/tor_connection.cc
++++ b/chrome/browser/stainless_search/tor_connection.cc
+@@ -5,6 +5,7 @@
+ #include <utility>
+ 
+ #include "base/files/file_path.h"
++#include "base/functional/bind.h"
+ #include "chrome/browser/net/profile_network_context_service.h"
+ #include "chrome/browser/net/profile_network_context_service_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -20,12 +21,25 @@ namespace stainless_search {
+ TorConnection::TorConnection(Profile& profile, const net::HostPortPair& tor) {
+   auto params = network::mojom::NetworkContextParams::New();
+   auto certificates = cert_verifier::mojom::CertVerifierCreationParams::New();
+-  ProfileNetworkContextServiceFactory::GetForContext(&profile)
+-      ->ConfigureNetworkContextParams(/*in_memory=*/true, base::FilePath(),
+-                                      params.get(), certificates.get());
++  auto* service = ProfileNetworkContextServiceFactory::GetForContext(&profile);
++  service->ConfigureNetworkContextParams(/*in_memory=*/true, base::FilePath(),
++                                         params.get(), certificates.get());
+   UseOnlyTor(tor, *params);
++
++  // The verifier answers nothing until it has the profile's certificates, which
++  // Chromium sends only to the networks of pages.
++  mojo::PendingRemote<cert_verifier::mojom::CertVerifierService> verifier;
++  mojo::PendingReceiver<cert_verifier::mojom::CertVerifierServiceClient> client;
++  content::GetCertVerifierServiceFactory()->GetNewCertVerifier(
++      verifier.InitWithNewPipeAndPassReceiver(),
++      certificates_.BindNewPipeAndPassReceiver(),
++      client.InitWithNewPipeAndPassRemote(), std::move(certificates));
+   params->cert_verifier_params =
+-      content::GetCertVerifierParams(std::move(certificates));
++      network::mojom::CertVerifierServiceRemoteParams::New(std::move(verifier),
++                                                           std::move(client));
++  service->GetAdditionalCertificates(
++      base::BindOnce(&TorConnection::UseCertificates, weak_.GetWeakPtr()));
++
+   content::CreateNetworkContextInNetworkService(
+       context_.BindNewPipeAndPassReceiver(), std::move(params));
+ 
+@@ -42,4 +56,9 @@ TorConnection::TorConnection(Profile& profile, const net::HostPortPair& tor) {
+ 
+ TorConnection::~TorConnection() = default;
+ 
++void TorConnection::UseCertificates(
++    cert_verifier::mojom::AdditionalCertificatesPtr certificates) {
++  certificates_->UpdateAdditionalCertificates(std::move(certificates));
++}
++
+ }  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/tor_connection.h b/chrome/browser/stainless_search/tor_connection.h
+index 2e4900c78f3a8b63078143cbf2971b05678f67fc..dabd91fc1168fa43c099bd876f5f08b726be98ad 100644
+--- a/chrome/browser/stainless_search/tor_connection.h
++++ b/chrome/browser/stainless_search/tor_connection.h
+@@ -4,8 +4,10 @@
+ #define CHROME_BROWSER_STAINLESS_SEARCH_TOR_CONNECTION_H_
+ 
+ #include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "net/base/host_port_pair.h"
++#include "services/cert_verifier/public/mojom/cert_verifier_service_factory.mojom.h"
+ #include "services/network/public/mojom/network_context.mojom.h"
+ 
+ class Profile;
+@@ -30,8 +32,13 @@ class TorConnection {
+   scoped_refptr<network::SharedURLLoaderFactory> factory() { return factory_; }
+ 
+  private:
++  void UseCertificates(
++      cert_verifier::mojom::AdditionalCertificatesPtr certificates);
++
++  mojo::Remote<cert_verifier::mojom::CertVerifierServiceUpdater> certificates_;
+   mojo::Remote<network::mojom::NetworkContext> context_;
+   scoped_refptr<network::SharedURLLoaderFactory> factory_;
++  base::WeakPtrFactory<TorConnection> weak_{this};
+ };
+ 
+ }  // namespace stainless_search

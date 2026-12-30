@@ -46,10 +46,10 @@ in `search_prefs.cc`. No source is added without a row in the table above.
 
 ## Set up SearXNG
 
-1. Run an instance, or use one you trust. [searxng-gluetun](https://github.com/stainless-browser/searxng-gluetun)
+1. Run an instance, or use one you trust. [stainless-searxng](https://github.com/stainless-browser/stainless-searxng)
    runs one on your Mac with Docker, with JSON on. Its searches leave only through Tor or your own VPN, and fail if that
    connection drops.
-2. Open `stainless://search`, then **Sources and privacy**, and enter the address. For searxng-gluetun it is
+2. Open `stainless://search`, then **Sources and privacy**, and enter the address. For stainless-searxng it is
    `http://127.0.0.1:21010`.
 3. Choose **Test the instance**, then **Save**.
 4. Turn off Wikipedia and Wiktionary if they should not see your address: Stainless asks them directly.
@@ -96,7 +96,7 @@ Tor Browser is open, or usually `127.0.0.1:9050` for a Tor of its own. Then save
 | --- | --- |
 | Stainless to Wikipedia, Wiktionary or an instance elsewhere | Through Tor: they see a Tor exit instead of your address, and still the query |
 | Stainless to an instance on your Mac or in your network | Direct, as Tor cannot reach it |
-| Your own instance to the search engines | Not covered. Use Tor in the instance, as searxng-gluetun does |
+| Your own instance to the search engines | Not covered. Use Tor in the instance, as stainless-searxng does |
 | Results and pages that you open | Not covered: they use the profile's normal connection |
 
 - **If Tor does not run or cannot reach a source, that source fails.** Stainless never asks it another way, also not when
