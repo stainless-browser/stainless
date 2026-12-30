@@ -150,6 +150,7 @@ Chromium's source lives outside this repository. Stainless maintains a small lay
 | [`components/audit`](components/audit/) | Encrypted, tamper-evident [audit log](docs/audit-log.md) and signed bundles |
 | [`components/sync`](components/sync/) | Format and keys of [sync](docs/sync-protocol.md), for the server and other clients |
 | [`components/sync-server`](components/sync-server/) | [Server](docs/sync-server.md) that passes on encrypted sync data |
+| [`components/vpn`](components/vpn/) | Connection to [your own VPN](docs/vpn-design.md). Not in the app yet |
 | [`components/release`](components/release/), [`components/profiles`](components/profiles/) | Shared update-feed validation and managed-profile ownership |
 
 `bootstrap` fetches the pinned Chromium into `~/Library/Caches/StainlessBuild` and applies
