@@ -316,7 +316,7 @@ the existing `hdiutil` packager remains the image producer. Metadata and artwork
 checks do not establish the final visible Finder appearance without opening the
 image. Local packaging does not mount it, launch Finder or install the app.
 
-Rust notices/sources cover the updater's resolved arm64 macOS normal/build dependency closure,
+Rust notices/sources cover the updater's and the VPN helper's resolved arm64 macOS normal/build dependency closure,
 not unrelated Android, Windows or test-only crates. The linked Rust standard library's official
 copyright notices and MIT/Apache license texts are included separately.
 Runtime inspection uses the pinned LLVM `llvm-objdump` load commands, not a dylib's own install

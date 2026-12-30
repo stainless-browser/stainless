@@ -3996,11 +3996,43 @@ fn check_release_identity(release: &Value, chromium_version: Option<&str>) -> Re
     Ok(())
 }
 
+/// The packaged program starts, enters its sandbox and reads a file. Without a password it does not
+/// connect.
+fn check_vpn_helper(app: &Path) -> Result<()> {
+    let key = "c3ludGhldGljLWtleS1mb3ItdGhlLXNtb2tlLXRlc3Q=";
+    let config = format!(
+        "[Interface]\nPrivateKey = {key}\nAddress = 10.0.0.2/32\nDNS = 10.0.0.1\n[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.1:51820\n"
+    );
+    let mut helper = Command::new(app.join(crate::package::VPN_HELPER))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("The VPN helper did not start")?;
+    let written = helper
+        .stdin
+        .take()
+        .context("The VPN helper has no input")?
+        .write_all(format!("{}\n", json!({"config": config, "password": null})).as_bytes());
+    let output = helper.wait_with_output()?;
+    let said = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        written.is_ok()
+            && output.status.success()
+            && serde_json::from_str::<Value>(&said)
+                .is_ok_and(|event| event["server"] == "203.0.113.1:51820"),
+        "The VPN helper does not work: {said}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<()> {
     ensure!(
         app.join("Contents/MacOS/Stainless").is_file(),
         "Expected the full Stainless.app"
     );
+    check_vpn_helper(app)?;
     let temporary = tempfile::tempdir()?;
     let profile = temporary.path().join("synthetic-profile");
     let downloads = temporary.path().join("downloads");

@@ -300,6 +300,43 @@ mod tests {
         Config::parse(text).err().expect("the file must be refused")
     }
 
+    /// Not one may stop the program, and an answer never quotes the key.
+    #[test]
+    fn survives_broken_files() {
+        let good = file();
+        // Always the same, so that a failure can be repeated.
+        let mut random = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |limit: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            usize::try_from(random % limit as u64).unwrap()
+        };
+        let pieces = [
+            "[", "]", "=", "\n", "/", ":", ",", "#", "\0", "é", "99999", "-1", "::", "[Peer]", KEY,
+        ];
+        let mut refused = 0;
+        for _ in 0..20_000 {
+            let mut text: Vec<char> = good.chars().collect();
+            for _ in 0..=below(4) {
+                let at = below(text.len());
+                let end = (at + below(12)).min(text.len());
+                let piece = if below(3) == 0 {
+                    ""
+                } else {
+                    pieces[below(pieces.len())]
+                };
+                text.splice(at..end, piece.chars());
+            }
+            if let Err(error) = Config::parse(&text.iter().collect::<String>()) {
+                refused += 1;
+                assert!(!error.to_string().contains(&KEY[..8]), "{error}");
+            }
+        }
+        // Some of the changes only touch a comment, a space or a name.
+        assert!((10_000..20_000).contains(&refused), "{refused}");
+    }
+
     #[test]
     fn reads_what_providers_give_out() {
         let text = format!(
