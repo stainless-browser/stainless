@@ -175,6 +175,7 @@ Open for the current source:
   browsers never write to the real log.
 - A SOCKS5 or HTTPS proxy, and a proxy that asks for a password. The smoke uses an HTTP proxy.
 - Stainless Search with a real Tor and a real onion address. The smoke uses a synthetic SOCKS server.
+- The VPN's sign in the toolbar of a real window. Tests cover when it shows and what it says.
 - The [VPN](vpn.md) with a real provider or server, a change of network, sleep, its speed, and in real windows. The smoke
   runs a WireGuard server on the same Mac. It covers pages, Incognito, WebRTC, a server that stops answering, a program
   that ends, and a restart. Two profiles at the same time are tested only without windows.

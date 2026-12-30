@@ -1,0 +1,428 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index cb614fcaf3a9e85f279a5324ad76df7ae0f17d42..6c839023cbab2aa64f38c535eec89e18947d95fd 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3588,6 +3588,21 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_FIREWALL_TEST_INVALID_RULES" desc="Firewall rules of the profile on the System settings page." translateable="false">
+         Line <ph name="LINE">$1<ex>3</ex></ph> is not a valid rule.
+       </message>
++      <message name="IDS_STAINLESS_VPN_BUTTON_CONNECTING" desc="Next to the VPN icon in the toolbar." translateable="false">
++        VPN connecting
++      </message>
++      <message name="IDS_STAINLESS_VPN_BUTTON_CONNECTING_TOOLTIP" desc="Tooltip and name of the VPN button in the toolbar." translateable="false">
++        Your VPN is connecting. Pages wait for it.
++      </message>
++      <message name="IDS_STAINLESS_VPN_BUTTON_FAILED" desc="Next to the VPN icon in the toolbar." translateable="false">
++        VPN failed
++      </message>
++      <message name="IDS_STAINLESS_VPN_BUTTON_FAILED_TOOLTIP" desc="Tooltip and name of the VPN button in the toolbar." translateable="false">
++        Your VPN is not working. Pages do not load.
++      </message>
++      <message name="IDS_STAINLESS_VPN_BUTTON_ON_TOOLTIP" desc="Tooltip and name of the VPN button in the toolbar." translateable="false">
++        Your VPN is on
++      </message>
+       <message name="IDS_STAINLESS_VPN_LABEL" desc="Link to the VPN page on the System settings page." translateable="false">
+         VPN for this profile
+       </message>
+diff --git a/chrome/browser/stainless_search/search_page.cc b/chrome/browser/stainless_search/search_page.cc
+index 7e7eb119fecf314c372fc1afbdd57bac40eb0c92..e864a8799b8c84b5d6f8fc6775ea95e85b4ebb85 100644
+--- a/chrome/browser/stainless_search/search_page.cc
++++ b/chrome/browser/stainless_search/search_page.cc
+@@ -45,7 +45,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+       placeholder="https://searx.example/">
+   <p id="nearby" hidden>This instance is on your computer or in your network, so
+   search engines still see your own network address, unless the instance sends
+-  its searches through a VPN or Tor.
++  its searches through a VPN or Tor. A VPN of this profile covers only the
++  browser, not the instance.
+   <a href="https://github.com/stainless-browser/searxng-gluetun"
+       target="_blank" rel="noreferrer noopener">How to set that up</a>.</p>
+   <details id="options">
+diff --git a/chrome/browser/stainless_vpn/vpn_url.h b/chrome/browser/stainless_vpn/vpn_url.h
+index 0d075f5020d0bedf1bc2b70202fe222d7bcdae12..3c32dafcf452d082a3174daabedd40aea26d607e 100644
+--- a/chrome/browser/stainless_vpn/vpn_url.h
++++ b/chrome/browser/stainless_vpn/vpn_url.h
+@@ -6,6 +6,7 @@
+ namespace stainless_vpn {
+ 
+ inline constexpr char kVpnHost[] = "vpn";
++inline constexpr char kVpnUrl[] = "chrome://vpn/";
+ 
+ }  // namespace stainless_vpn
+ 
+diff --git a/chrome/browser/ui/views/stainless_vpn/BUILD.gn b/chrome/browser/ui/views/stainless_vpn/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..720d36cda99d28e496f6ddb6c013ee329f50d0e6
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_vpn/BUILD.gn
+@@ -0,0 +1,37 @@
++# Copyright 2026 Synctune Open
++
++assert(is_mac)
++
++source_set("stainless_vpn") {
++  public = [ "vpn_button.h" ]
++  sources = [ "vpn_button.cc" ]
++  public_deps = [
++    "//base",
++    "//chrome/browser/ui/views/toolbar:toolbar_button",
++    "//ui/base",
++  ]
++  deps = [
++    "//chrome/app:branded_strings",
++    "//chrome/app/vector_icons",
++    "//chrome/browser/stainless_vpn:core",
++    "//ui/views",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "vpn_button_unittest.cc" ]
++  deps = [
++    ":stainless_vpn",
++    "//base/test:test_support",
++    "//chrome/browser/stainless_vpn:core",
++    "//chrome/common:constants",
++    "//chrome/test:test_support",
++    "//components/os_crypt/async/browser:test_support",
++    "//components/proxy_config",
++    "//components/sync_preferences:test_support",
++    "//testing/gmock",
++    "//ui/events",
++    "//ui/views:test_support",
++  ]
++}
+diff --git a/chrome/browser/ui/views/stainless_vpn/vpn_button.cc b/chrome/browser/ui/views/stainless_vpn/vpn_button.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fb24e0bd0ae7516b73713b5d67bcf29f9df07f2
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_vpn/vpn_button.cc
+@@ -0,0 +1,75 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/views/stainless_vpn/vpn_button.h"
++
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/stainless_vpn/vpn_service.h"
++#include "chrome/grit/branded_strings.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/views/accessibility/view_accessibility.h"
++
++namespace stainless_vpn {
++namespace {
++
++struct Sign {
++  // Next to the icon, for what the user should notice.
++  std::optional<int> text;
++  int tooltip;
++};
++
++std::optional<Sign> SignFor(VpnState state) {
++  switch (state) {
++    case VpnState::kNoFile:
++    case VpnState::kOff:
++      return std::nullopt;
++    case VpnState::kConnecting:
++      return Sign{IDS_STAINLESS_VPN_BUTTON_CONNECTING,
++                  IDS_STAINLESS_VPN_BUTTON_CONNECTING_TOOLTIP};
++    case VpnState::kOn:
++      return Sign{std::nullopt, IDS_STAINLESS_VPN_BUTTON_ON_TOOLTIP};
++    case VpnState::kNoAnswer:
++    case VpnState::kServerNotFound:
++    case VpnState::kStopped:
++    case VpnState::kUnreadable:
++      return Sign{IDS_STAINLESS_VPN_BUTTON_FAILED,
++                  IDS_STAINLESS_VPN_BUTTON_FAILED_TOOLTIP};
++  }
++}
++
++}  // namespace
++
++VpnButton::VpnButton(VpnService& vpn, base::RepeatingClosure open_page)
++    : ToolbarButton(std::move(open_page)),
++      vpn_(vpn),
++      subscription_(vpn.AddStateCallback(
++          base::BindRepeating(&VpnButton::Update, base::Unretained(this)))) {
++  SetVectorIcon(kVpnKeyFilledIcon);
++  Update();
++}
++
++VpnButton::~VpnButton() = default;
++
++void VpnButton::Update() {
++  const std::optional<Sign> sign = SignFor(vpn_->state());
++  SetVisible(sign.has_value());
++  if (sign) {
++    SetHighlight(
++        sign->text ? l10n_util::GetStringUTF16(*sign->text) : std::u16string(),
++        std::nullopt);
++    const std::u16string tooltip = l10n_util::GetStringUTF16(sign->tooltip);
++    SetTooltipText(tooltip);
++    GetViewAccessibility().SetName(tooltip);
++  }
++  PreferredSizeChanged();
++}
++
++BEGIN_METADATA(VpnButton)
++END_METADATA
++
++}  // namespace stainless_vpn
+diff --git a/chrome/browser/ui/views/stainless_vpn/vpn_button.h b/chrome/browser/ui/views/stainless_vpn/vpn_button.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..51e279fc11c3cef6cf0bb5c30692b5212f9a6a03
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_vpn/vpn_button.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_UI_VIEWS_STAINLESS_VPN_VPN_BUTTON_H_
++#define CHROME_BROWSER_UI_VIEWS_STAINLESS_VPN_VPN_BUTTON_H_
++
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
++#include "base/memory/raw_ref.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_button.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++
++namespace stainless_vpn {
++
++class VpnService;
++
++// Says in the toolbar how the profile's VPN is going while it is turned on.
++class VpnButton final : public ToolbarButton {
++  METADATA_HEADER(VpnButton, ToolbarButton)
++
++ public:
++  VpnButton(VpnService& vpn, base::RepeatingClosure open_page);
++  VpnButton(const VpnButton&) = delete;
++  VpnButton& operator=(const VpnButton&) = delete;
++  ~VpnButton() override;
++
++ private:
++  void Update();
++
++  const raw_ref<VpnService> vpn_;
++  const base::CallbackListSubscription subscription_;
++};
++
++}  // namespace stainless_vpn
++
++#endif  // CHROME_BROWSER_UI_VIEWS_STAINLESS_VPN_VPN_BUTTON_H_
+diff --git a/chrome/browser/ui/views/stainless_vpn/vpn_button_unittest.cc b/chrome/browser/ui/views/stainless_vpn/vpn_button_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3909f1e030a242f7a8e29907716ba3613f469e6
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_vpn/vpn_button_unittest.cc
+@@ -0,0 +1,138 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/views/stainless_vpn/vpn_button.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/functional/bind.h"
++#include "base/run_loop.h"
++#include "base/test/bind.h"
++#include "base/test/mock_callback.h"
++#include "base/test/test_future.h"
++#include "chrome/browser/stainless_vpn/vpn_service.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "chrome/test/views/chrome_views_test_base.h"
++#include "components/os_crypt/async/browser/test_utils.h"
++#include "components/proxy_config/pref_proxy_config_tracker_impl.h"
++#include "components/sync_preferences/testing_pref_service_syncable.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "ui/events/event_utils.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/test/button_test_api.h"
++
++namespace stainless_vpn {
++namespace {
++
++// The button is in no window, so these tests show none.
++class StainlessVpnButtonTest : public ChromeViewsTestBase {
++ protected:
++  StainlessVpnButtonTest() {
++    VpnService::RegisterProfilePrefs(*prefs_.registry());
++    PrefProxyConfigTrackerImpl::RegisterProfilePrefs(prefs_.registry());
++  }
++
++  // As after a start of the browser. `on` says whether the VPN was on then.
++  void Start(bool on, bool readable = true) {
++    if (readable) {
++      std::string encrypted;
++      base::test::TestFuture<scoped_refptr<os_crypt_async::Encryptor>> future;
++      os_crypt_->GetInstance(future.GetCallback());
++      ASSERT_TRUE(future.Take()->EncryptString(
++          R"({"config": "synthetic", "server": "vpn.example:51820"})",
++          &encrypted));
++      prefs_.SetString(prefs::kStainlessVpnFile, base::Base64Encode(encrypted));
++    } else {
++      prefs_.SetString(prefs::kStainlessVpnFile, "not readable");
++    }
++    prefs_.SetBoolean(prefs::kStainlessVpnOn, on);
++    service_ = std::make_unique<VpnService>(
++        prefs_, *os_crypt_,
++        base::BindLambdaForTesting(
++            [&](std::string, VpnEventCallback on_event,
++                base::OnceClosure on_end) -> std::unique_ptr<VpnHelper> {
++              on_event_ = std::move(on_event);
++              on_end_ = std::move(on_end);
++              return std::make_unique<VpnHelper>();
++            }));
++    button_ = std::make_unique<VpnButton>(*service_, open_page_.Get());
++  }
++
++  void TearDown() override {
++    button_.reset();
++    if (service_) {
++      service_->Shutdown();
++    }
++    service_.reset();
++    ChromeViewsTestBase::TearDown();
++  }
++
++  void Report(std::string state) {
++    on_event_.Run(
++        base::DictValue().Set("event", "state").Set("state", std::move(state)));
++  }
++
++  std::u16string name() const {
++    return button_->GetViewAccessibility().GetCachedName();
++  }
++
++  sync_preferences::TestingPrefServiceSyncable prefs_;
++  std::unique_ptr<os_crypt_async::OSCryptAsync> os_crypt_ =
++      os_crypt_async::GetTestOSCryptAsyncForTesting();
++  testing::NiceMock<base::MockRepeatingClosure> open_page_;
++  VpnEventCallback on_event_;
++  base::OnceClosure on_end_;
++  std::unique_ptr<VpnService> service_;
++  std::unique_ptr<VpnButton> button_;
++};
++
++TEST_F(StainlessVpnButtonTest, HiddenWhileOff) {
++  Start(/*on=*/false);
++  EXPECT_FALSE(button_->GetVisible());
++  service_->TurnOn();
++  EXPECT_TRUE(button_->GetVisible());
++  service_->TurnOff();
++  EXPECT_FALSE(button_->GetVisible());
++}
++
++TEST_F(StainlessVpnButtonTest, SaysHowItGoes) {
++  Start(/*on=*/true);
++  EXPECT_TRUE(button_->GetVisible());
++  EXPECT_EQ(button_->GetText(), u"VPN connecting");
++  EXPECT_EQ(name(), u"Your VPN is connecting. Pages wait for it.");
++  base::RunLoop().RunUntilIdle();
++
++  Report("on");
++  EXPECT_EQ(name(), u"Your VPN is on");
++
++  for (const char* failure : {"no_answer", "server_not_found"}) {
++    Report(failure);
++    EXPECT_TRUE(button_->GetVisible());
++    EXPECT_EQ(button_->GetText(), u"VPN failed");
++    EXPECT_EQ(name(), u"Your VPN is not working. Pages do not load.");
++    Report("on");
++    EXPECT_EQ(name(), u"Your VPN is on");
++  }
++  std::move(on_end_).Run();
++  EXPECT_EQ(button_->GetText(), u"VPN failed");
++}
++
++TEST_F(StainlessVpnButtonTest, SaysThatTheFileCannotBeRead) {
++  Start(/*on=*/true, /*readable=*/false);
++  base::RunLoop().RunUntilIdle();
++  EXPECT_TRUE(button_->GetVisible());
++  EXPECT_EQ(button_->GetText(), u"VPN failed");
++}
++
++TEST_F(StainlessVpnButtonTest, OpensThePage) {
++  Start(/*on=*/true);
++  EXPECT_CALL(open_page_, Run());
++  views::test::ButtonTestApi(button_.get())
++      .NotifyClick(ui::KeyEvent(ui::EventType::kKeyPressed, ui::VKEY_RETURN,
++                                ui::EF_NONE));
++}
++
++}  // namespace
++}  // namespace stainless_vpn
+diff --git a/chrome/browser/ui/views/toolbar/BUILD.gn b/chrome/browser/ui/views/toolbar/BUILD.gn
+index 14498ea8aa2a51bbc4281f1a9c5bd41f0db8a6e2..a9017cd42047e08e46392d2fd209abec48d06c71 100644
+--- a/chrome/browser/ui/views/toolbar/BUILD.gn
++++ b/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -404,6 +404,13 @@ source_set("impl") {
+   if (is_win || is_mac || is_linux || is_chromeos) {
+     deps += [ "//chrome/browser/ui/ai_overlay_dialog" ]
+   }
++  if (is_mac) {
++    deps += [
++      "//chrome/browser/stainless_vpn",
++      "//chrome/browser/stainless_vpn:url",
++      "//chrome/browser/ui/views/stainless_vpn",
++    ]
++  }
+   deps += [ "//chrome/browser/ui/views/extensions:extensions_toolbar_desktop" ]
+ }
+ 
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+index 6c8c3d3fb1d2fe0a93961042fe65b1f1e6a941ec..2dc91e9db199866eb1fb6af4f5f7577b4584b1cd 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -171,6 +171,12 @@
+ #include "ui/views/widget/tooltip_manager.h"
+ #include "ui/views/widget/widget.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_vpn/vpn_service_factory.h"
++#include "chrome/browser/stainless_vpn/vpn_url.h"
++#include "chrome/browser/ui/views/stainless_vpn/vpn_button.h"
++#endif
++
+ #if defined(USE_AURA)
+ #include <array>
+ 
+@@ -545,6 +551,19 @@ void ToolbarView::Init() {
+     }
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (auto* vpn = stainless_vpn::VpnServiceFactory::GetForProfile(
++          browser_->GetProfile())) {
++    AddChildView(std::make_unique<stainless_vpn::VpnButton>(
++        *vpn, base::BindRepeating(
++                  [](BrowserWindowInterface* browser) {
++                    browser->OpenGURL(GURL(stainless_vpn::kVpnUrl),
++                                      WindowOpenDisposition::kSingletonTab);
++                  },
++                  browser_)));
++  }
++#endif
++
+   // Only show the Battery Saver button when it is not controlled by the OS. On
+   // ChromeOS the battery icon in the shelf shows the same information.
+   if (!performance_manager::user_tuning::IsBatterySaverModeManagedByOS() &&
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index dc5781d29f891f0eee6e5d153f6b1776034ba577..694b9b005132b1d71948b5ee5576657928bfc297 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1455,6 +1455,7 @@ if (!is_android) {
+         "//chrome/browser/ui/content_settings:unit_tests",
+         "//chrome/browser/download:target_determiner_unit_tests",
+         "//chrome/browser/stainless_vault:autofill_unit_tests",
++        "//chrome/browser/ui/views/stainless_vpn:unit_tests",
+         "//chrome/browser/webauthn:stainless_unit_tests",
+       ]
+     }
