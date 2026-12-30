@@ -136,3 +136,14 @@ dependency warning in a full workspace release build; native Apple stripping
 and signature verification pass without the former rust-objcopy warnings.
 No installer, package, installation or publication is produced. Licensing and
 the [release gates](phase-one.md#release-evidence) remain open.
+
+## Look of the pages
+
+`stainless://search`, `stainless://vault`, `stainless://sync` and `stainless://whats-new` share one stylesheet,
+`chrome/browser/stainless_pages/page_style.cc`: the website's colors for light and dark, system fonts, and the brushed
+steel and teal edge of the logo. A new page links `stainless.css` first and adds only what is special to it.
+
+- The main action is teal: a form's submit button, or `class="main"`. Everything else is plain, and `class="danger"` marks
+  what deletes or removes something.
+- `class="question"` frames something that waits for an answer, `class="key"` a key or code to copy.
+- Text meets WCAG AA contrast in both color schemes. Check that again if you change a color.
