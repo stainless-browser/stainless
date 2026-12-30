@@ -55,6 +55,7 @@ from which preview a newer feature is available.
 | [Architecture and threat model](architecture-threat-model.md) | Versioned map of processes, IPC, keys and data stores; threats with mitigations, tests and residual risks |
 | [Vault checklist](vault-checklist.md) | What a person checks in real windows, about 20 minutes |
 | [Sync design](sync-design.md) | Reviewed design of encrypted sync between your own devices through a server you run. Partly in the app |
+| [VPN design](vpn-design.md) | Design for connecting a profile to your own VPN. Not in the app yet |
 | [Sync protocol](sync-protocol.md) | The bytes of members, keys, batches and snapshots, for other clients and servers |
 | [Sync server](sync-server.md) | Run your own server with Docker Compose. Only for trying it, as the app syncs only bookmarks yet |
 | [Vault design](vault-design.md) | Reviewed design, threat model and order of work of the [vault](vault.md) |
