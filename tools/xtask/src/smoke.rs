@@ -247,7 +247,8 @@ const ONION_HOST: &str = "synthetic.onion";
 const DIRECT_HOST: &str = "synthetic-search.invalid";
 
 impl FakeTor {
-    fn start(onion: std::net::SocketAddr) -> Result<Self> {
+    /// `onion` and `tls` stand for ports 80 and 443 of the onion service.
+    fn start(onion: std::net::SocketAddr, tls: std::net::SocketAddr) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let tor = Self {
             address: listener.local_addr()?,
@@ -263,7 +264,7 @@ impl FakeTor {
                 let asked = asked.clone();
                 std::thread::spawn(move || {
                     if let Err(error) =
-                        connection.and_then(|client| Self::serve(client, onion, &asked))
+                        connection.and_then(|client| Self::serve(client, onion, tls, &asked))
                     {
                         eprintln!("The synthetic Tor ended a connection: {error}");
                     }
@@ -276,6 +277,7 @@ impl FakeTor {
     fn serve(
         mut client: TcpStream,
         onion: std::net::SocketAddr,
+        tls: std::net::SocketAddr,
         asked: &Mutex<Vec<String>>,
     ) -> std::io::Result<()> {
         client.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -299,7 +301,7 @@ impl FakeTor {
             return client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
         }
         client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-        let mut server = TcpStream::connect(onion)?;
+        let mut server = TcpStream::connect(if port == 443 { tls } else { onion })?;
         let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
         std::thread::spawn(move || std::io::copy(&mut from, &mut to));
         std::io::copy(&mut server, &mut client)?;
@@ -1631,8 +1633,58 @@ fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+/// Serves HTTPS on this Mac with a certificate that nothing trusts.
+fn start_tls_server(workspace: &Workspace, directory: &Path) -> Result<(ProcessGuard, u16)> {
+    run(Command::new("/usr/bin/openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-days",
+            "1",
+            "-keyout",
+        ])
+        .arg(directory.join("key.pem"))
+        .arg("-out")
+        .arg(directory.join("cert.pem")))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    let tls_log = File::create(directory.join("tls-fixture.log"))?;
+    let mut server = ProcessGuard(
+        workspace
+            .chromium_command("python-bin/python3")?
+            .arg(workspace.root.join("tests/fixtures/https_server.py"))
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--certificate")
+            .arg(directory.join("cert.pem"))
+            .arg("--key")
+            .arg(directory.join("key.pem"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(tls_log))
+            .spawn()?,
+    );
+    let start = Instant::now();
+    while TcpStream::connect(("127.0.0.1", port)).is_err()
+        && start.elapsed() < Duration::from_secs(10)
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    ensure!(
+        server.0.try_wait()?.is_none() && TcpStream::connect(("127.0.0.1", port)).is_ok(),
+        "Synthetic TLS server did not start: {}",
+        fs::read_to_string(directory.join("tls-fixture.log"))?
+    );
+    Ok((server, port))
+}
+
 /// Tests addresses on the search page, and searches only at a synthetic SearXNG instance.
-fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()> {
+fn check_search(driver: &Driver, session: &str, fixture: &Fixture, tls_port: u16) -> Result<()> {
     let run = |script: &str| -> Result<Value> {
         driver.post(
             session,
@@ -1744,7 +1796,7 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()>
         "The SearXNG instance is not a search engine once: {engines}"
     );
 
-    let tor = FakeTor::start(fixture.address)?;
+    let tor = FakeTor::start(fixture.address, ([127, 0, 0, 1], tls_port).into())?;
     driver.post(session, "/url", json!({"url": "stainless://search/"}))?;
     let page = run(&format!(
         r#"
@@ -1760,6 +1812,10 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()>
         await test();
         $('tor').value = '{}';
         await test();
+        // Hangs if nobody gives the connection through Tor its certificates.
+        $('searxng').value = 'https://{ONION_HOST}/searxng';
+        await test();
+        $('searxng').value = 'http://{ONION_HOST}/searxng';
         $('save').click();
         await until(() => $('saved').textContent === 'Saved.');
         const wikipedia = () => document.querySelector('[data-source=wikipedia]');
@@ -1780,6 +1836,9 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()>
             && page["said"][2]
                 .as_str()
                 .is_some_and(|said| said.starts_with("It works: Synthetic search"))
+            && page["said"][3]
+                .as_str()
+                .is_some_and(|said| said.contains("does not accept the certificate"))
             && page["engine"] == false,
         "The search page cannot test an instance through Tor: {page}"
     );
@@ -1819,7 +1878,12 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()>
     asked.sort();
     asked.dedup();
     ensure!(
-        asked == ["en.wikipedia.org:443", "synthetic.onion:80"],
+        asked
+            == [
+                "en.wikipedia.org:443",
+                "synthetic.onion:443",
+                "synthetic.onion:80"
+            ],
         "Tor was asked for something else: {asked:?}"
     );
     Ok(())
@@ -4040,6 +4104,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     let downloads = temporary.path().join("downloads");
     fs::create_dir(&downloads)?;
     let mut fixture = Fixture::start()?;
+    let (_tls, tls_port) = start_tls_server(workspace, temporary.path())?;
     let driver = Driver::start(workspace, &temporary.path().join("chromedriver.log"))?;
     seed_threat_list(&profile)?;
     let session = driver.start_session(app, &profile, &downloads, BrowserMode::Standard)?;
@@ -4075,7 +4140,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_settings_ui(&driver, &session)?;
     check_dashboard(&driver, &session)?;
     check_page_style(&driver, &session)?;
-    check_search(&driver, &session, &fixture)?;
+    check_search(&driver, &session, &fixture, tls_port)?;
     check_permission_list(&driver, &session)?;
     check_vault(
         &driver,
@@ -4291,51 +4356,6 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         "Normal history did not persist across browser restarts"
     );
 
-    run(Command::new("/usr/bin/openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-subj",
-            "/CN=localhost",
-            "-days",
-            "1",
-            "-keyout",
-        ])
-        .arg(temporary.path().join("key.pem"))
-        .arg("-out")
-        .arg(temporary.path().join("cert.pem")))?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let tls_port = listener.local_addr()?.port();
-    drop(listener);
-    let tls_log = File::create(temporary.path().join("tls-fixture.log"))?;
-    let mut tls = ProcessGuard(
-        workspace
-            .chromium_command("python-bin/python3")?
-            .arg(workspace.root.join("tests/fixtures/https_server.py"))
-            .arg("--port")
-            .arg(tls_port.to_string())
-            .arg("--certificate")
-            .arg(temporary.path().join("cert.pem"))
-            .arg("--key")
-            .arg(temporary.path().join("key.pem"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(tls_log))
-            .spawn()?,
-    );
-    let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", tls_port)).is_err()
-        && start.elapsed() < Duration::from_secs(10)
-    {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    ensure!(
-        tls.0.try_wait()?.is_none() && TcpStream::connect(("127.0.0.1", tls_port)).is_ok(),
-        "Synthetic TLS server did not start: {}",
-        fs::read_to_string(temporary.path().join("tls-fixture.log"))?
-    );
     check_managed_incognito(
         &driver,
         app,

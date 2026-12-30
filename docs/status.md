@@ -174,7 +174,10 @@ Open for the current source:
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
 - A SOCKS5 or HTTPS proxy, and a proxy that asks for a password. The smoke uses an HTTP proxy.
-- Stainless Search with a real Tor and a real onion address. The smoke uses a synthetic SOCKS server.
+- Stainless Search with a SearXNG instance at a real onion address, and through Tor with a certificate that the user added.
+  The smoke uses a synthetic SOCKS server. Tried by hand on 2026-12-30: Wikipedia through the real Tor network, an onion
+  address that is not SearXNG, and [stainless-searxng](https://github.com/stainless-browser/stainless-searxng) on the same Mac
+  with its Tor route, also with Tor stopped.
 - The VPN's sign in the toolbar of a real window. Tests cover when it shows and what it says.
 - The [VPN](vpn.md) with a real provider, a change of network, sleep, and in real windows. The program was tried by hand with
   the [WireGuard server from the docs](vpn-server.md), in Docker on the same Mac, also with a restart of the server. The smoke
