@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 const SESSION: Duration = Duration::from_secs(180);
 /// WireGuard itself renews only a session in use. Doing it always shows whether the server is there.
 const RENEW_AFTER: Duration = Duration::from_secs(120);
+/// WireGuard confirms data after ten seconds if there is nothing else to send.
 const NO_ANSWER_AFTER: Duration = Duration::from_secs(15);
 /// Then the name of the server is looked up again, as the network may be another one.
 const START_OVER_AFTER: Duration = Duration::from_secs(30);
@@ -38,7 +39,7 @@ const FIRST_LOCAL_PORT: u16 = 49_152;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum State {
     Connecting,
-    /// The server answered a handshake in the last three minutes.
+    /// The server answered a handshake in the last three minutes, and what was sent since then.
     On,
     /// The address or the keys are wrong, or the server or the network is down. WireGuard servers do
     /// not say which.
@@ -236,6 +237,8 @@ struct Driver {
     link: Option<UdpSocket>,
     next_attempt: Instant,
     trying_since: Instant,
+    /// The first data that the server did not confirm yet.
+    unanswered_since: Option<Instant>,
     name_found: bool,
     attempts: usize,
     report: watch::Sender<State>,
@@ -304,6 +307,7 @@ impl Driver {
             link: None,
             next_attempt: started,
             trying_since: started,
+            unanswered_since: None,
             name_found: true,
             attempts: 0,
             report,
@@ -347,6 +351,9 @@ impl Driver {
         self.wireguard
             .time_since_last_handshake()
             .is_some_and(|age| age < SESSION)
+            && self
+                .unanswered_since
+                .is_none_or(|since| since.elapsed() < NO_ANSWER_AFTER)
     }
 
     /// Finds the server, starts handshakes and reports the state.
@@ -354,7 +361,7 @@ impl Driver {
         let now = Instant::now();
         let on = self.is_on();
         if on {
-            self.trying_since = now;
+            self.trying_since = self.unanswered_since.unwrap_or(now);
             self.attempts = 0;
         } else if now - self.trying_since > START_OVER_AFTER && self.next_attempt <= now {
             self.next_attempt = now + START_OVER_AFTER;
@@ -465,7 +472,11 @@ impl Driver {
     fn decrypt(&mut self, datagram: &[u8]) {
         let mut input = datagram;
         loop {
-            match self.wireguard.decapsulate(None, input, &mut self.buffer) {
+            let result = self.wireguard.decapsulate(None, input, &mut self.buffer);
+            if !matches!(result, TunnResult::Err(_)) {
+                self.unanswered_since = None;
+            }
+            match result {
                 TunnResult::WriteToNetwork(answer) => send(&mut self.link, answer),
                 TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
                     self.packets.received.push_back(packet.to_vec());
@@ -498,6 +509,7 @@ impl Driver {
                 self.wireguard.encapsulate(&packet, &mut self.buffer)
             {
                 send(&mut self.link, datagram);
+                self.unanswered_since.get_or_insert_with(Instant::now);
             }
         }
         let now = self.now();

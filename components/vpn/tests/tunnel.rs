@@ -1,10 +1,8 @@
 //! Connects to a WireGuard server that the test runs on this computer.
 
-mod server;
-
 use base64::{Engine, engine::general_purpose::STANDARD};
-use server::{CLIENT_KEY, LARGE, Server, config};
 use stainless_vpn::{Config, OpenError, Password, State, Tunnel, serve};
+use stainless_vpn_test_server::{CLIENT_KEY, LARGE, Server, config};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -260,6 +258,36 @@ async fn nothing_gets_out_while_the_server_is_gone_and_it_comes_back() {
     assert!(early.is_err(), "answered without the server");
     server.silent.store(false, Ordering::Release);
     assert!(waiting.await.ends_with("hello"));
+}
+
+#[tokio::test]
+async fn soon_notices_that_a_server_in_use_is_gone() {
+    let server = Server::start();
+    let client = Client::start(&server.config()).await;
+    client.wait_for(State::On).await;
+    // A site that does not answer is not a server that is gone.
+    let mut states = client.tunnel.state();
+    states.mark_unchanged();
+    let quiet = async {
+        loop {
+            client.get("http://silent.example/").await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(20), quiet).await;
+    assert!(!states.has_changed().unwrap(), "{:?}", *states.borrow());
+    server.silent.store(true, Ordering::Release);
+    let since = Instant::now();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.get("http://site.example/unanswered"),
+    )
+    .await;
+    client.wait_for(State::NoAnswer).await;
+    let after = since.elapsed();
+    assert!((10..20).contains(&after.as_secs()), "after {after:?}");
+    server.silent.store(false, Ordering::Release);
+    client.wait_for(State::On).await;
+    assert!(client.get("http://site.example/").await.ends_with("hello"));
 }
 
 #[tokio::test]

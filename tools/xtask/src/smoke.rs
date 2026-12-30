@@ -1,3 +1,5 @@
+mod vpn;
+
 use crate::{Workspace, output, run};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Method, blocking::Client};
@@ -4249,6 +4251,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         "The synthetic bookmark was not written to the normal profile"
     );
     check_blocker_storage(&profile)?;
+    vpn::check(
+        &driver,
+        app,
+        &temporary.path().join("vpn"),
+        &downloads,
+        &fixture,
+    )?;
 
     let session =
         driver.start_session(app, &profile, &downloads, BrowserMode::InheritedIncognito)?;

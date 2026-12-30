@@ -1,6 +1,7 @@
 # Your own VPN: design
 
-*Design from 30 December 2026. The [tunnel](#order-of-work) is in the source. Nothing of it is in the app yet.* It covers
+*Design from 30 December 2026. Parts 1 to 3 of the [order of work](#order-of-work) are in the source, not in a release
+yet. How to use it is in [your own VPN](vpn.md).* It covers
 [#212](https://github.com/stainless-browser/stainless/issues/212): a profile connects to a VPN that you already have,
 from a provider or on your own server. Stainless provides, sells and recommends no VPN and runs no VPN servers.
 
@@ -125,7 +126,8 @@ and may use that key can read it. It is not in the vault, because the VPN has to
 - **The page `stainless://vpn`**, with the look of the other Stainless pages: import, turn on and off, replace, remove, the
   state, and the last reason for a failure.
 - **A sign in the toolbar** of the profile's windows while the VPN is turned on: connecting, on or failed. It opens the page.
-- **On** means that the server answered a handshake in the last three minutes, not only that the helper runs.
+- **On** means that the server answered a handshake in the last three minutes, not only that the helper runs. Once something
+  sent has waited 15 seconds without any answer, it is not On any more.
   The tunnel asks for one every two minutes, also when no page is open.
 - Without a configuration, the page says that you need a VPN of your own, and links to neutral instructions.
 
@@ -163,8 +165,8 @@ Not automated: real providers, which need an account, a change of network and sl
 1. **Tunnel** (done): the parser, the tunnel and the proxy as a Rust component with its tests, in
    [`components/vpn`](../components/vpn).
 2. **Helper** (done): the program `stainless-vpn` in the app, its sandbox and its place in signing, the license notices
-   and the SBOM. The browser does not start it yet.
-3. **Profile**: storage, starting and stopping, the proxy rules and the page. From here it can be used.
+   and the SBOM.
+3. **Profile** (done): storage, starting and stopping, the proxy rules and the page. From here it can be used.
 4. **Toolbar sign**, and what Stainless Search says about it.
 5. **Instructions**: where providers offer the file, and a Docker Compose setup for an own server.
 

@@ -29,6 +29,8 @@ password is not supported. Connections that are already open when you change the
 
 An extension or a policy can set the proxy too. The setting is then locked.
 
+While the profile's [own VPN](vpn.md) is on, it replaces the proxy.
+
 ### What does not use it
 
 The setting covers the pages and extensions of the profile. The lists of dangerous sites are fetched
@@ -51,5 +53,5 @@ Lookups that a proxy does are not affected.
 
 ## Not there yet
 
-[VPN connections](vpn-design.md), chains of proxies, a test of the proxy before you save it, DNS over TLS and oblivious
+Chains of proxies, a test of the proxy before you save it, DNS over TLS and oblivious
 DNS (ODoH).
