@@ -46,6 +46,7 @@ written, the operation continues and the problem is reported on its error output
 | Warnings before unencrypted sites | Off, balanced or strict |
 | Secure DNS | Off, automatic or secure, not the provider |
 | [Proxy](proxy-dns.md) | This Mac's, none or your own, not its address |
+| [VPN](vpn.md) | On, off or removed, not its server |
 | Certificates from Keychain Access | Trusted or not |
 | Certificates added in Stainless | That the list changed, not their names |
 | [Vault](vault.md) | That it was created or deleted, that its recovery key, passphrase or Touch ID key changed, or that items were imported or exported. Never which item was used |

@@ -1,12 +1,9 @@
 //! Runs the program that the browser starts, in its sandbox.
 #![cfg(target_os = "macos")]
 
-#[allow(dead_code)]
-mod server;
-
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use server::{CLIENT_KEY, SHARED_KEY, Server};
+use stainless_vpn_test_server::{CLIENT_KEY, SHARED_KEY, Server};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;

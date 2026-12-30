@@ -150,7 +150,7 @@ Chromium's source lives outside this repository. Stainless maintains a small lay
 | [`components/audit`](components/audit/) | Encrypted, tamper-evident [audit log](docs/audit-log.md) and signed bundles |
 | [`components/sync`](components/sync/) | Format and keys of [sync](docs/sync-protocol.md), for the server and other clients |
 | [`components/sync-server`](components/sync-server/) | [Server](docs/sync-server.md) that passes on encrypted sync data |
-| [`components/vpn`](components/vpn/) | Connection to [your own VPN](docs/vpn-design.md). Not in the app yet |
+| [`components/vpn`](components/vpn/) | Connection to [your own VPN](docs/vpn.md) |
 | [`components/release`](components/release/), [`components/profiles`](components/profiles/) | Shared update-feed validation and managed-profile ownership |
 
 `bootstrap` fetches the pinned Chromium into `~/Library/Caches/StainlessBuild` and applies
@@ -196,8 +196,8 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
   on-device [threat-list blocking and opt-in password breach checks](docs/threat-protection.md).
 - A separate Stainless profile and Keychain identity.
 - [Ad and tracker blocking](docs/ad-tracker-blocking.md) on every site by default, with your own rules.
-- For each profile: [firewall rules](docs/firewall.md), [your own proxy](docs/proxy-dns.md), a
-  [list of what you allowed sites to do](docs/permission-list.md) and an encrypted, local
+- For each profile: [firewall rules](docs/firewall.md), [your own proxy](docs/proxy-dns.md) or
+  [WireGuard VPN](docs/vpn.md), a [list of what you allowed sites to do](docs/permission-list.md) and an encrypted, local
   [audit log](docs/audit-log.md) of changes.
 - [Connection details and warnings](docs/connection-details.md), and [risky downloads](docs/risky-downloads.md)
   that wait until you keep them.

@@ -31,6 +31,7 @@ pub enum Change {
     HttpsFirst(HttpsFirst),
     SecureDns(SecureDns),
     Proxy(Proxy),
+    Vpn(Vpn),
     /// Whether certificates that were added in Keychain Access are trusted.
     KeychainCertificates(bool),
     /// The certificates that were added in the browser itself.
@@ -71,6 +72,14 @@ pub enum Proxy {
     Own,
 }
 
+/// What happened to the profile's own VPN, never which server it is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Vpn {
+    On,
+    Off,
+    Removed,
+}
+
 impl Change {
     /// Reads the arguments that the browser passes: the setting, then its new value.
     pub fn parse(arguments: &[String]) -> Result<Self> {
@@ -109,6 +118,9 @@ impl Change {
             ["proxy", "system"] => Self::Proxy(Proxy::System),
             ["proxy", "direct"] => Self::Proxy(Proxy::Direct),
             ["proxy", "own"] => Self::Proxy(Proxy::Own),
+            ["vpn", "on"] => Self::Vpn(Vpn::On),
+            ["vpn", "off"] => Self::Vpn(Vpn::Off),
+            ["vpn", "removed"] => Self::Vpn(Vpn::Removed),
             ["keychain-certificates", value] => Self::KeychainCertificates(switch(value)?),
             ["own-certificates", "changed"] => Self::OwnCertificates,
             ["vault", "created"] => Self::Vault(Vault::Created),
@@ -135,6 +147,7 @@ impl Change {
             Self::HttpsFirst(_) => "https-first",
             Self::SecureDns(_) => "secure-dns",
             Self::Proxy(_) => "proxy",
+            Self::Vpn(_) => "vpn",
             Self::KeychainCertificates(_) => "keychain-certificates",
             Self::OwnCertificates => "own-certificates",
             Self::Vault(Vault::Created | Vault::Deleted | Vault::Imported | Vault::Exported) => {
@@ -172,6 +185,9 @@ impl Change {
             Self::Proxy(Proxy::System) => "system".into(),
             Self::Proxy(Proxy::Direct) => "direct".into(),
             Self::Proxy(Proxy::Own) => "own".into(),
+            Self::Vpn(Vpn::On) => "on".into(),
+            Self::Vpn(Vpn::Off) => "off".into(),
+            Self::Vpn(Vpn::Removed) => "removed".into(),
         }
     }
 
@@ -227,6 +243,11 @@ impl Change {
             Self::Proxy(Proxy::Own) => {
                 "Your own proxy is used. Its address is not recorded.".into()
             }
+            Self::Vpn(Vpn::On) => {
+                "Pages go only through your own VPN. Its server is not recorded.".into()
+            }
+            Self::Vpn(Vpn::Off) => "A VPN is set up, and it is off.".into(),
+            Self::Vpn(Vpn::Removed) => "The VPN was removed.".into(),
             Self::KeychainCertificates(true) => {
                 "Certificates added in Keychain Access are trusted.".into()
             }
@@ -291,6 +312,9 @@ mod tests {
             ("proxy system", "proxy", "system"),
             ("proxy direct", "proxy", "direct"),
             ("proxy own", "proxy", "own"),
+            ("vpn on", "vpn", "on"),
+            ("vpn off", "vpn", "off"),
+            ("vpn removed", "vpn", "removed"),
             ("keychain-certificates on", "keychain-certificates", "on"),
             ("own-certificates changed", "own-certificates", "changed"),
             ("vault created", "vault", "created"),
@@ -341,6 +365,8 @@ mod tests {
             "regional-list IT on",
             "secure-dns https://dns.example/query",
             "vault site.example",
+            "vpn site.example",
+            "vpn on site.example",
             "vault created site.example",
             "site.example on",
         ] {

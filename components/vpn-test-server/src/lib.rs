@@ -199,6 +199,12 @@ fn run_server(
                 input = &[];
             }
         }
+        if let (TunnResult::WriteToNetwork(datagram), Some(to)) =
+            (wireguard.update_timers(&mut output), from)
+            && !silent.load(Ordering::Acquire)
+        {
+            let _ = socket.send_to(datagram, to);
+        }
         let now = smoltcp::time::Instant::from_micros(started.elapsed().as_micros() as i64);
         interface.poll(now, &mut queues, &mut sockets);
         let dns = sockets.get_mut::<udp::Socket>(dns);
@@ -282,8 +288,12 @@ fn answer_name(query: &[u8], names: &Mutex<Vec<String>>) -> Option<Vec<u8>> {
     Some(answer)
 }
 
-/// Something that is not HTTP comes back as it is, after its line is complete.
+/// Something that is not HTTP comes back as it is, after its line is complete. There is no TLS.
 fn answer_request(head: &[u8], requests: &Mutex<Vec<String>>) -> Option<Vec<u8>> {
+    const TLS_HANDSHAKE: u8 = 0x16;
+    if head.first() == Some(&TLS_HANDSHAKE) {
+        return Some(Vec::new());
+    }
     let text = String::from_utf8_lossy(head);
     if let Some(echo) = text.strip_prefix("echo ") {
         return echo.ends_with('\n').then(|| echo.as_bytes().to_vec());

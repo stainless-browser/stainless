@@ -1,0 +1,3624 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 200ce2aa5fd4d604a7748f4fa846b76ca30d1b25..cb614fcaf3a9e85f279a5324ad76df7ae0f17d42 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3588,6 +3588,12 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_FIREWALL_TEST_INVALID_RULES" desc="Firewall rules of the profile on the System settings page." translateable="false">
+         Line <ph name="LINE">$1<ex>3</ex></ph> is not a valid rule.
+       </message>
++      <message name="IDS_STAINLESS_VPN_LABEL" desc="Link to the VPN page on the System settings page." translateable="false">
++        VPN for this profile
++      </message>
++      <message name="IDS_STAINLESS_VPN_DESCRIPTION" desc="Link to the VPN page on the System settings page." translateable="false">
++        Connects this profile to a VPN you already have. While it is on, the proxy is not used.
++      </message>
+       <message name="IDS_STAINLESS_PROXY_LABEL" desc="Proxy setting of the profile on the System settings page." translateable="false">
+         Proxy for this profile
+       </message>
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index a6d5b4a0810d03b981d5ebe610f603ab44d6f993..e7c0d2d47f2448978de3ad6e3a9731401bf29d68 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1864,6 +1864,7 @@ source_set("core") {
+       "//chrome/browser/stainless_updates",
+       "//chrome/browser/stainless_updates:update_prompt",
+       "//chrome/browser/stainless_vault",
++      "//chrome/browser/stainless_vpn",
+       "//chrome/browser/ui/webui/version:stainless_version_buildflags",
+       "//chrome/browser/ui:browser_mac",
+       "//chrome/browser/ui/browser_window:create_browser_window",
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 53113ed388765e8457610f53f361e0e7f3235bc3..b5b9dd1e628c6fceafbfed4f315c3905be1efd99 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -909,6 +909,7 @@ bool IsStainlessInternalPage(const GURL& url) {
+       "sync",
+       "vault",
+       "version",
++      "vpn",
+       "whats-new",
+   });
+   return url.is_valid() && url.SchemeIs(content::kChromeUIScheme) &&
+diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
+index 165fcb385b95fcd9bf6781cf40ed3f24773d4879..382015d893cdecc91c2920733fe9feb890c8bbbc 100644
+--- a/chrome/browser/net/BUILD.gn
++++ b/chrome/browser/net/BUILD.gn
+@@ -289,6 +289,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_vault:client_certs",
+       "//chrome/browser/stainless_vault:core",
+       "//chrome/browser/stainless_vault:factory",
++      "//chrome/browser/stainless_vpn",
+     ]
+   }
+ 
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index a4cfc49087645c73eba52bdd999caf543b8aa83c..61fc16e9add22f88df21c71416f5fc5477f99680 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -133,6 +133,8 @@
+ #include "chrome/browser/stainless_vault/vault_client_certs.h"
+ #include "chrome/browser/stainless_vault/vault_service.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
++#include "chrome/browser/stainless_vpn/vpn_service.h"
++#include "chrome/browser/stainless_vpn/vpn_service_factory.h"
+ #include "net/ssl/client_cert_store_mac.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+@@ -543,6 +545,14 @@ ProfileNetworkContextService::ProfileNetworkContextService(Profile* profile)
+       base::BindRepeating(
+           &ProfileNetworkContextService::UpdateStainlessFirewallRules,
+           base::Unretained(this)));
++#if BUILDFLAG(IS_MAC)
++  if (stainless_vpn::VpnService* const vpn =
++          stainless_vpn::VpnServiceFactory::GetForProfile(profile_)) {
++    stainless_vpn_subscription_ = vpn->AddRouteCallback(
++        base::BindRepeating(&ProfileNetworkContextService::UpdateStainlessVpn,
++                            base::Unretained(this)));
++  }
++#endif
+   cookie_settings_ = CookieSettingsFactory::GetForProfile(profile);
+   cookie_settings_observation_.Observe(cookie_settings_.get());
+ 
+@@ -744,6 +754,18 @@ void ProfileNetworkContextService::UpdateStainlessFirewallRules() {
+       });
+ }
+ 
++void ProfileNetworkContextService::UpdateStainlessVpn() {
++#if BUILDFLAG(IS_MAC)
++  const stainless_vpn::VpnService* const vpn =
++      stainless_vpn::VpnServiceFactory::GetForProfile(profile_);
++  profile_->ForEachLoadedStoragePartition(
++      [&](content::StoragePartition* storage_partition) {
++        storage_partition->GetNetworkContext()->SetStainlessVpn(
++            vpn->GetRoute());
++      });
++#endif
++}
++
+ network::mojom::CTPolicyPtr ProfileNetworkContextService::GetCTPolicy() {
+   auto* prefs = profile_->GetPrefs();
+   const base::ListValue& ct_excluded =
+@@ -1379,6 +1401,12 @@ void ProfileNetworkContextService::ConfigureNetworkContextParamsInternal(
+   network_context_params->enable_referrers = enable_referrers_.GetValue();
+   network_context_params->stainless_firewall_rules =
+       stainless_firewall_rules_.GetValue();
++#if BUILDFLAG(IS_MAC)
++  if (const stainless_vpn::VpnService* const vpn =
++          stainless_vpn::VpnServiceFactory::GetForProfile(profile_)) {
++    network_context_params->stainless_vpn = vpn->GetRoute();
++  }
++#endif
+ 
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+   if (command_line->HasSwitch(embedder_support::kShortReportingDelay)) {
+@@ -1709,6 +1737,7 @@ void ProfileNetworkContextService::Shutdown() {
+   pref_change_registrar_.RemoveAll();
+   enable_referrers_.Destroy();
+   stainless_firewall_rules_.Destroy();
++  stainless_vpn_subscription_ = {};
+   pref_accept_language_.Destroy();
+   quic_allowed_.Destroy();
+ 
+diff --git a/chrome/browser/net/profile_network_context_service.h b/chrome/browser/net/profile_network_context_service.h
+index fe7ce4a72d4327fd1e60e549b6e6ac9e7327a4e9..811f904a7a66b8f78d94922ea07de09ba10706f4 100644
+--- a/chrome/browser/net/profile_network_context_service.h
++++ b/chrome/browser/net/profile_network_context_service.h
+@@ -177,6 +177,8 @@ class ProfileNetworkContextService
+ 
+   void UpdateStainlessFirewallRules();
+ 
++  void UpdateStainlessVpn();
++
+   // Gets the current CTPolicy from preferences.
+   network::mojom::CTPolicyPtr GetCTPolicy();
+ 
+@@ -261,6 +263,7 @@ class ProfileNetworkContextService
+   StringPrefMember pref_accept_language_;
+   BooleanPrefMember enable_referrers_;
+   StringPrefMember stainless_firewall_rules_;
++  base::CallbackListSubscription stainless_vpn_subscription_;
+   PrefChangeRegistrar pref_change_registrar_;
+   StringPrefMember profile_key_exchange_compliance_;
+   StringPrefMember profile_tls13_cipher_compliance_;
+diff --git a/chrome/browser/net/profile_network_context_service_factory.cc b/chrome/browser/net/profile_network_context_service_factory.cc
+index 011840cc153502c34b5ce236647626c3eabc37ca..9a8fce74e972798afe2240ea4d887cacdb03512b 100644
+--- a/chrome/browser/net/profile_network_context_service_factory.cc
++++ b/chrome/browser/net/profile_network_context_service_factory.cc
+@@ -12,6 +12,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ssl/sct_reporting_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
++#include "chrome/browser/stainless_vpn/vpn_service_factory.h"
+ #include "chrome/browser/webid/federated_identity_permission_context_factory.h"
+ #include "chrome/common/buildflags.h"
+ #include "components/signin/public/base/signin_buildflags.h"
+@@ -89,6 +90,7 @@ ProfileNetworkContextServiceFactory::ProfileNetworkContextServiceFactory()
+   DependsOn(CookieSettingsFactory::GetInstance());
+ #if BUILDFLAG(IS_MAC)
+   DependsOn(stainless_vault::VaultServiceFactory::GetInstance());
++  DependsOn(stainless_vpn::VpnServiceFactory::GetInstance());
+ #endif
+   DependsOn(HostContentSettingsMapFactory::GetInstance());
+   DependsOn(FederatedIdentityPermissionContextFactory::GetInstance());
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+index 8e1ab2c90d2326f41fa3864d28f65d0701431a18..ff74fc16a9de6645464df2f6a9a325e9f9216469 100644
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -477,6 +477,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_threats:prefs",
+       "//chrome/browser/stainless_updates:core",
+       "//chrome/browser/stainless_vault:core",
++      "//chrome/browser/stainless_vpn:core",
+       "//chrome/browser/ui/cocoa",
+       "//chrome/browser/web_applications",
+     ]
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 61a680dc2d0dd2be7da784b64d4fcbe2fe9ecf13..18638bde6be9b0943bdc06b3910022f243acb45c 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -529,6 +529,7 @@
+ #include "chrome/browser/stainless_search/search_prefs.h"
+ #include "chrome/browser/stainless_sync/settings_bridge.h"
+ #include "chrome/browser/stainless_vault/vault_service.h"
++#include "chrome/browser/stainless_vpn/vpn_service.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/browser/stainless_updates/whats_new_state.h"
+ #include "chrome/common/stainless_pref_names.h"
+@@ -2171,6 +2172,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   stainless_search::RegisterProfilePrefs(registry);
+   stainless_sync::RegisterSettingsBridgePrefs(*registry);
+   stainless_vault::RegisterVaultPrefs(registry);
++  stainless_vpn::VpnService::RegisterProfilePrefs(*registry);
+   stainless::RegisterSiteCompatibilityProfilePrefs(registry);
+ #endif
+   registry->RegisterBooleanPref(prefs::kStainlessLazyTabRestoration, false);
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index d6ba453b926531948d9736b1ee2a02160bec2ca5..e581d2a95b405bd56b82314f1d6440b96a3cd5bc 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -224,6 +224,7 @@
+ #include "chrome/browser/stainless_sync/vault_bridge_factory.h"
+ #include "chrome/browser/stainless_vault/ssh_agent_service_factory.h"
+ #include "chrome/browser/stainless_vault/vault_service_factory.h"
++#include "chrome/browser/stainless_vpn/vpn_service_factory.h"
+ #endif
+ #include "chrome/browser/readaloud/read_aloud_service_factory.h"
+ #include "chrome/browser/reader_mode/reader_mode_service_factory.h"
+@@ -1398,6 +1399,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+   stainless_sync::VaultBridgeFactory::GetInstance();
+   stainless_vault::SshAgentServiceFactory::GetInstance();
+   stainless_vault::VaultServiceFactory::GetInstance();
++  stainless_vpn::VpnServiceFactory::GetInstance();
+   stainless_local::EnsureLocalModelsFactory();
+   stainless::EnsureResourceLimiterFactory();
+ #endif
+diff --git a/chrome/browser/renderer_preferences_util.cc b/chrome/browser/renderer_preferences_util.cc
+index a26b270c4b74dbf2c44a7f1179192c3a799f2951..b57ebd01c48692ce513601bbf3fc80479395b9a2 100644
+--- a/chrome/browser/renderer_preferences_util.cc
++++ b/chrome/browser/renderer_preferences_util.cc
+@@ -20,6 +20,7 @@
+ #endif
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "components/autofill/core/common/autofill_prefs.h"
+ #include "components/language/core/browser/language_prefs.h"
+ #include "components/language/core/browser/pref_names.h"
+@@ -166,8 +167,18 @@ void UpdateFromSystemSettings(blink::RendererPreferences* prefs,
+   prefs->enable_encrypted_media =
+       pref_service->GetBoolean(prefs::kEnableEncryptedMedia);
+ 
++#if BUILDFLAG(IS_MAC)
++  const bool stainless_vpn_on =
++      pref_service->GetBoolean(prefs::kStainlessVpnOn);
++#else
++  constexpr bool stainless_vpn_on = false;
++#endif
++  // The network service refuses UDP while the VPN is on. This also keeps the
++  // addresses of this computer from pages.
+   prefs->webrtc_ip_handling_policy = blink::ToWebRTCIPHandlingPolicy(
+-      pref_service->GetString(prefs::kWebRTCIPHandlingPolicy));
++      stainless_vpn_on
++          ? blink::kWebRTCIPHandlingDisableNonProxiedUdp
++          : pref_service->GetString(prefs::kWebRTCIPHandlingPolicy));
+ 
+   for (const base::Value& entry :
+        pref_service->GetList(prefs::kWebRTCIPHandlingUrl)) {
+diff --git a/chrome/browser/resources/settings/system_page/stainless_proxy_settings.html b/chrome/browser/resources/settings/system_page/stainless_proxy_settings.html
+index 1c139daa91fc9fb0c1a2b1ca727a6589db117506..9ae0bc41a5022b1356978ac5f2219f78f8cd5dae 100644
+--- a/chrome/browser/resources/settings/system_page/stainless_proxy_settings.html
++++ b/chrome/browser/resources/settings/system_page/stainless_proxy_settings.html
+@@ -41,3 +41,7 @@
+ <div id="locked" class="secondary" ?hidden="${!this.choice_?.locked}">
+   $i18n{stainlessProxyLocked}
+ </div>
++<cr-link-row id="vpn" class="hr" label="$i18n{stainlessVpnLabel}"
++    sub-label="$i18n{stainlessVpnDescription}" external
++    @click="${this.onVpnClick_}">
++</cr-link-row>
+diff --git a/chrome/browser/resources/settings/system_page/stainless_proxy_settings.ts b/chrome/browser/resources/settings/system_page/stainless_proxy_settings.ts
+index 77980dc06d2b57a25e79653d7d5886653772b33f..8f4611fe05665f5ae30496c32a1148ea79c6637f 100644
+--- a/chrome/browser/resources/settings/system_page/stainless_proxy_settings.ts
++++ b/chrome/browser/resources/settings/system_page/stainless_proxy_settings.ts
+@@ -2,10 +2,12 @@
+ 
+ import 'chrome://resources/cr_elements/cr_button/cr_button.js';
+ import 'chrome://resources/cr_elements/cr_input/cr_input.js';
++import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
+ 
+ import type {CrInputElement} from 'chrome://resources/cr_elements/cr_input/cr_input.js';
+ import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
+ import {sendWithPromise} from 'chrome://resources/js/cr.js';
++import {OpenWindowProxyImpl} from 'chrome://resources/js/open_window_proxy.js';
+ import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ 
+ import {getCss} from './stainless_proxy_settings.css.js';
+@@ -87,6 +89,10 @@ export class StainlessProxySettingsElement extends
+     }
+   }
+ 
++  protected onVpnClick_() {
++    OpenWindowProxyImpl.getInstance().openUrl('chrome://vpn/');
++  }
++
+   protected onSaveClick_() {
+     const value = (id: string) =>
+         this.shadowRoot.querySelector<CrInputElement>(id)!.value.trim();
+diff --git a/chrome/browser/stainless_audit/privacy_changes.cc b/chrome/browser/stainless_audit/privacy_changes.cc
+index 1267474b457d5a5085c075696c9c05b27a451a8c..54cf63239cdfdf9c90adbea7d95cd01199c1882b 100644
+--- a/chrome/browser/stainless_audit/privacy_changes.cc
++++ b/chrome/browser/stainless_audit/privacy_changes.cc
+@@ -58,6 +58,14 @@ PrivacyChange DescribeProxy(PrefService* prefs) {
+                                                        : choice.kind};
+ }
+ 
++PrivacyChange DescribeVpn(PrefService* prefs) {
++  // Never which server.
++  if (prefs->GetString(prefs::kStainlessVpnFile).empty()) {
++    return {"vpn", "removed"};
++  }
++  return {"vpn", OnOff(prefs->GetBoolean(prefs::kStainlessVpnOn))};
++}
++
+ PrivacyChange DescribeFirewall(PrefService* prefs) {
+   // Only saved after a check, so the rules can be read.
+   const std::optional<network::StainlessFirewall> firewall =
+@@ -137,6 +145,9 @@ ProfilePrivacyChanges::ProfilePrivacyChanges(
+   changed_prefs_.Watch(
+       {prefs::kStainlessFirewallRules},
+       base::BindRepeating(&DescribeFirewall, base::Unretained(prefs)));
++  changed_prefs_.Watch(
++      {prefs::kStainlessVpnOn, prefs::kStainlessVpnFile},
++      base::BindRepeating(&DescribeVpn, base::Unretained(prefs)));
+   changed_prefs_.Watch(
+       {proxy_config::prefs::kProxy},
+       base::BindRepeating(&DescribeProxy, base::Unretained(prefs)));
+diff --git a/chrome/browser/stainless_audit/privacy_changes_unittest.cc b/chrome/browser/stainless_audit/privacy_changes_unittest.cc
+index 4785148158d35115120363aa8450bd7821ba9270..b21fcc03351bedc74935ac1c3614868abf768ca6 100644
+--- a/chrome/browser/stainless_audit/privacy_changes_unittest.cc
++++ b/chrome/browser/stainless_audit/privacy_changes_unittest.cc
+@@ -38,6 +38,8 @@ class PrivacyChangesTest : public testing::Test {
+     PrefProxyConfigTrackerImpl::RegisterProfilePrefs(prefs_.registry());
+     prefs_.registry()->RegisterStringPref(prefs::kWebRTCIPHandlingPolicy, "");
+     prefs_.registry()->RegisterStringPref(prefs::kStainlessFirewallRules, "");
++    prefs_.registry()->RegisterStringPref(prefs::kStainlessVpnFile, "");
++    prefs_.registry()->RegisterBooleanPref(prefs::kStainlessVpnOn, false);
+     prefs_.registry()->RegisterBooleanPref(prefs::kStainlessHoldRiskyDownloads,
+                                            true);
+     prefs_.registry()->RegisterBooleanPref(prefs::kHttpsOnlyModeEnabled, false);
+@@ -165,6 +167,16 @@ TEST_F(PrivacyChangesTest, FirewallOnlyCountsTheRules) {
+   EXPECT_THAT(Changes(), ElementsAre("firewall-rules 0"));
+ }
+ 
++TEST_F(PrivacyChangesTest, VpnNeverSaysWhatIsInTheFile) {
++  prefs_.SetString(prefs::kStainlessVpnFile, "synthetic");
++  EXPECT_THAT(Changes(), ElementsAre("vpn off"));
++  prefs_.SetBoolean(prefs::kStainlessVpnOn, true);
++  EXPECT_THAT(Changes(), ElementsAre("vpn on"));
++  prefs_.SetBoolean(prefs::kStainlessVpnOn, false);
++  prefs_.ClearPref(prefs::kStainlessVpnFile);
++  EXPECT_THAT(Changes(), ElementsAre("vpn removed"));
++}
++
+ TEST_F(PrivacyChangesTest, ProxyNeverNamesTheServer) {
+   ASSERT_TRUE(stainless_proxy::SetProxyChoice(
+       prefs_, {.kind = "socks5", .host = "proxy.example", .port = 1080}));
+diff --git a/chrome/browser/stainless_pages/BUILD.gn b/chrome/browser/stainless_pages/BUILD.gn
+index d85e0034e9e1230c0487d49367d870bbd78edba4..d5ab55019e758c8bf200f053205af0e1df907528 100644
+--- a/chrome/browser/stainless_pages/BUILD.gn
++++ b/chrome/browser/stainless_pages/BUILD.gn
+@@ -6,3 +6,14 @@ source_set("style") {
+     "page_style.h",
+   ]
+ }
++
++source_set("source") {
++  sources = [
++    "page_source.cc",
++    "page_source.h",
++  ]
++  deps = [
++    "//base",
++    "//content/public/browser",
++  ]
++}
+diff --git a/chrome/browser/stainless_pages/page_source.cc b/chrome/browser/stainless_pages/page_source.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c52a3ca4bfee3d8282a1179fb2c82479665bf32b
+--- /dev/null
++++ b/chrome/browser/stainless_pages/page_source.cc
+@@ -0,0 +1,37 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_pages/page_source.h"
++
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/memory/ref_counted_memory.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_ui.h"
++#include "content/public/browser/web_ui_data_source.h"
++
++namespace stainless_pages {
++
++void AddPageSource(content::WebUI& web_ui,
++                   const char* host,
++                   PageResource resource) {
++  auto* source = content::WebUIDataSource::CreateAndAdd(
++      web_ui.GetWebContents()->GetBrowserContext(), host);
++  source->SetRequestFilter(
++      base::BindRepeating(
++          [](PageResource resource, const std::string& path) {
++            return !resource(path).empty();
++          },
++          resource),
++      base::BindRepeating(
++          [](PageResource resource, const std::string& path,
++             content::WebUIDataSource::GotDataCallback callback) {
++            std::move(callback).Run(
++                base::MakeRefCounted<base::RefCountedString>(
++                    std::string(resource(path))));
++          },
++          resource));
++}
++
++}  // namespace stainless_pages
+diff --git a/chrome/browser/stainless_pages/page_source.h b/chrome/browser/stainless_pages/page_source.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ab00d503cff0fba0d7f6548e8a9058c9bf82e85
+--- /dev/null
++++ b/chrome/browser/stainless_pages/page_source.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_PAGES_PAGE_SOURCE_H_
++#define CHROME_BROWSER_STAINLESS_PAGES_PAGE_SOURCE_H_
++
++#include <string_view>
++
++namespace content {
++class WebUI;
++}  // namespace content
++
++namespace stainless_pages {
++
++// A file of a page, or nothing if there is none at `path`.
++using PageResource = std::string_view (*)(std::string_view path);
++
++// Serves the files of the page at `host`.
++void AddPageSource(content::WebUI& web_ui,
++                   const char* host,
++                   PageResource resource);
++
++}  // namespace stainless_pages
++
++#endif  // CHROME_BROWSER_STAINLESS_PAGES_PAGE_SOURCE_H_
+diff --git a/chrome/browser/stainless_pages/page_style.cc b/chrome/browser/stainless_pages/page_style.cc
+index 188c2bfadb31986bc70f6c65b50e66cb2dd9f56a..bc53ba6364560f9b52f3449f983cbc47c6232728 100644
+--- a/chrome/browser/stainless_pages/page_style.cc
++++ b/chrome/browser/stainless_pages/page_style.cc
+@@ -71,10 +71,11 @@ input[type=checkbox], input[type=radio] { width: 1.05rem; height: 1.05rem;
+   accent-color: var(--accent-text); }
+ 
+ /* One main button for each form; the others are quiet. */
+-button { margin: .9rem .35rem 0 0; padding: .5rem 1rem; font-weight: 600;
+-  color: var(--ink); background: var(--surface);
++button, ::file-selector-button { margin: .9rem .35rem 0 0; padding: .5rem 1rem;
++  font-weight: 600; color: var(--ink); background: var(--surface);
+   border: 1px solid var(--edge); border-radius: 7px; cursor: pointer; }
+-button:hover { background: var(--sunken); }
++button:hover, ::file-selector-button:hover { background: var(--sunken); }
++::file-selector-button { margin: 0 .7rem 0 0; font: inherit; font-weight: 600; }
+ button:not([type=button]), button.main { color: var(--accent-ink);
+   background: var(--accent); border-color: var(--accent-text); }
+ button:not([type=button]):hover, button.main:hover {
+diff --git a/chrome/browser/stainless_search/BUILD.gn b/chrome/browser/stainless_search/BUILD.gn
+index aac7e6b7d3a9c2ef7f93c4003eaa54f569877d37..5a99d83035aaa49fe073a96a7df106c80955b095 100644
+--- a/chrome/browser/stainless_search/BUILD.gn
++++ b/chrome/browser/stainless_search/BUILD.gn
+@@ -71,6 +71,7 @@ source_set("stainless_search") {
+     "//chrome/browser/net",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/search_engines",
++    "//chrome/browser/stainless_pages:source",
+     "//chrome/browser/stainless_pages:style",
+     "//components/prefs",
+     "//components/search_engines",
+diff --git a/chrome/browser/stainless_search/search_ui.cc b/chrome/browser/stainless_search/search_ui.cc
+index e49e7d56fae4939bc7eaef0512836ee0d0f4b464..740e2f240c651be4873d47a46726feb3d1c546c1 100644
+--- a/chrome/browser/stainless_search/search_ui.cc
++++ b/chrome/browser/stainless_search/search_ui.cc
+@@ -12,7 +12,6 @@
+ 
+ #include "base/callback_list.h"
+ #include "base/functional/bind.h"
+-#include "base/memory/ref_counted_memory.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_split.h"
+@@ -20,6 +19,7 @@
+ #include "base/values.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/stainless_pages/page_source.h"
+ #include "chrome/browser/stainless_search/adapters.h"
+ #include "chrome/browser/stainless_search/instance_check.h"
+ #include "chrome/browser/stainless_search/search_aggregator.h"
+@@ -34,9 +34,7 @@
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/search_engines/template_url_service.h"
+ #include "content/public/browser/storage_partition.h"
+-#include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+-#include "content/public/browser/web_ui_data_source.h"
+ #include "content/public/browser/web_ui_message_handler.h"
+ #include "content/public/common/url_constants.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+@@ -441,23 +439,10 @@ std::string_view Resource(std::string_view path) {
+   return SearchPageResource(path.substr(0, path.find('?')));
+ }
+ 
+-void ServeResource(const std::string& path,
+-                   content::WebUIDataSource::GotDataCallback callback) {
+-  std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
+-      std::string(Resource(path))));
+-}
+-
+-bool HasResource(const std::string& path) {
+-  return !Resource(path).empty();
+-}
+-
+ }  // namespace
+ 
+ SearchUI::SearchUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
+-  auto* source = content::WebUIDataSource::CreateAndAdd(
+-      web_ui->GetWebContents()->GetBrowserContext(), kSearchHost);
+-  source->SetRequestFilter(base::BindRepeating(&HasResource),
+-                           base::BindRepeating(&ServeResource));
++  stainless_pages::AddPageSource(*web_ui, kSearchHost, &Resource);
+   web_ui->AddMessageHandler(std::make_unique<SearchHandler>());
+ }
+ 
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index 20f374d70a5170af9711a7f3a93178eef75a2fc1..307fcaa392a4a3d7804e4ddcd4099a59047ec155 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -186,6 +186,7 @@ source_set("ui") {
+     "//base",
+     "//chrome/browser/device_reauth",
+     "//chrome/browser/profiles:profile",
++    "//chrome/browser/stainless_pages:source",
+     "//chrome/browser/stainless_pages:style",
+     "//components/device_reauth",
+     "//content/public/common",
+diff --git a/chrome/browser/stainless_sync/sync_ui.cc b/chrome/browser/stainless_sync/sync_ui.cc
+index 5220ef4cdfba6873a2443c424497c7ed231f57fa..1feba7fb7ace0a09f7f8c9db40179b4d9cd5fa12 100644
+--- a/chrome/browser/stainless_sync/sync_ui.cc
++++ b/chrome/browser/stainless_sync/sync_ui.cc
+@@ -10,7 +10,6 @@
+ #include <vector>
+ 
+ #include "base/functional/bind.h"
+-#include "base/memory/ref_counted_memory.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
+ #include "base/strings/string_number_conversions.h"
+@@ -18,6 +17,7 @@
+ #include "base/values.h"
+ #include "chrome/browser/device_reauth/chrome_device_authenticator_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_pages/page_source.h"
+ #include "chrome/browser/stainless_sync/setting_text.h"
+ #include "chrome/browser/stainless_sync/sync_page.h"
+ #include "chrome/browser/stainless_sync/sync_service.h"
+@@ -29,7 +29,6 @@
+ #include "components/stainless_sync/pairing.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+-#include "content/public/browser/web_ui_data_source.h"
+ #include "content/public/browser/web_ui_message_handler.h"
+ #include "content/public/common/url_constants.h"
+ 
+@@ -734,23 +733,10 @@ class SyncHandler final : public content::WebUIMessageHandler,
+   base::WeakPtrFactory<SyncHandler> weak_{this};
+ };
+ 
+-void ServeResource(const std::string& path,
+-                   content::WebUIDataSource::GotDataCallback callback) {
+-  std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
+-      std::string(SyncPageResource(path))));
+-}
+-
+-bool HasResource(const std::string& path) {
+-  return !SyncPageResource(path).empty();
+-}
+-
+ }  // namespace
+ 
+ SyncUI::SyncUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
+-  auto* source = content::WebUIDataSource::CreateAndAdd(
+-      web_ui->GetWebContents()->GetBrowserContext(), kSyncHost);
+-  source->SetRequestFilter(base::BindRepeating(&HasResource),
+-                           base::BindRepeating(&ServeResource));
++  stainless_pages::AddPageSource(*web_ui, kSyncHost, &SyncPageResource);
+   web_ui->AddMessageHandler(std::make_unique<SyncHandler>());
+ }
+ 
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index 856f58b2385fd7096cb829c198c9b2b1f8dba04f..eeae0eb402987b06f0feafa2ac9aae028c16ab7d 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -209,6 +209,7 @@ source_set("stainless_vault") {
+   ]
+   deps = [
+     "//chrome/browser/password_manager/factories",
++    "//chrome/browser/stainless_pages:source",
+     "//chrome/browser/stainless_pages:style",
+     "//chrome/browser/stainless_sync",
+     "//chrome/browser/stainless_sync:core",
+diff --git a/chrome/browser/stainless_vault/vault_ui.cc b/chrome/browser/stainless_vault/vault_ui.cc
+index 3bcdcdb71d591131b336f92e741dc351293f1540..48c661ba602a6205c4f9d368faa4155fd14b30f3 100644
+--- a/chrome/browser/stainless_vault/vault_ui.cc
++++ b/chrome/browser/stainless_vault/vault_ui.cc
+@@ -13,7 +13,6 @@
+ 
+ #include "base/base64.h"
+ #include "base/functional/bind.h"
+-#include "base/memory/ref_counted_memory.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
+ #include "base/strings/string_number_conversions.h"
+@@ -21,6 +20,7 @@
+ #include "base/values.h"
+ #include "chrome/browser/password_manager/factories/profile_password_store_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_pages/page_source.h"
+ #include "chrome/browser/stainless_sync/sync_service.h"
+ #include "chrome/browser/stainless_sync/sync_service_factory.h"
+ #include "chrome/browser/stainless_sync/vault_bridge.h"
+@@ -39,9 +39,7 @@
+ #include "components/stainless_vault/public/cpp/card.h"
+ #include "components/stainless_vault/public/cpp/one_time_code.h"
+ #include "content/public/browser/storage_partition.h"
+-#include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+-#include "content/public/browser/web_ui_data_source.h"
+ #include "content/public/browser/web_ui_message_handler.h"
+ #include "content/public/common/url_constants.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+@@ -1175,23 +1173,10 @@ class VaultHandler final : public content::WebUIMessageHandler,
+   base::WeakPtrFactory<VaultHandler> weak_{this};
+ };
+ 
+-void ServeResource(const std::string& path,
+-                   content::WebUIDataSource::GotDataCallback callback) {
+-  std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
+-      std::string(VaultPageResource(path))));
+-}
+-
+-bool HasResource(const std::string& path) {
+-  return !VaultPageResource(path).empty();
+-}
+-
+ }  // namespace
+ 
+ VaultUI::VaultUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
+-  auto* source = content::WebUIDataSource::CreateAndAdd(
+-      web_ui->GetWebContents()->GetBrowserContext(), kVaultHost);
+-  source->SetRequestFilter(base::BindRepeating(&HasResource),
+-                           base::BindRepeating(&ServeResource));
++  stainless_pages::AddPageSource(*web_ui, kVaultHost, &VaultPageResource);
+   web_ui->AddMessageHandler(std::make_unique<VaultHandler>());
+ }
+ 
+diff --git a/chrome/browser/stainless_vpn/BUILD.gn b/chrome/browser/stainless_vpn/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f1e40828e52d20de5cd7ff26e06f1124b44abac
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/BUILD.gn
+@@ -0,0 +1,81 @@
++# Copyright 2026 Synctune Open
++
++assert(is_mac)
++
++source_set("url") {
++  sources = [ "vpn_url.h" ]
++}
++
++# Tests replace the program.
++source_set("core") {
++  sources = [
++    "vpn_helper.cc",
++    "vpn_helper.h",
++    "vpn_service.cc",
++    "vpn_service.h",
++  ]
++  public_deps = [
++    "//base",
++    "//components/keyed_service/core",
++    "//components/prefs",
++    "//services/network/public/mojom",
++  ]
++  deps = [
++    "//chrome/common:constants",
++    "//components/os_crypt/async/browser",
++    "//components/os_crypt/async/common",
++    "//components/proxy_config",
++    "//crypto",
++  ]
++}
++
++source_set("stainless_vpn") {
++  sources = [
++    "vpn_service_factory.cc",
++    "vpn_service_factory.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//chrome/browser/profiles:profile",
++  ]
++  deps = [ "//chrome/browser:browser_process" ]
++}
++
++source_set("ui") {
++  sources = [
++    "vpn_page.cc",
++    "vpn_page.h",
++    "vpn_ui.cc",
++    "vpn_ui.h",
++  ]
++  public_deps = [ "//content/public/browser" ]
++  deps = [
++    ":stainless_vpn",
++    ":url",
++    "//base",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/stainless_pages:source",
++    "//chrome/browser/stainless_pages:style",
++    "//content/public/common",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [
++    "vpn_helper_unittest.cc",
++    "vpn_service_unittest.cc",
++  ]
++  deps = [
++    ":core",
++    "//base",
++    "//base/test:test_support",
++    "//chrome/common:constants",
++    "//components/os_crypt/async/browser:test_support",
++    "//components/proxy_config",
++    "//components/sync_preferences:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/stainless_vpn/vpn_helper.cc b/chrome/browser/stainless_vpn/vpn_helper.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e638663e1556e7a02dfdfe2860bab60ae7c1810
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_helper.cc
+@@ -0,0 +1,164 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vpn/vpn_helper.h"
++
++#include <unistd.h>
++
++#include <array>
++#include <optional>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/apple/bundle_locations.h"
++#include "base/containers/span.h"
++#include "base/files/file_descriptor_watcher_posix.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_file.h"
++#include "base/json/json_reader.h"
++#include "base/logging.h"
++#include "base/posix/eintr_wrapper.h"
++#include "base/process/kill.h"
++#include "base/process/launch.h"
++#include "base/process/process.h"
++#include "base/strings/string_view_util.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/thread_pool.h"
++#include "base/threading/sequence_bound.h"
++
++namespace stainless_vpn {
++
++namespace {
++
++// The program never writes more in one line.
++constexpr size_t kMaxLine = 64 * 1024;
++
++// Lives where files can be watched.
++class Program {
++ public:
++  Program(const base::FilePath& path,
++          const std::string& request,
++          VpnEventCallback on_event,
++          base::OnceClosure on_end)
++      : on_event_(std::move(on_event)), on_end_(std::move(on_end)) {
++    if (!Start(path, request)) {
++      LOG(ERROR) << "The VPN program did not start";
++      End();
++    }
++  }
++
++  ~Program() {
++    // It ends by itself when nobody can write to it any more. One that does not
++    // is killed after two seconds.
++    input_.reset();
++    if (process_.IsValid()) {
++      base::EnsureProcessTerminated(std::move(process_));
++    }
++  }
++
++ private:
++  bool Start(const base::FilePath& path, const std::string& request) {
++    base::ScopedFD program_input;
++    base::ScopedFD program_output;
++    if (!base::CreatePipe(&program_input, &input_) ||
++        !base::CreatePipe(&output_, &program_output) ||
++        !base::SetNonBlocking(output_.get())) {
++      return false;
++    }
++    base::LaunchOptions options;
++    options.clear_environment = true;
++    options.fds_to_remap = {{program_input.get(), STDIN_FILENO},
++                            {program_output.get(), STDOUT_FILENO}};
++    process_ = base::LaunchProcess({path.value()}, options);
++    program_input.reset();
++    program_output.reset();
++    if (!process_.IsValid() ||
++        !base::WriteFileDescriptor(input_.get(), request)) {
++      return false;
++    }
++    watcher_ = base::FileDescriptorWatcher::WatchReadable(
++        output_.get(),
++        base::BindRepeating(&Program::Read, base::Unretained(this)));
++    return true;
++  }
++
++  void Read() {
++    std::array<uint8_t, 4096> buffer;
++    const ssize_t size =
++        HANDLE_EINTR(read(output_.get(), buffer.data(), buffer.size()));
++    if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++      return;
++    }
++    if (size <= 0) {
++      End();
++      return;
++    }
++    lines_.append(base::as_string_view(
++        base::span(buffer).first(static_cast<size_t>(size))));
++    for (size_t end = lines_.find('\n'); end != std::string::npos;
++         end = lines_.find('\n')) {
++      std::optional<base::DictValue> event = base::JSONReader::ReadDict(
++          std::string_view(lines_).substr(0, end), base::JSON_PARSE_RFC);
++      if (!event) {
++        End();
++        return;
++      }
++      on_event_.Run(*std::move(event));
++      lines_.erase(0, end + 1);
++    }
++    if (lines_.size() > kMaxLine) {
++      End();
++    }
++  }
++
++  void End() {
++    watcher_.reset();
++    if (on_end_) {
++      std::move(on_end_).Run();
++    }
++  }
++
++  const VpnEventCallback on_event_;
++  base::OnceClosure on_end_;
++  base::Process process_;
++  base::ScopedFD input_;
++  base::ScopedFD output_;
++  std::string lines_;
++  // Goes before the file that it watches.
++  std::unique_ptr<base::FileDescriptorWatcher::Controller> watcher_;
++};
++
++class RunningHelper final : public VpnHelper {
++ public:
++  RunningHelper(const base::FilePath& path,
++                std::string request,
++                VpnEventCallback on_event,
++                base::OnceClosure on_end)
++      : program_(base::ThreadPool::CreateSequencedTaskRunner(
++                     {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++                      base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN}),
++                 path,
++                 std::move(request),
++                 base::BindPostTaskToCurrentDefault(std::move(on_event)),
++                 base::BindPostTaskToCurrentDefault(std::move(on_end))) {}
++
++ private:
++  base::SequenceBound<Program> program_;
++};
++
++}  // namespace
++
++std::unique_ptr<VpnHelper> StartVpnHelper(const base::FilePath& program,
++                                          std::string request,
++                                          VpnEventCallback on_event,
++                                          base::OnceClosure on_end) {
++  return std::make_unique<RunningHelper>(
++      program, std::move(request), std::move(on_event), std::move(on_end));
++}
++
++base::FilePath VpnHelperPath() {
++  return base::apple::OuterBundlePath().Append(
++      "Contents/Helpers/stainless-vpn");
++}
++
++}  // namespace stainless_vpn
+diff --git a/chrome/browser/stainless_vpn/vpn_helper.h b/chrome/browser/stainless_vpn/vpn_helper.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b82a2f56d1d08d5baff553a16967d66069f616e
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_helper.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VPN_VPN_HELPER_H_
++#define CHROME_BROWSER_STAINLESS_VPN_VPN_HELPER_H_
++
++#include <memory>
++#include <string>
++
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/values.h"
++
++namespace stainless_vpn {
++
++// The program that connects one profile to its VPN: components/vpn of the
++// Stainless repository. It ends together with this object.
++class VpnHelper {
++ public:
++  virtual ~VpnHelper() = default;
++};
++
++// One line of the program.
++using VpnEventCallback = base::RepeatingCallback<void(base::DictValue)>;
++
++// Starts the program and sends it `request`. `on_end` runs if the program ends
++// by itself or does not start. Both callbacks run on this sequence, and may
++// still do so shortly after the helper was deleted.
++std::unique_ptr<VpnHelper> StartVpnHelper(const base::FilePath& program,
++                                          std::string request,
++                                          VpnEventCallback on_event,
++                                          base::OnceClosure on_end);
++
++// In this app.
++base::FilePath VpnHelperPath();
++
++}  // namespace stainless_vpn
++
++#endif  // CHROME_BROWSER_STAINLESS_VPN_VPN_HELPER_H_
+diff --git a/chrome/browser/stainless_vpn/vpn_helper_unittest.cc b/chrome/browser/stainless_vpn/vpn_helper_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e4af69425ca6e1923c36b94a788183fb6028231
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_helper_unittest.cc
+@@ -0,0 +1,109 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vpn/vpn_helper.h"
++
++#include <signal.h>
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/bind.h"
++#include "base/run_loop.h"
++#include "base/strings/stringprintf.h"
++#include "base/test/bind.h"
++#include "base/test/run_until.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vpn {
++namespace {
++
++class StainlessVpnHelperTest : public testing::Test {
++ protected:
++  void SetUp() override { ASSERT_TRUE(folder_.CreateUniqueTempDir()); }
++
++  // A shell script in place of the program.
++  std::unique_ptr<VpnHelper> Start(const std::string& script,
++                                   std::string request = "request\n") {
++    const base::FilePath path = folder_.GetPath().AppendASCII("program");
++    EXPECT_TRUE(base::WriteFile(path, "#!/bin/sh\n" + script));
++    EXPECT_TRUE(base::SetPosixFilePermissions(path, 0700));
++    return StartVpnHelper(path, std::move(request),
++                          events_.GetRepeatingCallback(), ended_.GetCallback());
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::MainThreadType::IO};
++  base::ScopedTempDir folder_;
++  base::test::TestFuture<base::DictValue> events_;
++  base::test::TestFuture<void> ended_;
++};
++
++TEST_F(StainlessVpnHelperTest, SendsTheRequestAndReadsLines) {
++  // More than a pipe holds.
++  const std::string request = std::string(200'000, 'a') + "\n";
++  const auto helper = Start(
++      "read -r line\n"
++      "printf '{\"size\":%d}\\n{\"half\":' ${#line}\n"
++      "sleep 0.1\n"
++      "printf '2}\\n'\n",
++      request);
++  EXPECT_EQ(events_.Take().FindInt("size"), 200'000);
++  EXPECT_EQ(events_.Take().FindInt("half"), 2);
++  EXPECT_TRUE(ended_.Wait());
++}
++
++TEST_F(StainlessVpnHelperTest, GivesNothingOfTheBrowserToTheProgram) {
++  setenv("STAINLESS_VPN_TEST", "synthetic", 1);
++  const auto helper = Start(
++      "read -r line\n"
++      "printf '{\"environment\":\"%s\",\"arguments\":%d}\\n' "
++      "\"$STAINLESS_VPN_TEST\" $#\n");
++  const base::DictValue event = events_.Take();
++  EXPECT_EQ(*event.FindString("environment"), "");
++  EXPECT_EQ(event.FindInt("arguments"), 0);
++}
++
++TEST_F(StainlessVpnHelperTest, EndsTheProgramWithTheHelper) {
++  auto helper = Start(
++      "read -r line\n"
++      "printf '{\"process\":%d}\\n' $$\n"
++      "read -r end\n");
++  const pid_t process = *events_.Take().FindInt("process");
++  EXPECT_EQ(kill(process, 0), 0);
++  helper.reset();
++  EXPECT_TRUE(base::test::RunUntil([&] { return kill(process, 0) != 0; }));
++  EXPECT_FALSE(ended_.IsReady());
++}
++
++TEST_F(StainlessVpnHelperTest, LetsTheProgramEndByItself) {
++  const base::FilePath file = folder_.GetPath().AppendASCII("ended");
++  auto helper = Start(
++      base::StringPrintf("read -r line\necho '{}'\nread -r end\ntouch '%s'\n",
++                         file.value().c_str()));
++  ASSERT_TRUE(events_.Wait());
++  helper.reset();
++  EXPECT_TRUE(base::test::RunUntil([&] { return base::PathExists(file); }));
++}
++
++TEST_F(StainlessVpnHelperTest, SaysWhenItCannotGoOn) {
++  const auto no_json = Start("read -r line\necho no JSON\nread -r end\n");
++  EXPECT_TRUE(ended_.WaitAndClear());
++  const auto endless = Start(
++      "read -r line\nhead -c 100000 /dev/zero | tr '\\0' a\nread -r end\n");
++  EXPECT_TRUE(ended_.WaitAndClear());
++  const auto missing =
++      StartVpnHelper(folder_.GetPath().AppendASCII("missing"), "request\n",
++                     events_.GetRepeatingCallback(), ended_.GetCallback());
++  EXPECT_TRUE(ended_.Wait());
++  EXPECT_FALSE(events_.IsReady());
++}
++
++}  // namespace
++}  // namespace stainless_vpn
+diff --git a/chrome/browser/stainless_vpn/vpn_page.cc b/chrome/browser/stainless_vpn/vpn_page.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..25ffc480916bce17a55afba39b48cb493dcc959f
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_page.cc
+@@ -0,0 +1,216 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vpn/vpn_page.h"
++
++#include "chrome/browser/stainless_pages/page_style.h"
++
++namespace stainless_vpn {
++namespace {
++
++constexpr char kDocument[] = R"HTML(<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="referrer" content="no-referrer">
++<meta name="color-scheme" content="light dark">
++<title>VPN</title>
++<link rel="stylesheet" href="stainless.css">
++<link rel="stylesheet" href="vpn.css">
++</head>
++<body>
++<main>
++<h1>VPN</h1>
++
++<section id="elsewhere" hidden>
++  <p>Guest windows have no VPN. Open this page in a normal window.</p>
++</section>
++
++<section id="vpn" hidden>
++  <div id="connection">
++    <p id="state" role="status" aria-live="polite"></p>
++    <dl>
++      <dt>Server</dt><dd id="server"></dd>
++      <dt>IPv6</dt><dd id="ipv6"></dd>
++    </dl>
++    <p id="commands">The file has commands to run. Stainless never runs
++    them.</p>
++    <button id="turn-on" class="main" type="button">Turn on</button>
++    <button id="turn-off" type="button">Turn off</button>
++  </div>
++  <p id="policy">Your organization chose a proxy for this profile, so a VPN
++  cannot be turned on.</p>
++
++  <div id="intro">
++    <p>Connect this profile to a VPN that you already have: from a provider, or
++    on your own server. Stainless has no VPN of its own and recommends none.</p>
++  </div>
++
++  <div id="first-file">
++  <h2>Add your VPN</h2>
++  <form id="import">
++    <label for="file">WireGuard file</label>
++    <input id="file" type="file" accept=".conf,.txt,text/plain" required>
++    <p><small>Providers call it WireGuard configuration. It ends with
++    <code>.conf</code> and contains a key, so keep it to yourself. Stainless
++    stores a copy, encrypted, and never syncs it.</small></p>
++    <button id="add"></button>
++  </form>
++  </div>
++  <details id="replace">
++    <summary>Use another file</summary>
++  </details>
++
++  <details id="remove">
++    <summary>Remove the VPN</summary>
++    <p>This turns it off and deletes the copy in Stainless. Your own file stays
++    where it is.</p>
++    <button id="remove-now" class="danger" type="button">Remove</button>
++  </details>
++  <p id="result" role="status" aria-live="polite"></p>
++
++  <h2>While the VPN is on</h2>
++  <ul>
++    <li>Everything in this profile goes through it, also Incognito windows and
++    the lookup of names. Other profiles and other programs do not.</li>
++    <li>If it fails, pages do not load until it is back. They never go around
++    it.</li>
++    <li>Only this Mac itself is reached directly. Printers and other devices in
++    your network are not reached.</li>
++    <li>Some video calls do not work.</li>
++  </ul>
++  <h2>What a VPN does not do</h2>
++  <ul>
++    <li>Whoever runs the server sees which sites you contact.</li>
++    <li>Sites still know you by sign-ins, cookies and your browser.</li>
++    <li>With a server at home, sites see your home address.</li>
++  </ul>
++</section>
++</main>
++<script type="module" src="vpn.js"></script>
++</body>
++</html>
++)HTML";
++
++constexpr char kStyle[] = R"CSS(
++#connection { padding: 1.1rem; background: var(--surface);
++  border: 1px solid var(--line); border-inline-start: 4px solid var(--edge);
++  border-radius: var(--radius); }
++#connection[data-state=on] { border-inline-start-color: var(--accent); }
++#connection[data-state=no_answer], #connection[data-state=server_not_found],
++#connection[data-state=stopped], #connection[data-state=unreadable] {
++  border-inline-start-color: var(--danger); }
++#state { margin: 0; font-size: 1.05rem; font-weight: 650; }
++dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1.2rem;
++  margin: .8rem 0 0; }
++dt { color: var(--muted); }
++dd { margin: 0; overflow-wrap: anywhere; }
++#file { margin-top: .4rem; max-width: 100%; }
++#result { min-height: 1.5rem; font-weight: 600; }
++ul { padding-inline-start: 1.2rem; }
++li { margin: .35rem 0; }
++code { font-family: ui-monospace, monospace; }
++)CSS";
++
++constexpr char kScript[] = R"JS(
++import {addWebUiListener, sendWithPromise} from
++    'chrome://resources/js/cr.js';
++
++const $ = id => document.getElementById(id);
++const states = {
++  off: 'The VPN is off.',
++  connecting: 'Connecting. Pages wait until the VPN is there.',
++  on: 'Connected. This profile goes through your VPN.',
++  no_answer: 'The server does not answer, so pages do not load. Stainless ' +
++      'keeps trying. The connection may be down, or the server no longer ' +
++      'knows the key in the file.',
++  server_not_found: 'The server was not found, so pages do not load. ' +
++      'Stainless keeps trying. The connection may be down, or the name in the ' +
++      'file is old.',
++  stopped: 'The VPN program ended, so pages do not load. Stainless starts it ' +
++      'again.',
++  unreadable: 'Stainless cannot read its copy of the file, so pages do not ' +
++      'load. Add the file again, or turn the VPN off.',
++};
++
++async function update() {
++  const vpn = await sendWithPromise('getState');
++  document.body.dataset.state = vpn.state;
++  $('elsewhere').hidden = vpn.state !== 'elsewhere';
++  $('vpn').hidden = vpn.state === 'elsewhere';
++  if (vpn.state === 'elsewhere') return;
++
++  const hasFile = vpn.state !== 'no_file';
++  const isOff = !hasFile || vpn.state === 'off';
++  $('intro').hidden = hasFile;
++  $('connection').hidden = !hasFile;
++  $('connection').dataset.state = vpn.state;
++  $('remove').hidden = !hasFile;
++  $('policy').hidden = !vpn.blocked;
++  if ($('state').textContent !== states[vpn.state]) {
++    $('state').textContent = states[vpn.state] ?? '';
++  }
++  $('server').textContent = vpn.server ?? 'Unknown';
++  $('ipv6').textContent = vpn.ipv6 ? 'Yes' :
++      'No. Sites are contacted over IPv4 only.';
++  $('commands').hidden = !vpn.skippedCommands;
++  $('turn-on').hidden = !isOff;
++  $('turn-on').disabled = vpn.blocked;
++  $('turn-off').hidden = isOff;
++  $('first-file').hidden = hasFile;
++  $('replace').hidden = !hasFile;
++  // Moving it loses the focus.
++  const place = $(hasFile ? 'replace' : 'first-file');
++  if ($('import').parentElement !== place) place.append($('import'));
++  $('add').textContent = hasFile ? 'Replace' : 'Add';
++}
++
++$('import').addEventListener('submit', async event => {
++  event.preventDefault();
++  $('add').disabled = true;
++  $('result').textContent = 'Checking the file.';
++  try {
++    const [file] = $('file').files;
++    // More is refused anyway.
++    const text = await file.slice(0, 64 * 1024 + 1).text();
++    const error = await sendWithPromise('importFile', text);
++    $('result').textContent =
++        error ? `The file was not added. ${error}.` : 'The file was added.';
++    if (!error) {
++      $('import').reset();
++      $('replace').open = false;
++    }
++  } catch {
++    $('result').textContent = 'The file cannot be read.';
++  }
++  $('add').disabled = false;
++});
++$('turn-on').addEventListener('click', () => sendWithPromise('turnOn'));
++$('turn-off').addEventListener('click', () => sendWithPromise('turnOff'));
++$('remove-now').addEventListener('click', async () => {
++  await sendWithPromise('remove');
++  $('remove').open = false;
++  $('result').textContent = 'The VPN was removed.';
++});
++addWebUiListener('vpn-changed', update);
++update();
++)JS";
++
++}  // namespace
++
++std::string_view VpnPageResource(std::string_view path) {
++  if (path.empty()) {
++    return kDocument;
++  }
++  if (path == stainless_pages::kPageStylePath) {
++    return stainless_pages::PageStyle();
++  }
++  if (path == "vpn.css") {
++    return kStyle;
++  }
++  if (path == "vpn.js") {
++    return kScript;
++  }
++  return {};
++}
++
++}  // namespace stainless_vpn
+diff --git a/chrome/browser/stainless_vpn/vpn_page.h b/chrome/browser/stainless_vpn/vpn_page.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6237ee9e3a7e5676a9f2d6f905fa948699fccf08
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_page.h
+@@ -0,0 +1,15 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VPN_VPN_PAGE_H_
++#define CHROME_BROWSER_STAINLESS_VPN_VPN_PAGE_H_
++
++#include <string_view>
++
++namespace stainless_vpn {
++
++// A file of stainless://vpn, or nothing if there is none at `path`.
++std::string_view VpnPageResource(std::string_view path);
++
++}  // namespace stainless_vpn
++
++#endif  // CHROME_BROWSER_STAINLESS_VPN_VPN_PAGE_H_
+diff --git a/chrome/browser/stainless_vpn/vpn_service.cc b/chrome/browser/stainless_vpn/vpn_service.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f10a4732fb357b7e917d23051299e8dbc68501b
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_service.cc
+@@ -0,0 +1,341 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vpn/vpn_service.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/check.h"
++#include "base/containers/fixed_flat_map.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/time/time.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "components/os_crypt/async/browser/os_crypt_async.h"
++#include "components/os_crypt/async/common/encryptor.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++#include "components/proxy_config/proxy_config_pref_names.h"
++#include "crypto/random.h"
++
++namespace stainless_vpn {
++
++namespace {
++
++constexpr base::TimeDelta kFirstRetry = base::Seconds(1);
++constexpr base::TimeDelta kLastRetry = base::Minutes(1);
++constexpr size_t kPasswordBytes = 32;
++// As in components/vpn. It is not worth starting the program for more.
++constexpr size_t kMaxConfig = 64 * 1024;
++
++constexpr char kConfigKey[] = "config";
++constexpr char kServerKey[] = "server";
++constexpr char kIpv6Key[] = "ipv6";
++constexpr char kSkippedCommandsKey[] = "skipped_commands";
++
++constexpr char kNoProgram[] = "The VPN program of Stainless does not work";
++constexpr char kNotStored[] = "Stainless could not store the file";
++
++std::string MakeRequest(const std::string& config,
++                        const std::string* password) {
++  auto request = base::DictValue().Set(kConfigKey, config);
++  if (password) {
++    request.Set("password", *password);
++  }
++  return base::WriteJson(request).value() + "\n";
++}
++
++VpnFile ToFile(const base::DictValue& value) {
++  const std::string* const server = value.FindString(kServerKey);
++  return {
++      .server = server ? *server : std::string(),
++      .ipv6 = value.FindBool(kIpv6Key).value_or(false),
++      .skipped_commands = value.FindBool(kSkippedCommandsKey).value_or(false)};
++}
++
++bool IsEvent(const base::DictValue& event, std::string_view name) {
++  const std::string* const value = event.FindString("event");
++  return value && *value == name;
++}
++
++}  // namespace
++
++struct VpnService::Check {
++  std::string config;
++  base::OnceCallback<void(std::string)> done;
++  std::unique_ptr<VpnHelper> helper;
++};
++
++VpnService::VpnService(PrefService& prefs,
++                       os_crypt_async::OSCryptAsync& os_crypt,
++                       StartHelper start_helper)
++    : prefs_(prefs),
++      start_helper_(std::move(start_helper)),
++      retry_delay_(kFirstRetry) {
++  policy_registrar_.Init(&prefs);
++  policy_registrar_.Add(proxy_config::prefs::kProxy,
++                        base::BindRepeating(&VpnService::OnPolicyChanged,
++                                            base::Unretained(this)));
++  if (IsBlockedByPolicy()) {
++    prefs_->SetBoolean(prefs::kStainlessVpnOn, false);
++  }
++  if (prefs_->GetBoolean(prefs::kStainlessVpnOn)) {
++    state_ = VpnState::kConnecting;
++  } else if (HasFile()) {
++    state_ = VpnState::kOff;
++  }
++  os_crypt.GetInstance(
++      base::BindOnce(&VpnService::OnEncryptor, weak_factory_.GetWeakPtr()));
++}
++
++VpnService::~VpnService() = default;
++
++// static
++void VpnService::RegisterProfilePrefs(PrefRegistrySimple& registry) {
++  registry.RegisterBooleanPref(prefs::kStainlessVpnOn, false);
++  registry.RegisterStringPref(prefs::kStainlessVpnFile, std::string());
++}
++
++bool VpnService::IsBlockedByPolicy() const {
++  return prefs_->FindPreference(proxy_config::prefs::kProxy)->IsManaged();
++}
++
++network::mojom::StainlessVpnPtr VpnService::GetRoute() const {
++  return prefs_->GetBoolean(prefs::kStainlessVpnOn)
++             ? network::mojom::StainlessVpn::New(port_, password_)
++             : nullptr;
++}
++
++void VpnService::Import(std::string config,
++                        base::OnceCallback<void(std::string)> done) {
++  if (check_) {
++    FinishCheck("Another file was chosen");
++  }
++  if (config.size() > kMaxConfig) {
++    std::move(done).Run("The file is larger than 64 KiB");
++    return;
++  }
++  check_ = std::make_unique<Check>();
++  check_->done = std::move(done);
++  std::string request = MakeRequest(config, /*password=*/nullptr);
++  check_->config = std::move(config);
++  check_->helper = start_helper_.Run(
++      std::move(request),
++      base::BindRepeating(&VpnService::OnCheckEvent,
++                          check_factory_.GetWeakPtr()),
++      base::BindOnce(&VpnService::FinishCheck, check_factory_.GetWeakPtr(),
++                     std::string(kNoProgram)));
++}
++
++void VpnService::TurnOn() {
++  if (!HasFile() || IsBlockedByPolicy() ||
++      prefs_->GetBoolean(prefs::kStainlessVpnOn)) {
++    return;
++  }
++  prefs_->SetBoolean(prefs::kStainlessVpnOn, true);
++  // First, so that nothing goes around the VPN while it starts.
++  route_callbacks_.Notify();
++  Start();
++}
++
++void VpnService::TurnOff() {
++  if (!prefs_->GetBoolean(prefs::kStainlessVpnOn)) {
++    return;
++  }
++  Stop();
++  prefs_->SetBoolean(prefs::kStainlessVpnOn, false);
++  route_callbacks_.Notify();
++  SetState(HasFile() ? VpnState::kOff : VpnState::kNoFile);
++}
++
++void VpnService::Remove() {
++  TurnOff();
++  prefs_->ClearPref(prefs::kStainlessVpnFile);
++  // Otherwise the key stays on the disk until the next time that something is
++  // saved.
++  prefs_->CommitPendingWrite();
++  file_.reset();
++  SetState(VpnState::kNoFile);
++}
++
++base::CallbackListSubscription VpnService::AddRouteCallback(
++    base::RepeatingClosure callback) {
++  return route_callbacks_.Add(std::move(callback));
++}
++
++base::CallbackListSubscription VpnService::AddStateCallback(
++    base::RepeatingClosure callback) {
++  return state_callbacks_.Add(std::move(callback));
++}
++
++void VpnService::Shutdown() {
++  policy_registrar_.RemoveAll();
++  weak_factory_.InvalidateWeakPtrs();
++  check_factory_.InvalidateWeakPtrs();
++  check_.reset();
++  helper_factory_.InvalidateWeakPtrs();
++  retry_.Stop();
++  helper_.reset();
++}
++
++bool VpnService::HasFile() const {
++  return !prefs_->GetString(prefs::kStainlessVpnFile).empty();
++}
++
++void VpnService::SetState(VpnState state) {
++  if (state != state_) {
++    state_ = state;
++    state_callbacks_.Notify();
++  }
++}
++
++void VpnService::SetPort(uint16_t port) {
++  if (port != port_) {
++    port_ = port;
++    route_callbacks_.Notify();
++  }
++}
++
++void VpnService::OnEncryptor(
++    scoped_refptr<os_crypt_async::Encryptor> encryptor) {
++  encryptor_ = std::move(encryptor);
++  if (const std::optional<base::DictValue> file = ReadFile()) {
++    file_ = ToFile(*file);
++    state_callbacks_.Notify();
++  }
++  if (prefs_->GetBoolean(prefs::kStainlessVpnOn)) {
++    Start();
++  }
++}
++
++void VpnService::OnPolicyChanged() {
++  if (IsBlockedByPolicy()) {
++    TurnOff();
++  }
++}
++
++std::optional<base::DictValue> VpnService::ReadFile() const {
++  std::string encrypted;
++  std::string text;
++  if (!HasFile() || !encryptor_ ||
++      !base::Base64Decode(prefs_->GetString(prefs::kStainlessVpnFile),
++                          &encrypted) ||
++      !encryptor_->DecryptString(encrypted, &text)) {
++    return std::nullopt;
++  }
++  std::optional<base::DictValue> file =
++      base::JSONReader::ReadDict(text, base::JSON_PARSE_RFC);
++  return file && file->FindString(kConfigKey) ? std::move(file) : std::nullopt;
++}
++
++bool VpnService::StoreFile(const std::string& config, const VpnFile& file) {
++  const std::optional<std::string> text =
++      base::WriteJson(base::DictValue()
++                          .Set(kConfigKey, config)
++                          .Set(kServerKey, file.server)
++                          .Set(kIpv6Key, file.ipv6)
++                          .Set(kSkippedCommandsKey, file.skipped_commands));
++  std::string encrypted;
++  if (!text || !encryptor_ || !encryptor_->EncryptString(*text, &encrypted)) {
++    return false;
++  }
++  prefs_->SetString(prefs::kStainlessVpnFile, base::Base64Encode(encrypted));
++  return true;
++}
++
++void VpnService::Start() {
++  Stop();
++  if (!encryptor_) {
++    // `OnEncryptor()` starts it.
++    SetState(VpnState::kConnecting);
++    return;
++  }
++  const std::optional<base::DictValue> file = ReadFile();
++  if (!file) {
++    SetState(VpnState::kUnreadable);
++    return;
++  }
++  SetState(VpnState::kConnecting);
++  password_ = base::HexEncode(crypto::RandBytesAsVector(kPasswordBytes));
++  helper_ = start_helper_.Run(
++      MakeRequest(*file->FindString(kConfigKey), &password_),
++      base::BindRepeating(&VpnService::OnEvent, helper_factory_.GetWeakPtr()),
++      base::BindOnce(&VpnService::OnEnd, helper_factory_.GetWeakPtr()));
++}
++
++void VpnService::Stop() {
++  helper_factory_.InvalidateWeakPtrs();
++  retry_.Stop();
++  // Another program could take the port as soon as this one is gone.
++  SetPort(0);
++  helper_.reset();
++}
++
++void VpnService::OnEvent(base::DictValue event) {
++  static constexpr auto kStates =
++      base::MakeFixedFlatMap<std::string_view, VpnState>({
++          {"connecting", VpnState::kConnecting},
++          {"no_answer", VpnState::kNoAnswer},
++          {"on", VpnState::kOn},
++          {"server_not_found", VpnState::kServerNotFound},
++      });
++  if (IsEvent(event, "listening")) {
++    const std::optional<int> port = event.FindInt("port");
++    if (port && base::IsValueInRangeForNumericType<uint16_t>(*port)) {
++      SetPort(static_cast<uint16_t>(*port));
++    }
++  } else if (const std::string* const state = event.FindString("state");
++             state && IsEvent(event, "state")) {
++    if (const auto it = kStates.find(*state); it != kStates.end()) {
++      if (it->second == VpnState::kOn) {
++        retry_delay_ = kFirstRetry;
++      }
++      SetState(it->second);
++    }
++  }
++}
++
++void VpnService::OnEnd() {
++  Stop();
++  SetState(VpnState::kStopped);
++  retry_.Start(FROM_HERE, retry_delay_,
++               base::BindOnce(&VpnService::Start, base::Unretained(this)));
++  retry_delay_ = std::min(retry_delay_ * 2, kLastRetry);
++}
++
++void VpnService::OnCheckEvent(base::DictValue event) {
++  if (IsEvent(event, "refused")) {
++    const std::string* const reason = event.FindString("reason");
++    FinishCheck(reason ? *reason : std::string(kNoProgram));
++    return;
++  }
++  if (!IsEvent(event, "config")) {
++    return;
++  }
++  const VpnFile file = ToFile(event);
++  if (!StoreFile(check_->config, file)) {
++    FinishCheck(kNotStored);
++    return;
++  }
++  file_ = file;
++  if (prefs_->GetBoolean(prefs::kStainlessVpnOn)) {
++    retry_delay_ = kFirstRetry;
++    Start();
++  } else {
++    SetState(VpnState::kOff);
++  }
++  // Also for a new file without a new state.
++  state_callbacks_.Notify();
++  FinishCheck(std::string());
++}
++
++void VpnService::FinishCheck(std::string error) {
++  check_factory_.InvalidateWeakPtrs();
++  std::move(std::exchange(check_, nullptr)->done).Run(std::move(error));
++}
++
++}  // namespace stainless_vpn
+diff --git a/chrome/browser/stainless_vpn/vpn_service.h b/chrome/browser/stainless_vpn/vpn_service.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..baf2e7a02f6b3297ccf4786255341db370272c00
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_service.h
+@@ -0,0 +1,150 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VPN_VPN_SERVICE_H_
++#define CHROME_BROWSER_STAINLESS_VPN_VPN_SERVICE_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_vpn/vpn_helper.h"
++#include "components/keyed_service/core/keyed_service.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++
++class PrefRegistrySimple;
++class PrefService;
++
++namespace os_crypt_async {
++class Encryptor;
++class OSCryptAsync;
++}  // namespace os_crypt_async
++
++namespace stainless_vpn {
++
++enum class VpnState {
++  // The user gave no file.
++  kNoFile,
++  kOff,
++  kConnecting,
++  kOn,
++  // The server does not answer, or does not know this key.
++  kNoAnswer,
++  // The server's name has no address.
++  kServerNotFound,
++  // The program ended. It is started again after a while.
++  kStopped,
++  // The stored file cannot be read, for example after a change of the Keychain.
++  kUnreadable,
++};
++
++// What the page shows of the file. Never a key.
++struct VpnFile {
++  std::string server;
++  bool ipv6 = false;
++  bool skipped_commands = false;
++};
++
++// Connects a profile to the user's own VPN. While it is turned on, the profile
++// reaches the network only through it, also before it is connected and after it
++// failed.
++class VpnService final : public KeyedService {
++ public:
++  using StartHelper = base::RepeatingCallback<std::unique_ptr<VpnHelper>(
++      std::string request,
++      VpnEventCallback on_event,
++      base::OnceClosure on_end)>;
++
++  VpnService(PrefService& prefs,
++             os_crypt_async::OSCryptAsync& os_crypt,
++             StartHelper start_helper);
++  VpnService(const VpnService&) = delete;
++  VpnService& operator=(const VpnService&) = delete;
++  ~VpnService() override;
++
++  static void RegisterProfilePrefs(PrefRegistrySimple& registry);
++
++  VpnState state() const { return state_; }
++  // Null until it was read.
++  const std::optional<VpnFile>& file() const { return file_; }
++  // With a proxy from a policy, there can be no VPN.
++  bool IsBlockedByPolicy() const;
++
++  // What the network service gets. Null if the VPN is off.
++  network::mojom::StainlessVpnPtr GetRoute() const;
++
++  // Checks and stores a WireGuard file, in place of the one before. `done` gets
++  // the reason if it was refused, and nothing if it was stored.
++  void Import(std::string config, base::OnceCallback<void(std::string)> done);
++  void TurnOn();
++  void TurnOff();
++  // Also turns it off.
++  void Remove();
++
++  base::CallbackListSubscription AddRouteCallback(
++      base::RepeatingClosure callback);
++  base::CallbackListSubscription AddStateCallback(
++      base::RepeatingClosure callback);
++
++  // KeyedService:
++  void Shutdown() override;
++
++ private:
++  struct Check;
++
++  bool HasFile() const;
++  void SetState(VpnState state);
++  void SetPort(uint16_t port);
++
++  void OnEncryptor(scoped_refptr<os_crypt_async::Encryptor> encryptor);
++  void OnPolicyChanged();
++  // The stored file with its key, if it can be read.
++  std::optional<base::DictValue> ReadFile() const;
++  bool StoreFile(const std::string& config, const VpnFile& file);
++
++  void Start();
++  void Stop();
++  void OnEvent(base::DictValue event);
++  void OnEnd();
++
++  void OnCheckEvent(base::DictValue event);
++  void FinishCheck(std::string error);
++
++  const raw_ref<PrefService> prefs_;
++  const StartHelper start_helper_;
++  PrefChangeRegistrar policy_registrar_;
++  scoped_refptr<os_crypt_async::Encryptor> encryptor_;
++
++  VpnState state_ = VpnState::kNoFile;
++  std::optional<VpnFile> file_;
++
++  std::unique_ptr<VpnHelper> helper_;
++  // Made new for each start.
++  std::string password_;
++  uint16_t port_ = 0;
++  base::TimeDelta retry_delay_;
++  base::OneShotTimer retry_;
++
++  // A file that is being checked.
++  std::unique_ptr<Check> check_;
++
++  base::RepeatingClosureList route_callbacks_;
++  base::RepeatingClosureList state_callbacks_;
++
++  // For the answers of `helper_`.
++  base::WeakPtrFactory<VpnService> helper_factory_{this};
++  base::WeakPtrFactory<VpnService> check_factory_{this};
++  base::WeakPtrFactory<VpnService> weak_factory_{this};
++};
++
++}  // namespace stainless_vpn
++
++#endif  // CHROME_BROWSER_STAINLESS_VPN_VPN_SERVICE_H_
+diff --git a/chrome/browser/stainless_vpn/vpn_service_factory.cc b/chrome/browser/stainless_vpn/vpn_service_factory.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..239c81a89d8a8a42361acbe579fc04634915b3e4
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_service_factory.cc
+@@ -0,0 +1,45 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vpn/vpn_service_factory.h"
++
++#include "base/functional/bind.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_vpn/vpn_helper.h"
++#include "chrome/browser/stainless_vpn/vpn_service.h"
++
++namespace stainless_vpn {
++
++// static
++VpnServiceFactory* VpnServiceFactory::GetInstance() {
++  static base::NoDestructor<VpnServiceFactory> factory;
++  return factory.get();
++}
++
++// static
++VpnService* VpnServiceFactory::GetForProfile(Profile* profile) {
++  return static_cast<VpnService*>(
++      GetInstance()->GetServiceForBrowserContext(profile, /*create=*/true));
++}
++
++VpnServiceFactory::VpnServiceFactory()
++    : ProfileKeyedServiceFactory(
++          "StainlessVpn",
++          ProfileSelections::BuildRedirectedInIncognito()) {}
++
++VpnServiceFactory::~VpnServiceFactory() = default;
++
++std::unique_ptr<KeyedService>
++VpnServiceFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  return std::make_unique<VpnService>(
++      *Profile::FromBrowserContext(context)->GetPrefs(),
++      *g_browser_process->os_crypt_async(),
++      base::BindRepeating(&StartVpnHelper, VpnHelperPath()));
++}
++
++bool VpnServiceFactory::ServiceIsNULLWhileTesting() const {
++  return true;
++}
++
++}  // namespace stainless_vpn
+diff --git a/chrome/browser/stainless_vpn/vpn_service_factory.h b/chrome/browser/stainless_vpn/vpn_service_factory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..19cba36bf39efa655ef54c3674fcdd9870e22a5b
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_service_factory.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VPN_VPN_SERVICE_FACTORY_H_
++#define CHROME_BROWSER_STAINLESS_VPN_VPN_SERVICE_FACTORY_H_
++
++#include <memory>
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++class Profile;
++
++namespace stainless_vpn {
++
++class VpnService;
++
++// Incognito uses the VPN of its profile. Guest has none.
++class VpnServiceFactory final : public ProfileKeyedServiceFactory {
++ public:
++  static VpnServiceFactory* GetInstance();
++  static VpnService* GetForProfile(Profile* profile);
++
++ private:
++  friend base::NoDestructor<VpnServiceFactory>;
++
++  VpnServiceFactory();
++  ~VpnServiceFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++  bool ServiceIsNULLWhileTesting() const override;
++};
++
++}  // namespace stainless_vpn
++
++#endif  // CHROME_BROWSER_STAINLESS_VPN_VPN_SERVICE_FACTORY_H_
+diff --git a/chrome/browser/stainless_vpn/vpn_service_unittest.cc b/chrome/browser/stainless_vpn/vpn_service_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f1174edd4dca066c45ad17d9faebaac38586af9
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_service_unittest.cc
+@@ -0,0 +1,319 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vpn/vpn_service.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/memory/raw_ptr.h"
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "components/os_crypt/async/browser/test_utils.h"
++#include "components/proxy_config/pref_proxy_config_tracker_impl.h"
++#include "components/proxy_config/proxy_config_dictionary.h"
++#include "components/proxy_config/proxy_config_pref_names.h"
++#include "components/sync_preferences/testing_pref_service_syncable.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_vpn {
++namespace {
++
++using testing::HasSubstr;
++using testing::Not;
++
++constexpr char kConfig[] = "[Interface]\nPrivateKey = synthetic-key\n";
++
++class StainlessVpnServiceTest : public testing::Test {
++ protected:
++  // What the service asked of one program.
++  struct Program {
++    base::DictValue request;
++    VpnEventCallback on_event;
++    base::OnceClosure on_end;
++    bool running = true;
++  };
++  class FakeHelper final : public VpnHelper {
++   public:
++    explicit FakeHelper(Program& program) : program_(program) {}
++    ~FakeHelper() override { program_->running = false; }
++
++   private:
++    const raw_ref<Program> program_;
++  };
++
++  StainlessVpnServiceTest() {
++    VpnService::RegisterProfilePrefs(*prefs_.registry());
++    PrefProxyConfigTrackerImpl::RegisterProfilePrefs(prefs_.registry());
++  }
++
++  void TearDown() override { Restart(false); }
++
++  void Restart(bool start = true) {
++    subscription_ = {};
++    if (service_) {
++      service_->Shutdown();
++    }
++    service_.reset();
++    if (!start) {
++      return;
++    }
++    service_ = std::make_unique<VpnService>(
++        prefs_, *os_crypt_,
++        base::BindLambdaForTesting(
++            [&](std::string request, VpnEventCallback on_event,
++                base::OnceClosure on_end) -> std::unique_ptr<VpnHelper> {
++              EXPECT_TRUE(request.ends_with("\n"));
++              programs_.push_back(std::make_unique<Program>(
++                  *base::JSONReader::ReadDict(request, base::JSON_PARSE_RFC),
++                  std::move(on_event), std::move(on_end)));
++              return std::make_unique<FakeHelper>(*programs_.back());
++            }));
++    subscription_ = service_->AddRouteCallback(
++        base::BindLambdaForTesting([&] { routes_.push_back(Route()); }));
++  }
++
++  std::string Route() const {
++    const network::mojom::StainlessVpnPtr route = service_->GetRoute();
++    return !route             ? "off"
++           : route->port == 0 ? "nowhere"
++                              : base::NumberToString(route->port);
++  }
++
++  std::vector<std::string> Routes() { return std::exchange(routes_, {}); }
++
++  Program& program() { return *programs_.back(); }
++
++  void Say(const char* json) {
++    program().on_event.Run(
++        *base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC));
++  }
++
++  std::string Import() {
++    base::test::TestFuture<std::string> result;
++    service_->Import(kConfig, result.GetCallback());
++    EXPECT_EQ(*program().request.FindString("config"), kConfig);
++    EXPECT_FALSE(program().request.Find("password"));
++    Say(R"({"event": "config", "server": "vpn.example:51820", "ipv6": true,
++            "skipped_commands": true})");
++    return result.Take();
++  }
++
++  // Waits for the key from the Keychain.
++  void Settle() { environment_.RunUntilIdle(); }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  sync_preferences::TestingPrefServiceSyncable prefs_;
++  std::unique_ptr<os_crypt_async::OSCryptAsync> os_crypt_ =
++      os_crypt_async::GetTestOSCryptAsyncForTesting(
++          /*is_sync_for_unittests=*/true);
++  std::vector<std::unique_ptr<Program>> programs_;
++  std::vector<std::string> routes_;
++  std::unique_ptr<VpnService> service_;
++  base::CallbackListSubscription subscription_;
++};
++
++TEST_F(StainlessVpnServiceTest, AddingAFileDoesNotTurnItOn) {
++  Restart();
++  Settle();
++  EXPECT_EQ(service_->state(), VpnState::kNoFile);
++  service_->TurnOn();
++  EXPECT_EQ(service_->state(), VpnState::kNoFile);
++  EXPECT_EQ(Import(), "");
++  EXPECT_FALSE(program().running);
++  EXPECT_EQ(service_->state(), VpnState::kOff);
++  EXPECT_EQ(service_->file()->server, "vpn.example:51820");
++  EXPECT_TRUE(service_->file()->ipv6);
++  EXPECT_TRUE(service_->file()->skipped_commands);
++  EXPECT_EQ(Route(), "off");
++  EXPECT_THAT(routes_, testing::IsEmpty());
++  // Encrypted on the disk.
++  const std::string stored = prefs_.GetString(prefs::kStainlessVpnFile);
++  EXPECT_FALSE(stored.empty());
++  EXPECT_THAT(stored, Not(HasSubstr("synthetic")));
++}
++
++TEST_F(StainlessVpnServiceTest, NothingGoesAroundItFromTheStart) {
++  Restart();
++  Settle();
++  Import();
++  service_->TurnOn();
++  EXPECT_EQ(service_->state(), VpnState::kConnecting);
++  EXPECT_THAT(Routes(), testing::ElementsAre("nowhere"));
++  EXPECT_EQ(*program().request.FindString("config"), kConfig);
++  EXPECT_EQ(program().request.FindString("password")->size(), 64u);
++  Say(R"({"event": "listening", "port": 4321})");
++  EXPECT_EQ(service_->GetRoute()->password,
++            *program().request.FindString("password"));
++  Say(R"({"event": "state", "state": "on"})");
++  EXPECT_EQ(service_->state(), VpnState::kOn);
++  Say(R"({"event": "state", "state": "no_answer"})");
++  EXPECT_EQ(service_->state(), VpnState::kNoAnswer);
++  Say(R"({"event": "state", "state": "server_not_found"})");
++  EXPECT_EQ(service_->state(), VpnState::kServerNotFound);
++  Say(R"({"event": "state", "state": "synthetic"})");
++  Say(R"({"event": "listening", "port": 70000})");
++  EXPECT_EQ(service_->state(), VpnState::kServerNotFound);
++  EXPECT_THAT(Routes(), testing::ElementsAre("4321"));
++  service_->TurnOff();
++  EXPECT_FALSE(program().running);
++  EXPECT_EQ(service_->state(), VpnState::kOff);
++  EXPECT_THAT(Routes(), testing::ElementsAre("nowhere", "off"));
++}
++
++TEST_F(StainlessVpnServiceTest, StaysOnAcrossRestarts) {
++  Restart();
++  Settle();
++  Import();
++  service_->TurnOn();
++  Say(R"({"event": "listening", "port": 4321})");
++  const std::string password = *program().request.FindString("password");
++  Restart();
++  // Before anything could be read.
++  EXPECT_EQ(Route(), "nowhere");
++  Settle();
++  EXPECT_EQ(service_->state(), VpnState::kConnecting);
++  EXPECT_EQ(service_->file()->server, "vpn.example:51820");
++  EXPECT_TRUE(program().running);
++  EXPECT_NE(*program().request.FindString("password"), password);
++}
++
++TEST_F(StainlessVpnServiceTest, StartsTheProgramAgain) {
++  Restart();
++  Settle();
++  Import();
++  service_->TurnOn();
++  Say(R"({"event": "listening", "port": 4321})");
++  Routes();
++  size_t count = programs_.size();
++  for (const int seconds : {1, 2, 4, 8, 16, 32, 60, 60}) {
++    std::move(program().on_end).Run();
++    EXPECT_EQ(service_->state(), VpnState::kStopped);
++    EXPECT_EQ(Route(), "nowhere");
++    EXPECT_FALSE(program().running);
++    environment_.FastForwardBy(base::Seconds(seconds) - base::Milliseconds(1));
++    EXPECT_EQ(programs_.size(), count);
++    environment_.FastForwardBy(base::Milliseconds(1));
++    EXPECT_EQ(programs_.size(), ++count);
++    EXPECT_EQ(service_->state(), VpnState::kConnecting);
++  }
++  Say(R"({"event": "state", "state": "on"})");
++  std::move(program().on_end).Run();
++  environment_.FastForwardBy(base::Seconds(1));
++  EXPECT_EQ(programs_.size(), ++count);
++  // Not after the user turned it off.
++  std::move(program().on_end).Run();
++  service_->TurnOff();
++  environment_.FastForwardBy(base::Hours(1));
++  EXPECT_EQ(programs_.size(), count);
++  EXPECT_EQ(service_->state(), VpnState::kOff);
++}
++
++TEST_F(StainlessVpnServiceTest, OldProgramsAreNotHeard) {
++  Restart();
++  Settle();
++  Import();
++  service_->TurnOn();
++  Program& old = program();
++  service_->TurnOff();
++  service_->TurnOn();
++  Routes();
++  old.on_event.Run(base::DictValue().Set("event", "listening").Set("port", 1));
++  std::move(old.on_end).Run();
++  EXPECT_THAT(Routes(), testing::IsEmpty());
++  EXPECT_EQ(service_->state(), VpnState::kConnecting);
++}
++
++TEST_F(StainlessVpnServiceTest, KeepsTheOldFileIfTheNewOneIsBad) {
++  Restart();
++  Settle();
++  Import();
++  const std::string stored = prefs_.GetString(prefs::kStainlessVpnFile);
++  base::test::TestFuture<std::string> result;
++  service_->Import("bad", result.GetCallback());
++  Say(R"({"event": "refused", "reason": "Line 1 is not known"})");
++  EXPECT_EQ(result.Take(), "Line 1 is not known");
++  service_->Import("bad", result.GetCallback());
++  std::move(program().on_end).Run();
++  EXPECT_THAT(result.Take(), HasSubstr("does not work"));
++  const size_t count = programs_.size();
++  service_->Import(std::string(64 * 1024 + 1, 'a'), result.GetCallback());
++  EXPECT_THAT(result.Take(), HasSubstr("64 KiB"));
++  EXPECT_EQ(programs_.size(), count);
++  // Only the last of two counts.
++  base::test::TestFuture<std::string> second;
++  service_->Import("first", result.GetCallback());
++  service_->Import("second", second.GetCallback());
++  EXPECT_THAT(result.Take(), HasSubstr("Another"));
++  EXPECT_EQ(prefs_.GetString(prefs::kStainlessVpnFile), stored);
++}
++
++TEST_F(StainlessVpnServiceTest, ANewFileConnectsAgainWithoutAGap) {
++  Restart();
++  Settle();
++  Import();
++  service_->TurnOn();
++  Say(R"({"event": "listening", "port": 4321})");
++  Program& old = program();
++  Routes();
++  EXPECT_EQ(Import(), "");
++  EXPECT_FALSE(old.running);
++  EXPECT_TRUE(program().request.Find("password"));
++  EXPECT_THAT(Routes(), testing::ElementsAre("nowhere"));
++}
++
++TEST_F(StainlessVpnServiceTest, RemovingForgetsTheFile) {
++  Restart();
++  Settle();
++  Import();
++  service_->TurnOn();
++  service_->Remove();
++  EXPECT_FALSE(program().running);
++  EXPECT_EQ(service_->state(), VpnState::kNoFile);
++  EXPECT_FALSE(service_->file());
++  EXPECT_EQ(Route(), "off");
++  EXPECT_EQ(prefs_.GetString(prefs::kStainlessVpnFile), "");
++}
++
++TEST_F(StainlessVpnServiceTest, AnUnreadableFileBlocksInsteadOfGoingAround) {
++  prefs_.SetBoolean(prefs::kStainlessVpnOn, true);
++  prefs_.SetString(prefs::kStainlessVpnFile, "c3ludGhldGlj");
++  Restart();
++  Settle();
++  EXPECT_EQ(service_->state(), VpnState::kUnreadable);
++  EXPECT_EQ(Route(), "nowhere");
++  EXPECT_THAT(programs_, testing::IsEmpty());
++  // A new file repairs it.
++  EXPECT_EQ(Import(), "");
++  EXPECT_EQ(service_->state(), VpnState::kConnecting);
++}
++
++TEST_F(StainlessVpnServiceTest, AProxyFromAPolicyWins) {
++  Restart();
++  Settle();
++  Import();
++  service_->TurnOn();
++  prefs_.SetManagedPref(proxy_config::prefs::kProxy,
++                        base::Value(ProxyConfigDictionary::CreateFixedServers(
++                            "proxy.example:8080", "")));
++  EXPECT_TRUE(service_->IsBlockedByPolicy());
++  EXPECT_EQ(service_->state(), VpnState::kOff);
++  EXPECT_EQ(Route(), "off");
++  service_->TurnOn();
++  EXPECT_EQ(service_->state(), VpnState::kOff);
++  // Also one that came while Stainless was closed.
++  prefs_.SetBoolean(prefs::kStainlessVpnOn, true);
++  Restart();
++  EXPECT_EQ(Route(), "off");
++}
++
++}  // namespace
++}  // namespace stainless_vpn
+diff --git a/chrome/browser/stainless_vpn/vpn_ui.cc b/chrome/browser/stainless_vpn/vpn_ui.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7fd0b3db3976379b549b21b4524ebbadb62b231
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_ui.cc
+@@ -0,0 +1,171 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_vpn/vpn_ui.h"
++
++#include <memory>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/callback_list.h"
++#include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_pages/page_source.h"
++#include "chrome/browser/stainless_vpn/vpn_page.h"
++#include "chrome/browser/stainless_vpn/vpn_service.h"
++#include "chrome/browser/stainless_vpn/vpn_service_factory.h"
++#include "chrome/browser/stainless_vpn/vpn_url.h"
++#include "content/public/browser/web_ui.h"
++#include "content/public/browser/web_ui_message_handler.h"
++#include "content/public/common/url_constants.h"
++
++namespace stainless_vpn {
++namespace {
++
++const char* Name(VpnState state) {
++  switch (state) {
++    case VpnState::kNoFile:
++      return "no_file";
++    case VpnState::kOff:
++      return "off";
++    case VpnState::kConnecting:
++      return "connecting";
++    case VpnState::kOn:
++      return "on";
++    case VpnState::kNoAnswer:
++      return "no_answer";
++    case VpnState::kServerNotFound:
++      return "server_not_found";
++    case VpnState::kStopped:
++      return "stopped";
++    case VpnState::kUnreadable:
++      return "unreadable";
++  }
++}
++
++class VpnHandler final : public content::WebUIMessageHandler {
++ public:
++  VpnHandler() = default;
++
++  void RegisterMessages() override {
++    Register("getState", 1, &VpnHandler::GetState);
++    Register("importFile", 2, &VpnHandler::ImportFile);
++    Register("turnOn", 1, &VpnHandler::TurnOn);
++    Register("turnOff", 1, &VpnHandler::TurnOff);
++    Register("remove", 1, &VpnHandler::Remove);
++  }
++
++  void OnJavascriptAllowed() override {
++    if (VpnService* vpn = service()) {
++      subscription_ = vpn->AddStateCallback(base::BindRepeating(
++          &VpnHandler::OnVpnChanged, base::Unretained(this)));
++    }
++  }
++
++  void OnJavascriptDisallowed() override {
++    subscription_ = {};
++    weak_.InvalidateWeakPtrs();
++  }
++
++ private:
++  using Method = void (VpnHandler::*)(VpnService&,
++                                      const base::Value& callback,
++                                      const base::ListValue&);
++
++  // Messages with the wrong number of arguments are dropped: only the page's
++  // own script sends them.
++  void Register(std::string_view message, size_t arguments, Method method) {
++    web_ui()->RegisterMessageCallback(
++        message,
++        base::BindRepeating(&VpnHandler::Receive, base::Unretained(this),
++                            arguments, method));
++  }
++
++  void Receive(size_t arguments, Method method, const base::ListValue& args) {
++    if (args.size() != arguments) {
++      return;
++    }
++    AllowJavascript();
++    if (VpnService* vpn = service()) {
++      (this->*method)(*vpn, args[0], args);
++    } else {
++      ResolveJavascriptCallback(args[0],
++                                base::DictValue().Set("state", "elsewhere"));
++    }
++  }
++
++  VpnService* service() {
++    return VpnServiceFactory::GetForProfile(Profile::FromWebUI(web_ui()));
++  }
++
++  void OnVpnChanged() { FireWebUIListener("vpn-changed"); }
++
++  void GetState(VpnService& vpn,
++                const base::Value& callback,
++                const base::ListValue&) {
++    auto value = base::DictValue()
++                     .Set("state", Name(vpn.state()))
++                     .Set("blocked", vpn.IsBlockedByPolicy());
++    if (vpn.file()) {
++      value.Set("server", vpn.file()->server);
++      value.Set("ipv6", vpn.file()->ipv6);
++      value.Set("skippedCommands", vpn.file()->skipped_commands);
++    }
++    ResolveJavascriptCallback(callback, value);
++  }
++
++  void ImportFile(VpnService& vpn,
++                  const base::Value& callback,
++                  const base::ListValue& args) {
++    if (!args[1].is_string()) {
++      return;
++    }
++    vpn.Import(args[1].GetString(),
++               base::BindOnce(&VpnHandler::OnImported, weak_.GetWeakPtr(),
++                              callback.Clone()));
++  }
++
++  void OnImported(base::Value callback, std::string error) {
++    ResolveJavascriptCallback(callback, base::Value(std::move(error)));
++  }
++
++  void TurnOn(VpnService& vpn,
++              const base::Value& callback,
++              const base::ListValue&) {
++    vpn.TurnOn();
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
++  void TurnOff(VpnService& vpn,
++               const base::Value& callback,
++               const base::ListValue&) {
++    vpn.TurnOff();
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
++  void Remove(VpnService& vpn,
++              const base::Value& callback,
++              const base::ListValue&) {
++    vpn.Remove();
++    ResolveJavascriptCallback(callback, base::Value());
++  }
++
++  base::CallbackListSubscription subscription_;
++  base::WeakPtrFactory<VpnHandler> weak_{this};
++};
++
++}  // namespace
++
++VpnUI::VpnUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
++  stainless_pages::AddPageSource(*web_ui, kVpnHost, &VpnPageResource);
++  web_ui->AddMessageHandler(std::make_unique<VpnHandler>());
++}
++
++VpnUI::~VpnUI() = default;
++
++VpnUIConfig::VpnUIConfig()
++    : DefaultWebUIConfig(content::kChromeUIScheme, kVpnHost) {}
++
++}  // namespace stainless_vpn
+diff --git a/chrome/browser/stainless_vpn/vpn_ui.h b/chrome/browser/stainless_vpn/vpn_ui.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..781535df37b3550f580f8ec7c911a9c42d7b66a2
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_ui.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VPN_VPN_UI_H_
++#define CHROME_BROWSER_STAINLESS_VPN_VPN_UI_H_
++
++#include "content/public/browser/web_ui_controller.h"
++#include "content/public/browser/webui_config.h"
++
++namespace stainless_vpn {
++
++// The page that connects the profile to the user's own VPN.
++class VpnUI final : public content::WebUIController {
++ public:
++  explicit VpnUI(content::WebUI* web_ui);
++  ~VpnUI() override;
++};
++
++class VpnUIConfig final : public content::DefaultWebUIConfig<VpnUI> {
++ public:
++  VpnUIConfig();
++};
++
++}  // namespace stainless_vpn
++
++#endif  // CHROME_BROWSER_STAINLESS_VPN_VPN_UI_H_
+diff --git a/chrome/browser/stainless_vpn/vpn_url.h b/chrome/browser/stainless_vpn/vpn_url.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d075f5020d0bedf1bc2b70202fe222d7bcdae12
+--- /dev/null
++++ b/chrome/browser/stainless_vpn/vpn_url.h
+@@ -0,0 +1,12 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_VPN_VPN_URL_H_
++#define CHROME_BROWSER_STAINLESS_VPN_VPN_URL_H_
++
++namespace stainless_vpn {
++
++inline constexpr char kVpnHost[] = "vpn";
++
++}  // namespace stainless_vpn
++
++#endif  // CHROME_BROWSER_STAINLESS_VPN_VPN_URL_H_
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index bcbbc6e7860797a33e8f19fe8a2b7408187a7980..1ac0bbb6e84fae550b4a0d6463f6459d4c3b0e6d 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -994,6 +994,7 @@ source_set("incognito_allowed_url") {
+     deps += [
+       "//chrome/browser/stainless_sync:url",
+       "//chrome/browser/stainless_vault:core",
++      "//chrome/browser/stainless_vpn:url",
+     ]
+   }
+ }
+diff --git a/chrome/browser/ui/incognito_allowed_url.cc b/chrome/browser/ui/incognito_allowed_url.cc
+index 8af730f4493c348c81039b4b56ca2cb38b0cecec..94f113e839d6fb8c2b4823854e2dc24f3027e526 100644
+--- a/chrome/browser/ui/incognito_allowed_url.cc
++++ b/chrome/browser/ui/incognito_allowed_url.cc
+@@ -17,6 +17,7 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/stainless_sync/sync_url.h"
+ #include "chrome/browser/stainless_vault/vault_url.h"
++#include "chrome/browser/stainless_vpn/vpn_url.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -56,6 +57,7 @@ bool IsHostAllowedInIncognito(const GURL& url) {
+ #if BUILDFLAG(IS_MAC)
+          host != stainless_sync::kSyncHost &&
+          host != stainless_vault::kVaultHost &&
++         host != stainless_vpn::kVpnHost &&
+ #endif
+          host != chrome::kChromeUIHelpHost &&
+          host != chrome::kChromeUIHistoryHost &&
+diff --git a/chrome/browser/ui/prefs/pref_watcher.cc b/chrome/browser/ui/prefs/pref_watcher.cc
+index 38addc7596f99b9e0d539aef8a3d33a894cb58ac..8836e45bcdd67c2aa6f5ace8fd3aae7d13d4141f 100644
+--- a/chrome/browser/ui/prefs/pref_watcher.cc
++++ b/chrome/browser/ui/prefs/pref_watcher.cc
+@@ -19,6 +19,7 @@
+ #include "chrome/browser/renderer_preferences_util.h"
+ #include "chrome/browser/ui/prefs/prefs_tab_helper.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "components/keyed_service/core/keyed_service.h"
+ #include "components/language/core/browser/pref_names.h"
+ #include "components/live_caption/pref_names.h"
+@@ -142,6 +143,9 @@ PrefWatcher::PrefWatcher(Profile* profile) : profile_(profile) {
+                                      renderer_callback);
+   profile_pref_change_registrar_.Add(prefs::kWebRTCIPHandlingPolicy,
+                                      renderer_callback);
++#if BUILDFLAG(IS_MAC)
++  profile_pref_change_registrar_.Add(prefs::kStainlessVpnOn, renderer_callback);
++#endif
+   profile_pref_change_registrar_.Add(prefs::kWebRTCIPHandlingUrl,
+                                      renderer_callback);
+   profile_pref_change_registrar_.Add(prefs::kWebRTCPostQuantumKeyAgreement,
+diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
+index ad9989c7e5b90731293d1ad5f4c91edf439629b6..9491543f6a99ff0253f258aca7c08f5c7ef3d253 100644
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -53,6 +53,7 @@ source_set("configs") {
+     "//chrome/browser/stainless_search",
+     "//chrome/browser/stainless_updates",
+     "//chrome/browser/stainless_sync:ui",
++    "//chrome/browser/stainless_vpn:ui",
+     "//chrome/browser/stainless_vault",
+     "//chrome/browser/browser_actuator/internals",
+     "//chrome/browser/contextual_tasks:ui",
+diff --git a/chrome/browser/ui/webui/chrome_web_ui_configs.cc b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+index 2a434fd7d3a672a456958b266d970c9117537dba..69e90560de9ff61254ce6b1e1a2d084872efcaf9 100644
+--- a/chrome/browser/ui/webui/chrome_web_ui_configs.cc
++++ b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/browser/stainless_updates/whats_new_ui.h"
+ #include "chrome/browser/stainless_sync/sync_ui.h"
+ #include "chrome/browser/stainless_vault/vault_ui.h"
++#include "chrome/browser/stainless_vpn/vpn_ui.h"
+ #include "chrome/browser/ui/webui/about/about_ui.h"
+ #include "chrome/browser/ui/webui/accessibility/accessibility_ui.h"
+ #include "chrome/browser/ui/webui/actor_internals/actor_internals_ui.h"
+@@ -526,4 +527,5 @@ void RegisterChromeWebUIConfigs() {
+   map.AddWebUIConfig(std::make_unique<stainless_search::SearchUIConfig>());
+   map.AddWebUIConfig(std::make_unique<stainless_sync::SyncUIConfig>());
+   map.AddWebUIConfig(std::make_unique<stainless_vault::VaultUIConfig>());
++  map.AddWebUIConfig(std::make_unique<stainless_vpn::VpnUIConfig>());
+ }
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index b1e9d9dc01304b3a4211f26b00d0054b88088f50..78653d8c1c3c9b0874805462645a5c9779a30965 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -4421,6 +4421,8 @@ void AddSystemStrings(content::WebUIDataSource* html_source) {
+        IDS_STAINLESS_FIREWALL_TEST_INVALID_URL},
+       {"stainlessFirewallTestInvalidRules",
+        IDS_STAINLESS_FIREWALL_TEST_INVALID_RULES},
++      {"stainlessVpnLabel", IDS_STAINLESS_VPN_LABEL},
++      {"stainlessVpnDescription", IDS_STAINLESS_VPN_DESCRIPTION},
+       {"stainlessProxyLabel", IDS_STAINLESS_PROXY_LABEL},
+       {"stainlessProxyDescription", IDS_STAINLESS_PROXY_DESCRIPTION},
+       {"stainlessProxySystem", IDS_STAINLESS_PROXY_SYSTEM},
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index 2793c7c3d282c9cc971b8cd6857ec9527ecc81a1..a013c56b3ec72ac1c341f4da411d6c06a55383c5 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -34,6 +34,11 @@ inline constexpr char kStainlessNewTabDashboard[] =
+ // services/network/public/cpp/stainless_firewall.h.
+ inline constexpr char kStainlessFirewallRules[] = "stainless.firewall_rules";
+ 
++// Profile, unsynced. Whether the profile uses its own VPN, and the encrypted
++// WireGuard file for it. See chrome/browser/stainless_vpn/vpn_service.h.
++inline constexpr char kStainlessVpnOn[] = "stainless.vpn.on";
++inline constexpr char kStainlessVpnFile[] = "stainless.vpn.file";
++
+ }  // namespace prefs
+ 
+ #endif  // CHROME_COMMON_STAINLESS_PREF_NAMES_H_
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index a210268d489c718e8614d23efa0720242f4a0aed..dc5781d29f891f0eee6e5d153f6b1776034ba577 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1485,6 +1485,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_threats:unit_tests",
+         "//chrome/browser/stainless_updates:unit_tests",
+         "//chrome/browser/stainless_vault:unit_tests",
++        "//chrome/browser/stainless_vpn:unit_tests",
+         "//chrome/renderer/stainless_hiding:unit_tests",
+         "//components/os_crypt/async/browser:stainless_unit_tests",
+         "//components/password_manager/core/browser/leak_detection:stainless_unit_tests",
+@@ -1495,6 +1496,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_connection:unit_tests",
+         "//chrome/browser/stainless_permissions:unit_tests",
+         "//chrome/browser/stainless_proxy:unit_tests",
++        "//services/network:stainless_unit_tests",
+         "//services/network/public/cpp:stainless_unit_tests",
+       ]
+     }
+diff --git a/components/error_page/common/localized_error.cc b/components/error_page/common/localized_error.cc
+index a5240f27b6ad11836124f26c83e6096c9c16067d..1eada576cecbfc655153c38e7007a59be1c94541 100644
+--- a/components/error_page/common/localized_error.cc
++++ b/components/error_page/common/localized_error.cc
+@@ -165,6 +165,14 @@ const LocalizedErrorMap net_error_options[] = {
+        SUGGEST_DIAGNOSE_TOOL | SUGGEST_CAPTIVE_PORTAL_SIGNIN,
+    SHOW_NO_BUTTONS,
+   },
++  // Only the profile's own VPN leaves no proxy to use: see
++  // services/network/stainless_vpn.h.
++  {net::ERR_NO_SUPPORTED_PROXIES,
++   IDS_ERRORPAGES_HEADING_STAINLESS_VPN,
++   IDS_ERRORPAGES_SUMMARY_STAINLESS_VPN,
++   SUGGEST_NONE,
++   SHOW_BUTTON_RELOAD,
++  },
+   {net::ERR_TUNNEL_CONNECTION_FAILED,
+    IDS_ERRORPAGES_HEADING_NOT_AVAILABLE,
+    IDS_ERRORPAGES_SUMMARY_TUNNEL_CONNECTION_FAILED,
+diff --git a/components/error_page_strings.grdp b/components/error_page_strings.grdp
+index a471390a06a013729eaf17970b139c43d7f4851b..ac1c880a2735401627a289dd693aa3010478ca4d 100644
+--- a/components/error_page_strings.grdp
++++ b/components/error_page_strings.grdp
+@@ -180,6 +180,12 @@
+   <message name="IDS_ERRORPAGES_SUMMARY_PROXY_CONNECTION_FAILED" desc="Summary in the error page when the proxy server connection failed.">
+     There is something wrong with the proxy server, or the address is incorrect.
+   </message>
++  <message name="IDS_ERRORPAGES_HEADING_STAINLESS_VPN" desc="Title of the error page if the profile's own VPN is turned on but does not run." translateable="false">
++    Your VPN is not ready
++  </message>
++  <message name="IDS_ERRORPAGES_SUMMARY_STAINLESS_VPN" desc="Summary of the error page if the profile's own VPN is turned on but does not run." translateable="false">
++    This profile loads pages only through your VPN. The page tries again by itself. To see what is wrong or to turn the VPN off, open Settings &gt; System &gt; VPN for this profile.
++  </message>
+   <message name="IDS_ERRORPAGES_SUMMARY_TUNNEL_CONNECTION_FAILED" desc="Summary in the error page when establishing a tunnel connection through the proxy server failed.">
+     The proxy server couldn’t establish a secure connection.
+   </message>
+diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
+index 8489783ec6d05c76c07b6e891c0aaac14f06cb1b..5aa725003f468d4a2b52efeda5a02decd7b1504c 100644
+--- a/services/network/BUILD.gn
++++ b/services/network/BUILD.gn
+@@ -143,6 +143,8 @@ component("network_service") {
+     "proxy_checking_host_resolver_request.h",
+     "proxy_config_service_mojo.cc",
+     "proxy_config_service_mojo.h",
++    "stainless_vpn.cc",
++    "stainless_vpn.h",
+     "proxy_lookup_request.cc",
+     "proxy_lookup_request.h",
+     "proxy_resolver_factory_mojo.cc",
+@@ -466,6 +468,29 @@ if (is_linux || is_chromeos) {
+   }
+ }
+ 
++source_set("stainless_unit_tests") {
++  testonly = true
++  sources = [
++    "network_context_stainless_vpn_unittest.cc",
++    "stainless_vpn_unittest.cc",
++  ]
++  deps = [
++    ":network_service",
++    ":test_support",
++    "//base",
++    "//base/test:test_support",
++    "//mojo/core/embedder",
++    "//mojo/public/cpp/bindings",
++    "//net",
++    "//net:test_support",
++    "//net/traffic_annotation:test_support",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
++    "//testing/gtest",
++    "//url",
++  ]
++}
++
+ source_set("tests") {
+   testonly = true
+ 
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index 9b82e147f4c98eac464d932717502ddd89fa444a..0c7b5a8d046deb157cfa57fba00533bf7c8ca820 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -181,6 +181,7 @@
+ #include "services/network/shared_dictionary/shared_dictionary_manager.h"
+ #include "services/network/shared_dictionary/shared_dictionary_storage.h"
+ #include "services/network/ssl_config_service_mojo.h"
++#include "services/network/stainless_vpn.h"
+ #include "services/network/throttling/network_conditions.h"
+ #include "services/network/throttling/throttling_controller.h"
+ #include "services/network/throttling/throttling_network_interceptor.h"
+@@ -904,6 +905,7 @@ NetworkContext::NetworkContext(
+       session_cleanup_cookie_store,
+       std::move(on_url_request_context_builder_configured));
+   url_request_context_ = url_request_context_owner_.url_request_context.get();
++  AddVpnPassword();
+ 
+   cookie_manager_ = std::make_unique<CookieManager>(
+       url_request_context_, std::move(session_cleanup_cookie_store),
+@@ -1834,6 +1836,8 @@ void NetworkContext::ClearHttpAuthCache(base::Time start_time,
+                                             "Clearing auth cache");
+     }
+   }
++  // The user clears their own passwords, not the one of the VPN.
++  AddVpnPassword();
+ 
+   std::move(callback).Run();
+ }
+@@ -2532,6 +2536,59 @@ const StainlessFirewall& NetworkContext::GetFirewall() const {
+   return network_delegate_ ? network_delegate_->firewall() : *no_rules;
+ }
+ 
++void NetworkContext::SetStainlessVpn(mojom::StainlessVpnPtr vpn) {
++  if (!stainless_vpn_) {
++    // Only in tests with their own proxy resolution.
++    return;
++  }
++  const bool was_on = IsVpnOn();
++  stainless_vpn_->SetVpn(std::move(vpn));
++  AddVpnPassword();
++  if (IsVpnOn() != was_on) {
++    EndAllRequests();
++  }
++}
++
++bool NetworkContext::IsVpnOn() const {
++  return stainless_vpn_ && stainless_vpn_->is_on();
++}
++
++void NetworkContext::AddVpnPassword() {
++  if (!stainless_vpn_) {
++    return;
++  }
++  stainless_vpn_->AddPassword(*url_request_context_->http_transaction_factory()
++                                   ->GetSession()
++                                   ->http_auth_cache());
++  for (const scoped_refptr<IsolatedSession>& session :
++       GetAllIsolatedSessions()) {
++    stainless_vpn_->AddPassword(*session->session->http_auth_cache());
++  }
++}
++
++void NetworkContext::EndAllRequests() {
++  // The loaders report the error later, so none goes away in the loop.
++  const std::set<raw_ptr<const net::URLRequest>> requests =
++      *url_request_context_->url_requests();
++  for (const net::URLRequest* request : requests) {
++    // The context only lists them as constant.
++    const_cast<net::URLRequest*>(request)->CancelWithError(
++        net::ERR_NETWORK_CHANGED);
++    if (URLLoader* const loader = URLLoader::ForRequest(*request)) {
++      loader->EndSoon(net::ERR_NETWORK_CHANGED);
++    }
++  }
++#if BUILDFLAG(ENABLE_WEBSOCKETS)
++  websocket_factory_.reset();
++#endif
++  // Moved first, because they can look at the context when they end.
++  std::exchange(web_transports_, {}).clear();
++#if BUILDFLAG(IS_P2P_ENABLED)
++  std::exchange(socket_managers_, {}).clear();
++#endif
++  CloseAllConnections(base::DoNothing());
++}
++
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+ void NetworkContext::SetCTPolicy(mojom::CTPolicyPtr ct_policy) {
+   if (!require_ct_delegate_) {
+@@ -2829,6 +2886,16 @@ void NetworkContext::ResolveHost(
+       !GetFirewall()
+            .Check(url, GetFirewallSite(network_anonymization_key))
+            .allowed;
++  // Would ask the DNS server of the network, not that of the VPN.
++  const bool blocked_by_vpn = IsVpnOn() && !net::IsLocalhost(url);
++  if (blocked_by_vpn) {
++    mojo::Remote<mojom::ResolveHostClient>(std::move(response_client))
++        ->OnComplete(net::ERR_NAME_NOT_RESOLVED,
++                     net::ResolveErrorInfo(net::ERR_NAME_NOT_RESOLVED),
++                     /*resolved_addresses=*/{},
++                     /*alternative_endpoints=*/{});
++    return;
++  }
+   if (is_network_disallowed_for_restrictions_id || blocked_by_firewall) {
+     const int error = blocked_by_firewall ? net::ERR_BLOCKED_BY_CLIENT
+                                           : net::ERR_NETWORK_ACCESS_REVOKED;
+@@ -3255,8 +3322,10 @@ void NetworkContext::CreateP2PSocketManager(
+           base::BindRepeating(&NetworkContext::DestroySocketManager,
+                               base::Unretained(this)),
+           base::BindRepeating(
+-              [](const NetworkContext* context, const std::string& site) {
+-                return context->GetFirewall().AllowsCalls(site);
++              [](const NetworkContext* context, const std::string& site,
++                 bool udp) {
++                return context->GetFirewall().AllowsCalls(site) &&
++                       !(udp && context->IsVpnOn());
+               },
+               base::Unretained(this),
+               GetFirewallSite(network_anonymization_key)),
+@@ -3701,10 +3770,14 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+     params_->initial_proxy_config =
+         net::ProxyConfigWithAnnotation::CreateDirect();
+   }
+-  builder.set_proxy_config_service(std::make_unique<ProxyConfigServiceMojo>(
+-      std::move(params_->proxy_config_client_receiver),
+-      std::move(params_->initial_proxy_config),
+-      std::move(params_->proxy_config_poller_client)));
++  auto stainless_vpn = std::make_unique<StainlessVpnProxyConfigService>(
++      std::make_unique<ProxyConfigServiceMojo>(
++          std::move(params_->proxy_config_client_receiver),
++          std::move(params_->initial_proxy_config),
++          std::move(params_->proxy_config_poller_client)),
++      std::move(params_->stainless_vpn));
++  stainless_vpn_ = stainless_vpn.get();
++  builder.set_proxy_config_service(std::move(stainless_vpn));
+   builder.set_pac_quick_check_enabled(params_->pac_quick_check_enabled);
+ 
+   std::unique_ptr<PrefService> pref_service;
+diff --git a/services/network/network_context.h b/services/network/network_context.h
+index ad504f4d4d0285e04e02cfe200f8390a73426835..0c24741fd05ed1a2a673b0781efe737c9e526e5b 100644
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -159,6 +159,7 @@ class SCTAuditingHandler;
+ class SQLiteTrustTokenPersister;
+ class SessionCleanupCookieStore;
+ class StainlessFirewall;
++class StainlessVpnProxyConfigService;
+ class SharedDictionaryManager;
+ class SharedResourceChecker;
+ class WebSocketFactory;
+@@ -396,6 +397,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   void SetAcceptLanguage(const std::string& new_accept_language) override;
+   void SetEnableReferrers(bool enable_referrers) override;
+   void SetStainlessFirewallRules(const std::string& rules) override;
++  void SetStainlessVpn(mojom::StainlessVpnPtr vpn) override;
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+   void SetCTPolicy(mojom::CTPolicyPtr ct_policy) override;
+   void MaybeEnqueueSCTReport(
+@@ -868,6 +870,12 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   // The user's own firewall rules.
+   const StainlessFirewall& GetFirewall() const;
+ 
++  // The profile's own VPN.
++  bool IsVpnOn() const;
++  void AddVpnPassword();
++  // Also those that `CloseAllConnections()` lets finish.
++  void EndAllRequests();
++
+   // Checks whether network access for the network restrictions ID
+   // `network_restrictions_id` and url `url` is allowed. See
+   // `network_restrictions_ids_`. If the check fails for either enforced or
+@@ -1146,6 +1154,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+ 
+   raw_ptr<net::URLRequestContext> url_request_context_;
+ 
++  // Belongs to the context above. Null in some tests.
++  raw_ptr<StainlessVpnProxyConfigService> stainless_vpn_;
++
+ #if BUILDFLAG(ENABLE_REPORTING)
+   bool is_observing_reporting_service_;
+   mojo::RemoteSet<network::mojom::ReportingApiObserver>
+diff --git a/services/network/network_context_stainless_vpn_unittest.cc b/services/network/network_context_stainless_vpn_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..36dd514a648a1e34bbc2c98163445ffd6b9ae24d
+--- /dev/null
++++ b/services/network/network_context_stainless_vpn_unittest.cc
+@@ -0,0 +1,248 @@
++// Copyright 2026 Synctune Open
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "mojo/core/embedder/embedder.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "net/base/address_list.h"
++#include "net/base/host_port_pair.h"
++#include "net/base/ip_endpoint.h"
++#include "net/base/net_errors.h"
++#include "net/base/network_anonymization_key.h"
++#include "net/base/network_change_notifier.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/test/embedded_test_server/embedded_test_server.h"
++#include "net/test/embedded_test_server/http_request.h"
++#include "net/test/embedded_test_server/http_response.h"
++#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
++#include "services/network/network_context.h"
++#include "services/network/network_service.h"
++#include "services/network/public/cpp/p2p_param_traits.h"
++#include "services/network/public/cpp/resolve_host_client_base.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/clear_data_filter.mojom.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/p2p.mojom.h"
++#include "services/network/public/mojom/p2p_trusted.mojom.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
++#include "services/network/test/fake_test_cert_verifier_params_factory.h"
++#include "services/network/test/test_utils.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace network {
++namespace {
++
++constexpr char kPassword[] = "synthetic-password";
++
++class ResolveClient final : public ResolveHostClientBase {
++ public:
++  using Result = base::test::TestFuture<int>;
++
++  explicit ResolveClient(Result& result) : result_(result) {}
++
++  mojo::PendingRemote<mojom::ResolveHostClient> Bind() {
++    return receiver_.BindNewPipeAndPassRemote();
++  }
++
++  // mojom::ResolveHostClient:
++  void OnComplete(int result,
++                  const net::ResolveErrorInfo& error,
++                  const net::AddressList& addresses,
++                  const net::HostResolverEndpointResults& endpoints) override {
++    result_->SetValue(result);
++  }
++
++ private:
++  const raw_ref<Result> result_;
++  mojo::Receiver<mojom::ResolveHostClient> receiver_{this};
++};
++
++class StainlessVpnContextTest : public testing::Test {
++ protected:
++  static void SetUpTestSuite() { mojo::core::Init(); }
++
++  // The program of the VPN, which is a proxy, or a site on this computer.
++  void SetUp() override {
++    server_.RegisterRequestHandler(base::BindLambdaForTesting(
++        [on_hung = hung_.GetSequenceBoundRepeatingCallback()](
++            const net::test_server::HttpRequest& request)
++            -> std::unique_ptr<net::test_server::HttpResponse> {
++          if (request.relative_url == "/hung") {
++            on_hung.Run();
++            return std::make_unique<net::test_server::HungResponse>();
++          }
++          auto response =
++              std::make_unique<net::test_server::BasicHttpResponse>();
++          const auto password = request.headers.find("Proxy-Authorization");
++          if (password == request.headers.end() ||
++              password->second !=
++                  "Basic " + base::Base64Encode("stainless:synthetic-"
++                                                "password")) {
++            response->set_code(net::HTTP_PROXY_AUTHENTICATION_REQUIRED);
++            response->AddCustomHeader("Proxy-Authenticate",
++                                      "Basic realm=\"Stainless VPN\"");
++          }
++          response->set_content("through the VPN");
++          return response;
++        }));
++    server_.RegisterRequestMonitor(base::BindLambdaForTesting(
++        [&](const net::test_server::HttpRequest&) { ++requests_; }));
++    ASSERT_TRUE(server_.Start());
++  }
++
++  void Start(mojom::StainlessVpnPtr vpn) {
++    mojom::NetworkContextParamsPtr params =
++        CreateNetworkContextParamsForTesting();
++    params->cert_verifier_params =
++        FakeTestCertVerifierParamsFactory::GetCertVerifierParams();
++    params->initial_proxy_config =
++        net::ProxyConfigWithAnnotation::CreateDirect();
++    params->stainless_vpn = std::move(vpn);
++    context_ = std::make_unique<NetworkContext>(
++        service_.get(), remote_.BindNewPipeAndPassReceiver(),
++        std::move(params));
++    auto factory_params = mojom::URLLoaderFactoryParams::New();
++    factory_params->process_id = OriginatingProcessId::browser();
++    factory_params->is_trusted = true;
++    context_->CreateURLLoaderFactory(factory_.BindNewPipeAndPassReceiver(),
++                                     std::move(factory_params));
++  }
++
++  static mojom::StainlessVpnPtr Vpn(uint16_t port) {
++    return mojom::StainlessVpn::New(port, kPassword);
++  }
++
++  std::unique_ptr<SimpleURLLoader> Load(
++      const GURL& url,
++      base::test::TestFuture<std::optional<std::string>>& body) {
++    auto request = std::make_unique<ResourceRequest>();
++    request->url = url;
++    auto loader = SimpleURLLoader::Create(std::move(request),
++                                          TRAFFIC_ANNOTATION_FOR_TESTS);
++    loader->DownloadToString(factory_.get(), body.GetCallback(), 1024);
++    return loader;
++  }
++
++  int Resolve(const char* host) {
++    ResolveClient::Result result;
++    ResolveClient client(result);
++    context_->ResolveHost(
++        mojom::HostResolverHost::NewHostPortPair(net::HostPortPair(host, 80)),
++        net::NetworkAnonymizationKey(), nullptr, client.Bind());
++    return result.Get();
++  }
++
++  // Whether a page's call gets a socket.
++  bool HasSocket(P2PSocketType type) {
++    mojo::PendingRemote<mojom::P2PTrustedSocketManagerClient> trusted_client;
++    std::ignore = trusted_client.InitWithNewPipeAndPassReceiver();
++    mojo::Remote<mojom::P2PTrustedSocketManager> trusted;
++    mojo::Remote<mojom::P2PSocketManager> manager;
++    context_->CreateP2PSocketManager(net::NetworkAnonymizationKey(),
++                                     std::move(trusted_client),
++                                     trusted.BindNewPipeAndPassReceiver(),
++                                     manager.BindNewPipeAndPassReceiver());
++    mojo::PendingRemote<mojom::P2PSocketClient> client;
++    auto client_receiver = client.InitWithNewPipeAndPassReceiver();
++    mojo::Remote<mojom::P2PSocket> socket;
++    const net::IPEndPoint local(net::IPAddress::IPv4Localhost(), 0);
++    manager->CreateSocket(
++        type, local, P2PPortRange(),
++        P2PHostAndIPEndPoint(
++            "",
++            net::IPEndPoint(net::IPAddress::IPv4Localhost(), server_.port())),
++        net::MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS),
++        std::nullopt, std::move(client), socket.BindNewPipeAndPassReceiver());
++    manager.FlushForTesting();
++    socket.FlushForTesting();
++    return socket.is_connected();
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::MainThreadType::IO};
++  std::unique_ptr<net::NetworkChangeNotifier> notifier_ =
++      net::NetworkChangeNotifier::CreateMockIfNeeded();
++  net::EmbeddedTestServer server_;
++  int requests_ = 0;
++  base::test::TestFuture<void> hung_;
++  std::unique_ptr<NetworkService> service_ = NetworkService::CreateForTesting();
++  mojo::Remote<mojom::NetworkContext> remote_;
++  std::unique_ptr<NetworkContext> context_;
++  mojo::Remote<mojom::URLLoaderFactory> factory_;
++};
++
++TEST_F(StainlessVpnContextTest, SendsThePasswordWithEachFirstRequest) {
++  Start(Vpn(server_.port()));
++  base::test::TestFuture<std::optional<std::string>> body;
++  auto loader = Load(GURL("http://site.example/one"), body);
++  EXPECT_EQ(body.Take(), "through the VPN");
++  EXPECT_EQ(requests_, 1);
++  // The user clears their own passwords.
++  base::test::TestFuture<void> cleared;
++  context_->ClearHttpAuthCache(base::Time(), base::Time::Max(),
++                               /*filter=*/nullptr, cleared.GetCallback());
++  ASSERT_TRUE(cleared.Wait());
++  loader = Load(GURL("http://site.example/two"), body);
++  EXPECT_EQ(body.Take(), "through the VPN");
++  EXPECT_EQ(requests_, 2);
++}
++
++TEST_F(StainlessVpnContextTest, FailsWithoutAPort) {
++  Start(Vpn(0));
++  base::test::TestFuture<std::optional<std::string>> body;
++  auto loader = Load(GURL("http://site.example/"), body);
++  EXPECT_EQ(body.Take(), std::nullopt);
++  EXPECT_EQ(loader->NetError(), net::ERR_NO_SUPPORTED_PROXIES);
++  context_->SetStainlessVpn(Vpn(server_.port()));
++  loader = Load(GURL("http://site.example/"), body);
++  EXPECT_EQ(body.Take(), "through the VPN");
++  EXPECT_EQ(requests_, 1);
++}
++
++TEST_F(StainlessVpnContextTest, EndsWhatWasOpenBefore) {
++  Start(nullptr);
++  for (const bool turn_on : {true, false}) {
++    base::test::TestFuture<std::optional<std::string>> body;
++    auto loader = Load(server_.GetURL("/hung"), body);
++    ASSERT_TRUE(hung_.WaitAndClear());
++    EXPECT_FALSE(body.IsReady());
++    context_->SetStainlessVpn(turn_on ? Vpn(0) : nullptr);
++    EXPECT_EQ(body.Take(), std::nullopt);
++    EXPECT_EQ(loader->NetError(), net::ERR_NETWORK_CHANGED);
++  }
++}
++
++TEST_F(StainlessVpnContextTest, LooksUpOnlyThisComputer) {
++  // Needs no DNS server.
++  constexpr char kElsewhere[] = "203.0.113.1";
++  Start(nullptr);
++  EXPECT_EQ(Resolve(kElsewhere), net::OK);
++  context_->SetStainlessVpn(Vpn(0));
++  EXPECT_EQ(Resolve(kElsewhere), net::ERR_NAME_NOT_RESOLVED);
++  EXPECT_EQ(Resolve("localhost"), net::OK);
++  context_->SetStainlessVpn(nullptr);
++  EXPECT_EQ(Resolve(kElsewhere), net::OK);
++}
++
++TEST_F(StainlessVpnContextTest, CallsHaveNoUdp) {
++  Start(nullptr);
++  EXPECT_TRUE(HasSocket(P2P_SOCKET_UDP));
++  context_->SetStainlessVpn(Vpn(server_.port()));
++  EXPECT_FALSE(HasSocket(P2P_SOCKET_UDP));
++  EXPECT_TRUE(HasSocket(P2P_SOCKET_STUN_TCP_CLIENT));
++}
++
++}  // namespace
++}  // namespace network
+diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socket_manager.cc
+index 0acc769c6abb8629e55da87f47ba2698632f19c3..121ce4ce3002d02db3ecdbd5b88c345c30b29af3 100644
+--- a/services/network/p2p/socket_manager.cc
++++ b/services/network/p2p/socket_manager.cc
+@@ -408,7 +408,7 @@ void P2PSocketManager::GetHostAddress(
+     std::optional<net::AddressFamily> address_family,
+     bool enable_mdns,
+     mojom::P2PSocketManager::GetHostAddressCallback callback) {
+-  if (!sockets_allowed_.Run()) {
++  if (!sockets_allowed_.Run(/*udp=*/true)) {
+     std::move(callback).Run(net::IPAddressList());
+     return;
+   }
+@@ -436,7 +436,7 @@ void P2PSocketManager::CreateSocket(
+     const std::optional<base::UnguessableToken>& devtools_token,
+     mojo::PendingRemote<mojom::P2PSocketClient> client,
+     mojo::PendingReceiver<mojom::P2PSocket> receiver) {
+-  if (!sockets_allowed_.Run()) {
++  if (!sockets_allowed_.Run(type == P2P_SOCKET_UDP)) {
+     return;
+   }
+   if (port_range.min_port > port_range.max_port ||
+diff --git a/services/network/p2p/socket_manager.h b/services/network/p2p/socket_manager.h
+index 2c23be40c498323bae226a26de0b2b255003b26a..58bef2a64630697146583518985575bd13b4bbbb 100644
+--- a/services/network/p2p/socket_manager.h
++++ b/services/network/p2p/socket_manager.h
+@@ -68,8 +68,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocketManager final
+ 
+   using DeleteCallback =
+       base::OnceCallback<void(P2PSocketManager* socket_manager)>;
+-  // Whether the firewall rules allow new sockets now.
+-  using SocketsAllowedCallback = base::RepeatingCallback<bool()>;
++  // Whether the firewall rules and the VPN allow new sockets now.
++  using SocketsAllowedCallback = base::RepeatingCallback<bool(bool udp)>;
+ 
+   // |delete_callback| tells the P2PSocketManager's owner to destroy the
+   // P2PSocketManager. The P2PSocketManager must be destroyed before the
+diff --git a/services/network/p2p/socket_manager_unittest.cc b/services/network/p2p/socket_manager_unittest.cc
+index fbdeda23847ec538d39a048df02fc25c13877d81..2e2bcb02a38c45f0fe16ba16f5d619e37cd9a911 100644
+--- a/services/network/p2p/socket_manager_unittest.cc
++++ b/services/network/p2p/socket_manager_unittest.cc
+@@ -326,7 +326,7 @@ class P2PSocketManagerTest : public testing::Test {
+         socket_manager_remote_.BindNewPipeAndPassReceiver(),
+         base::BindOnce(&P2PSocketManagerTest::OnSocketManagerDestroyed,
+                        base::Unretained(this)),
+-        /*sockets_allowed=*/base::BindRepeating([] { return true; }),
++        /*sockets_allowed=*/base::BindRepeating([](bool udp) { return true; }),
+         url_request_context_.get());
+   }
+ 
+diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
+index fd513cf2f7350238e41b816c64bf76d17b4ec175..c7e10daee4508a02d90585263093b1ecc07c913a 100644
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -361,6 +361,13 @@ struct SocketBrokerRemotes {
+ };
+ 
+ // Parameters for constructing a network context.
++// The VPN of the profile. See services/network/stainless_vpn.h.
++struct StainlessVpn {
++  // Of the VPN's proxy on this computer. While it is 0, every request fails.
++  uint16 port;
++  string password;
++};
++
+ struct NetworkContextParams {
+   // The user agent string.
+   string user_agent;
+@@ -383,6 +390,9 @@ struct NetworkContextParams {
+   // services/network/public/cpp/stainless_firewall.h.
+   string stainless_firewall_rules;
+ 
++  // Null if the VPN is off.
++  StainlessVpn? stainless_vpn;
++
+   // If true, requests initiated with referrers that don't match their referrer
+   // policy will fail.
+   bool validate_referrer_policy_on_initial_request = true;
+@@ -1559,6 +1569,9 @@ interface NetworkContext {
+   // Replaces the firewall rules. They apply to new requests.
+   SetStainlessFirewallRules(string rules);
+ 
++  // Null turns the VPN off. Turning it on or off ends all connections.
++  SetStainlessVpn(StainlessVpn? vpn);
++
+   // Updates the CT policy to be used for requests. Only applies if the
+   // NetworkContextParams set enforce_chrome_ct_policy to true.
+   // TODO(rsleevi): Remove this once Chrome-specific policies are moved out
+diff --git a/services/network/stainless_vpn.cc b/services/network/stainless_vpn.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..55f175915ce2f4c7b7cefa837edea6ef620e29d4
+--- /dev/null
++++ b/services/network/stainless_vpn.cc
+@@ -0,0 +1,140 @@
++// Copyright 2026 Synctune Open
++
++#include "services/network/stainless_vpn.h"
++
++#include <utility>
++
++#include "base/strings/utf_string_conversions.h"
++#include "net/base/auth.h"
++#include "net/base/network_anonymization_key.h"
++#include "net/base/proxy_server.h"
++#include "net/base/url_util.h"
++#include "net/http/http_auth.h"
++#include "net/http/http_auth_cache.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "url/scheme_host_port.h"
++#include "url/url_constants.h"
++
++namespace network {
++
++namespace {
++
++constexpr char kHost[] = "127.0.0.1";
++// As in components/vpn of the Stainless repository.
++constexpr char16_t kUser[] = u"stainless";
++constexpr char kRealm[] = "Stainless VPN";
++constexpr char kChallenge[] = "Basic realm=\"Stainless VPN\"";
++
++constexpr net::NetworkTrafficAnnotationTag kAnnotation =
++    net::DefineNetworkTrafficAnnotation("stainless_vpn", R"(
++        semantics {
++          sender: "Stainless VPN"
++          description:
++            "Sends the traffic of a profile through the user's own VPN. A "
++            "helper program on this computer takes it as a proxy."
++          trigger: "The user turned on the VPN of the profile."
++          data: "All traffic of the profile, encrypted for the VPN server."
++          destination: OTHER
++          destination_other: "The VPN server that the user set up."
++        }
++        policy {
++          cookies_allowed: NO
++          setting: "stainless://vpn. Off by default."
++          policy_exception_justification: "Off until the user sets it up."
++        })");
++
++net::ProxyConfigWithAnnotation VpnConfig(const mojom::StainlessVpn& vpn) {
++  net::ProxyConfig config;
++  net::ProxyConfig::ProxyRules& rules = config.proxy_rules();
++  rules.type = net::ProxyConfig::ProxyRules::Type::PROXY_LIST;
++  // While the VPN is not there yet, the list stays empty, and every request
++  // fails without a connection to anywhere.
++  if (vpn.port != 0) {
++    rules.single_proxies.SetSingleProxyServer(
++        net::ProxyServer::FromSchemeHostAndPort(net::ProxyServer::SCHEME_HTTP,
++                                                kHost, vpn.port));
++  }
++  // The usual exceptions also cover link-local addresses, which are other
++  // devices.
++  rules.bypass_rules.ParseFromString(
++      "<-loopback>, localhost, *.localhost, 127.0.0.1/8, [::1]");
++  return net::ProxyConfigWithAnnotation(config, kAnnotation);
++}
++
++}  // namespace
++
++StainlessVpnProxyConfigService::StainlessVpnProxyConfigService(
++    std::unique_ptr<net::ProxyConfigService> setting,
++    mojom::StainlessVpnPtr vpn)
++    : setting_(std::move(setting)), vpn_(std::move(vpn)) {
++  setting_->AddObserver(this);
++}
++
++StainlessVpnProxyConfigService::~StainlessVpnProxyConfigService() {
++  setting_->RemoveObserver(this);
++}
++
++void StainlessVpnProxyConfigService::SetVpn(mojom::StainlessVpnPtr vpn) {
++  vpn_ = std::move(vpn);
++  net::ProxyConfigWithAnnotation config;
++  const ConfigAvailability availability = GetLatestProxyConfig(&config);
++  if (availability == CONFIG_PENDING) {
++    // The observers hear about it when there is one.
++    return;
++  }
++  for (net::ProxyConfigService::Observer& observer : observers_) {
++    observer.OnProxyConfigChanged(config, availability);
++  }
++}
++
++void StainlessVpnProxyConfigService::AddPassword(
++    net::HttpAuthCache& cache) const {
++  if (!vpn_ || vpn_->port == 0) {
++    return;
++  }
++  cache.Add(url::SchemeHostPort(url::kHttpScheme, kHost, vpn_->port),
++            net::HttpAuth::AUTH_PROXY, kRealm, net::HttpAuth::AUTH_SCHEME_BASIC,
++            net::NetworkAnonymizationKey(), kChallenge,
++            net::AuthCredentials(kUser, base::UTF8ToUTF16(vpn_->password)),
++            // Of the proxy's address, so that already the first request has it.
++            /*path=*/"/");
++}
++
++void StainlessVpnProxyConfigService::AddObserver(
++    net::ProxyConfigService::Observer* observer) {
++  observers_.AddObserver(observer);
++}
++
++void StainlessVpnProxyConfigService::RemoveObserver(
++    net::ProxyConfigService::Observer* observer) {
++  observers_.RemoveObserver(observer);
++}
++
++net::ProxyConfigService::ConfigAvailability
++StainlessVpnProxyConfigService::GetLatestProxyConfig(
++    net::ProxyConfigWithAnnotation* config) {
++  if (vpn_) {
++    *config = VpnConfig(*vpn_);
++    return CONFIG_VALID;
++  }
++  return setting_->GetLatestProxyConfig(config);
++}
++
++void StainlessVpnProxyConfigService::OnLazyPoll() {
++  setting_->OnLazyPoll();
++}
++
++void StainlessVpnProxyConfigService::OnProxyConfigChanged(
++    const net::ProxyConfigWithAnnotation& config,
++    ConfigAvailability availability) {
++  if (vpn_) {
++    return;
++  }
++  for (net::ProxyConfigService::Observer& observer : observers_) {
++    observer.OnProxyConfigChanged(config, availability);
++  }
++}
++
++}  // namespace network
+diff --git a/services/network/stainless_vpn.h b/services/network/stainless_vpn.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0133f333041f45bdbe9aae0a7cc813d3173be7eb
+--- /dev/null
++++ b/services/network/stainless_vpn.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 Synctune Open
++
++#ifndef SERVICES_NETWORK_STAINLESS_VPN_H_
++#define SERVICES_NETWORK_STAINLESS_VPN_H_
++
++#include <memory>
++
++#include "base/component_export.h"
++#include "base/observer_list.h"
++#include "net/proxy_resolution/proxy_config_service.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++
++namespace net {
++class HttpAuthCache;
++class ProxyConfigWithAnnotation;
++}  // namespace net
++
++namespace network {
++
++// While the profile's VPN is on, all of the profile goes to the VPN's proxy on
++// this computer, whatever the proxy setting says. Only this computer itself is
++// still reached directly.
++class COMPONENT_EXPORT(NETWORK_SERVICE) StainlessVpnProxyConfigService final
++    : public net::ProxyConfigService,
++      public net::ProxyConfigService::Observer {
++ public:
++  // `setting` is the proxy setting for when the VPN is off.
++  StainlessVpnProxyConfigService(
++      std::unique_ptr<net::ProxyConfigService> setting,
++      mojom::StainlessVpnPtr vpn);
++  StainlessVpnProxyConfigService(const StainlessVpnProxyConfigService&) =
++      delete;
++  StainlessVpnProxyConfigService& operator=(
++      const StainlessVpnProxyConfigService&) = delete;
++  ~StainlessVpnProxyConfigService() override;
++
++  void SetVpn(mojom::StainlessVpnPtr vpn);
++  bool is_on() const { return !vpn_.is_null(); }
++
++  // The proxy wants a password, which is not a question for the user.
++  void AddPassword(net::HttpAuthCache& cache) const;
++
++  // net::ProxyConfigService:
++  void AddObserver(net::ProxyConfigService::Observer* observer) override;
++  void RemoveObserver(net::ProxyConfigService::Observer* observer) override;
++  ConfigAvailability GetLatestProxyConfig(
++      net::ProxyConfigWithAnnotation* config) override;
++  void OnLazyPoll() override;
++
++ private:
++  // net::ProxyConfigService::Observer:
++  void OnProxyConfigChanged(const net::ProxyConfigWithAnnotation& config,
++                            ConfigAvailability availability) override;
++
++  const std::unique_ptr<net::ProxyConfigService> setting_;
++  // Null if the VPN is off.
++  mojom::StainlessVpnPtr vpn_;
++  base::ObserverList<net::ProxyConfigService::Observer>::Unchecked observers_;
++};
++
++}  // namespace network
++
++#endif  // SERVICES_NETWORK_STAINLESS_VPN_H_
+diff --git a/services/network/stainless_vpn_unittest.cc b/services/network/stainless_vpn_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa0d7dbf3f75132a2d192ce5cce197377389ca53
+--- /dev/null
++++ b/services/network/stainless_vpn_unittest.cc
+@@ -0,0 +1,163 @@
++// Copyright 2026 Synctune Open
++
++#include "services/network/stainless_vpn.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "net/base/proxy_string_util.h"
++#include "net/http/http_auth_cache.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/proxy_resolution/proxy_info.h"
++#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace network {
++namespace {
++
++class FakeSetting final : public net::ProxyConfigService {
++ public:
++  void Set(const char* rules) {
++    net::ProxyConfig config;
++    config.proxy_rules().ParseFromString(rules);
++    config_ =
++        net::ProxyConfigWithAnnotation(config, TRAFFIC_ANNOTATION_FOR_TESTS);
++    pending_ = false;
++    for (Observer& observer : observers_) {
++      observer.OnProxyConfigChanged(config_, CONFIG_VALID);
++    }
++  }
++
++  // net::ProxyConfigService:
++  void AddObserver(Observer* observer) override {
++    observers_.AddObserver(observer);
++  }
++  void RemoveObserver(Observer* observer) override {
++    observers_.RemoveObserver(observer);
++  }
++  ConfigAvailability GetLatestProxyConfig(
++      net::ProxyConfigWithAnnotation* config) override {
++    *config = config_;
++    return pending_ ? CONFIG_PENDING : CONFIG_VALID;
++  }
++
++ private:
++  bool pending_ = true;
++  net::ProxyConfigWithAnnotation config_;
++  base::ObserverList<Observer>::Unchecked observers_;
++};
++
++std::string Route(const net::ProxyConfig& config, const char* url) {
++  net::ProxyInfo info;
++  config.proxy_rules().Apply(GURL(url), &info);
++  return info.is_empty() ? "nowhere" : info.ToDebugString();
++}
++
++class StainlessVpnTest : public testing::Test,
++                         public net::ProxyConfigService::Observer {
++ protected:
++  void Start(mojom::StainlessVpnPtr vpn) {
++    auto setting = std::make_unique<FakeSetting>();
++    setting_ = setting.get();
++    service_ = std::make_unique<StainlessVpnProxyConfigService>(
++        std::move(setting), std::move(vpn));
++    service_->AddObserver(this);
++  }
++
++  void TearDown() override {
++    if (service_) {
++      service_->RemoveObserver(this);
++    }
++    setting_ = nullptr;
++  }
++
++  static mojom::StainlessVpnPtr Vpn(uint16_t port) {
++    return mojom::StainlessVpn::New(port, "synthetic-password");
++  }
++
++  std::string RouteNow(const char* url) {
++    net::ProxyConfigWithAnnotation config;
++    EXPECT_EQ(service_->GetLatestProxyConfig(&config),
++              net::ProxyConfigService::CONFIG_VALID);
++    return Route(config.value(), url);
++  }
++
++  // net::ProxyConfigService::Observer:
++  void OnProxyConfigChanged(
++      const net::ProxyConfigWithAnnotation& config,
++      net::ProxyConfigService::ConfigAvailability availability) override {
++    changes_.push_back(Route(config.value(), "https://site.example/"));
++  }
++
++  std::unique_ptr<StainlessVpnProxyConfigService> service_;
++  raw_ptr<FakeSetting> setting_;
++  std::vector<std::string> changes_;
++};
++
++TEST_F(StainlessVpnTest, TakesThePlaceOfTheProxySetting) {
++  Start(nullptr);
++  net::ProxyConfigWithAnnotation config;
++  EXPECT_EQ(service_->GetLatestProxyConfig(&config),
++            net::ProxyConfigService::CONFIG_PENDING);
++  setting_->Set("socks5://own.example:1080");
++  service_->SetVpn(Vpn(4321));
++  EXPECT_TRUE(service_->is_on());
++  // Nothing that changes the setting gets around the VPN.
++  setting_->Set("direct://");
++  service_->SetVpn(Vpn(0));
++  service_->SetVpn(nullptr);
++  EXPECT_FALSE(service_->is_on());
++  EXPECT_EQ(changes_, (std::vector<std::string>{"SOCKS5 own.example:1080",
++                                                "PROXY 127.0.0.1:4321",
++                                                "nowhere", "DIRECT"}));
++}
++
++TEST_F(StainlessVpnTest, StartsWithoutWaitingForTheSetting) {
++  Start(Vpn(0));
++  EXPECT_EQ(RouteNow("https://site.example/"), "nowhere");
++  service_->SetVpn(Vpn(4321));
++  EXPECT_EQ(RouteNow("https://site.example/"), "PROXY 127.0.0.1:4321");
++  // Without the VPN, there is no setting yet to report.
++  service_->SetVpn(nullptr);
++  EXPECT_EQ(changes_, (std::vector<std::string>{"PROXY 127.0.0.1:4321"}));
++}
++
++TEST_F(StainlessVpnTest, OnlyThisComputerIsReachedDirectly) {
++  Start(Vpn(4321));
++  for (const char* url :
++       {"http://localhost:8080/", "http://a.localhost/", "https://127.0.0.1/",
++        "http://127.1.2.3/", "http://[::1]:8080/", "ws://localhost/"}) {
++    EXPECT_EQ(RouteNow(url), "DIRECT") << url;
++  }
++  for (const char* url :
++       {"http://site.example/", "wss://site.example/", "http://192.168.1.1/",
++        "http://169.254.1.1/", "http://[fe80::1]/", "http://0.0.0.0/",
++        "http://printer/", "http://printer.local/",
++        "http://localhost.example/"}) {
++    EXPECT_EQ(RouteNow(url), "PROXY 127.0.0.1:4321") << url;
++  }
++}
++
++TEST_F(StainlessVpnTest, KnowsThePassword) {
++  Start(Vpn(0));
++  net::HttpAuthCache cache(/*key_server_entries_by_nak=*/true);
++  service_->AddPassword(cache);
++  EXPECT_EQ(cache.GetEntriesSizeForTesting(), 0u);
++  service_->SetVpn(Vpn(4321));
++  service_->AddPassword(cache);
++  const net::HttpAuthCache::Entry* const entry = cache.LookupByPath(
++      url::SchemeHostPort("http", "127.0.0.1", 4321), net::HttpAuth::AUTH_PROXY,
++      net::NetworkAnonymizationKey(), "/");
++  ASSERT_TRUE(entry);
++  EXPECT_EQ(entry->credentials().username(), u"stainless");
++  EXPECT_EQ(entry->credentials().password(), u"synthetic-password");
++  EXPECT_EQ(entry->realm(), "Stainless VPN");
++}
++
++}  // namespace
++}  // namespace network
+diff --git a/services/network/test/test_network_context.h b/services/network/test/test_network_context.h
+index fab3bc598585db34278f904ed39f2045314a2355..add49d785589b82699e9c18880f1253a2bdecd0b 100644
+--- a/services/network/test/test_network_context.h
++++ b/services/network/test/test_network_context.h
+@@ -187,6 +187,7 @@ class TestNetworkContext : public mojom::NetworkContext {
+   void SetAcceptLanguage(const std::string& new_accept_language) override {}
+   void SetEnableReferrers(bool enable_referrers) override {}
+   void SetStainlessFirewallRules(const std::string& rules) override {}
++  void SetStainlessVpn(mojom::StainlessVpnPtr vpn) override {}
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+   void SetCTPolicy(mojom::CTPolicyPtr ct_policy) override {}
+   void SetSCTAuditingMode(mojom::SCTAuditingMode mode) override {}
+diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
+index 6cf50fcd2eed1eb55c84b15d345af13202cd24e3..7ffcb43775df3937ba61e738c7d6c3154846577d 100644
+--- a/services/network/url_loader.cc
++++ b/services/network/url_loader.cc
+@@ -2139,6 +2139,12 @@ void URLLoader::NotifyCompleted(int error_code) {
+   DeleteSelf();
+ }
+ 
++void URLLoader::EndSoon(int error) {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&URLLoader::NotifyCompleted,
++                                weak_ptr_factory_.GetWeakPtr(), error));
++}
++
+ void URLLoader::OnMojoDisconnect() {
+   NotifyCompleted(net::ERR_FAILED);
+ }
+diff --git a/services/network/url_loader.h b/services/network/url_loader.h
+index 82e12c4e1420eb013d23398497a6af4c1c06b8ba..44f35cf70b3d8600ee123a2843dd1f588288d7fa 100644
+--- a/services/network/url_loader.h
++++ b/services/network/url_loader.h
+@@ -300,6 +300,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) URLLoader
+ 
+   static const void* const kUserDataKey;
+ 
++  // Tells the client about `error`, and goes away a moment later.
++  void EndSoon(int error);
++
+   // Returns an optional reference to a constant permissions policy that belongs
+   // to the request. `this` must outlive the caller of this method.
+   base::optional_ref<const network::PermissionsPolicy> GetPermissionsPolicy()
