@@ -76,7 +76,7 @@ show what people sync, because the server cannot read it.
 
 1. Put a password in `.env`, for example with
    `echo "STAINLESS_SYNC_DASHBOARD_PASSWORD=$(openssl rand -hex 16)" >> .env`, and run `docker compose up -d`.
-2. Open <http://localhost:8481> on the server's computer. Any name goes with the password.
+2. Open `http://localhost:8481` on the server's computer. Any name goes with the password.
 
 **From another computer,** go through SSH: `ssh -L 8481:localhost:8481 sync.example.com`, then open the same address. The
 dashboard has no HTTPS, so do not open its port to a network.
