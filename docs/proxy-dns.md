@@ -51,5 +51,5 @@ Lookups that a proxy does are not affected.
 
 ## Not there yet
 
-VPN connections, chains of proxies, a test of the proxy before you save it, DNS over TLS and oblivious
+[VPN connections](vpn-design.md), chains of proxies, a test of the proxy before you save it, DNS over TLS and oblivious
 DNS (ODoH).
