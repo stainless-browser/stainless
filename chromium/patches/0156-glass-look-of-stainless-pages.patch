@@ -1,0 +1,881 @@
+diff --git a/chrome/app/settings_strings.grdp b/chrome/app/settings_strings.grdp
+index 10f89a7e5057e24b6bc0da7f8da87e4c0250ab66..1d994703894654c12916c7da9595c3da3a0ce511 100644
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -927,6 +927,12 @@
+     <message name="IDS_SETTINGS_ON_STARTUP_CONTINUE_AND_OPEN_SPECIFIC" desc="Radio button option to continue where you left off and open a specific set of pages.">
+       Continue where you left off and open a specific set of pages
+     </message>
++    <message name="IDS_SETTINGS_STAINLESS_PAGE_THEME_LABEL" desc="Label of the menu that picks a dark or light look for the browser's own Stainless pages, such as the vault." translateable="false">
++      Look of Stainless pages
++    </message>
++    <message name="IDS_SETTINGS_STAINLESS_PAGE_THEME_BROWSER" desc="Menu entry: Stainless pages are dark or light like the rest of the browser." translateable="false">
++      Same as the browser
++    </message>
+     <message name="IDS_SETTINGS_STAINLESS_DASHBOARD_LABEL" desc="Toggle that shows a dashboard on new tabs." translateable="false">
+       Show a dashboard on new tabs
+     </message>
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index 46126ad1d774cecf0875532a84472a3cf1e47325..f7e2e8f033735fd68eae58dc647992aa19b3fdc7 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -361,6 +361,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kStainlessNewTabDashboard] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kStainlessPageTheme] =
++      settings_api::PrefType::kString;
+ 
+   // Downloads settings.
+   (*s_allowlist)[::prefs::kDownloadDefaultDirectory] =
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 18638bde6be9b0943bdc06b3910022f243acb45c..14e19864b2911076542910ba5ffe18a69120078c 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -2177,6 +2177,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+ #endif
+   registry->RegisterBooleanPref(prefs::kStainlessLazyTabRestoration, false);
+   registry->RegisterBooleanPref(prefs::kStainlessNewTabDashboard, false);
++  registry->RegisterStringPref(prefs::kStainlessPageTheme, "dark");
+   stainless::RegisterResourceLimitProfilePrefs(registry);
+   // User prefs. Please keep this list alphabetized.
+   AccessibilityLabelsService::RegisterProfilePrefs(registry);
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+index fc2ff0850e41c7a78f32bd726c0560c4610fd216..12989b9b0191362d23aa6ac47a4242854c1d8aeb 100644
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -82,7 +82,16 @@ export function getHtml(this: SettingsAppearancePageElement) {
+         ?hidden="${!this.showHr_(
+             this.pageVisibility_.setTheme, this.pageVisibility_.homeButton)}">
+     </div>
+-    <settings-toggle-button id="stainlessNewTabDashboard"
++    <div class="cr-row first">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        $i18n{stainlessPageTheme}
++      </div>
++      <settings-dropdown-menu id="stainlessPageTheme"
++          label="$i18n{stainlessPageTheme}" pref-key="stainless.page_theme"
++          .menuOptions="${this.stainlessPageThemeOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <settings-toggle-button id="stainlessNewTabDashboard" class="hr"
+         pref-key="stainless.new_tab_dashboard"
+         label="$i18n{stainlessDashboard}"
+         sub-label="$i18n{stainlessDashboardSubLabel}">
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+index 0b7edd52cc9cc40ef456152d90a9dd0fd63f16fb..72197982799f403d09f246f2f81789a56364d11b 100644
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -162,6 +162,7 @@ export class SettingsAppearancePageElement extends
+       themeSystemThemePref_: {type: Object},
+       // </if>
+ 
++      stainlessPageThemeOptions_: {type: Array},
+       colorSchemeModeOptions_: {type: Array},
+       selectedColorSchemeMode_: {type: Number},
+       fontSizeOptions_: {type: Array},
+@@ -262,6 +263,15 @@ export class SettingsAppearancePageElement extends
+   ];
+   // </if>
+ 
++  protected accessor stainlessPageThemeOptions_: DropdownMenuOptionList = [
++    {value: 'dark', name: loadTimeData.getString('darkMode')},
++    {value: 'light', name: loadTimeData.getString('lightMode')},
++    {
++      value: 'browser',
++      name: loadTimeData.getString('stainlessPageThemeBrowser'),
++    },
++  ];
++
+   protected accessor tabStripOptions_: DropdownMenuOptionList = [
+     {value: 'true', name: loadTimeData.getString('uiFeatureAlignSide')},
+     {value: 'false', name: loadTimeData.getString('uiFeatureAlignTop')},
+diff --git a/chrome/browser/stainless_pages/BUILD.gn b/chrome/browser/stainless_pages/BUILD.gn
+index d5ab55019e758c8bf200f053205af0e1df907528..433c4f56a79c04b00ce383a1e57616149dbc5a82 100644
+--- a/chrome/browser/stainless_pages/BUILD.gn
++++ b/chrome/browser/stainless_pages/BUILD.gn
+@@ -5,6 +5,7 @@ source_set("style") {
+     "page_style.cc",
+     "page_style.h",
+   ]
++  deps = [ "//base" ]
+ }
+ 
+ source_set("source") {
+@@ -13,7 +14,11 @@ source_set("source") {
+     "page_source.h",
+   ]
+   deps = [
++    ":style",
+     "//base",
++    "//chrome/common:constants",
++    "//components/prefs",
++    "//components/user_prefs",
+     "//content/public/browser",
+   ]
+ }
+diff --git a/chrome/browser/stainless_pages/page_source.cc b/chrome/browser/stainless_pages/page_source.cc
+index c52a3ca4bfee3d8282a1179fb2c82479665bf32b..a08ee22b632629aea5582af9ce43ef78fce675e7 100644
+--- a/chrome/browser/stainless_pages/page_source.cc
++++ b/chrome/browser/stainless_pages/page_source.cc
+@@ -2,36 +2,56 @@
+ 
+ #include "chrome/browser/stainless_pages/page_source.h"
+ 
+-#include <string>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "base/memory/ref_counted_memory.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/stainless_pages/page_style.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "components/user_prefs/user_prefs.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_data_source.h"
+ 
+ namespace stainless_pages {
++namespace {
++
++bool HasFile(PageResource resource, const std::string& path) {
++  return path == kPageStylePath || !resource(path).empty();
++}
++
++void ServeFile(base::WeakPtr<content::BrowserContext> context,
++               PageResource resource,
++               const std::string& path,
++               content::WebUIDataSource::GotDataCallback callback) {
++  std::string body;
++  if (path != kPageStylePath) {
++    body = resource(path);
++  } else if (context) {
++    body = PageStyleFor(*context);
++  }
++  std::move(callback).Run(
++      base::MakeRefCounted<base::RefCountedString>(std::move(body)));
++}
++
++}  // namespace
++
++std::string PageStyleFor(content::BrowserContext& context) {
++  return PageStyle(user_prefs::UserPrefs::Get(&context)->GetString(
++      prefs::kStainlessPageTheme));
++}
+ 
+ void AddPageSource(content::WebUI& web_ui,
+                    const char* host,
+                    PageResource resource) {
+-  auto* source = content::WebUIDataSource::CreateAndAdd(
+-      web_ui.GetWebContents()->GetBrowserContext(), host);
+-  source->SetRequestFilter(
+-      base::BindRepeating(
+-          [](PageResource resource, const std::string& path) {
+-            return !resource(path).empty();
+-          },
+-          resource),
+-      base::BindRepeating(
+-          [](PageResource resource, const std::string& path,
+-             content::WebUIDataSource::GotDataCallback callback) {
+-            std::move(callback).Run(
+-                base::MakeRefCounted<base::RefCountedString>(
+-                    std::string(resource(path))));
+-          },
+-          resource));
++  auto* context = web_ui.GetWebContents()->GetBrowserContext();
++  content::WebUIDataSource::CreateAndAdd(context, host)
++      ->SetRequestFilter(
++          base::BindRepeating(&HasFile, resource),
++          base::BindRepeating(&ServeFile, context->GetWeakPtr(), resource));
+ }
+ 
+ }  // namespace stainless_pages
+diff --git a/chrome/browser/stainless_pages/page_source.h b/chrome/browser/stainless_pages/page_source.h
+index 6ab00d503cff0fba0d7f6548e8a9058c9bf82e85..f9e6df6274d72d7a2753e1b50c60a04a26baabe6 100644
+--- a/chrome/browser/stainless_pages/page_source.h
++++ b/chrome/browser/stainless_pages/page_source.h
+@@ -3,9 +3,11 @@
+ #ifndef CHROME_BROWSER_STAINLESS_PAGES_PAGE_SOURCE_H_
+ #define CHROME_BROWSER_STAINLESS_PAGES_PAGE_SOURCE_H_
+ 
++#include <string>
+ #include <string_view>
+ 
+ namespace content {
++class BrowserContext;
+ class WebUI;
+ }  // namespace content
+ 
+@@ -14,7 +16,10 @@ namespace stainless_pages {
+ // A file of a page, or nothing if there is none at `path`.
+ using PageResource = std::string_view (*)(std::string_view path);
+ 
+-// Serves the files of the page at `host`.
++// The shared stylesheet in the theme that this profile chose.
++std::string PageStyleFor(content::BrowserContext& context);
++
++// Serves the shared stylesheet and the files of the page at `host`.
+ void AddPageSource(content::WebUI& web_ui,
+                    const char* host,
+                    PageResource resource);
+diff --git a/chrome/browser/stainless_pages/page_style.cc b/chrome/browser/stainless_pages/page_style.cc
+index f8ff6c38ad2fce5bd03e0a4ac3b899aec4022146..607bb8bcf3889051ae31950232765bebdde309e3 100644
+--- a/chrome/browser/stainless_pages/page_style.cc
++++ b/chrome/browser/stainless_pages/page_style.cc
+@@ -2,118 +2,175 @@
+ 
+ #include "chrome/browser/stainless_pages/page_style.h"
+ 
++#include "base/strings/strcat.h"
++
+ namespace stainless_pages {
+ namespace {
+ 
+-// The colors are those of the website. Text on them meets WCAG AA.
+-constexpr char kStyle[] = R"CSS(
+-:root {
+-  color-scheme: light dark;
+-  --paper: #f4f5f7;
+-  --surface: #ffffff;
+-  --sunken: #e9ecf0;
+-  --ink: #15171b;
+-  --muted: #4d5560;
+-  --line: #ccd2da;
+-  --edge: #7b838e;
+-  --accent: #38b8c0;
+-  --accent-hover: #5fd4dc;
+-  --accent-ink: #0b0c0e;
++// Text on the glass meets WCAG AA over every part of the background.
++constexpr std::string_view kDark = R"CSS(
++  color-scheme: dark;
++  --ink: #f3f6f8;
++  --muted: #c3ccd5;
++  --sheet: rgb(17 21 26 / 72%);
++  --solid: #171b20;
++  --panel: rgb(255 255 255 / 6%);
++  --field: rgb(255 255 255 / 7%);
++  --hover: rgb(255 255 255 / 13%);
++  --rim: rgb(255 255 255 / 34%);
++  --rim-low: rgb(255 255 255 / 8%);
++  --line: rgb(255 255 255 / 14%);
++  --edge: rgb(255 255 255 / 48%);
++  --shade: 0 24px 70px rgb(0 0 0 / 45%), 0 2px 8px rgb(0 0 0 / 30%);
++  --accent: #5fd4dc;
++  --accent-hover: #8beaf0;
++  --accent-ink: #06191b;
++  --accent-text: #7fe3ea;
++  --danger: #ffaaa4;
++  --wall: #0a0d10;
++  --teal: #1c5158;
++  --teal-far: #1a3f45;
++  --steel: #4a535c;
++)CSS";
++
++constexpr std::string_view kLight = R"CSS(
++  color-scheme: light;
++  --ink: #10151a;
++  --muted: #3a444e;
++  --sheet: rgb(250 252 253 / 80%);
++  --solid: #ffffff;
++  --panel: rgb(255 255 255 / 58%);
++  --field: rgb(255 255 255 / 70%);
++  --hover: #ffffff;
++  --rim: #ffffff;
++  --rim-low: rgb(255 255 255 / 50%);
++  --line: rgb(16 21 26 / 14%);
++  --edge: #6d7883;
++  --shade: 0 24px 60px rgb(35 60 75 / 20%), 0 2px 6px rgb(35 60 75 / 12%);
++  --accent: #0b6870;
++  --accent-hover: #0d7c86;
++  --accent-ink: #ffffff;
+   --accent-text: #0b6870;
+   --danger: #a3262a;
+-  --radius: 10px;
+-  font: 15px/1.55 system-ui, sans-serif;
+-}
+-@media (prefers-color-scheme: dark) {
+-  :root {
+-    --paper: #111214;
+-    --surface: #17191d;
+-    --sunken: #1d2025;
+-    --ink: #eceef1;
+-    --muted: #a9b1bc;
+-    --line: #30343b;
+-    --accent-text: #5fd4dc;
+-    --danger: #ff9a94;
+-  }
+-}
++  --wall: #dfe6eb;
++  --teal: #a9dde1;
++  --teal-far: #c3e4e8;
++  --steel: #fbfdfe;
++)CSS";
++
++constexpr std::string_view kShape = R"CSS(
++:root { --radius: 20px; font: 15px/1.55 system-ui, sans-serif; }
+ *, *::before, *::after { box-sizing: border-box; }
+ [hidden] { display: none !important; }
+-body { margin: 0; color: var(--ink); background: var(--paper);
+-  overflow-wrap: break-word; }
+-/* The logo's ribbon: brushed steel that ends in a cut teal edge. */
+-body::before { content: ""; display: block; height: 10px;
++body { margin: 0; min-height: 100vh; color: var(--ink);
++  background: var(--wall); overflow-wrap: break-word;
++  padding: clamp(1rem, 5vh, 3.5rem) 1rem 3rem; }
++
++/* The logo's steel and teal ribbons, out of focus behind the glass. */
++body::before { content: ""; position: fixed; inset: -60px; z-index: -1;
++  filter: blur(14px);
+   background:
+-    linear-gradient(135deg, transparent 50%, var(--accent) 50% calc(50% + 6px),
+-      transparent calc(50% + 6px)) right / 40px 100% no-repeat,
+-    repeating-linear-gradient(0deg, rgb(255 255 255 / 9%) 0 1px,
+-      transparent 1px 3px),
+-    linear-gradient(90deg, #6d6d6f, #c9cacf 22%, #8b8c90 45%, #d3d4d9 68%,
+-      #77787b); }
+-main { max-width: 46rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+-h1, h2, h3 { line-height: 1.25; letter-spacing: -.015em; }
+-h1 { font-size: 1.75rem; font-weight: 700; margin: 0 0 1rem; }
+-h2 { font-size: 1.15rem; font-weight: 650; margin: 2rem 0 .5rem; }
++    linear-gradient(124deg, transparent 49%, var(--steel) 50% 52.4%,
++      transparent 53.4% 55.6%, var(--steel) 56% 56.5%, transparent 57%),
++    linear-gradient(124deg, transparent 14%, var(--teal) 25% 37%,
++      transparent 47% 74%, var(--teal-far) 86% 92%, transparent); }
++main { position: relative; max-width: 48rem; margin: 0 auto;
++  padding: 2.2rem 2.4rem 2.6rem; background: var(--sheet);
++  border-radius: 32px; box-shadow: var(--shade);
++  backdrop-filter: blur(34px) saturate(1.8); }
++/* Light on the rim of the glass. */
++main::before { content: ""; position: absolute; inset: 0; padding: 1.2px;
++  border-radius: inherit; pointer-events: none;
++  background: linear-gradient(145deg, var(--rim), var(--rim-low) 30%,
++    transparent 52%, var(--rim-low) 74%, var(--rim));
++  mask: linear-gradient(#000 0 0) content-box exclude,
++    linear-gradient(#000 0 0); }
++
++h1, h2, h3 { line-height: 1.25; letter-spacing: -.018em; }
++h1 { font-size: 2rem; font-weight: 700; margin: 0 0 1rem; }
++h2 { font-size: 1.2rem; font-weight: 650; margin: 2rem 0 .5rem; }
+ a { color: var(--accent-text); text-decoration-thickness: 1px;
+   text-underline-offset: .2em; }
+ a:hover { text-decoration-thickness: 2px; }
+ :focus-visible { outline: 3px solid var(--accent-text); outline-offset: 2px; }
+ small { color: var(--muted); }
+-.experimental { margin: 0 0 1.25rem; padding: .7rem .9rem;
+-  background: var(--sunken); border-left: 4px solid var(--accent);
+-  border-radius: 0 7px 7px 0; }
++.experimental { margin: 0 0 1.25rem; padding: .8rem 1.1rem;
++  background: var(--panel); border-radius: 16px;
++  box-shadow: inset 3px 0 0 var(--accent); }
+ 
+ label { display: block; margin-top: 1rem; font-weight: 550; }
+ input, textarea, select, button { font: inherit; }
+ input:not([type=checkbox], [type=radio], [type=file]), textarea, select {
+-  display: block; width: 100%; margin-top: .3rem; padding: .5rem .7rem;
+-  color: var(--ink); background: var(--surface);
+-  border: 1px solid var(--edge); border-radius: 7px; }
++  display: block; width: 100%; margin-top: .35rem; padding: .62rem 1rem;
++  color: var(--ink); background: var(--field);
++  border: 1px solid var(--edge); border-radius: 14px; }
+ ::placeholder { color: var(--muted); opacity: 1; }
+-input[type=checkbox], input[type=radio] { width: 1.05rem; height: 1.05rem;
+-  margin: 0 .4rem 0 0; vertical-align: -.15rem;
+-  accent-color: var(--accent-text); }
++input[type=checkbox], input[type=radio] { width: 1.1rem; height: 1.1rem;
++  margin: 0 .45rem 0 0; vertical-align: -.17rem;
++  accent-color: var(--accent); }
+ 
+ /* One main button for each form; the others are quiet. */
+-button, ::file-selector-button { margin: .9rem .35rem 0 0; padding: .5rem 1rem;
+-  font-weight: 600; color: var(--ink); background: var(--surface);
+-  border: 1px solid var(--edge); border-radius: 7px; cursor: pointer; }
+-button:hover, ::file-selector-button:hover { background: var(--sunken); }
++button, ::file-selector-button { margin: .9rem .35rem 0 0;
++  padding: .55rem 1.15rem; font-weight: 600; color: var(--ink);
++  background: var(--field); border: 1px solid var(--line);
++  border-radius: 99px; box-shadow: inset 0 1px 0 var(--rim-low);
++  cursor: pointer; transition: background .2s, transform .2s; }
++button:hover, ::file-selector-button:hover { background: var(--hover); }
++button:active { transform: scale(.97); }
+ ::file-selector-button { margin: 0 .7rem 0 0; font: inherit; font-weight: 600; }
+ button:not([type=button]), button.main { color: var(--accent-ink);
+-  background: var(--accent); border-color: var(--accent-text); }
++  background: var(--accent); border-color: transparent;
++  box-shadow: inset 0 1px 0 rgb(255 255 255 / 45%); }
+ button:not([type=button]):hover, button.main:hover {
+   background: var(--accent-hover); }
+-button.danger { color: var(--danger); background: var(--surface);
+-  border-color: currentColor; }
+-button.danger:hover { background: var(--sunken); }
++button.danger { color: var(--danger); background: var(--field);
++  border-color: currentColor; box-shadow: none; }
++button.danger:hover { background: var(--hover); }
+ button:disabled { opacity: .55; cursor: default; }
+ 
+-details { margin-top: .75rem; padding: 0 1.1rem; background: var(--surface);
++details { margin-top: .75rem; padding: 0 1.25rem; background: var(--panel);
+   border: 1px solid var(--line); border-radius: var(--radius); }
+-details[open] { padding-bottom: 1.1rem; }
+-summary { margin: 0 -1.1rem; padding: .8rem 1.1rem; font-weight: 600;
++details[open] { padding-bottom: 1.2rem; }
++summary { margin: 0 -1.25rem; padding: .85rem 1.25rem; font-weight: 600;
+   border-radius: var(--radius); cursor: pointer; }
+ summary:hover { color: var(--accent-text); }
+ details h2 { font-size: 1rem; margin-top: 1.5rem; }
+-details details { background: var(--paper); }
+ 
+ /* Something that waits for an answer. */
+-.question { margin: 1rem 0; padding: .1rem 1.1rem 1.1rem;
+-  background: var(--surface); border: 1px solid var(--line);
+-  border-inline-start: 4px solid var(--accent); border-radius: var(--radius); }
++.question { margin: 1rem 0; padding: .2rem 1.3rem 1.25rem;
++  background: var(--panel); border-radius: var(--radius);
++  box-shadow: inset 0 0 0 1.5px var(--accent); }
+ .question h2 { margin-top: 1rem; }
+-.key { padding: .9rem 1.1rem; font: 1.2rem/1.8 ui-monospace, monospace;
+-  background: var(--sunken); border: 1px solid var(--edge);
++.key { padding: 1rem 1.2rem; font: 1.2rem/1.8 ui-monospace, monospace;
++  background: var(--panel); border: 1px solid var(--line);
+   border-radius: var(--radius); }
+ #status { min-height: 1.5rem; font-weight: 600; }
+ #groups { display: flex; flex-wrap: wrap; gap: 1rem; }
+ #groups input { font-family: ui-monospace, monospace; }
++
++@media (max-width: 600px) {
++  main { padding: 1.5rem 1.2rem 2rem; border-radius: 24px; }
++}
++@media (prefers-reduced-motion: reduce) {
++  button { transition: none; }
++}
++@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
++  main { background: var(--solid); backdrop-filter: none; }
++}
+ )CSS";
+ 
+ }  // namespace
+ 
+-std::string_view PageStyle() {
+-  return kStyle;
++std::string PageStyle(std::string_view theme) {
++  if (theme == kThemeLight) {
++    return base::StrCat({":root {", kLight, "}", kShape});
++  }
++  if (theme == kThemeBrowser) {
++    return base::StrCat({":root {", kLight,
++                         "}\n@media (prefers-color-scheme: dark) { :root {",
++                         kDark, "} }", kShape});
++  }
++  return base::StrCat({":root {", kDark, "}", kShape});
+ }
+ 
+ }  // namespace stainless_pages
+diff --git a/chrome/browser/stainless_pages/page_style.h b/chrome/browser/stainless_pages/page_style.h
+index ed7b609550d8f7b978fb0e320905c948a9a5182a..a3bbb9f7d9d632cd4154ce848dcd2f72ced6ad61 100644
+--- a/chrome/browser/stainless_pages/page_style.h
++++ b/chrome/browser/stainless_pages/page_style.h
+@@ -3,6 +3,7 @@
+ #ifndef CHROME_BROWSER_STAINLESS_PAGES_PAGE_STYLE_H_
+ #define CHROME_BROWSER_STAINLESS_PAGES_PAGE_STYLE_H_
+ 
++#include <string>
+ #include <string_view>
+ 
+ namespace stainless_pages {
+@@ -11,7 +12,12 @@ namespace stainless_pages {
+ // look alike.
+ inline constexpr char kPageStylePath[] = "stainless.css";
+ 
+-std::string_view PageStyle();
++// Values of prefs::kStainlessPageTheme. Anything else means dark.
++inline constexpr char kThemeDark[] = "dark";
++inline constexpr char kThemeLight[] = "light";
++inline constexpr char kThemeBrowser[] = "browser";
++
++std::string PageStyle(std::string_view theme);
+ 
+ }  // namespace stainless_pages
+ 
+diff --git a/chrome/browser/stainless_search/BUILD.gn b/chrome/browser/stainless_search/BUILD.gn
+index 5a99d83035aaa49fe073a96a7df106c80955b095..c05f6766d652c3850c60afb0bbb626bb9b083f1a 100644
+--- a/chrome/browser/stainless_search/BUILD.gn
++++ b/chrome/browser/stainless_search/BUILD.gn
+@@ -72,7 +72,6 @@ source_set("stainless_search") {
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/search_engines",
+     "//chrome/browser/stainless_pages:source",
+-    "//chrome/browser/stainless_pages:style",
+     "//components/prefs",
+     "//components/search_engines",
+     "//content/public/common",
+diff --git a/chrome/browser/stainless_search/search_page.cc b/chrome/browser/stainless_search/search_page.cc
+index ba85c872632cf6add1eb9dde0c676d586bec69f6..a75af65bea1847ab51c0d77fedf8929756f16ffd 100644
+--- a/chrome/browser/stainless_search/search_page.cc
++++ b/chrome/browser/stainless_search/search_page.cc
+@@ -2,8 +2,6 @@
+ 
+ #include "chrome/browser/stainless_search/search_page.h"
+ 
+-#include "chrome/browser/stainless_pages/page_style.h"
+-
+ namespace stainless_search {
+ namespace {
+ 
+@@ -411,9 +409,6 @@ std::string_view SearchPageResource(std::string_view path) {
+   if (path.empty()) {
+     return kDocument;
+   }
+-  if (path == stainless_pages::kPageStylePath) {
+-    return stainless_pages::PageStyle();
+-  }
+   if (path == "search.css") {
+     return kStyle;
+   }
+diff --git a/chrome/browser/stainless_sync/BUILD.gn b/chrome/browser/stainless_sync/BUILD.gn
+index 307fcaa392a4a3d7804e4ddcd4099a59047ec155..7e09fe772e3d807498ac60d08cb948254f8f0b44 100644
+--- a/chrome/browser/stainless_sync/BUILD.gn
++++ b/chrome/browser/stainless_sync/BUILD.gn
+@@ -187,7 +187,6 @@ source_set("ui") {
+     "//chrome/browser/device_reauth",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/stainless_pages:source",
+-    "//chrome/browser/stainless_pages:style",
+     "//components/device_reauth",
+     "//content/public/common",
+   ]
+diff --git a/chrome/browser/stainless_sync/sync_page.cc b/chrome/browser/stainless_sync/sync_page.cc
+index 1f26f3d4424a9b8995c5173a7624dae5f6c4e877..bcda0b59d0553ff3d35c34d6221ece9896f9e3c4 100644
+--- a/chrome/browser/stainless_sync/sync_page.cc
++++ b/chrome/browser/stainless_sync/sync_page.cc
+@@ -2,8 +2,6 @@
+ 
+ #include "chrome/browser/stainless_sync/sync_page.h"
+ 
+-#include "chrome/browser/stainless_pages/page_style.h"
+-
+ namespace stainless_sync {
+ namespace {
+ 
+@@ -667,9 +665,6 @@ std::string_view SyncPageResource(std::string_view path) {
+   if (path.empty()) {
+     return kDocument;
+   }
+-  if (path == stainless_pages::kPageStylePath) {
+-    return stainless_pages::PageStyle();
+-  }
+   if (path == "sync.css") {
+     return kStyle;
+   }
+diff --git a/chrome/browser/stainless_updates/BUILD.gn b/chrome/browser/stainless_updates/BUILD.gn
+index c98bbcfa0edcb138d14e7730f52fbe4905009c74..602f446195b28ba87064a57fa4786190b005934e 100644
+--- a/chrome/browser/stainless_updates/BUILD.gn
++++ b/chrome/browser/stainless_updates/BUILD.gn
+@@ -40,6 +40,7 @@ source_set("stainless_updates") {
+   deps = [
+     ":core",
+     ":release_notes_buildflags",
++    "//chrome/browser/stainless_pages:source",
+     "//chrome/browser/stainless_pages:style",
+     "//chrome/browser/ui/webui/version:stainless_version_buildflags",
+     "//chrome/common:non_code_constants",
+diff --git a/chrome/browser/stainless_updates/whats_new_ui.cc b/chrome/browser/stainless_updates/whats_new_ui.cc
+index 1fa256102f4f059ff8b0e7c840e19215c246c648..2c87e357443422c647321d1b5a3575053ae6d111 100644
+--- a/chrome/browser/stainless_updates/whats_new_ui.cc
++++ b/chrome/browser/stainless_updates/whats_new_ui.cc
+@@ -7,11 +7,14 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/memory/ref_counted_memory.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/stainless_pages/page_source.h"
+ #include "chrome/browser/stainless_pages/page_style.h"
+ #include "chrome/browser/stainless_updates/release_notes.h"
+ #include "chrome/browser/stainless_updates/release_notes_buildflags.h"
+ #include "chrome/browser/ui/webui/version/stainless_version_buildflags.h"
+ #include "chrome/common/webui_url_constants.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_data_source.h"
+@@ -27,11 +30,12 @@ bool HasResource(const std::string& path) {
+          path == stainless_pages::kPageStylePath;
+ }
+ 
+-void ServeResource(const std::string& path,
++void ServeResource(base::WeakPtr<content::BrowserContext> context,
++                   const std::string& path,
+                    content::WebUIDataSource::GotDataCallback callback) {
+   std::string body;
+   if (path == stainless_pages::kPageStylePath) {
+-    body = stainless_pages::PageStyle();
++    body = context ? stainless_pages::PageStyleFor(*context) : std::string();
+   } else if (path == kStylePath) {
+     body = WhatsNewStyle();
+   } else {
+@@ -47,11 +51,12 @@ void ServeResource(const std::string& path,
+ 
+ WhatsNewUI::WhatsNewUI(content::WebUI* web_ui)
+     : content::WebUIController(web_ui) {
++  auto* context = web_ui->GetWebContents()->GetBrowserContext();
+   auto* source = content::WebUIDataSource::CreateAndAdd(
+-      web_ui->GetWebContents()->GetBrowserContext(),
+-      chrome::kChromeUIWhatsNewHost);
+-  source->SetRequestFilter(base::BindRepeating(&HasResource),
+-                           base::BindRepeating(&ServeResource));
++      context, chrome::kChromeUIWhatsNewHost);
++  source->SetRequestFilter(
++      base::BindRepeating(&HasResource),
++      base::BindRepeating(&ServeResource, context->GetWeakPtr()));
+ }
+ 
+ WhatsNewUI::~WhatsNewUI() = default;
+diff --git a/chrome/browser/stainless_vault/BUILD.gn b/chrome/browser/stainless_vault/BUILD.gn
+index eeae0eb402987b06f0feafa2ac9aae028c16ab7d..6273e5de1fd9274e69602a506cad0cd986a0b8af 100644
+--- a/chrome/browser/stainless_vault/BUILD.gn
++++ b/chrome/browser/stainless_vault/BUILD.gn
+@@ -210,7 +210,6 @@ source_set("stainless_vault") {
+   deps = [
+     "//chrome/browser/password_manager/factories",
+     "//chrome/browser/stainless_pages:source",
+-    "//chrome/browser/stainless_pages:style",
+     "//chrome/browser/stainless_sync",
+     "//chrome/browser/stainless_sync:core",
+     "//chrome/browser/stainless_sync:vault",
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index 09d9b7beb62819064aaa42db455662c33036e375..b8c8e53a39aede4d3ceed0e1e72eac4deb03af05 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -2,8 +2,6 @@
+ 
+ #include "chrome/browser/stainless_vault/vault_page.h"
+ 
+-#include "chrome/browser/stainless_pages/page_style.h"
+-
+ namespace stainless_vault {
+ namespace {
+ 
+@@ -19,7 +17,8 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+ </head>
+ <body>
+ <main>
+-<h1>Vault</h1>
++<header><h1>Vault</h1>
++<button id="lock" type="button" hidden>Lock vault</button></header>
+ <p id="status" role="status" aria-live="polite"></p>
+ 
+ <section data-state="elsewhere" hidden>
+@@ -138,13 +137,15 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <button id="delete-here" class="danger" type="button">Delete them here too</button>
+     <button id="keep-items" type="button">Keep them on all devices</button>
+   </div>
+-  <p><button id="lock" type="button">Lock vault</button>
+-  <button id="new-password" type="button">New password</button>
+-  <button id="new-token" type="button">New API token</button>
+-  <button id="new-card" type="button">New card</button>
+-  <button id="new-address" type="button">New address</button>
+-  <button id="new-ssh-key" type="button">New SSH key</button>
+-  <button id="new-note" type="button">New note</button></p>
++  <div id="add" role="group" aria-labelledby="add-label">
++    <span id="add-label">Add</span>
++    <button id="new-password" type="button">Password</button>
++    <button id="new-card" type="button">Card</button>
++    <button id="new-address" type="button">Address</button>
++    <button id="new-note" type="button">Note</button>
++    <button id="new-token" type="button">API token</button>
++    <button id="new-ssh-key" type="button">SSH key</button>
++  </div>
+   <p id="empty">The vault is empty.</p>
+   <ul id="items" aria-label="Items"></ul>
+   <details id="versions" hidden>
+@@ -274,25 +275,29 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+   <p id="damaged-note" hidden>Some items cannot be read. They were changed
+   outside Stainless or are older than the vault says. The others are fine.</p>
+   <ul id="damaged-items"></ul>
+-  <p><label for="lock-after">Lock when it was not used for</label>
+-  <select id="lock-after">
+-    <option value="1">1 minute</option>
+-    <option value="5">5 minutes</option>
+-    <option value="15">15 minutes</option>
+-    <option value="30">30 minutes</option>
+-    <option value="60">1 hour</option>
+-    <option value="240">4 hours</option>
+-    <option value="480">8 hours</option>
+-    <option value="0">Never</option>
+-  </select></p>
+-  <p>It also locks when the Mac sleeps, the screen locks or another user takes
+-  over.</p>
+-  <p><label><input id="fill-incognito" type="checkbox"
+-      aria-describedby="fill-incognito-help"> Fill in Incognito windows
+-      too</label></p>
+-  <p id="fill-incognito-help">Nothing is filled before you choose it, and
+-  Incognito never saves to the vault. A site you sign in to knows it is you, also
+-  in Incognito.</p>
++  <h2>Settings and tools</h2>
++  <details open>
++    <summary>Locking and Incognito</summary>
++    <p><label for="lock-after">Lock when it was not used for</label>
++    <select id="lock-after">
++      <option value="1">1 minute</option>
++      <option value="5">5 minutes</option>
++      <option value="15">15 minutes</option>
++      <option value="30">30 minutes</option>
++      <option value="60">1 hour</option>
++      <option value="240">4 hours</option>
++      <option value="480">8 hours</option>
++      <option value="0">Never</option>
++    </select></p>
++    <p>It also locks when the Mac sleeps, the screen locks or another user takes
++    over.</p>
++    <p><label><input id="fill-incognito" type="checkbox"
++        aria-describedby="fill-incognito-help"> Fill in Incognito windows
++        too</label></p>
++    <p id="fill-incognito-help">Nothing is filled before you choose it, and
++    Incognito never saves to the vault. A site you sign in to knows it is you, also
++    in Incognito.</p>
++  </details>
+   <details id="sharing" hidden>
+     <summary>Sync this vault</summary>
+     <p class="experimental"><strong>Experimental.</strong> Nobody outside the
+@@ -461,6 +466,33 @@ li span { flex: 1; overflow-wrap: anywhere; }
+ #version-list li { flex-wrap: wrap; }
+ #version-list span, #version-list small { flex: 1 0 100%; }
+ li button { margin: 0; padding: .3rem .75rem; }
++header { display: flex; justify-content: space-between; align-items: center;
++  gap: 1rem; margin-bottom: .75rem; }
++header h1, header button { margin: 0; }
++#add { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center;
++  margin-bottom: 1.1rem; }
++#add button { margin: 0; padding: .4rem .95rem; }
++#add-label { margin-inline-end: .3rem; color: var(--muted); }
++#items { margin: 0; padding: .3rem 1.1rem; background: var(--panel);
++  border: 1px solid var(--line); border-radius: 22px; }
++#items:empty { display: none; }
++#items li { display: grid; grid: auto auto / 38px 1fr;
++  grid-auto-columns: max-content; grid-auto-flow: column; gap: 0 .5rem; }
++#items li:last-child { border: 0; }
++#items span, #items small { grid-column: 2; }
++#items span { align-self: end; font-weight: 620; }
++#items small { align-self: start; overflow-wrap: anywhere; }
++#items li button { grid-row: 1 / 3; }
++/* The first letter, only to look at. */
++#items li::before { content: attr(data-initial) / ""; display: grid;
++  grid-area: 1 / 1 / 3; place-items: center; height: 38px; font-weight: 650; background: var(--field);
++  border: 1px solid var(--line); border-radius: 12px; }
++@media (max-width: 600px) {
++  #items li { display: flex; flex-wrap: wrap; gap: .5rem; }
++  #items li::before { width: 38px; }
++  #items li span { align-self: center; }
++  #items li small { flex-basis: 100%; }
++}
+ )CSS";
+ 
+ constexpr char kScript[] = R"JS(
+@@ -854,7 +886,7 @@ function row(id, title, note, ...buttons) {
+ }
+ 
+ function renderItem(item) {
+-  return row(
++  const line = row(
+       item.id, item.title,
+       [item.kind === 'passkey' ? 'Passkey for ' + item.passkeySite : '',
+        item.onlyThisMac ? 'only on this Mac' : '',
+@@ -910,6 +942,8 @@ function renderItem(item) {
+       removeButton(item.id, item.kind === 'passkey' ?
+           `the passkey ${item.username} for ${item.passkeySite}` :
+           item.title));
++  line.dataset.initial = [...item.title][0]?.toUpperCase() ?? '';
++  return line;
+ }
+ 
+ const sharingStates = {
+@@ -1037,6 +1071,7 @@ function render(state) {
+     section.hidden = section.dataset.state !== state.state;
+   }
+   document.body.dataset.state = state.state;
++  $('lock').hidden = state.state !== 'unlocked';
+   if (state.state === 'elsewhere') return;
+   items = state.items;
+   if (changed && state.state !== 'confirming') {
+@@ -1376,9 +1411,6 @@ std::string_view VaultPageResource(std::string_view path) {
+   if (path.empty()) {
+     return kDocument;
+   }
+-  if (path == stainless_pages::kPageStylePath) {
+-    return stainless_pages::PageStyle();
+-  }
+   if (path == "vault.css") {
+     return kStyle;
+   }
+diff --git a/chrome/browser/stainless_vpn/BUILD.gn b/chrome/browser/stainless_vpn/BUILD.gn
+index 8f1e40828e52d20de5cd7ff26e06f1124b44abac..50cf28fe74a8e7a624107b944f4a2a410b53c7d6 100644
+--- a/chrome/browser/stainless_vpn/BUILD.gn
++++ b/chrome/browser/stainless_vpn/BUILD.gn
+@@ -56,7 +56,6 @@ source_set("ui") {
+     "//base",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/stainless_pages:source",
+-    "//chrome/browser/stainless_pages:style",
+     "//content/public/common",
+   ]
+ }
+diff --git a/chrome/browser/stainless_vpn/vpn_page.cc b/chrome/browser/stainless_vpn/vpn_page.cc
+index c4db78d88465c23690064e6c3d2a0ccf29dd093d..f61ab13db566b9d2c62c5bee906b715aad948b27 100644
+--- a/chrome/browser/stainless_vpn/vpn_page.cc
++++ b/chrome/browser/stainless_vpn/vpn_page.cc
+@@ -2,8 +2,6 @@
+ 
+ #include "chrome/browser/stainless_vpn/vpn_page.h"
+ 
+-#include "chrome/browser/stainless_pages/page_style.h"
+-
+ namespace stainless_vpn {
+ namespace {
+ 
+@@ -97,7 +95,7 @@ see the address of the VPN before you rely on it.</p>
+ )HTML";
+ 
+ constexpr char kStyle[] = R"CSS(
+-#connection { padding: 1.1rem; background: var(--surface);
++#connection { padding: 1.1rem 1.3rem; background: var(--panel);
+   border: 1px solid var(--line); border-inline-start: 4px solid var(--edge);
+   border-radius: var(--radius); }
+ #connection[data-state=on] { border-inline-start-color: var(--accent); }
+@@ -206,9 +204,6 @@ std::string_view VpnPageResource(std::string_view path) {
+   if (path.empty()) {
+     return kDocument;
+   }
+-  if (path == stainless_pages::kPageStylePath) {
+-    return stainless_pages::PageStyle();
+-  }
+   if (path == "vpn.css") {
+     return kStyle;
+   }
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index 78653d8c1c3c9b0874805462645a5c9779a30965..bec4c36f35db51657706a6cef4d217d690bf137b 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -631,6 +631,8 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+       {"darkMode", IDS_NTP_CUSTOMIZE_CHROME_COLOR_SCHEME_MODE_DARK_LABEL},
+       {"systemMode", IDS_NTP_CUSTOMIZE_CHROME_COLOR_SCHEME_MODE_SYSTEM_LABEL},
+       {"showHomeButton", IDS_SETTINGS_SHOW_HOME_BUTTON},
++      {"stainlessPageTheme", IDS_SETTINGS_STAINLESS_PAGE_THEME_LABEL},
++      {"stainlessPageThemeBrowser", IDS_SETTINGS_STAINLESS_PAGE_THEME_BROWSER},
+       {"stainlessDashboard", IDS_SETTINGS_STAINLESS_DASHBOARD_LABEL},
+       {"stainlessDashboardSubLabel",
+        IDS_SETTINGS_STAINLESS_DASHBOARD_SUB_LABEL},
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index a013c56b3ec72ac1c341f4da411d6c06a55383c5..6145b58690de45cf28b84559bcda246a7cf927e9 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -30,6 +30,10 @@ inline constexpr char kStainlessTabSleepMinutes[] =
+ inline constexpr char kStainlessNewTabDashboard[] =
+     "stainless.new_tab_dashboard";
+ 
++// Profile, unsynced. The look of Stainless's own pages: "dark", "light" or
++// "browser". See chrome/browser/stainless_pages/page_style.h.
++inline constexpr char kStainlessPageTheme[] = "stainless.page_theme";
++
+ // Profile, unsynced. What this profile may connect to, one rule per line. See
+ // services/network/public/cpp/stainless_firewall.h.
+ inline constexpr char kStainlessFirewallRules[] = "stainless.firewall_rules";
