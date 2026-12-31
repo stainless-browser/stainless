@@ -29,6 +29,22 @@ DuckDuckGo. No address contains a code that earns anyone money.
 Command-Enter opens the results in a new tab. With the keyboard, Tab goes from the choices to the box, and the
 arrow keys change the choice.
 
+### Your own sites
+
+**Customize > Quick searches** shows, hides and reorders the choices. At least one stays. **Change** next to
+Shopping, Wikipedia, Images, Maps or News picks other sites. Web follows the search engine in Settings.
+
+- Pick from a short list, or add any site: search on it, copy the address, and put `%s` in place of your words, as
+  in `https://shop.example/find?q=%s`.
+- A site without a search of its own, such as a newspaper, needs only its address. Your search engine then
+  searches it with `site:news.example`.
+- With several sites, the first one you chose is used on Enter and the others are buttons below the box. A search
+  never opens more than one site.
+- With none chosen, the default in the table is used again.
+
+The lists of shops and newspapers follow the country of the Mac's time zone. Nothing in them is chosen in
+advance and nobody pays to be there.
+
 ## Customize
 
 **Customize** at the bottom of the page shows, hides and reorders these sections. A new profile starts with
@@ -46,8 +62,20 @@ only the shortcuts. Someone who had the dashboard on keeps all of them.
 A section with nothing to show is hidden. Links open the page again; to get a closed tab back with its
 history, use **History > Reopen Closed Tab**.
 
-The page is dark by default. **Settings > Appearance > Look of Stainless pages** changes that together with the
-[other pages of Stainless](internal-urls.md#look-of-the-pages).
+## Background
+
+**Customize > Background** has four colors: Teal, Graphite, Ember and Violet. **Choose picture** uses a picture
+from this Mac instead.
+
+- Stainless keeps its own copy, at most 2880 pixels wide or high, as `Stainless New Tab Picture.jpg` in the
+  profile. The copy has no hidden data, such as the place where a photo was taken. **Remove picture** deletes it.
+  Choosing a color keeps it for later.
+- The page darkens the picture, or lightens it in the light look, only as much as text needs to stay readable.
+- The picture is opened in the page's sandbox, not in the browser itself.
+- It is not encrypted beyond what macOS does for the disk.
+
+The page is dark by default. **Look of Stainless pages** in Customize or in Settings > Appearance changes that
+together with the [other pages of Stainless](internal-urls.md#look-of-the-pages).
 
 ## Back to the search engine's page
 
@@ -72,15 +100,16 @@ an extension that replaces the new tab page still does so.
 
 ## Limits
 
-- The sites of the quick searches cannot be changed yet, and the choices cannot be hidden or reordered.
-- The background cannot be changed yet. The page does not use the background of a Chromium theme.
+- Shops can change their search address. If one stops working, add the new address yourself.
+- The page does not use the background of a Chromium theme.
 - DuckDuckGo does not document the address of its shopping results. If it changes, DuckDuckGo shows an ordinary
   web search.
 - The settings are not part of [settings transfer](settings-transfer.md).
 
 ## Tests
 
-`stainless_profile_unittests --gtest_filter='StainlessNewTab*:StainlessQuickSearch*:StainlessDashboard*'` covers
+`stainless_profile_unittests --gtest_filter='StainlessNewTab*:StainlessQuickSearch*:StainlessSearchChoices*:StainlessDashboard*'` covers
 where each search goes, the sections and their migration, and which page a new tab opens. The headless browser
 smoke checks every default site, that opening and typing load nothing, sections and their order, a search with
-special characters, a change of search engine, and turning the page off and on.
+special characters, a change of search engine, the user's own sites and their order, a background
+picture, and turning the page off and on.

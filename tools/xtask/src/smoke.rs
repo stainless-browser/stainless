@@ -1577,6 +1577,25 @@ fn set_search_engine(driver: &Driver, session: &str, name: &str, url: &str) -> R
     Ok(())
 }
 
+fn wait_for_address(driver: &Driver, session: &str, expected: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let address = driver.post(
+            session,
+            "/execute/sync",
+            json!({"script": "return location.href;", "args": []}),
+        )?;
+        if address == expected {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "The quick search opened {address}, not {expected}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The new tab page is on by default, contacts nobody until a search, keeps what the user chose,
 /// and gives way to the search engine's page.
 fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()> {
@@ -1599,7 +1618,7 @@ fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Resu
                     .find(label => label.textContent === section).querySelector('input');
                 const cards = () => Array.from(document.querySelectorAll('#sections section')).map(card => card.ariaLabel);
                 (async () => {{
-                    await until('the page', () => document.querySelectorAll('#kinds input').length === 7);
+                    await until('the page', () => $('#kinds input'));
                     {script}
                 }})().then(done, error => done({{error: String(error), address: location.href}}));
             "#), "args": []}),
@@ -1621,7 +1640,8 @@ fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Resu
         box('Privacy').click();
         box('This window').click();
         await until('two sections', () => cards().length === 2);
-        $('[data-section="5"] .up').click();
+        $('#show-section-5-up').focus();
+        $('#show-section-5-up').click();
         await until('the new order', () => cards()[0] === 'This window');
         await new Promise(resolve => setTimeout(resolve, 500));
         const focused = document.activeElement.ariaLabel;
@@ -1640,7 +1660,7 @@ fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Resu
             == json!({
                 "Web": "DuckDuckGo",
                 "Shopping": "DuckDuckGo Shopping",
-                "Wikipedia": "Wikipedia (en)",
+                "Wikipedia": "Wikipedia (English)",
                 "YouTube": "YouTube",
                 "Images": "DuckDuckGo Images",
                 "Maps": "Google Maps",
@@ -1673,24 +1693,105 @@ fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Resu
         second == json!({"notice": false, "cards": ["This window", "Privacy"], "site": engine}),
         "The new tab page did not keep what the user chose: {second}"
     );
-    let expected = fixture.url("/normal?words=caf%C3%A9+%26+50%25%2B");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let address = driver.post(
-            session,
-            "/execute/sync",
-            json!({"script": "return location.href;", "args": []}),
-        )?;
-        if address == expected.as_str() {
-            break;
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "The quick search opened {address}, not {expected}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_for_address(
+        driver,
+        session,
+        &fixture.url("/normal?words=caf%C3%A9+%26+50%25%2B"),
+    )?;
+
+    let sites = open(&format!(
+        r#"
+        const add = async address => {{
+            $('#search-1-address').value = address;
+            $('#search-1-address').form.requestSubmit();
+        }};
+        const chosen = () => $('#search-1 .sites span').textContent;
+        $('#customize').click();
+        $('#search-1-change').click();
+        const byDefault = chosen();
+        add('file:///%s');
+        await until('the refusal', () => $('#search-1-problem').textContent);
+        add('{0}?shop=%s');
+        await until('the first site', () => chosen() === '127.0.0.1');
+        add('{0}?other=%s');
+        await until('the second site', () => chosen() === '127.0.0.1, 127.0.0.1');
+        $('#search-1-up').click();
+        $('#search-0-show').click();
+        const focused = document.activeElement.id;
+        await new Promise(resolve => setTimeout(resolve, 500));
+        return {{byDefault, focused, chosen: chosen()}};
+    "#,
+        fixture.url("/normal")
+    ))?;
+    ensure!(
+        sites
+            == json!({
+                "byDefault": "DuckDuckGo Shopping",
+                "focused": "search-1-address",
+                "chosen": "127.0.0.1, 127.0.0.1",
+            }),
+        "Sites of the user cannot be chosen: {sites}"
+    );
+    let shown = open(
+        r#"
+        const names = Array.from(document.querySelectorAll('#kinds label')).map(label => label.textContent);
+        $('#query').value = 'a b';
+        setTimeout(() => $('#other-sites button').click(), 100);
+        return names;
+    "#,
+    )?;
+    ensure!(
+        shown == json!(["Shopping", "Wikipedia", "YouTube", "Images", "Maps", "News"]),
+        "The order of the searches was not kept: {shown}"
+    );
+    wait_for_address(driver, session, &fixture.url("/normal?other=a+b"))?;
     set_search_engine(driver, session, "DuckDuckGo", "")?;
+
+    // Text on a white picture is readable only if the page covers much of it.
+    let picture = open(
+        r#"
+        const root = document.documentElement;
+        const canvas = new OffscreenCanvas(3000, 100);
+        const context = canvas.getContext('2d');
+        context.fillStyle = 'white';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        const choose = file => {
+            const transfer = new DataTransfer();
+            transfer.items.add(file);
+            $('#picture-file').files = transfer.files;
+            $('#picture-file').dispatchEvent(new Event('change'));
+        };
+        $('#background-violet').click();
+        const color = root.dataset.background;
+        choose(new File(['synthetic'], 'words.png', {type: 'image/png'}));
+        await until('the refusal', () => $('#panel-status').textContent);
+        const refused = root.dataset.background === color;
+        choose(new File([await canvas.convertToBlob()], 'white.png', {type: 'image/png'}));
+        await until('the picture', () => root.dataset.background === 'picture' && $('#picture.ready'));
+        return {color, refused};
+    "#,
+    )?;
+    ensure!(
+        picture == json!({"color": "violet", "refused": true}),
+        "The background cannot be chosen: {picture}"
+    );
+    let kept = open(
+        r#"
+        await until('the picture', () => $('#picture.ready'));
+        const root = document.documentElement;
+        const image = new Image();
+        image.src = root.style.getPropertyValue('--picture').slice(5, -2);
+        await image.decode();
+        const veil = parseInt(root.style.getPropertyValue('--veil'));
+        $('#remove-picture').click();
+        await until('the color', () => root.dataset.background === 'teal');
+        return {width: image.naturalWidth, veiled: veil >= 60 && veil < 80, left: !!$('#background-picture')};
+    "#,
+    )?;
+    ensure!(
+        kept == json!({"width": 2880, "veiled": true, "left": false}),
+        "The picture was not kept, not made readable or not removed: {kept}"
+    );
 
     let off = open(
         "document.querySelector('#panel .use-engine').click(); await until('the answer', () => !$('#status').hidden); return true;",
