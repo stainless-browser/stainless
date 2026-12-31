@@ -278,7 +278,16 @@ pub(super) fn check(
         ("PasswordManagerEnabled", json!(false)),
         ("AuthSchemes", json!("basic,digest")),
         ("ComponentUpdatesEnabled", json!(false)),
-        ("DownloadRestrictions", json!(3)),
+        ("PromptForDownloadLocation", json!(true)),
+        ("ExternalProtocolDialogShowAlwaysOpenCheckbox", json!(false)),
+        ("DefaultSearchProviderEnabled", json!(true)),
+        (
+            "DefaultSearchProviderSearchURL",
+            json!(
+                "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/?q={searchTerms}"
+            ),
+        ),
+        ("HttpAllowlist", json!(["[*.]onion"])),
     ] {
         validate_builtin_policy(name, &policies[name], &value)?;
     }
@@ -352,9 +361,10 @@ pub(super) fn check(
     ensure!(
         console
             .to_string()
-            .contains("Not allowed to launch 'stainless-synthetic:'"),
-        "A page can open another app: {console}"
+            .contains("Failed to launch 'stainless-synthetic:'"),
+        "A link to another app was not handled: {console}"
     );
+    // Nobody answers the question, so nothing is saved.
     page.run(
         r#"
         const link = document.createElement('a');
@@ -367,13 +377,16 @@ pub(super) fn check(
     )?;
     ensure!(
         std::fs::read_dir(&downloads)?.next().is_none(),
-        "A Relay profile saved a download"
+        "A Relay profile saved a download without an answer"
     );
 
     // Tor stops and comes back.
     tor.stop()?;
     let text = page.open(&site)?;
-    ensure!(!text.contains(TEXT), "A page loaded without Tor");
+    ensure!(
+        text.contains("The Tor network did not load this page"),
+        "The page does not say that Tor is the reason: {text}"
+    );
     let back = Server::start_at(
         &tor.address.to_string(),
         Kind::Tor,

@@ -1,4 +1,4 @@
-//! Memory-only Guest sessions: a fresh browser root on a private, Finder-hidden
+//! Memory-only sessions of Guest and Relay: a fresh browser root on a private, Finder-hidden
 //! RAM disk that is ejected when the browser exits.
 
 use crate::modes::{LaunchRequest, Mode};
@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const VOLUME_BYTES: u64 = 1 << 30;
-const VOLUME_NAME: &str = "Stainless Guest";
+const VOLUME_NAME: &str = "Stainless Private";
+/// The browser leaves this file in its folder to be started again with an empty one.
+pub(crate) const NEW_IDENTITY: &str = "Stainless New Identity";
 const DISKUTIL: &str = "/usr/sbin/diskutil";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const NEWFS_HFS: &str = "/sbin/newfs_hfs";
@@ -29,18 +31,18 @@ impl RamVolume {
     pub(crate) fn create(mount: &Path, bytes: u64) -> Result<Self> {
         ensure!(
             bytes >= 64 << 20 && bytes.is_multiple_of(512),
-            "Invalid Guest volume size"
+            "Invalid volume size"
         );
-        let mount = fs::canonicalize(mount).context("Cannot locate the Guest mount point")?;
+        let mount = fs::canonicalize(mount).context("Cannot locate the mount point")?;
         ensure!(
             fs::read_dir(&mount)?.next().is_none(),
-            "The Guest mount point is not empty"
+            "The mount point is not empty"
         );
         let device = attach(bytes / 512)?;
         let volume = Self { device, mount };
         if let Err(error) = volume.format_and_mount() {
             if let Err(eject) = volume.eject() {
-                eprintln!("Cannot eject the unused Guest RAM disk: {eject:#}");
+                eprintln!("Cannot eject the unused RAM disk: {eject:#}");
             }
             return Err(error);
         }
@@ -66,10 +68,10 @@ impl RamVolume {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
-        let mounted = mounted(&self.mount)?.context("The Guest RAM disk is not mounted")?;
+        let mounted = mounted(&self.mount)?.context("The RAM disk is not mounted")?;
         ensure!(
             mounted.device == self.device && mounted.hidden && mounted.hfs,
-            "The Guest mount point is not this session's hidden RAM disk"
+            "The mount point is not this session's hidden RAM disk"
         );
         Ok(())
     }
@@ -100,13 +102,13 @@ fn attach(sectors: u64) -> Result<String> {
                     .args(["attach", "-nomount", &image])
                     .stdin(Stdio::null())
                     .output()
-                    .context("Cannot create the Guest RAM disk")
+                    .context("Cannot create the RAM disk")
             },
             Ok,
         )?;
     ensure!(
         output.status.success(),
-        "Cannot create the Guest RAM disk: {}",
+        "Cannot create the RAM disk: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
     device(&String::from_utf8_lossy(&output.stdout))
@@ -138,7 +140,7 @@ fn eject(device: &str, mount: &Path) -> Result<()> {
     }
     ensure!(
         mounted(mount)?.is_none(),
-        "The Guest RAM disk is still mounted at {}",
+        "The RAM disk is still mounted at {}",
         mount.display()
     );
     Ok(())
@@ -183,119 +185,161 @@ fn run(command: &mut Command) -> Result<()> {
 }
 
 impl Store {
-    pub fn launch_guest(&self, app_path: &Path, request: &LaunchRequest) -> Result<()> {
-        self.launch_guest_owned(app_path, request, || Ok(()), Stdio::inherit())
+    pub fn launch_in_memory(&self, app_path: &Path, request: &LaunchRequest) -> Result<()> {
+        self.launch_sessions(app_path, request, || Ok(()), Stdio::inherit)
     }
 
-    pub fn launch_guest_observed(
+    pub fn launch_in_memory_observed(
         &self,
         app_path: &Path,
         request: &LaunchRequest,
         started: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        self.launch_guest_owned(app_path, request, started, Stdio::null())
+        self.launch_sessions(app_path, request, started, Stdio::null)
     }
 
-    fn launch_guest_owned(
+    fn launch_sessions(
         &self,
         app_path: &Path,
         request: &LaunchRequest,
         started: impl FnOnce() -> Result<()>,
-        stdout: Stdio,
+        stdout: fn() -> Stdio,
     ) -> Result<()> {
-        ensure!(request.mode() == Mode::Guest, "Not a Guest launch request");
-        request.mode().require_available()?;
+        let mode = request.mode();
+        ensure!(
+            matches!(mode, Mode::Guest | Mode::Relay),
+            "Not a launch request for a memory-only mode"
+        );
+        mode.require_available()?;
         let _installation = self.installation_lock(false)?;
         self.check_update_transaction()?;
         let (app, _browser) = app::identity(app_path)?;
         app::require_managed_modes(&app)?;
-        app::require_managed_guest(&app)?;
-        let sessions = self.root.join("guest");
+        let sessions = self.root.join(mode.name());
+        if mode == Mode::Guest {
+            app::require_managed_guest(&app)?;
+            files::directory(&sessions, true)?;
+            return run_session(&app, &sessions, None, request, started, stdout).map(drop);
+        }
+        app::require_managed_relay(&app)?;
         files::directory(&sessions, true)?;
-        // Held while sessions are created or cleaned, so a session without its owner
-        // lock is always an orphan, never one another launcher is still creating.
-        let creation = files::open_lock(&sessions.join("sessions.lock"))?;
-        creation
-            .lock_exclusive()
-            .context("Cannot lock Guest session creation")?;
-        for warning in clean_stale_sessions(&sessions)? {
-            eprintln!("{warning}");
+        let open = files::open_lock(&sessions.join("open.lock"))?;
+        // Two cannot share the folder of Tor.
+        open.try_lock_exclusive()
+            .context("A Relay profile is already open. Close it first, or use its New identity")?;
+        // Has Tor's choice of its first relay, and nothing about sites.
+        let tor = sessions.join("tor");
+        files::directory(&tor, true)?;
+        let mut again = run_session(&app, &sessions, Some(&tor), request, started, stdout)?;
+        let empty = LaunchRequest::new(mode, None)?;
+        while again {
+            again = run_session(&app, &sessions, Some(&tor), &empty, || Ok(()), stdout)?;
         }
-        let session = tempfile::Builder::new()
-            .prefix("g-")
-            .tempdir_in(&sessions)?
-            .keep();
-        let owner = files::open_lock(&session.join("owner.lock"))?;
-        owner
-            .try_lock_exclusive()
-            .context("Cannot own the new Guest session")?;
-        drop(creation);
-        let mount = session.join("volume");
-        files::directory(&mount, true)?;
-        let volume = match RamVolume::create(&mount, VOLUME_BYTES) {
-            Ok(volume) => volume,
-            Err(error) => {
-                remove_session(&session)?;
-                return Err(error);
-            }
-        };
-        let mut quiescent = true;
-        let result = (|| {
-            let root = volume.path();
-            for name in ["data", "cache", "tmp", "crashpad"] {
-                files::directory(&root.join(name), true)?;
-            }
-            run_child(
-                Child {
-                    app: &app,
-                    data: &root.join("data"),
-                    cache: &root.join("cache"),
-                    private: Some(PrivateDirectories {
-                        temporary: &root.join("tmp"),
-                        crash_dumps: &root.join("crashpad"),
-                    }),
-                },
-                request,
-                &mut quiescent,
-                started,
-                stdout,
-            )
-        })();
-        let data = volume.path().join("data");
-        if quiescent && let Some(pid) = live_singleton(&data) {
-            // Only a browser that outlived the launched process, such as a relaunch, can
-            // hold the Guest root now.
-            if let Err(browser_error) = &result {
-                eprintln!("Guest browser failed: {browser_error:#}");
-            }
-            bail!(
-                "Guest browser process {pid} still uses the RAM disk at {}; quit it, then open Guest again to eject it",
-                mount.display()
-            );
-        }
-        if !quiescent {
-            return result.with_context(|| {
-                format!(
-                    "Browser ownership is uncertain; the Guest RAM disk stays mounted at {}. Its contents remain in memory only. Close the browser; the next Guest launch ejects it",
-                    mount.display()
-                )
-            });
-        }
-        if let Err(error) = volume.eject() {
-            if let Err(browser_error) = &result {
-                eprintln!("Guest browser failed: {browser_error:#}");
-            }
-            return Err(error).with_context(|| {
-                format!(
-                    "Cannot eject the Guest RAM disk at {}. Its contents remain in memory only and disappear on restart; the next Guest launch retries",
-                    mount.display()
-                )
-            });
-        }
-        drop(owner);
-        remove_session(&session)?;
-        result
+        Ok(())
     }
+}
+
+/// Whether the browser asked for a new, empty session when it closed.
+fn run_session(
+    app: &Path,
+    sessions: &Path,
+    tor: Option<&Path>,
+    request: &LaunchRequest,
+    started: impl FnOnce() -> Result<()>,
+    stdout: fn() -> Stdio,
+) -> Result<bool> {
+    let name = request.mode().label();
+    // Held while sessions are created or cleaned, so a session without its owner
+    // lock is always an orphan, never one another launcher is still creating.
+    let creation = files::open_lock(&sessions.join("sessions.lock"))?;
+    creation
+        .lock_exclusive()
+        .with_context(|| format!("Cannot lock {name} session creation"))?;
+    let warnings = clean_stale_sessions(sessions, name)?;
+    ensure!(
+        tor.is_none() || warnings.is_empty(),
+        "{}",
+        warnings.join("\n")
+    );
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    let session = tempfile::Builder::new()
+        .prefix("g-")
+        .tempdir_in(sessions)?
+        .keep();
+    let owner = files::open_lock(&session.join("owner.lock"))?;
+    owner
+        .try_lock_exclusive()
+        .with_context(|| format!("Cannot own the new {name} session"))?;
+    drop(creation);
+    let mount = session.join("volume");
+    files::directory(&mount, true)?;
+    let volume = match RamVolume::create(&mount, VOLUME_BYTES) {
+        Ok(volume) => volume,
+        Err(error) => {
+            remove_session(&session)?;
+            return Err(error);
+        }
+    };
+    let mut quiescent = true;
+    let result = (|| {
+        let root = volume.path();
+        for name in ["data", "cache", "tmp", "crashpad"] {
+            files::directory(&root.join(name), true)?;
+        }
+        run_child(
+            Child {
+                app,
+                data: &root.join("data"),
+                cache: &root.join("cache"),
+                private: Some(PrivateDirectories {
+                    temporary: &root.join("tmp"),
+                    crash_dumps: &root.join("crashpad"),
+                }),
+                tor,
+            },
+            request,
+            &mut quiescent,
+            started,
+            stdout(),
+        )
+    })();
+    let data = volume.path().join("data");
+    if quiescent && let Some(pid) = live_singleton(&data) {
+        // Only a browser that outlived the launched process, such as a relaunch, can
+        // hold the root now.
+        if let Err(browser_error) = &result {
+            eprintln!("{name} browser failed: {browser_error:#}");
+        }
+        bail!(
+            "{name} browser process {pid} still uses the RAM disk at {}; quit it, then open {name} again to eject it",
+            mount.display()
+        );
+    }
+    if !quiescent {
+        return result.map(|()| false).with_context(|| {
+            format!(
+                "Browser ownership is uncertain; the {name} RAM disk stays mounted at {}. Its contents remain in memory only. Close the browser; the next {name} launch ejects it",
+                mount.display()
+            )
+        });
+    }
+    let again = tor.is_some() && result.is_ok() && data.join(NEW_IDENTITY).exists();
+    if let Err(error) = volume.eject() {
+        if let Err(browser_error) = &result {
+            eprintln!("{name} browser failed: {browser_error:#}");
+        }
+        return Err(error).with_context(|| {
+            format!(
+                "Cannot eject the {name} RAM disk at {}. Its contents remain in memory only and disappear on restart; the next {name} launch retries",
+                mount.display()
+            )
+        });
+    }
+    drop(owner);
+    remove_session(&session)?;
+    result.map(|()| again)
 }
 
 /// The live process named by Chromium's `SingletonLock` ("hostname-pid") in `data`.
@@ -315,7 +359,7 @@ fn remove_session(session: &Path) -> Result<()> {
     if mount.exists() {
         ensure!(
             mounted(&mount)?.is_none(),
-            "Refusing to remove a mounted Guest session"
+            "Refusing to remove a mounted session"
         );
         fs::remove_dir(&mount)?;
     }
@@ -329,13 +373,12 @@ fn remove_session(session: &Path) -> Result<()> {
 
 /// Ejects RAM disks left by a supervisor that exited without teardown. A live
 /// owner, or a browser that may still be running, keeps its session.
-fn clean_stale_sessions(sessions: &Path) -> Result<Vec<String>> {
+fn clean_stale_sessions(sessions: &Path, name: &str) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     for entry in fs::read_dir(sessions)? {
         let entry = entry?;
         let session = entry.path();
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with("g-") {
+        if !entry.file_name().to_string_lossy().starts_with("g-") {
             continue;
         }
         files::existing_directory(&session)?;
@@ -353,7 +396,7 @@ fn clean_stale_sessions(sessions: &Path) -> Result<Vec<String>> {
         let cleanup = (|| {
             if let Some(pid) = live_singleton(&mount.join("data")) {
                 bail!(
-                    "Guest browser process {pid} may still use {}; quit it, then open Guest again to clean it up",
+                    "{name} browser process {pid} may still use {}; quit it, then open {name} again to clean it up",
                     mount.display()
                 );
             }
@@ -372,7 +415,7 @@ fn clean_stale_sessions(sessions: &Path) -> Result<Vec<String>> {
         })();
         drop(owner);
         if let Err(error) = cleanup {
-            warnings.push(format!("Retained a previous Guest session: {error:#}"));
+            warnings.push(format!("Retained a previous {name} session: {error:#}"));
         }
     }
     Ok(warnings)

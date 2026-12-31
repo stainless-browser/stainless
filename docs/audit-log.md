@@ -26,7 +26,7 @@ Everything is under **Activity** in the S menu, whose first line says what is re
 | Attaching, exporting, sending, erasing, changed settings | Every time. An attachment that is refused is not recorded |
 | [Privacy setting](#privacy-settings) changed | Every time |
 | Visited sites, blocked requests, warnings about a site | Never |
-| Opening a profile, Guest or Incognito | Never, because it would show when you browse |
+| Opening a profile, Guest, Relay or Incognito | Never, because it would show when you browse |
 | Reading the status, mirrors, profiles, history or a bundle | Never |
 
 Profiles and backups appear under their random IDs, not the names you gave them. If the log cannot be

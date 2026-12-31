@@ -19,6 +19,7 @@ Usage: ./tools/stainless profiles COMMAND
   safe-mode APP PROFILE_ID      Temporarily suppress risky Standard startup; retain saved data
   open APP PROFILE_ID MODE URL  Explicitly open ONLY an HTTP(S) URL in a new session
   guest APP [URL]               Own a memory-only Guest session, optionally opening one URL
+  relay APP [URL]               Own a memory-only Relay session, which uses the Tor network
   import-preview APP LABEL      Back up/copy the default preview; leave it untouched
   backup PROFILE_ID             Snapshot a closed managed profile
   restore BACKUP_ID LABEL       Verify/copy a backup into a NEW profile
@@ -39,6 +40,7 @@ Managed Incognito uses a fresh temporary root, not the profile's cookies/passwor
 Safe Mode keeps the Standard identity. Quit it, then explicitly run normally to return.
 Downloads remain on disk. A killed supervisor can leave temporary session files.
 Guest keeps its whole root on a hidden RAM disk, blocks downloads and ejects it on exit.
+Relay does the same, but asks before each download. Only the folder of Tor stays on disk.
 Opening a URL does not move a live tab or copy storage, credentials or other artifacts.
 See docs/profile-isolation.md.";
 
@@ -54,7 +56,7 @@ enum Operation {
     Create(String),
     Metadata,
     Run(PathBuf, ProfileId, LaunchRequest),
-    Guest(PathBuf, LaunchRequest),
+    InMemory(PathBuf, LaunchRequest),
     Import(PathBuf, String),
     Backup(ProfileId),
     Restore(BackupId, String),
@@ -72,8 +74,12 @@ impl Operation {
         };
         let profile_mode = |index: usize| -> Result<Mode> {
             let mode: Mode = text(index)?.parse()?;
-            if mode == Mode::Guest {
-                bail!("Guest needs no managed profile; use `profiles guest APP [URL]`");
+            if matches!(mode, Mode::Guest | Mode::Relay) {
+                bail!(
+                    "{} needs no managed profile; use `profiles {} APP [URL]`",
+                    mode.label(),
+                    mode.name()
+                );
             }
             Ok(mode)
         };
@@ -110,10 +116,10 @@ impl Operation {
                     ProfileId::try_from(text(2)?.to_owned())?,
                     LaunchRequest::new(profile_mode(3)?, Some(text(4)?))?,
                 ),
-                (Some("guest"), 2 | 3) => Self::Guest(
+                (Some(mode @ ("guest" | "relay")), 2 | 3) => Self::InMemory(
                     PathBuf::from(&args[1]),
                     LaunchRequest::new(
-                        Mode::Guest,
+                        mode.parse()?,
                         if args.len() == 3 {
                             Some(text(2)?)
                         } else {
@@ -185,7 +191,7 @@ pub(super) fn execute(args: &[OsString]) -> Result<()> {
             report(&store.metadata(request.context("Missing metadata request")?)?)
         }
         Operation::Run(app, id, request) => store.launch(&id, &app, &request),
-        Operation::Guest(app, request) => store.launch_guest(&app, &request),
+        Operation::InMemory(app, request) => store.launch_in_memory(&app, &request),
         Operation::Import(app, label) => report(&store.import_preview(&label, &app)?),
         Operation::Backup(id) => report(&store.backup(&id)?),
         Operation::Restore(id, label) => report(&store.restore(&id, &label)?),
@@ -282,7 +288,7 @@ mod tests {
         .map(OsString::from);
         assert!(matches!(
             Operation::parse(&arguments).unwrap(),
-            Operation::Guest(_, _)
+            Operation::InMemory(_, _)
         ));
     }
 }

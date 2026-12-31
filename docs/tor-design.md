@@ -1,6 +1,7 @@
 # Browsing through Tor: design
 
-*Design from 31 December 2026, [reviewed](#decisions-from-the-review) the same day. Nothing here can be used yet.* It covers
+*Design from 31 December 2026, [reviewed](#decisions-from-the-review) the same day. Steps 1 to 6 are built, as the experimental
+[Relay profile](relay-profile.md). Levels and bridges are not.* It covers
 [#14](https://github.com/stainless-browser/stainless/issues/14): a mode that sends everything through the Tor network
 and also hides who you are, as far as a browser can.
 
@@ -197,8 +198,8 @@ behaving. In such a process:
 What macOS connects on behalf of the browser does not pass there. Such features are off in a Relay profile: the search for
 devices in the local network, signing in through macOS or Kerberos, and background downloads of components.
 
-Until the mode opens for users, downloads and links to other apps are blocked instead of asked for. A proxy from a policy
-leaves the profile without a network.
+Saving a whole page, a PDF or through the File System Access API is blocked, because these have no question of their own. A proxy
+from a policy leaves the profile without a network.
 
 **What still connects directly:** updates of Stainless and the lists of dangerous sites. They belong to no profile and
 carry nothing about it. They show that this address uses Stainless, not what a Relay profile does.
@@ -215,7 +216,7 @@ carry nothing about it. They show that this address uses Stainless, not what a R
 | Agents and developer interception | Refused |
 | [Firewall](firewall.md) | No own rules, because a site can notice them |
 | Settings | Only the level, bridges and an own Tor. They are the same each time it opens |
-| Audit log | Records that the mode was started, stopped or failed. Never a site, a bridge or a circuit |
+| Audit log | Nothing, as for Guest and Incognito: a record would show when you browse |
 
 ## What you see
 
@@ -225,8 +226,7 @@ carry nothing about it. They show that this address uses Stainless, not what a R
 - **New circuit for this site**, which reloads the page. It also ends what other tabs are loading at that moment.
 - **New identity**, which closes everything, starts a new empty profile and uses new circuits.
 - **A warning before you sign in**, once each time the mode is open: the site then knows who you are.
-- `.onion` in another profile: a page that offers to open it in a Relay profile. Today
-  Stainless has no special treatment of `.onion`, so such a name can reach the DNS server. **This fix is useful alone.**
+- `.onion` in another profile: a page that says that only a Relay profile opens it. No name lookup happens.
 
 **The name.** The Tor Project's [trademark rules](https://www.torproject.org/about/trademark/) do not allow "Tor" in the name of a
 product without permission, but allow a true description. Its onion logo needs permission too. So the mode is
@@ -283,12 +283,11 @@ Each step is a change of its own and useful or harmless alone.
 
 1. **`.onion` outside Tor** is refused before any lookup.
 2. **Helper** (done) with your own Tor, circuit labels and the stand-in for tests: [`components/tor`](../components/tor).
-3. **Closed profile** (done): its own process, with every row of [no way around it](#no-way-around-it) closed. Not reachable from
-   the app. The RAM disk comes with step 6, where the app starts it.
-4. **The same for everyone** (done): every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
+3. **Closed profile** (done): its own process, with every row of [no way around it](#no-way-around-it) closed.
+4. **The same for everyone** (done): every row of [the table](#the-same-for-everyone) with its test.
 5. **Tor in the app** (done): pin, signature check, sandbox, SBOM, state.
-6. **Opening it**: the menu entry, the sign, the notice, new circuit, new identity. **Only from here can anyone use it**, marked as
-   experimental.
+6. **Opening it** (done): the menu entry, the sign, the notice, new circuit, new identity. Marked as experimental. An own Tor
+   has no setting yet.
 7. **Levels**, then **bridges**, pasted ones first.
 
 A part of step 3 or 4 that cannot be closed stops step 6. It is not released with a gap that is only written down.

@@ -217,7 +217,10 @@ fn unavailable_modes_and_implicit_credential_transfers_cannot_be_launched() {
     for mode in Mode::ALL {
         let result = LaunchRequest::new(mode, None);
         assert_eq!(result.is_ok(), mode.policy().unavailable_reason.is_none());
-        if !matches!(mode, Mode::Standard | Mode::Incognito | Mode::Guest) {
+        if !matches!(
+            mode,
+            Mode::Standard | Mode::Incognito | Mode::Guest | Mode::Relay
+        ) {
             assert!(result.is_err(), "{mode:?} must remain unavailable");
         }
     }
@@ -230,7 +233,7 @@ fn unavailable_modes_and_implicit_credential_transfers_cannot_be_launched() {
         "--no-sandbox",
         "https://synthetic.invalid/\n--no-sandbox",
     ] {
-        for mode in [Mode::Standard, Mode::Incognito, Mode::Guest] {
+        for mode in [Mode::Standard, Mode::Incognito, Mode::Guest, Mode::Relay] {
             assert!(LaunchRequest::new(mode, Some(url)).is_err(), "{url}");
         }
     }
@@ -458,7 +461,7 @@ fn guest_keeps_its_whole_root_in_memory_and_erases_it_on_exit() {
     .unwrap();
     let app = synthetic_app(home.path(), &browser(2));
     let request = LaunchRequest::new(Mode::Guest, Some("https://synthetic.invalid/guest")).unwrap();
-    let error = store.launch_guest(&app, &request).unwrap_err();
+    let error = store.launch_in_memory(&app, &request).unwrap_err();
     assert!(format!("{error:#}").contains("managed Incognito enforcement"));
     let app = guest_app(home.path());
     let older = app.join("Contents/Info.plist");
@@ -467,7 +470,7 @@ fn guest_keeps_its_whole_root_in_memory_and_erases_it_on_exit() {
         .unwrap()
         .remove("StainlessManagedGuestVersion");
     plist::to_file_xml(&older, &info).unwrap();
-    let error = store.launch_guest(&app, &request).unwrap_err();
+    let error = store.launch_in_memory(&app, &request).unwrap_err();
     assert!(format!("{error:#}").contains("memory-only Guest version 1"));
     assert!(!guest_sessions(home.path()).exists());
     let app = guest_app(home.path());
@@ -482,7 +485,7 @@ fn guest_keeps_its_whole_root_in_memory_and_erases_it_on_exit() {
     .unwrap();
     let mut previous = None;
     for _ in 0..2 {
-        store.launch_guest(&app, &request).unwrap();
+        store.launch_in_memory(&app, &request).unwrap();
         let lines: Vec<String> = fs::read_to_string(&recording)
             .unwrap()
             .lines()
@@ -520,7 +523,7 @@ fn guest_keeps_its_whole_root_in_memory_and_erases_it_on_exit() {
     assert!(store.launch(&profile.id, &app, &request).is_err());
     fs::write(app.join("Contents/MacOS/Stainless"), b"#!/bin/sh\nexit 7\n").unwrap();
     assert!(
-        format!("{:#}", store.launch_guest(&app, &request).unwrap_err())
+        format!("{:#}", store.launch_in_memory(&app, &request).unwrap_err())
             .contains("exited unsuccessfully")
     );
     assert_eq!(guest_session_count(home.path()), 0);
@@ -528,8 +531,87 @@ fn guest_keeps_its_whole_root_in_memory_and_erases_it_on_exit() {
 }
 
 #[test]
+fn relay_starts_again_for_a_new_identity_and_keeps_only_the_folder_of_tor() {
+    use crate::memory::NEW_IDENTITY;
+    use crate::modes::{LaunchRequest, Mode};
+
+    let home = tempfile::tempdir().unwrap();
+    let store = Store::for_home(home.path()).unwrap();
+    let request = LaunchRequest::new(Mode::Relay, Some("https://synthetic.invalid/")).unwrap();
+    // Has Guest, but not Relay.
+    let app = guest_app(home.path());
+    let error = store.launch_in_memory(&app, &request).unwrap_err();
+    assert!(format!("{error:#}").contains("Relay version 1"));
+
+    let info_path = app.join("Contents/Info.plist");
+    let mut info = plist::Value::from_file(&info_path).unwrap();
+    info.as_dictionary_mut()
+        .unwrap()
+        .insert("StainlessManagedRelayVersion".into(), 1.into());
+    plist::to_file_xml(&info_path, &info).unwrap();
+    let recording = home.path().join("relay-recording");
+    let browser = |after: &str| {
+        fs::write(
+            app.join("Contents/MacOS/Stainless"),
+            format!(
+                "#!/bin/sh\nset -eu\ndata=\"${{1#--user-data-dir=}}\"\ntest -z \"$(ls -A \"$data\")\"\nprintf '%s ' \"$@\" >> '{0}'\necho >> '{0}'\n{after}\n",
+                recording.display()
+            ),
+        )
+        .unwrap();
+    };
+    // Asks once: the second one finds the state that Tor keeps.
+    browser(&format!(
+        "tor=\"${{7#--stainless-relay-tor-data=}}\"\nif ! test -e \"$tor/state\"; then touch \"$tor/state\" \"$data/{NEW_IDENTITY}\"; fi"
+    ));
+    store.launch_in_memory(&app, &request).unwrap();
+    let recorded = fs::read_to_string(&recording).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines.len(), 2, "{recorded}");
+    let root = |line: &str| line.split(" --disk-cache-dir=").next().unwrap().to_owned();
+    assert_ne!(root(lines[0]), root(lines[1]));
+    let sessions = home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Library/Application Support/Stainless Profiles/relay");
+    for line in &lines {
+        assert!(line.contains(
+            " --stainless-managed-mode=relay --incognito --disable-extensions --no-first-run "
+        ));
+        assert!(line.contains(&format!(
+            "--stainless-relay-tor-data={}",
+            sessions.join("tor").display()
+        )));
+    }
+    assert!(lines[0].contains("https://synthetic.invalid/"));
+    assert!(!lines[1].contains("synthetic.invalid"));
+    let left = || {
+        let mut names: Vec<_> = fs::read_dir(&sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(left(), ["open.lock", "sessions.lock", "tor"]);
+
+    // A crash is not a wish for a new identity.
+    browser(&format!("touch \"$data/{NEW_IDENTITY}\"\nexit 7"));
+    assert!(store.launch_in_memory(&app, &request).is_err());
+    assert_eq!(fs::read_to_string(&recording).unwrap().lines().count(), 3);
+    assert_eq!(left(), ["open.lock", "sessions.lock", "tor"]);
+
+    // Only one at a time.
+    let open = crate::files::open_lock(&sessions.join("open.lock")).unwrap();
+    open.try_lock_exclusive().unwrap();
+    let error = store.launch_in_memory(&app, &request).unwrap_err();
+    assert!(format!("{error:#}").contains("already open"), "{error:#}");
+}
+
+#[test]
 fn guest_ejects_volumes_left_by_a_dead_supervisor_but_keeps_possibly_live_ones() {
-    use crate::guest::RamVolume;
+    use crate::memory::RamVolume;
     use crate::modes::{LaunchRequest, Mode};
 
     let home = tempfile::tempdir().unwrap();
@@ -561,7 +643,7 @@ fn guest_ejects_volumes_left_by_a_dead_supervisor_but_keeps_possibly_live_ones()
     )
     .unwrap();
     store
-        .launch_guest(&app, &LaunchRequest::new(Mode::Guest, None).unwrap())
+        .launch_in_memory(&app, &LaunchRequest::new(Mode::Guest, None).unwrap())
         .unwrap();
     assert!(
         !stale.exists(),
@@ -592,7 +674,7 @@ fn guest_keeps_its_volume_while_a_relaunched_browser_still_uses_it() {
     )
     .unwrap();
     let request = LaunchRequest::new(Mode::Guest, None).unwrap();
-    let error = format!("{:#}", store.launch_guest(&app, &request).unwrap_err());
+    let error = format!("{:#}", store.launch_in_memory(&app, &request).unwrap_err());
     assert!(error.contains("still uses the RAM disk"), "{error}");
     let sessions = guest_sessions(home.path());
     let session = fs::read_dir(&sessions)
@@ -609,7 +691,7 @@ fn guest_keeps_its_volume_while_a_relaunched_browser_still_uses_it() {
     assert!(volume.join("data/SingletonLock").symlink_metadata().is_ok());
     let pid: i32 = fs::read_to_string(&survivor).unwrap().parse().unwrap();
     fs::write(app.join("Contents/MacOS/Stainless"), b"#!/bin/sh\nexit 0\n").unwrap();
-    store.launch_guest(&app, &request).unwrap();
+    store.launch_in_memory(&app, &request).unwrap();
     assert!(
         volume.join("data").exists(),
         "a live browser keeps its volume"
@@ -621,7 +703,7 @@ fn guest_keeps_its_volume_while_a_relaunched_browser_still_uses_it() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    store.launch_guest(&app, &request).unwrap();
+    store.launch_in_memory(&app, &request).unwrap();
     assert!(!session.exists());
     assert_eq!(guest_session_count(home.path()), 0);
 }
