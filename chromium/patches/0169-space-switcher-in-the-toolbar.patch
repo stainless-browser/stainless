@@ -1,0 +1,1009 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 3f7c5f41a9c7ee7a98c17d566c303b1bba91b437..1e58cce92f871f4df53847e4032fca59bd0d3c37 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4080,6 +4080,39 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_SPACE_NONE" desc="Spaces: named windows of a profile." translateable="false">
+         There is no other space yet. A space is a window with a name. Use New Space to open one.
+       </message>
++      <message name="IDS_STAINLESS_SPACE_MOVE_MENU" desc="Spaces: named windows of a profile." translateable="false">
++        Move Tab to a Space...
++      </message>
++      <message name="IDS_STAINLESS_SPACE_EDIT_MENU" desc="Spaces: named windows of a profile." translateable="false">
++        Name and Icon of This Window...
++      </message>
++      <message name="IDS_STAINLESS_SPACE_MOVE_TITLE" desc="Spaces: named windows of a profile." translateable="false">
++        Move the selected tabs to a space
++      </message>
++      <message name="IDS_STAINLESS_SPACE_MOVE" desc="Spaces: named windows of a profile." translateable="false">
++        Move
++      </message>
++      <message name="IDS_STAINLESS_SPACE_EDIT_TITLE" desc="Spaces: named windows of a profile." translateable="false">
++        Name and icon of this window
++      </message>
++      <message name="IDS_STAINLESS_SPACE_SAVE" desc="Spaces: named windows of a profile." translateable="false">
++        Save
++      </message>
++      <message name="IDS_STAINLESS_SPACE_ICON" desc="Spaces: named windows of a profile." translateable="false">
++        Icon
++      </message>
++      <message name="IDS_STAINLESS_SPACE_ICON_NONE" desc="Spaces: named windows of a profile." translateable="false">
++        None
++      </message>
++      <message name="IDS_STAINLESS_SPACES_BUTTON" desc="Spaces: named windows of a profile." translateable="false">
++        Spaces
++      </message>
++      <message name="IDS_STAINLESS_SPACES_BUTTON_NONE_TOOLTIP" desc="Spaces: named windows of a profile." translateable="false">
++        Switch space
++      </message>
++      <message name="IDS_STAINLESS_SPACES_BUTTON_TOOLTIP" desc="Spaces: named windows of a profile." translateable="false">
++        Space <ph name="NAME">$1<ex>Work</ex></ph>. Switch space
++      </message>
+       <message name="IDS_STAINLESS_VAULT_MENU" desc="Opens the page of the encrypted vault." translateable="false">
+         Vault
+       </message>
+diff --git a/chrome/browser/stainless_spaces/BUILD.gn b/chrome/browser/stainless_spaces/BUILD.gn
+index 432da24b258fa01928e72843dc09b0b220367c8f..7cc2a104c7be2b43004a10fc626a1b41ff8ef706 100644
+--- a/chrome/browser/stainless_spaces/BUILD.gn
++++ b/chrome/browser/stainless_spaces/BUILD.gn
+@@ -9,6 +9,7 @@ source_set("stainless_spaces") {
+     "//base",
+     "//components/sessions",
+   ]
++  deps = [ "//third_party/icu" ]
+ }
+ 
+ source_set("unit_tests") {
+@@ -17,6 +18,7 @@ source_set("unit_tests") {
+   deps = [
+     ":stainless_spaces",
+     "//base",
++    "//base/test:test_support",
+     "//components/sessions",
+     "//testing/gmock",
+     "//testing/gtest",
+diff --git a/chrome/browser/stainless_spaces/spaces.cc b/chrome/browser/stainless_spaces/spaces.cc
+index 7da1811ffee0fa74b8f31b70157f6b6df84c495a..9b36f5847d3659e99b9ce6f562bbd2b4223f1baa 100644
+--- a/chrome/browser/stainless_spaces/spaces.cc
++++ b/chrome/browser/stainless_spaces/spaces.cc
+@@ -4,9 +4,76 @@
+ 
+ #include <algorithm>
+ 
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversion_utils.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "components/sessions/core/tab_restore_types.h"
++#include "third_party/icu/source/common/unicode/uchar.h"
+ 
+ namespace stainless_spaces {
++namespace {
++
++// Longer than any emoji that is made of several.
++constexpr size_t kMaxIconBytes = 40;
++
++base::RepeatingClosureList& NamesCallbacks() {
++  static base::NoDestructor<base::RepeatingClosureList> callbacks;
++  return *callbacks;
++}
++
++// Whether `text` starts with a pictogram or a flag and has no letters or
++// digits.
++bool IsIcon(const std::string& text) {
++  if (text.empty() || text.size() > kMaxIconBytes) {
++    return false;
++  }
++  for (size_t i = 0; i < text.size(); ++i) {
++    const size_t start = i;
++    base_icu::UChar32 c;
++    if (!base::ReadUnicodeCharacter(text, &i, &c) || u_isalnum(c) ||
++        (start == 0 && !u_hasBinaryProperty(c, UCHAR_EXTENDED_PICTOGRAPHIC) &&
++         !u_hasBinaryProperty(c, UCHAR_REGIONAL_INDICATOR))) {
++      return false;
++    }
++  }
++  return true;
++}
++
++}  // namespace
++
++SpaceName ParseName(const std::string& name) {
++  const size_t end = name.find(' ');
++  if (end != std::string::npos && IsIcon(name.substr(0, end))) {
++    std::string text(
++        base::TrimWhitespaceASCII(name.substr(end), base::TRIM_ALL));
++    if (!text.empty()) {
++      return {.icon = name.substr(0, end), .text = std::move(text)};
++    }
++  }
++  return {.text = name};
++}
++
++std::string FormatName(const SpaceName& name) {
++  return name.icon.empty() || name.text.empty()
++             ? name.text
++             : base::StrCat({name.icon, " ", name.text});
++}
++
++base::CallbackListSubscription AddNamesCallback(
++    base::RepeatingClosure callback) {
++  return NamesCallbacks().Add(std::move(callback));
++}
++
++void NotifyNamesChanged() {
++  // A window that opens or closes is not in the list of windows yet, or still.
++  if (base::SingleThreadTaskRunner::HasCurrentDefault()) {
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce([] { NamesCallbacks().Notify(); }));
++  }
++}
+ 
+ std::vector<Space> ListSpaces(
+     std::vector<Space> spaces,
+@@ -22,7 +89,10 @@ std::vector<Space> ListSpaces(
+     }
+     const std::string& name =
+         static_cast<const sessions::tab_restore::Window&>(*entry).user_title;
+-    if (!name.empty() && !std::ranges::contains(spaces, name, &Space::name)) {
++    const auto has_name = [&](const Space& space) {
++      return ParseName(space.name).text == ParseName(name).text;
++    };
++    if (!name.empty() && std::ranges::none_of(spaces, has_name)) {
+       spaces.push_back({.name = name, .id = entry->id, .open = false});
+     }
+   }
+diff --git a/chrome/browser/stainless_spaces/spaces.h b/chrome/browser/stainless_spaces/spaces.h
+index 1f5fa82c6246b442a13cdd82d685398a187a8498..27acf90eef7e16ca239942f711ca93e06985bf2d 100644
+--- a/chrome/browser/stainless_spaces/spaces.h
++++ b/chrome/browser/stainless_spaces/spaces.h
+@@ -7,6 +7,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
+ #include "components/sessions/core/session_id.h"
+ #include "components/sessions/core/tab_restore_service.h"
+ 
+@@ -22,9 +24,26 @@ struct Space {
+   bool operator==(const Space&) const = default;
+ };
+ 
++// The name of a space can start with an emoji and a space character. That emoji
++// is its icon, so it is kept and restored wherever the name is.
++struct SpaceName {
++  std::string icon;
++  std::string text;
++
++  bool operator==(const SpaceName&) const = default;
++};
++SpaceName ParseName(const std::string& name);
++std::string FormatName(const SpaceName& name);
++
++// Runs `callback` after a window got another name, or a named one opened or
++// closed.
++base::CallbackListSubscription AddNamesCallback(
++    base::RepeatingClosure callback);
++void NotifyNamesChanged();
++
+ // The open spaces in the order they were opened, then the closed ones, the
+ // latest first. Of closed spaces with the same name, only the latest counts,
+-// and none if a space with that name is open.
++// and none if a space with that name is open. Icons make no difference.
+ std::vector<Space> ListSpaces(
+     std::vector<Space> open,
+     const sessions::TabRestoreService::Entries* closed);
+diff --git a/chrome/browser/stainless_spaces/spaces_unittest.cc b/chrome/browser/stainless_spaces/spaces_unittest.cc
+index 8e1f61f5db0e4b3818d8275924c8434ef760e165..dbf773d3c655b31211cf62f3add96b391189b594 100644
+--- a/chrome/browser/stainless_spaces/spaces_unittest.cc
++++ b/chrome/browser/stainless_spaces/spaces_unittest.cc
+@@ -44,6 +44,31 @@ TEST(StainlessSpacesTest, ClosedSpacesFollowOncePerName) {
+                           Space{"Travel", travel, /*open=*/false}));
+ }
+ 
++TEST(StainlessSpacesTest, AnIconMakesNoOtherSpace) {
++  sessions::TabRestoreService::Entries closed;
++  closed.push_back(ClosedWindow("\U0001F4BC Work"));
++  EXPECT_THAT(ListSpaces({{"Work", Id(1)}}, &closed),
++              ElementsAre(Space{"Work", Id(1)}));
++}
++
++TEST(StainlessSpacesTest, AnEmojiInFrontIsTheIcon) {
++  const std::string family = "\U0001F468\u200D\U0001F469\u200D\U0001F467";
++  for (const std::string& icon :
++       {std::string("\U0001F4BC"), family, std::string("\u2708\uFE0F"),
++        std::string("\U0001F1EE\U0001F1F9")}) {
++    const std::string name = icon + " Work trip";
++    EXPECT_EQ(ParseName(name), (SpaceName{icon, "Work trip"}));
++    EXPECT_EQ(FormatName(ParseName(name)), name);
++  }
++  for (const std::string name :
++       {"", "Work", "Work trip", "1 Work", "- Work", "\U0001F4BC",
++        "\U0001F4BC ", "\U0001F4BCa Work", "\xFF Work"}) {
++    EXPECT_EQ(ParseName(name), (SpaceName{"", name}));
++  }
++  // Without a name the window is no space.
++  EXPECT_EQ(FormatName({.icon = "\U0001F4BC"}), "");
++}
++
+ TEST(StainlessSpacesTest, NextStartsOverAndSkipsClosedSpaces) {
+   const std::vector<Space> spaces = {
+       {"Work", Id(1)}, {"Travel", Id(3)}, {"Old", Id(9), /*open=*/false}};
+diff --git a/chrome/browser/ui/views/BUILD.gn b/chrome/browser/ui/views/BUILD.gn
+index 1a2f1d63217e09adfe861f51678ab1051205b486..780d5de5c760cac6c6b35e02cbef557a534b14c3 100644
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -173,7 +173,6 @@ source_set("browser_commands_views") {
+       "stainless_site_compatibility_view.cc",
+       "stainless_site_compatibility_view.h",
+       "stainless_spaces_prompt.cc",
+-      "stainless_spaces_prompt.h",
+       "stainless_summary_view.cc",
+       "stainless_summary_view.h",
+       "stainless_translation_view.cc",
+@@ -197,6 +196,7 @@ source_set("browser_commands_views") {
+       "//chrome/browser/stainless_vault",
+       "//chrome/browser/ui:singleton_tabs",
+       "//chrome/browser/ui/dialogs:browser_dialogs",
++      "//chrome/browser/ui/views/stainless_spaces",
+       "//chrome/browser/ui/window_metadata",
+       "//chrome/browser/stainless_settings",
+       "//chrome/browser/stainless_threats:prefs",
+diff --git a/chrome/browser/ui/views/stainless_spaces/BUILD.gn b/chrome/browser/ui/views/stainless_spaces/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..42e54607da11cab20c0f2ffc4c718ec3ba081050
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_spaces/BUILD.gn
+@@ -0,0 +1,37 @@
++# Copyright 2026 Synctune Open
++
++assert(is_mac)
++
++source_set("stainless_spaces") {
++  public = [
++    "space_commands.h",
++    "spaces_button.h",
++  ]
++  sources = [ "spaces_button.cc" ]
++  public_deps = [
++    "//base",
++    "//chrome/browser/stainless_spaces",
++    "//chrome/browser/ui/views/toolbar:toolbar_button",
++    "//components/sessions",
++    "//ui/base",
++    "//ui/menus",
++  ]
++  deps = [
++    "//chrome/app:branded_strings",
++    "//ui/gfx",
++    "//ui/views",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "spaces_button_unittest.cc" ]
++  deps = [
++    ":stainless_spaces",
++    "//base/test:test_support",
++    "//chrome/test:test_support",
++    "//testing/gmock",
++    "//ui/menus",
++    "//ui/views:test_support",
++  ]
++}
+diff --git a/chrome/browser/ui/views/stainless_spaces/spaces_button.cc b/chrome/browser/ui/views/stainless_spaces/spaces_button.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a29e2ef3d0394ccfc927d7db595c0868fdcbab29
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_spaces/spaces_button.cc
+@@ -0,0 +1,128 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/views/stainless_spaces/spaces_button.h"
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/grit/branded_strings.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/gfx/text_elider.h"
++#include "ui/views/accessibility/view_accessibility.h"
++
++namespace stainless_spaces {
++namespace {
++
++// The spaces follow after these.
++enum Command { kNew, kThisWindow, kMoveTabs, kFirstSpace };
++
++// Longer names would push the address bar away.
++constexpr size_t kMaxLength = 24;
++
++}  // namespace
++
++SpacesButton::SpacesButton(SessionID window,
++                           GetSpaces get_spaces,
++                           Switch switch_to,
++                           Prompt prompt)
++    : ToolbarButton(PressedCallback(),
++                    std::make_unique<ui::SimpleMenuModel>(this),
++                    /*tab_strip_model=*/nullptr,
++                    /*trigger_menu_on_long_press=*/false),
++      window_(window),
++      get_spaces_(std::move(get_spaces)),
++      switch_to_(std::move(switch_to)),
++      prompt_(std::move(prompt)),
++      menu_(static_cast<ui::SimpleMenuModel*>(menu_model())),
++      subscription_(AddNamesCallback(
++          base::BindRepeating(&SpacesButton::Update, base::Unretained(this)))) {
++  SetCallback(base::BindRepeating(&SpacesButton::ShowDropDownMenu,
++                                  base::Unretained(this),
++                                  ui::mojom::MenuSourceType::kNone));
++  Update();
++}
++
++SpacesButton::~SpacesButton() {
++  menu_ = nullptr;
++}
++
++bool SpacesButton::IsCommandIdChecked(int command_id) const {
++  return command_id >= kFirstSpace &&
++         IsThisWindow(spaces_[command_id - kFirstSpace]);
++}
++
++void SpacesButton::ExecuteCommand(int command_id, int event_flags) {
++  switch (command_id) {
++    case kNew:
++      return prompt_.Run(stainless::SpacePrompt::kNew);
++    case kThisWindow:
++      return prompt_.Run(stainless::SpacePrompt::kThisWindow);
++    case kMoveTabs:
++      return prompt_.Run(stainless::SpacePrompt::kMoveTabs);
++  }
++  if (const Space space = spaces_[command_id - kFirstSpace];
++      !IsThisWindow(space)) {
++    switch_to_.Run(space);
++  }
++}
++
++void SpacesButton::UpdateMenu() {
++  spaces_ = get_spaces_.Run();
++  menu_->Clear();
++  for (size_t i = 0; i < spaces_.size(); ++i) {
++    const std::u16string name = base::UTF8ToUTF16(spaces_[i].name);
++    menu_->AddCheckItem(
++        kFirstSpace + i,
++        spaces_[i].open
++            ? name
++            : l10n_util::GetStringFUTF16(IDS_STAINLESS_SPACE_CLOSED, name));
++  }
++  menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_->AddItemWithStringId(kNew, IDS_STAINLESS_SPACE_NEW_MENU);
++  menu_->AddItemWithStringId(kMoveTabs, IDS_STAINLESS_SPACE_MOVE_MENU);
++  menu_->AddItemWithStringId(kThisWindow, IDS_STAINLESS_SPACE_EDIT_MENU);
++}
++
++void SpacesButton::ShowDropDownMenu(ui::mojom::MenuSourceType source_type) {
++  UpdateMenu();
++  ToolbarButton::ShowDropDownMenu(source_type);
++}
++
++void SpacesButton::Update() {
++  const std::vector<Space> spaces = get_spaces_.Run();
++  const auto current = std::ranges::find_if(
++      spaces, [&](const Space& space) { return IsThisWindow(space); });
++  SetVisible(!spaces.empty());
++  const std::u16string name = current == spaces.end()
++                                  ? std::u16string()
++                                  : base::UTF8ToUTF16(current->name);
++  SetHighlight(
++      name.empty()
++          ? l10n_util::GetStringUTF16(IDS_STAINLESS_SPACES_BUTTON)
++          : gfx::TruncateString(name, kMaxLength, gfx::CHARACTER_BREAK),
++      std::nullopt);
++  const std::u16string tooltip =
++      name.empty()
++          ? l10n_util::GetStringUTF16(IDS_STAINLESS_SPACES_BUTTON_NONE_TOOLTIP)
++          : l10n_util::GetStringFUTF16(IDS_STAINLESS_SPACES_BUTTON_TOOLTIP,
++                                       name);
++  SetTooltipText(tooltip);
++  GetViewAccessibility().SetName(tooltip);
++  PreferredSizeChanged();
++}
++
++bool SpacesButton::IsThisWindow(const Space& space) const {
++  return space.open && space.id == window_;
++}
++
++BEGIN_METADATA(SpacesButton)
++END_METADATA
++
++}  // namespace stainless_spaces
+diff --git a/chrome/browser/ui/views/stainless_spaces/spaces_button.h b/chrome/browser/ui/views/stainless_spaces/spaces_button.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9287a6cff0b729454a693307badcf65f482ca42
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_spaces/spaces_button.h
+@@ -0,0 +1,66 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_SPACES_BUTTON_H_
++#define CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_SPACES_BUTTON_H_
++
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "chrome/browser/stainless_spaces/spaces.h"
++#include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_button.h"
++#include "components/sessions/core/session_id.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/menus/simple_menu_model.h"
++
++namespace stainless_spaces {
++
++// Says in the toolbar which space the window is, and switches to the others.
++// Hidden as long as the profile has no space.
++class SpacesButton final : public ToolbarButton,
++                           public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(SpacesButton, ToolbarButton)
++
++ public:
++  using GetSpaces = base::RepeatingCallback<std::vector<Space>()>;
++  using Switch = base::RepeatingCallback<void(const Space&)>;
++  using Prompt = base::RepeatingCallback<void(stainless::SpacePrompt)>;
++
++  // `window` is the one with this button.
++  SpacesButton(SessionID window,
++               GetSpaces get_spaces,
++               Switch switch_to,
++               Prompt prompt);
++  SpacesButton(const SpacesButton&) = delete;
++  SpacesButton& operator=(const SpacesButton&) = delete;
++  ~SpacesButton() override;
++
++  // ui::SimpleMenuModel::Delegate:
++  bool IsCommandIdChecked(int command_id) const override;
++  void ExecuteCommand(int command_id, int event_flags) override;
++
++  // Fills the menu with the spaces there are now.
++  void UpdateMenu();
++
++ private:
++  // ToolbarButton:
++  void ShowDropDownMenu(ui::mojom::MenuSourceType source_type) override;
++
++  void Update();
++  bool IsThisWindow(const Space& space) const;
++
++  const SessionID window_;
++  const GetSpaces get_spaces_;
++  const Switch switch_to_;
++  const Prompt prompt_;
++  raw_ptr<ui::SimpleMenuModel> menu_;
++  // The ones in the menu.
++  std::vector<Space> spaces_;
++  const base::CallbackListSubscription subscription_;
++};
++
++}  // namespace stainless_spaces
++
++#endif  // CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_SPACES_BUTTON_H_
+diff --git a/chrome/browser/ui/views/stainless_spaces/spaces_button_unittest.cc b/chrome/browser/ui/views/stainless_spaces/spaces_button_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c90d14cabcd3ead5920ab97315f15539abfb2221
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_spaces/spaces_button_unittest.cc
+@@ -0,0 +1,94 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/views/stainless_spaces/spaces_button.h"
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/test/bind.h"
++#include "base/test/mock_callback.h"
++#include "base/test/run_until.h"
++#include "chrome/test/views/chrome_views_test_base.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "ui/views/accessibility/view_accessibility.h"
++
++namespace stainless_spaces {
++namespace {
++
++const SessionID kThis = SessionID::FromSerializedValue(1);
++const SessionID kOther = SessionID::FromSerializedValue(2);
++const SessionID kClosed = SessionID::FromSerializedValue(3);
++
++// The button is in no window, so these tests show none.
++class StainlessSpacesButtonTest : public ChromeViewsTestBase {
++ protected:
++  void Show() {
++    button_ = std::make_unique<SpacesButton>(
++        kThis, base::BindLambdaForTesting([&] { return spaces_; }),
++        switch_to_.Get(), prompt_.Get());
++  }
++
++  void TearDown() override {
++    button_.reset();
++    ChromeViewsTestBase::TearDown();
++  }
++
++  std::vector<Space> spaces_;
++  testing::StrictMock<base::MockRepeatingCallback<void(const Space&)>>
++      switch_to_;
++  testing::StrictMock<base::MockRepeatingCallback<void(stainless::SpacePrompt)>>
++      prompt_;
++  std::unique_ptr<SpacesButton> button_;
++};
++
++TEST_F(StainlessSpacesButtonTest, ShowsTheSpaceOfTheWindow) {
++  Show();
++  EXPECT_FALSE(button_->GetVisible());
++
++  spaces_ = {{.name = "Travel", .id = kOther}};
++  NotifyNamesChanged();
++  ASSERT_TRUE(base::test::RunUntil([&] { return button_->GetVisible(); }));
++  EXPECT_EQ(button_->GetText(), u"Spaces");
++
++  spaces_.push_back({.name = "\U0001F4BC Work", .id = kThis});
++  NotifyNamesChanged();
++  ASSERT_TRUE(base::test::RunUntil(
++      [&] { return button_->GetText() == u"\U0001F4BC Work"; }));
++  EXPECT_EQ(button_->GetViewAccessibility().GetCachedName(),
++            u"Space \U0001F4BC Work. Switch space");
++
++  spaces_[1].name = std::string(100, 'a');
++  NotifyNamesChanged();
++  EXPECT_TRUE(base::test::RunUntil([&] {
++    return button_->GetText() == std::u16string(23, u'a') + u"\u2026";
++  }));
++}
++
++TEST_F(StainlessSpacesButtonTest, SwitchesAndAsks) {
++  spaces_ = {{.name = "Work", .id = kThis},
++             {.name = "Travel", .id = kOther},
++             {.name = "Old", .id = kClosed, .open = false}};
++  Show();
++  button_->UpdateMenu();
++  ui::MenuModel* const menu = button_->menu_model();
++  ASSERT_EQ(menu->GetItemCount(), 7u);
++  EXPECT_EQ(menu->GetLabelAt(2), u"Old (closed)");
++  EXPECT_TRUE(menu->IsItemCheckedAt(0));
++  EXPECT_FALSE(menu->IsItemCheckedAt(1));
++
++  menu->ActivatedAt(0);
++  EXPECT_CALL(switch_to_, Run(spaces_[1]));
++  menu->ActivatedAt(1);
++  EXPECT_CALL(switch_to_, Run(spaces_[2]));
++  menu->ActivatedAt(2);
++  EXPECT_CALL(prompt_, Run(stainless::SpacePrompt::kNew));
++  menu->ActivatedAt(4);
++  EXPECT_CALL(prompt_, Run(stainless::SpacePrompt::kMoveTabs));
++  menu->ActivatedAt(5);
++  EXPECT_CALL(prompt_, Run(stainless::SpacePrompt::kThisWindow));
++  menu->ActivatedAt(6);
++}
++
++}  // namespace
++}  // namespace stainless_spaces
+diff --git a/chrome/browser/ui/views/stainless_spaces_browsertest.cc b/chrome/browser/ui/views/stainless_spaces_browsertest.cc
+index b8f6ef1968f1befb84a85520c560c31330907c37..1cdd57e4c19936edb0d67d730d6faae4bb996068 100644
+--- a/chrome/browser/ui/views/stainless_spaces_browsertest.cc
++++ b/chrome/browser/ui/views/stainless_spaces_browsertest.cc
+@@ -11,7 +11,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+-#include "chrome/browser/ui/views/stainless_spaces_prompt.h"
++#include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
+ #include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
+ #include "chrome/test/base/in_process_browser_test.h"
+ #include "chrome/test/base/ui_test_utils.h"
+@@ -85,6 +85,23 @@ IN_PROC_BROWSER_TEST_F(StainlessSpacesBrowserTest, ClosedSpaceComesBack) {
+   EXPECT_EQ(std::vector<std::string>{"Work"}, Names(browser()));
+ }
+ 
++IN_PROC_BROWSER_TEST_F(StainlessSpacesBrowserTest, TabsMoveToASpace) {
++  stainless::OpenSpace(browser(), "Work");
++  BrowserWindowInterface* work = Window("Work");
++  ASSERT_TRUE(work);
++  chrome::NewTab(browser(), NewTabTypes::kNoUserAction);
++  chrome::NewTab(browser(), NewTabTypes::kNoUserAction);
++  ASSERT_EQ(3, browser()->GetTabStripModel()->count());
++  // The icon makes no other space.
++  stainless::MoveTabsToSpace(browser(), "\U0001F4BC Work");
++  EXPECT_EQ(2, work->GetTabStripModel()->count());
++  stainless::MoveTabsToSpace(browser(), "Travel");
++  BrowserWindowInterface* travel = Window("Travel");
++  ASSERT_TRUE(travel);
++  EXPECT_EQ(1, travel->GetTabStripModel()->count());
++  EXPECT_EQ(1, browser()->GetTabStripModel()->count());
++}
++
+ IN_PROC_BROWSER_TEST_F(StainlessSpacesBrowserTest, IncognitoHasItsOwnSpaces) {
+   stainless::OpenSpace(browser(), "Work");
+   BrowserWindowInterface* incognito = CreateIncognitoBrowser();
+diff --git a/chrome/browser/ui/views/stainless_spaces_prompt.cc b/chrome/browser/ui/views/stainless_spaces_prompt.cc
+index 1a455282892ec3ef3570aead2733a51ffbfb493d..2695dc6828dd5da1472e6ce3de35c2e57ee85464 100644
+--- a/chrome/browser/ui/views/stainless_spaces_prompt.cc
++++ b/chrome/browser/ui/views/stainless_spaces_prompt.cc
+@@ -1,11 +1,12 @@
+ // Copyright 2026 Synctune Open
+ 
+-#include "chrome/browser/ui/views/stainless_spaces_prompt.h"
+-
+ #include <algorithm>
++#include <array>
+ #include <memory>
+ #include <optional>
++#include <string>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+@@ -22,6 +23,8 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/dialogs/browser_dialogs.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
+ #include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
+ #include "chrome/common/stainless_switches.h"
+ #include "chrome/grit/branded_strings.h"
+@@ -36,10 +39,18 @@
+ 
+ namespace {
+ 
++using stainless::SpacePrompt;
+ using stainless_spaces::Space;
++using stainless_spaces::SpaceName;
+ 
+ DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kSpaceNameFieldId);
+ DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kSpaceListFieldId);
++DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kSpaceIconFieldId);
++
++// Work, home, travel, shopping, study, money, health, music, games, code.
++constexpr auto kIcons = std::to_array<const char*>(
++    {"\U0001F4BC", "\U0001F3E0", "\u2708\uFE0F", "\U0001F6D2", "\U0001F4DA",
++     "\U0001F4B0", "\U0001FA7A", "\U0001F3B5", "\U0001F3AE", "\U0001F4BB"});
+ 
+ // Safe Mode reopens nothing, so it also offers no closed spaces.
+ sessions::TabRestoreService* GetClosedWindows(BrowserWindowInterface* browser) {
+@@ -99,14 +110,58 @@ class ClosedWindowsLoader : public sessions::TabRestoreServiceObserver {
+       observation_{this};
+ };
+ 
+-void OpenTypedSpace(base::WeakPtr<BrowserWindowInterface> browser,
+-                    ui::DialogModel* dialog) {
+-  const std::u16string name(base::TrimWhitespace(
+-      dialog->GetTextfieldByUniqueId(kSpaceNameFieldId)->text(),
+-      base::TRIM_ALL));
+-  if (browser && !name.empty()) {
+-    stainless::OpenSpace(browser.get(), base::UTF16ToUTF8(name));
++class IconModel : public ui::SimpleComboboxModel {
++ public:
++  IconModel(std::vector<Item> items, size_t selected)
++      : SimpleComboboxModel(std::move(items)), selected_(selected) {}
++
++  // ui::ComboboxModel:
++  std::optional<size_t> GetDefaultIndex() const override { return selected_; }
++
++ private:
++  const size_t selected_;
++};
++
++// `icons` are the ones in the dialog.
++void UsePromptedName(base::WeakPtr<BrowserWindowInterface> browser,
++                     SpacePrompt prompt,
++                     const std::vector<std::string>& icons,
++                     ui::DialogModel* dialog) {
++  if (!browser || browser->IsDeleteScheduled()) {
++    return;
++  }
++  SpaceName name{.text = base::UTF16ToUTF8(base::TrimWhitespace(
++                     dialog->GetTextfieldByUniqueId(kSpaceNameFieldId)->text(),
++                     base::TRIM_ALL))};
++  // The first choice is to have none, so a typed one stays.
++  if (const size_t icon =
++          dialog->GetComboboxByUniqueId(kSpaceIconFieldId)->selected_index();
++      icon > 0 && icon < icons.size()) {
++    name = stainless_spaces::ParseName(name.text);
++    name.icon = icons[icon];
+   }
++  const std::string formatted = stainless_spaces::FormatName(name);
++  if (prompt == SpacePrompt::kThisWindow) {
++    WindowMetadataController::From(browser.get())
++        ->SetWindowUserTitle(formatted);
++  } else if (formatted.empty()) {
++    return;
++  } else if (prompt == SpacePrompt::kMoveTabs) {
++    stainless::MoveTabsToSpace(browser.get(), formatted);
++  } else {
++    stainless::OpenSpace(browser.get(), formatted);
++  }
++}
++
++std::optional<Space> FindSpace(BrowserWindowInterface* browser,
++                               const std::string& name) {
++  const std::string text = stainless_spaces::ParseName(name).text;
++  for (const Space& space : stainless::GetSpaces(browser)) {
++    if (stainless_spaces::ParseName(space.name).text == text) {
++      return space;
++    }
++  }
++  return std::nullopt;
+ }
+ 
+ void SwitchToChosenSpace(base::WeakPtr<BrowserWindowInterface> browser,
+@@ -205,9 +260,7 @@ bool SwitchToSpace(BrowserWindowInterface* browser, const Space& space) {
+ }
+ 
+ void OpenSpace(BrowserWindowInterface* browser, const std::string& name) {
+-  const std::vector<Space> spaces = GetSpaces(browser);
+-  if (auto space = std::ranges::find(spaces, name, &Space::name);
+-      space != spaces.end()) {
++  if (const std::optional<Space> space = FindSpace(browser, name)) {
+     SwitchToSpace(browser, *space);
+     return;
+   }
+@@ -220,24 +273,89 @@ void OpenSpace(BrowserWindowInterface* browser, const std::string& name) {
+   WindowMetadataController::From(window)->SetWindowUserTitle(name);
+ }
+ 
+-}  // namespace stainless
+-
+-namespace chrome {
++void MoveTabsToSpace(BrowserWindowInterface* browser, const std::string& name) {
++  TabStripModel* const strip = browser->GetTabStripModel();
++  tabs::TabInterface* const active = strip->GetActiveTab();
++  if (!active) {
++    return;
++  }
++  std::vector<int> tabs;
++  for (int i = 0; i < strip->count(); ++i) {
++    if (strip->IsTabSelected(i)) {
++      tabs.push_back(i);
++    }
++  }
++  std::optional<Space> space = FindSpace(browser, name);
++  if (space && !space->open) {
++    // Its window has another identifier once it is open.
++    if (!SwitchToSpace(browser, *space)) {
++      return;
++    }
++    space = FindSpace(browser, name);
++  }
++  if (!space) {
++    chrome::MoveTabsToNewWindow(browser, tabs);
++    WindowMetadataController::From(active->GetBrowserWindowInterface())
++        ->SetWindowUserTitle(name);
++    return;
++  }
++  BrowserWindowInterface* const target = FindWindow(browser, space->id);
++  if (!target) {
++    LOG(WARNING) << "The space was closed";
++  } else if (target != browser) {
++    chrome::MoveTabsToExistingWindow(browser, target, tabs);
++  }
++}
+ 
+-void ShowNewStainlessSpace(BrowserWindowInterface* browser) {
++void ShowSpacePrompt(BrowserWindowInterface* browser, SpacePrompt prompt) {
++  int title = IDS_STAINLESS_SPACE_NEW_TITLE;
++  int button = IDS_STAINLESS_SPACE_OPEN;
++  SpaceName name;
++  if (prompt == SpacePrompt::kMoveTabs) {
++    title = IDS_STAINLESS_SPACE_MOVE_TITLE;
++    button = IDS_STAINLESS_SPACE_MOVE;
++  } else if (prompt == SpacePrompt::kThisWindow) {
++    title = IDS_STAINLESS_SPACE_EDIT_TITLE;
++    button = IDS_STAINLESS_SPACE_SAVE;
++    name = stainless_spaces::ParseName(
++        WindowMetadataController::From(browser)->user_title());
++  }
++  std::vector<std::string> icons = {""};
++  icons.insert(icons.end(), kIcons.begin(), kIcons.end());
++  if (!std::ranges::contains(icons, name.icon)) {
++    icons.push_back(name.icon);
++  }
++  std::vector<ui::SimpleComboboxModel::Item> items;
++  for (const std::string& icon : icons) {
++    items.emplace_back(
++        icon.empty() ? l10n_util::GetStringUTF16(IDS_STAINLESS_SPACE_ICON_NONE)
++                     : base::UTF8ToUTF16(icon));
++  }
++  const size_t selected = std::ranges::find(icons, name.icon) - icons.begin();
+   ui::DialogModel::Builder dialog;
+-  dialog.SetInternalName("StainlessNewSpace")
+-      .SetTitle(l10n_util::GetStringUTF16(IDS_STAINLESS_SPACE_NEW_TITLE))
+-      .AddOkButton(base::BindOnce(&OpenTypedSpace, browser->GetWeakPtr(),
+-                                  dialog.model()),
++  dialog.SetInternalName("StainlessSpaceName")
++      .SetTitle(l10n_util::GetStringUTF16(title))
++      .AddOkButton(base::BindOnce(&UsePromptedName, browser->GetWeakPtr(),
++                                  prompt, std::move(icons), dialog.model()),
+                    ui::DialogModel::Button::Params().SetLabel(
+-                       l10n_util::GetStringUTF16(IDS_STAINLESS_SPACE_OPEN)))
++                       l10n_util::GetStringUTF16(button)))
+       .AddCancelButton(base::DoNothing())
+       .AddTextfield(kSpaceNameFieldId,
+                     l10n_util::GetStringUTF16(IDS_STAINLESS_SPACE_NAME),
+-                    std::u16string())
++                    base::UTF8ToUTF16(name.text))
++      .AddCombobox(kSpaceIconFieldId,
++                   l10n_util::GetStringUTF16(IDS_STAINLESS_SPACE_ICON),
++                   std::make_unique<IconModel>(std::move(items), selected))
+       .SetInitiallyFocusedField(kSpaceNameFieldId);
+-  ShowBrowserModal(browser, dialog.Build());
++  chrome::ShowBrowserModal(browser, dialog.Build());
++}
++
++}  // namespace stainless
++
++namespace chrome {
++
++void ShowNewStainlessSpace(BrowserWindowInterface* browser) {
++  stainless::ShowSpacePrompt(browser, SpacePrompt::kNew);
+ }
+ 
+ void ShowStainlessSpaceSwitcher(BrowserWindowInterface* browser) {
+diff --git a/chrome/browser/ui/views/stainless_spaces_prompt.h b/chrome/browser/ui/views/stainless_spaces_prompt.h
+deleted file mode 100644
+index 1378ef771a9ccf914afbc5a4fcb4268a18d8da37..0000000000000000000000000000000000000000
+--- a/chrome/browser/ui/views/stainless_spaces_prompt.h
++++ /dev/null
+@@ -1,28 +0,0 @@
+-// Copyright 2026 Synctune Open
+-
+-#ifndef CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_PROMPT_H_
+-#define CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_PROMPT_H_
+-
+-#include <string>
+-#include <vector>
+-
+-#include "chrome/browser/stainless_spaces/spaces.h"
+-
+-class BrowserWindowInterface;
+-
+-namespace stainless {
+-
+-// The spaces of the profile of `browser`.
+-std::vector<stainless_spaces::Space> GetSpaces(BrowserWindowInterface* browser);
+-
+-// Brings the window of `space` to the front, where `browser` is now. Reopens it
+-// if it is closed. Returns whether it is still there.
+-bool SwitchToSpace(BrowserWindowInterface* browser,
+-                   const stainless_spaces::Space& space);
+-
+-// Switches to the space called `name`, or opens a window for a new one.
+-void OpenSpace(BrowserWindowInterface* browser, const std::string& name);
+-
+-}  // namespace stainless
+-
+-#endif  // CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_PROMPT_H_
+diff --git a/chrome/browser/ui/views/toolbar/BUILD.gn b/chrome/browser/ui/views/toolbar/BUILD.gn
+index 2d7587585094cb49d0b36097f07ff256645d7471..c46a2bdee6cfe347017e710a6a638e3bd05ecb61 100644
+--- a/chrome/browser/ui/views/toolbar/BUILD.gn
++++ b/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -410,6 +410,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_vpn",
+       "//chrome/browser/stainless_vpn:url",
+       "//chrome/browser/ui/views/stainless_relay",
++      "//chrome/browser/ui/views/stainless_spaces",
+       "//chrome/browser/ui/views/stainless_vpn",
+     ]
+   }
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+index acaa83fd7992e1b6a6abea1f0267552fe6198fad..00a48b1f37144743abc4afc8b4d25cbf696d3188 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -183,6 +183,8 @@
+ #include "chrome/browser/stainless_vpn/vpn_service_factory.h"
+ #include "chrome/browser/stainless_vpn/vpn_url.h"
+ #include "chrome/browser/ui/views/stainless_relay/relay_button.h"
++#include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
++#include "chrome/browser/ui/views/stainless_spaces/spaces_button.h"
+ #include "chrome/browser/ui/views/stainless_vpn/vpn_button.h"
+ #include "net/base/stainless_relay.h"
+ #endif
+@@ -562,6 +564,20 @@ void ToolbarView::Init() {
+   }
+ 
+ #if BUILDFLAG(IS_MAC)
++  if (browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++    // The buttons go before the window.
++    const auto browser = base::Unretained(browser_.get());
++    AddChildView(std::make_unique<stainless_spaces::SpacesButton>(
++        browser_->GetSessionID(),
++        base::BindRepeating(&stainless::GetSpaces, browser),
++        base::BindRepeating(
++            [](BrowserWindowInterface* browser,
++               const stainless_spaces::Space& space) {
++              stainless::SwitchToSpace(browser, space);
++            },
++            browser),
++        base::BindRepeating(&stainless::ShowSpacePrompt, browser)));
++  }
+   if (net::IsStainlessRelay()) {
+     AddChildView(std::make_unique<stainless_relay::RelayButton>(
+         SystemNetworkContextManager::GetInstance()->stainless_relay(),
+diff --git a/chrome/browser/ui/window_metadata/BUILD.gn b/chrome/browser/ui/window_metadata/BUILD.gn
+index 3547d1ff10e21adc3ed21f591a2058486c840be8..0151f04771a712b22bef58dff82af2c4aeef8b2f 100644
+--- a/chrome/browser/ui/window_metadata/BUILD.gn
++++ b/chrome/browser/ui/window_metadata/BUILD.gn
+@@ -23,6 +23,7 @@ source_set("window_metadata") {
+     "//chrome/app:generated_resources",
+     "//chrome/browser/picture_in_picture",
+     "//chrome/browser/sessions",
++    "//chrome/browser/stainless_spaces",
+     "//chrome/browser/ui:browser_init_state",
+     "//chrome/browser/ui:browser_window_header",
+     "//chrome/browser/ui/tab_contents",
+diff --git a/chrome/browser/ui/window_metadata/window_metadata_controller.cc b/chrome/browser/ui/window_metadata/window_metadata_controller.cc
+index 3a41b2269f6b586bbd6668b74f094498392fb1f5..3e088fbc77e209206990d46c1ab6ac722a955fca 100644
+--- a/chrome/browser/ui/window_metadata/window_metadata_controller.cc
++++ b/chrome/browser/ui/window_metadata/window_metadata_controller.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/sessions/session_service.h"
+ #include "chrome/browser/sessions/session_service_factory.h"
+ #include "chrome/browser/sessions/session_service_lookup.h"
++#include "chrome/browser/stainless_spaces/spaces.h"
+ #include "chrome/browser/ui/browser_init_state.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -60,9 +61,17 @@ WindowMetadataController::WindowMetadataController(
+     const std::string& initial_user_title)
+     : browser_(&browser),
+       user_title_(initial_user_title),
+-      scoped_unowned_user_data_(browser.GetUnownedUserDataHost(), *this) {}
++      scoped_unowned_user_data_(browser.GetUnownedUserDataHost(), *this) {
++  if (!user_title_.empty()) {
++    stainless_spaces::NotifyNamesChanged();
++  }
++}
+ 
+-WindowMetadataController::~WindowMetadataController() = default;
++WindowMetadataController::~WindowMetadataController() {
++  if (!user_title_.empty()) {
++    stainless_spaces::NotifyNamesChanged();
++  }
++}
+ 
+ gfx::Image WindowMetadataController::GetCurrentPageIcon() const {
+   content::WebContents* web_contents =
+@@ -278,6 +287,7 @@ std::u16string WindowMetadataController::FormatTitleForDisplay(
+ void WindowMetadataController::SetWindowUserTitle(
+     const std::string& user_title) {
+   user_title_ = user_title;
++  stainless_spaces::NotifyNamesChanged();
+   BrowserWindow::FromBrowser(browser_)->UpdateTitleBar();
+   // See comment in Browser::OnTabGroupChanged
+   // TODO(crbug.com/587038188): CHECK-exclusion: Convert to a CHECK once we are
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 5937aa426254265909c628d4be697a31a504adc4..f91a4f74ab1b23492d49f55f18799e3f5cb83831 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1471,6 +1471,7 @@ if (!is_android) {
+         "//chrome/browser/download:target_determiner_unit_tests",
+         "//chrome/browser/stainless_vault:autofill_unit_tests",
+         "//chrome/browser/ui/views/stainless_relay:unit_tests",
++        "//chrome/browser/ui/views/stainless_spaces:unit_tests",
+         "//chrome/browser/ui/views/stainless_vpn:unit_tests",
+         "//chrome/browser/webauthn:stainless_unit_tests",
+       ]
