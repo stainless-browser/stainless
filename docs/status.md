@@ -201,6 +201,8 @@ Open for the current source:
 - [`stainless://` addresses](internal-urls.md) in the address bar of a real window: suggestions, copying, link previews, and
   commands such as `stainless://restart`. The smoke opens the pages and compares the address that they get; browser tests cover the
   rest but open windows.
+- Use per space in the resource overview, and tab sleep pausing a tab that was used, with a real page. The rules have unit tests and
+  the native browser test compiles.
 - The spaces button in the toolbar of a real window, its menu, and moving tabs to a space. Tests cover what it says and lists; the
   native browser test for moving tabs compiles.
 - The VPN's sign in the toolbar of a real window. Tests cover when it shows and what it says.

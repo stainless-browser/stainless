@@ -196,10 +196,21 @@ less than a minute ago, and picture-in-picture. This also applies to **Hibernate
 process** and the memory limit. Chromium itself pauses a muted video, or one without a sound
 track, when its tab is hidden, so that video counts as paused, not playing.
 
-A sleeping tab loses in-page state that the site does not save itself: scroll position in some
-pages, a paused video's position, or a web app's unsaved in-memory state. Choose a longer time,
-or **Never**, for a profile where that matters. The memory this frees is measured in the
+A page can also hold work that it neither saves nor reports, such as a drawing. So a tab you
+clicked or typed in since it loaded is **paused** instead, as with **Pause**: its page stays in memory
+as it is and continues when you select the tab. This frees less memory. Tabs you only looked at or
+scrolled are hibernated.
+
+A hibernated tab can still lose a scroll position or the position of a paused video. The memory this frees is measured in the
 [benchmark](benchmarks.md#tab-sleep).
+
+## Use per space
+
+Below the table, each open [space](spaces.md) of the profile has a line with its number of tabs and the memory
+and CPU of their renderers. A renderer that spaces share counts in full in each of them, so the lines
+can add up to more than the total. If one renderer of a space is not measured yet, the sum says so
+instead of showing a number that is too low. Tabs of other profiles, and of private windows, are not
+part of it.
 
 ## Navigation and limits
 
