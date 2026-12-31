@@ -448,6 +448,30 @@ fn check_values(page: &Page) -> Result<()> {
                 drawing: [() => canvas.toDataURL(), () => canvas.getContext('2d').getImageData(0, 0, 9, 9),
                     () => new OffscreenCanvas(9, 9).getContext('2d').getImageData(0, 0, 9, 9)].map(fails),
                 devices: (await navigator.mediaDevices.enumerateDevices()).length,
+                steps: [innerWidth % 200, innerHeight % 100],
+                screens: new Set([[innerWidth, innerHeight], [outerWidth, outerHeight],
+                    [screen.width, screen.height], [screen.availWidth, screen.availHeight]].map(String)).size,
+                place: [screenX, screenY, screenLeft, screenTop, screen.availLeft, screen.availTop],
+                depth: [screen.colorDepth, screen.pixelDepth, devicePixelRatio, screen.isExtended,
+                    screen.orientation.type, screen.orientation.angle],
+                display: [`(device-width: ${innerWidth}px)`, `(device-height: ${innerHeight}px)`, '(resolution: 2dppx)',
+                    '(color: 8)', '(color-gamut: srgb)', '(dynamic-range: standard)', '(hover: hover)',
+                    '(pointer: fine)'].filter(query => !media(query))
+                    .concat(['(color-gamut: p3)', '(dynamic-range: high)', '(any-pointer: coarse)'].filter(media)),
+                scroll_bar: (() => {
+                    const box = document.body.appendChild(document.createElement('div'));
+                    box.style.cssText = 'width:100px;height:100px;overflow:scroll';
+                    const width = box.offsetWidth - box.clientWidth;
+                    box.remove();
+                    return width;
+                })(),
+                accent: (() => {
+                    const box = document.body.appendChild(document.createElement('div'));
+                    box.style.color = 'AccentColor';
+                    const color = getComputedStyle(box).color;
+                    box.remove();
+                    return color;
+                })(),
                 light: media('(prefers-color-scheme: light)'),
                 calm: ['(prefers-reduced-motion)', '(prefers-reduced-transparency)', '(prefers-contrast)',
                     '(inverted-colors)', '(forced-colors: active)'].filter(media),
@@ -472,6 +496,13 @@ fn check_values(page: &Page) -> Result<()> {
         "webgl": [],
         "drawing": ["SecurityError", "SecurityError", "SecurityError"],
         "devices": 0,
+        "steps": [0, 0],
+        "screens": 1,
+        "place": [0, 0, 0, 0, 0, 0],
+        "depth": [24, 24, 2, false, "landscape-primary", 0],
+        "display": [],
+        "scroll_bar": 0,
+        "accent": "rgb(0, 117, 255)",
         "light": true,
         "calm": [],
         "granted": [],
