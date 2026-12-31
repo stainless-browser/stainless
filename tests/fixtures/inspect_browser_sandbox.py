@@ -18,7 +18,7 @@ FILTER_PATH = 1
 FILE_OPERATIONS = ("file-read-data", "file-write-data", "file-write-unlink")
 DIRECTORY_OPERATIONS = ("file-read-data", "file-write-create", "file-write-unlink")
 # Stores that must exist in a root before a denial means anything.
-REQUIRED_STORES = ("Local State", "Preferences", "History", "Cookies")
+REQUIRED_STORES = ("Local State", "Preferences", "Encrypted History", "Cookies")
 REQUIRED_PROCESSES = ("renderer", "network.mojom.NetworkService")
 
 sandbox = ctypes.CDLL("/usr/lib/libsandbox.1.dylib", use_errno=True)
@@ -196,7 +196,7 @@ def main():
         report["other_root_denied"] = check_denial(processes, args.other_root, args.profile)
         # The browser process is not sandboxed. Record that instead of implying a boundary.
         history = next(
-            path for path in inventory(args.other_root.resolve()) if path.name == "History"
+            path for path in inventory(args.other_root.resolve()) if path.name == "Encrypted History"
         )
         report["browser_process_can_read_other_root"] = is_allowed(
             args.browser_pid, "file-read-data", history

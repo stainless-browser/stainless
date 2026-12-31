@@ -213,6 +213,8 @@ Open for the current source:
   dialog was updated but not run, because it opens a window.
 - Hiding private details on the screen: in a real window, and with a real screen share. The rules, suggestions and window titles have
   unit tests, and the native browser test compiles.
+- The [encrypted history](profile-isolation.md#history) with a real Keychain, one that refuses the key, a very large history and a
+  full disk. The smoke uses a test Keychain. A crash in the middle of a change has a unit test.
 - Use per space in the resource overview, and tab sleep pausing a tab that was used, with a real page. The rules have unit tests and
   the native browser test compiles.
 - Spaces on the new tab page in a real window. The smoke test shows one there, closes it and opens it again.

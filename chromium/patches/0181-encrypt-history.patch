@@ -1,0 +1,2280 @@
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 3b899b5e31ca13fbcbbfeba40e6fd597e32dd255..e203cfa0f740b2831736624b4cf0db7ab517c67c 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1420,6 +1420,7 @@ source_set("core") {
+     "//components/spellcheck/browser",
+     "//components/spellcheck/common",
+     "//components/spellcheck/common:interfaces",
++    "//components/sqlite_encrypted_vfs",
+     "//components/startup_metric_utils",
+     "//components/strike_database:features",
+     "//components/subresource_filter/content/browser",
+diff --git a/chrome/browser/DEPS b/chrome/browser/DEPS
+index e6d4faa7793e7eae6be05a020b98dc6271dc1088..dd8c529478245062ab5aa5cdd9a860c8e22cd2bb 100644
+--- a/chrome/browser/DEPS
++++ b/chrome/browser/DEPS
+@@ -352,6 +352,7 @@ include_rules = [
+   "+components/soda",
+   "+components/spellcheck",
+   "+components/split_tabs",
++  "+components/sqlite_encrypted_vfs",
+   "+components/sqlite_proto",
+   "+components/startup_metric_utils/browser",
+   "+components/startup_metric_utils/common",
+diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_process_impl.cc
+index 69b52ca44ccd2a1254dcc607a6a59cce56d82013..bbf50f310cba947746e11dc1924cb77506ba2f93 100644
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -133,6 +133,7 @@
+ #include "components/search/search.h"
+ #include "components/sessions/core/session_id_generator.h"
+ #include "components/signin/core/browser/active_primary_accounts_metrics_recorder.h"
++#include "components/sqlite_encrypted_vfs/database_key_manager.h"
+ #include "components/subresource_filter/content/browser/ruleset_service.h"
+ #include "components/subresource_filter/content/browser/safe_browsing_ruleset_publisher.h"
+ #include "components/subresource_filter/core/browser/subresource_filter_features.h"
+@@ -1719,6 +1720,8 @@ void BrowserProcessImpl::PreMainMessageLoopRun() {
+ 
+   os_crypt_async_ =
+       std::make_unique<os_crypt_async::OSCryptAsync>(std::move(providers));
++  // Stainless: from here on, the history is encrypted.
++  sqlite_encrypted_vfs::DatabaseKeyManager::Init(*os_crypt_async_);
+ 
+   // Trigger async initialization of OSCrypt key providers.
+   os_crypt_async_->GetInstance(base::BindOnce(
+diff --git a/chrome/browser/diagnostics/sqlite_diagnostics.cc b/chrome/browser/diagnostics/sqlite_diagnostics.cc
+index e3382d29f8aefc46a686e208406d08f9138a6570..f0015aa37099b8271492265b7680cfdc70061714 100644
+--- a/chrome/browser/diagnostics/sqlite_diagnostics.cc
++++ b/chrome/browser/diagnostics/sqlite_diagnostics.cc
+@@ -219,7 +219,10 @@ std::unique_ptr<DiagnosticsTest> MakeSqliteCookiesDbTest() {
+ 
+ std::unique_ptr<DiagnosticsTest> MakeSqliteHistoryDbTest() {
+   return std::make_unique<SqliteIntegrityTest>(
+-      SqliteIntegrityTest::CRITICAL, DIAGNOSTICS_SQLITE_INTEGRITY_HISTORY_TEST,
++      // Stainless: the history is in "Encrypted History", which this test cannot
++      // read without the key.
++      SqliteIntegrityTest::NO_FLAGS_SET,
++      DIAGNOSTICS_SQLITE_INTEGRITY_HISTORY_TEST,
+       base::FilePath(history::kHistoryFilename));
+ }
+ 
+diff --git a/chrome/browser/downgrade/snapshot_file_collector.cc b/chrome/browser/downgrade/snapshot_file_collector.cc
+index 8e47a0861cd1976d3e404202199ffcbc717eab82..c38f73baac48e4d2f8ea8eda340f62b8e9d990b5 100644
+--- a/chrome/browser/downgrade/snapshot_file_collector.cc
++++ b/chrome/browser/downgrade/snapshot_file_collector.cc
+@@ -74,6 +74,25 @@ std::vector<SnapshotItemDetails> CollectProfileItems() {
+       SnapshotItemDetails(base::FilePath(history::kTopSitesFilename),
+                           SnapshotItemDetails::ItemType::kFile,
+                           chrome_browsing_data_remover::DATA_TYPE_HISTORY),
++      // Stainless: the encrypted history files and their keys
++      SnapshotItemDetails(base::FilePath("Encrypted History"),
++                          SnapshotItemDetails::ItemType::kFile,
++                          chrome_browsing_data_remover::DATA_TYPE_HISTORY),
++      SnapshotItemDetails(base::FilePath("Encrypted History-key"),
++                          SnapshotItemDetails::ItemType::kFile,
++                          chrome_browsing_data_remover::DATA_TYPE_HISTORY),
++      SnapshotItemDetails(base::FilePath("Encrypted Favicons"),
++                          SnapshotItemDetails::ItemType::kFile,
++                          chrome_browsing_data_remover::DATA_TYPE_HISTORY),
++      SnapshotItemDetails(base::FilePath("Encrypted Favicons-key"),
++                          SnapshotItemDetails::ItemType::kFile,
++                          chrome_browsing_data_remover::DATA_TYPE_HISTORY),
++      SnapshotItemDetails(base::FilePath("Encrypted Top Sites"),
++                          SnapshotItemDetails::ItemType::kFile,
++                          chrome_browsing_data_remover::DATA_TYPE_HISTORY),
++      SnapshotItemDetails(base::FilePath("Encrypted Top Sites-key"),
++                          SnapshotItemDetails::ItemType::kFile,
++                          chrome_browsing_data_remover::DATA_TYPE_HISTORY),
+       // Bookmarks
+       SnapshotItemDetails(
+           base::FilePath(bookmarks::kLocalOrSyncableBookmarksFileName),
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index fef0a42095b7fdeb7c1b79c1ce5af915c0a2360a..d22c55365f0672b5dd1575a90b8e4811f559385a 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1472,7 +1472,10 @@ if (!is_android) {
+         "//chrome/browser/stainless_incognito:unit_tests",
+         "//chrome/utility:stainless_unit_tests",
+         "//components/bookmarks/browser:unit_tests",
++        "//components/favicon/core:unit_tests",
++        "//components/history/core/browser:unit_tests",
+         "//components/sessions:stainless_unit_tests",
++        "//components/sqlite_encrypted_vfs:unit_tests",
+         "//chrome/browser/stainless_new_tab:unit_tests",
+         "//chrome/browser/stainless_resources:controls_unit_tests",
+         "//chrome/browser/sessions:tab_restore_unit_tests",
+diff --git a/components/favicon/core/BUILD.gn b/components/favicon/core/BUILD.gn
+index a60f3430c576c00ee7df858fe20ccaadba2aecb5..ee63a2c3f1869d8cffbb1e64c220ead15f328dd9 100644
+--- a/components/favicon/core/BUILD.gn
++++ b/components/favicon/core/BUILD.gn
+@@ -61,6 +61,7 @@ static_library("database") {
+     "//base",
+     "//components/database_utils",
+     "//components/favicon_base",
++    "//components/sqlite_encrypted_vfs",
+     "//sql",
+     "//ui/gfx",
+     "//url",
+diff --git a/components/favicon/core/DEPS b/components/favicon/core/DEPS
+index c8a86f5c3da4fb92ddfe33c6812cef49b9de7bd4..e9780207ccfc9389a5de203c87bb5310ef4994d8 100644
+--- a/components/favicon/core/DEPS
++++ b/components/favicon/core/DEPS
+@@ -5,6 +5,7 @@ include_rules = [
+   "+components/history/core/test",
+   "+components/image_fetcher/core",
+   "+components/keyed_service/core",
++  "+components/sqlite_encrypted_vfs",
+   "+components/url_formatter",
+   "+components/variations",
+   "+net/base",
+diff --git a/components/favicon/core/favicon_database.cc b/components/favicon/core/favicon_database.cc
+index 63409c60447363ec79a2edbf7868e7040f733f41..4a7df7ab4eb75008daf2789825b8b2ad284e02a1 100644
+--- a/components/favicon/core/favicon_database.cc
++++ b/components/favicon/core/favicon_database.cc
+@@ -1092,7 +1092,13 @@ sql::InitStatus FaviconDatabase::OpenDatabase(sql::Database* db,
+   return db->Open(db_name) ? sql::INIT_OK : sql::INIT_FAILURE;
+ }
+ 
+-sql::InitStatus FaviconDatabase::InitImpl(const base::FilePath& db_name) {
++sql::InitStatus FaviconDatabase::InitImpl(const base::FilePath& plain_name) {
++  const std::optional<base::FilePath> path =
++      encrypted_store_.Prepare(db_, plain_name);
++  if (!path) {
++    return sql::INIT_FAILURE;
++  }
++  const base::FilePath& db_name = *path;
+   sql::InitStatus status = OpenDatabase(&db_, db_name);
+   if (status != sql::INIT_OK)
+     return status;
+diff --git a/components/favicon/core/favicon_database.h b/components/favicon/core/favicon_database.h
+index f60e0524e10babe2b9e5a749e21d95f2a2d257a0..0655798411753ba42755a3bd470f8807af093675 100644
+--- a/components/favicon/core/favicon_database.h
++++ b/components/favicon/core/favicon_database.h
+@@ -12,6 +12,7 @@
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/ref_counted.h"
+ #include "components/favicon/core/favicon_types.h"
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
+ #include "sql/database.h"
+ #include "sql/init_status.h"
+ #include "sql/meta_table.h"
+@@ -324,7 +325,7 @@ class FaviconDatabase {
+   // Helper function to implement internals of Init().  This allows
+   // Init() to retry in case of failure, since some failures run
+   // recovery code.
+-  sql::InitStatus InitImpl(const base::FilePath& db_name);
++  sql::InitStatus InitImpl(const base::FilePath& plain_name);
+ 
+   // Helper function to handle cleanup on upgrade failures.
+   sql::InitStatus CantUpgradeToVersion(int cur_version);
+@@ -335,6 +336,8 @@ class FaviconDatabase {
+   // Returns true if the `favicons` database is missing a column.
+   bool IsFaviconDBStructureIncorrect();
+ 
++  // Stainless: has to outlive `db_`.
++  sqlite_encrypted_vfs::EncryptedStore encrypted_store_;
+   sql::Database db_;
+   sql::MetaTable meta_table_;
+ };
+diff --git a/components/history/core/browser/BUILD.gn b/components/history/core/browser/BUILD.gn
+index e7131521c8e951080b451fdc912d6072b19ee3c0..13f641df24665554d580a7c7626c5a15bf1e6dff 100644
+--- a/components/history/core/browser/BUILD.gn
++++ b/components/history/core/browser/BUILD.gn
+@@ -154,6 +154,7 @@ static_library("browser") {
+     "//components/query_parser",
+     "//components/search_engines",
+     "//components/signin/public/identity_manager",
++    "//components/sqlite_encrypted_vfs",
+     "//components/strings",
+     "//components/sync",
+     "//components/url_formatter",
+diff --git a/components/history/core/browser/DEPS b/components/history/core/browser/DEPS
+index 8a7fb513f29036708b30d6fe86ae9a59bccf9d1f..b725363b26883962e4dd863d18463f4318b47fe0 100644
+--- a/components/history/core/browser/DEPS
++++ b/components/history/core/browser/DEPS
+@@ -9,6 +9,7 @@ include_rules = [
+   "+components/optimization_guide",
+   "+components/sessions/core/session_id.h",
+   "+components/signin/public/identity_manager",
++  "+components/sqlite_encrypted_vfs",
+   "+components/strings/grit/components_strings.h",
+   "+components/variations",
+   "+components/visitedlink/core",
+diff --git a/components/history/core/browser/history_backend.cc b/components/history/core/browser/history_backend.cc
+index f8c6722bb7c7526e1136af6b37ae0fe1729c795e..8d53fddd7683ddc76e8a2476ac3058c29bcfe1ba 100644
+--- a/components/history/core/browser/history_backend.cc
++++ b/components/history/core/browser/history_backend.cc
+@@ -68,6 +68,7 @@
+ #include "components/history/core/browser/sync/history_sync_bridge.h"
+ #include "components/history/core/browser/url_row.h"
+ #include "components/history/core/browser/url_utils.h"
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
+ #include "components/sync/base/features.h"
+ #include "components/sync/base/report_unrecoverable_error.h"
+ #include "components/sync/model/client_tag_based_data_type_processor.h"
+@@ -1327,7 +1328,8 @@ void HistoryBackend::InitImpl(
+       [[fallthrough]];
+     }
+     case sql::INIT_TOO_NEW: {
+-      diagnostics_string_ += sql::GetCorruptFileDiagnosticsInfo(history_name);
++      diagnostics_string_ += sql::GetCorruptFileDiagnosticsInfo(
++          sqlite_encrypted_vfs::EncryptedStore::PathFor(history_name));
+       delegate_->NotifyProfileError(status, diagnostics_string_);
+       db_.reset();
+       return;
+@@ -1360,7 +1362,8 @@ void HistoryBackend::InitImpl(
+   // any migration work.
+   if (base::RandIntInclusive(1, 100) == 50) {
+     // Only do this computation sometimes since it can be expensive.
+-    db_->ComputeDatabaseMetrics(history_name);
++    db_->ComputeDatabaseMetrics(
++        sqlite_encrypted_vfs::EncryptedStore::PathFor(history_name));
+   }
+ 
+   favicon::FaviconDatabase* favicon_db_ptr =
+@@ -3681,12 +3684,23 @@ void HistoryBackend::ExpireHistoryBetween(
+     Time begin_time,
+     Time end_time,
+     bool user_initiated) {
++  const bool all_history = begin_time.is_null() &&
++                           (end_time.is_null() || end_time.is_max()) &&
++                           restrict_urls.empty() && !restrict_app_id;
++  if (all_history) {
++    // Stainless: also what was put aside, and what can't be opened now.
++    sqlite_encrypted_vfs::EncryptedStore::DeleteKept(history_dir_);
++    if (!db_) {
++      sqlite_encrypted_vfs::EncryptedStore::Delete(
++          history_dir_.Append(kHistoryFilename));
++      sqlite_encrypted_vfs::EncryptedStore::Delete(GetFaviconsFileName());
++    }
++  }
+   if (!db_) {
+     return;
+   }
+ 
+-  if (begin_time.is_null() && (end_time.is_null() || end_time.is_max()) &&
+-      restrict_urls.empty() && !restrict_app_id) {
++  if (all_history) {
+     // Special case deleting all history so it can be faster and to reduce the
+     // possibility of an information leak.
+     DeleteAllHistory();
+@@ -4032,7 +4046,7 @@ bool HistoryBackend::ClearAllFaviconHistory(
+     // error opening it. In this case, we just try to blow it away to try to
+     // fix the error if it exists. This may fail, in which case either the
+     // file doesn't exist or there's no more we can do.
+-    sql::Database::Delete(GetFaviconsFileName());
++    sqlite_encrypted_vfs::EncryptedStore::Delete(GetFaviconsFileName());
+     return true;
+   }
+   if (!favicon_backend_->ClearAllExcept(kept_urls)) {
+diff --git a/components/history/core/browser/history_backend_unittest.cc b/components/history/core/browser/history_backend_unittest.cc
+index 5faaa341838ac7b79416a383051dd53edd3b9653..5b3501aaa774275aab759d7258deccf11645591c 100644
+--- a/components/history/core/browser/history_backend_unittest.cc
++++ b/components/history/core/browser/history_backend_unittest.cc
+@@ -839,6 +839,20 @@ TEST_F(HistoryBackendTest, MAYBE_Loaded) {
+   ASSERT_TRUE(loaded_);
+ }
+ 
++// Stainless: clearing the whole history also deletes copies that were put aside.
++TEST_F(HistoryBackendTest, DeleteAllDeletesKeptCopies) {
++  const base::FilePath older =
++      test_dir().AppendASCII("Encrypted History.older");
++  ASSERT_TRUE(base::WriteFile(older, "text"));
++  const base::Time now = base::Time::Now();
++  backend_->ExpireHistoryBetween({}, std::nullopt, now - base::Hours(1), now,
++                                 /*user_initiated=*/true);
++  EXPECT_TRUE(base::PathExists(older));
++  backend_->ExpireHistoryBetween({}, std::nullopt, base::Time(),
++                                 base::Time::Max(), /*user_initiated=*/true);
++  EXPECT_FALSE(base::PathExists(older));
++}
++
+ TEST_F(HistoryBackendTest, DeleteAll) {
+   ASSERT_TRUE(backend_.get());
+ 
+diff --git a/components/history/core/browser/history_database.cc b/components/history/core/browser/history_database.cc
+index 1c91125db4e9bfc8e34bdd8c199b1344e4378093..1a66adab4bc201ceaba15ad5d99aa000b5636f87 100644
+--- a/components/history/core/browser/history_database.cc
++++ b/components/history/core/browser/history_database.cc
+@@ -117,7 +117,13 @@ bool HistoryDatabase::RazeDbIfTooOld() {
+   return db_.Raze();
+ }
+ 
+-sql::InitStatus HistoryDatabase::Init(const base::FilePath& history_name) {
++sql::InitStatus HistoryDatabase::Init(const base::FilePath& plain_name) {
++  const std::optional<base::FilePath> path =
++      encrypted_store_.Prepare(db_, plain_name);
++  if (!path) {
++    return LogInitFailure(InitStep::OPEN);
++  }
++  const base::FilePath& history_name = *path;
+   const bool database_exists = base::PathExists(history_name);
+ 
+   if (!db_.Open(history_name))
+diff --git a/components/history/core/browser/history_database.h b/components/history/core/browser/history_database.h
+index e6336cf06b44202992f4f3236f24cb345545bd6c..f232f9995fb969287ce45795f5681f112abaf230 100644
+--- a/components/history/core/browser/history_database.h
++++ b/components/history/core/browser/history_database.h
+@@ -22,6 +22,7 @@
+ #include "components/history/core/browser/visit_database.h"
+ #include "components/history/core/browser/visited_link_database.h"
+ #include "components/history/core/browser/visitsegment_database.h"
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
+ #include "sql/database.h"
+ #include "sql/init_status.h"
+ #include "sql/meta_table.h"
+@@ -90,7 +91,7 @@ class HistoryDatabase : public DownloadDatabase,
+ 
+   // Must call this function to complete initialization. Will return
+   // sql::INIT_OK on success. Otherwise, no other function should be called.
+-  sql::InitStatus Init(const base::FilePath& history_name);
++  sql::InitStatus Init(const base::FilePath& plain_name);
+ 
+   // Computes and records various metrics for the database. Should only be
+   // called once and only upon successful Init.
+@@ -296,6 +297,8 @@ class HistoryDatabase : public DownloadDatabase,
+   // Reports metrics related to clusters.
+   void ReportClusterDatabaseMetrics();
+ 
++  // Stainless: has to outlive `db_`.
++  sqlite_encrypted_vfs::EncryptedStore encrypted_store_;
+   sql::Database db_;
+   sql::MetaTable meta_table_;
+ 
+diff --git a/components/history/core/browser/history_service.cc b/components/history/core/browser/history_service.cc
+index c9c9f3ba62678387bb2dab00423e3f9db0c94387..132c8000ab90111227635ff800c1b06c84d853a6 100644
+--- a/components/history/core/browser/history_service.cc
++++ b/components/history/core/browser/history_service.cc
+@@ -58,6 +58,7 @@
+ #include "components/history/core/browser/visit_database.h"
+ #include "components/history/core/browser/visit_delegate.h"
+ #include "components/history/core/browser/web_history_service.h"
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
+ #include "components/sync/model/proxy_data_type_controller_delegate.h"
+ #include "components/visitedlink/core/visited_link.h"
+ #include "net/base/schemeful_site.h"
+@@ -1595,6 +1596,8 @@ void HistoryService::Init(
+              base::TaskPriority::USER_BLOCKING,
+              base::TaskShutdownBehavior::BLOCK_SHUTDOWN},
+             history_database_params.history_dir.Append(kHistoryFilename));
++    backend_task_runner = sqlite_encrypted_vfs::EncryptedStore::StartWhenReady(
++        std::move(backend_task_runner));
+   }
+ 
+   // Create the history backend.
+diff --git a/components/history/core/browser/top_sites_backend.cc b/components/history/core/browser/top_sites_backend.cc
+index 50394f5eac9b25ce2021050405cde5e305b7c3d4..b646a45a873adc5324a59804f54b9f3cc1b03d8d 100644
+--- a/components/history/core/browser/top_sites_backend.cc
++++ b/components/history/core/browser/top_sites_backend.cc
+@@ -21,6 +21,7 @@
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #include "components/history/core/browser/top_sites_database.h"
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
+ #include "sql/database.h"
+ 
+ namespace history {
+@@ -30,6 +31,8 @@ TopSitesBackend::TopSitesBackend()
+       db_task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
+           {base::TaskPriority::USER_VISIBLE,
+            base::TaskShutdownBehavior::BLOCK_SHUTDOWN, base::MayBlock()})) {
++  db_task_runner_ = sqlite_encrypted_vfs::EncryptedStore::StartWhenReady(
++      std::move(db_task_runner_));
+   DCHECK(db_task_runner_);
+ }
+ 
+@@ -101,7 +104,8 @@ void TopSitesBackend::UpdateTopSitesOnDBThread(const TopSitesDelta& delta) {
+ void TopSitesBackend::ResetDatabaseOnDBThread(const base::FilePath& file_path) {
+   DCHECK(db_task_runner_->RunsTasksInCurrentSequence());
+   db_.reset(nullptr);
+-  sql::Database::Delete(db_path_);
++  sql::Database::Delete(
++      sqlite_encrypted_vfs::EncryptedStore::PathFor(db_path_));
+   db_ = std::make_unique<TopSitesDatabase>();
+   InitDBOnDBThread(db_path_);
+ }
+diff --git a/components/history/core/browser/top_sites_database.cc b/components/history/core/browser/top_sites_database.cc
+index a40e260d60b7e3adeb2e1c6bb8f71582806f6230..4e6327bac3e2d5796b6da221d53af4718b61b446 100644
+--- a/components/history/core/browser/top_sites_database.cc
++++ b/components/history/core/browser/top_sites_database.cc
+@@ -7,6 +7,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <optional>
+ #include <tuple>
+ #include <utility>
+ 
+@@ -201,13 +202,19 @@ bool TopSitesDatabase::UpgradeToVersion5(sql::MetaTable& meta_table) {
+   return meta_table.SetVersionNumber(5);
+ }
+ 
+-bool TopSitesDatabase::InitImpl(const base::FilePath& db_name) {
+-  const bool file_existed = base::PathExists(db_name);
++bool TopSitesDatabase::InitImpl(const base::FilePath& plain_name) {
+ 
+   // Settings copied from FaviconDatabase.
+   db_ =
+       std::make_unique<sql::Database>(sql::DatabaseOptions().set_cache_size(32),
+                                       sql::Database::Tag("TopSites"));
++  const std::optional<base::FilePath> path =
++      encrypted_store_.Prepare(*db_, plain_name);
++  if (!path) {
++    return false;
++  }
++  const base::FilePath& db_name = *path;
++  const bool file_existed = base::PathExists(db_name);
+   db_->set_error_callback(
+       base::BindRepeating(&TopSitesDatabase::DatabaseErrorCallback,
+                           base::Unretained(this), db_name));
+diff --git a/components/history/core/browser/top_sites_database.h b/components/history/core/browser/top_sites_database.h
+index 37523041b4388327e09850eafc90054e14fddda1..7a507c2ee55f7946fe054ed34e4e4ee6ebb0c556 100644
+--- a/components/history/core/browser/top_sites_database.h
++++ b/components/history/core/browser/top_sites_database.h
+@@ -10,6 +10,7 @@
+ #include "base/sequence_checker.h"
+ #include "base/thread_annotations.h"
+ #include "components/history/core/browser/history_types.h"
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
+ 
+ namespace base {
+ class FilePath;
+@@ -86,7 +87,7 @@ class TopSitesDatabase {
+   // Helper function to implement internals of Init().  This allows
+   // Init() to retry in case of failure, since some failures will
+   // invoke recovery code.
+-  bool InitImpl(const base::FilePath& db_name)
++  bool InitImpl(const base::FilePath& plain_name)
+       VALID_CONTEXT_REQUIRED(sequence_checker_);
+ 
+   [[nodiscard]] bool UpgradeToVersion5(sql::MetaTable&)
+@@ -103,6 +104,8 @@ class TopSitesDatabase {
+   // DatabaseErrorCallback for more details.
+   bool needs_fixing_up_ = false;
+ 
++  // Stainless: has to outlive `db_`.
++  sqlite_encrypted_vfs::EncryptedStore encrypted_store_;
+   std::unique_ptr<sql::Database> db_ GUARDED_BY_CONTEXT(sequence_checker_);
+ };
+ 
+diff --git a/components/omnibox/browser/BUILD.gn b/components/omnibox/browser/BUILD.gn
+index 978ae44418de7624102b3ea2d5875ad6e5143ad0..81f73967c57057e6439e33e1a549fc6142f9b5b8 100644
+--- a/components/omnibox/browser/BUILD.gn
++++ b/components/omnibox/browser/BUILD.gn
+@@ -434,6 +434,7 @@ static_library("browser") {
+     "//components/search_engines",
+     "//components/sessions",
+     "//components/signin/public/identity_manager",
++    "//components/sqlite_encrypted_vfs",
+     "//components/strings",
+     "//components/sync",
+     "//components/sync_sessions",
+diff --git a/components/omnibox/browser/DEPS b/components/omnibox/browser/DEPS
+index af9756920dd83740a23310d04d4b1e78ff4e0e31..98e8fe2ebbba0f071725ec6de34cbc3fa7ac8306 100644
+--- a/components/omnibox/browser/DEPS
++++ b/components/omnibox/browser/DEPS
+@@ -43,6 +43,7 @@ include_rules = [
+   "+components/security_state",
+   "+components/sessions",
+   "+components/signin/public",
++  "+components/sqlite_encrypted_vfs",
+   "+components/strings/grit/components_strings.h",
+   "+components/sync",
+   "+components/sync_preferences",
+diff --git a/components/omnibox/browser/shortcuts_backend.cc b/components/omnibox/browser/shortcuts_backend.cc
+index 5e9ee6225fa4cd50f2776dec3c86ce361011a2a8..4d4adcec61159f8541fb7615de9de83612be05e8 100644
+--- a/components/omnibox/browser/shortcuts_backend.cc
++++ b/components/omnibox/browser/shortcuts_backend.cc
+@@ -35,6 +35,7 @@
+ #include "components/omnibox/common/omnibox_feature_configs.h"
+ #include "components/omnibox/common/omnibox_features.h"
+ #include "components/search_engines/template_url_service.h"
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
+ #include "ui/base/page_transition_types.h"
+ 
+ namespace {
+@@ -275,6 +276,8 @@ ShortcutsBackend::ShortcutsBackend(
+           {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
+            base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})),
+       no_db_access_(suppress_db) {
++  db_runner_ = sqlite_encrypted_vfs::EncryptedStore::StartWhenReady(
++      std::move(db_runner_));
+   if (!suppress_db)
+     db_ = new ShortcutsDatabase(database_path);
+   if (history_service)
+diff --git a/components/omnibox/browser/shortcuts_database.cc b/components/omnibox/browser/shortcuts_database.cc
+index 1a59c143acbcd62fb1595f6849603a6f8d26ed39..f8666227157d78daaf439e759186f5d4f7182c47 100644
+--- a/components/omnibox/browser/shortcuts_database.cc
++++ b/components/omnibox/browser/shortcuts_database.cc
+@@ -145,7 +145,9 @@ bool ShortcutsDatabase::Init() {
+   }
+ 
+   // Attach the database to our index file.
+-  return db_.Open(database_path_) && EnsureTable();
++  const std::optional<base::FilePath> path =
++      encrypted_store_.Prepare(db_, database_path_);
++  return path && db_.Open(*path) && EnsureTable();
+ }
+ 
+ bool ShortcutsDatabase::AddShortcut(const Shortcut& shortcut) {
+diff --git a/components/omnibox/browser/shortcuts_database.h b/components/omnibox/browser/shortcuts_database.h
+index b11ad2af425d324107656e1d2930452b5237004b..e2b3a6fbdc48fe378ae2d2b0c0b76123c7f1bd8d 100644
+--- a/components/omnibox/browser/shortcuts_database.h
++++ b/components/omnibox/browser/shortcuts_database.h
+@@ -15,6 +15,7 @@
+ #include "base/time/time.h"
+ #include "components/omnibox/browser/autocomplete_match.h"
+ #include "components/omnibox/browser/autocomplete_match_type.h"
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
+ #include "sql/database.h"
+ #include "sql/meta_table.h"
+ #include "ui/base/page_transition_types.h"
+@@ -137,6 +138,8 @@ class ShortcutsDatabase : public base::RefCountedThreadSafe<ShortcutsDatabase> {
+   bool DoMigration(int version);
+ 
+   // The sql database. Not valid until Init is called.
++  // Stainless: has to outlive `db_`.
++  sqlite_encrypted_vfs::EncryptedStore encrypted_store_;
+   sql::Database db_;
+   base::FilePath database_path_;
+ 
+diff --git a/components/sqlite_encrypted_vfs/BUILD.gn b/components/sqlite_encrypted_vfs/BUILD.gn
+index 9048352224d9d04678cfbcaf198986f4c391abdc..9a7ef8e746ffb6141b2d28552aca8cb75681b7df 100644
+--- a/components/sqlite_encrypted_vfs/BUILD.gn
++++ b/components/sqlite_encrypted_vfs/BUILD.gn
+@@ -16,6 +16,7 @@ component("sqlite_encrypted_vfs") {
+     public = [
+       "database_key_manager.h",
+       "encrypted_database.h",
++      "stainless_encrypted_store.h",
+     ]
+ 
+     friend = [ ":unit_tests" ]
+@@ -29,12 +30,17 @@ component("sqlite_encrypted_vfs") {
+       "sqlite_encrypted_vfs.h",
+       "sqlite_encrypted_vfs_metrics.cc",
+       "sqlite_encrypted_vfs_metrics.h",
++      "stainless_encrypted_store.cc",
++      "stainless_encrypted_store.h",
++      "stainless_file_cipher.cc",
++      "stainless_file_cipher.h",
+     ]
+ 
+     deps = [
+       ":database_metadata_proto",
+       "//components/os_crypt/async/browser",
+       "//crypto",
++      "//third_party/boringssl",
+       "//third_party/sqlite",
+     ]
+ 
+@@ -55,6 +61,8 @@ source_set("unit_tests") {
+     sources = [
+       "database_key_manager_unittest.cc",
+       "sqlite_encrypted_vfs_unittest.cc",
++      "stainless_encrypted_store_unittest.cc",
++      "stainless_file_cipher_unittest.cc",
+     ]
+ 
+     deps = [
+diff --git a/components/sqlite_encrypted_vfs/DEPS b/components/sqlite_encrypted_vfs/DEPS
+index a401fa4a41c78c60da53320af398e2096914bded..df6b1d8ff35d169939ed77961dc00bdc7aecf7c5 100644
+--- a/components/sqlite_encrypted_vfs/DEPS
++++ b/components/sqlite_encrypted_vfs/DEPS
+@@ -2,5 +2,6 @@ include_rules = [
+   "+components/os_crypt/async",
+   "+crypto",
+   "+sql",
++  "+third_party/boringssl",
+   "+third_party/sqlite",
+ ]
+diff --git a/components/sqlite_encrypted_vfs/README.md b/components/sqlite_encrypted_vfs/README.md
+index c9cf717d4c2e440366bad68c7138d180b77fdbe3..631576de90765b03a343c06872906179e4ab4504 100644
+--- a/components/sqlite_encrypted_vfs/README.md
++++ b/components/sqlite_encrypted_vfs/README.md
+@@ -4,6 +4,17 @@
+ wrapper for Chromium that integrates with `os_crypt_async` to provide envelope
+ encryption and key lifecycle management for [`sql::Database`](/sql/database.h).
+ 
++Stainless adds the encryption itself, which is not in this version of Chromium:
++
++- `PageCipher` encrypts the database in sectors of 512 bytes with AES-256-XTS.
++  Like disk encryption, it hides the contents but does not detect changes.
++- `JournalCipher` encrypts the rollback journal with AES-256-CTR. Each journal
++  has a random nonce in its first 16 bytes, which SQLite does not see.
++- The copy that `sql::Recovery` makes is encrypted too. All other files,
++  including a write-ahead log, are refused.
++- `EncryptedStore` opens an existing database this way and encrypts the plain
++  file that an older version left.
++
+ ## Exported Public API
+ 
+ 1. **One-Time Browser Process Initialization (`DatabaseKeyManager::Init`)**:
+diff --git a/components/sqlite_encrypted_vfs/database_key_manager.cc b/components/sqlite_encrypted_vfs/database_key_manager.cc
+index 9b6daf03b1770a607ef5d6ec0b7725e4128c6f39..f2bca429b810ad87a74795e59b66fd63becb5885 100644
+--- a/components/sqlite_encrypted_vfs/database_key_manager.cc
++++ b/components/sqlite_encrypted_vfs/database_key_manager.cc
+@@ -331,6 +331,17 @@ DatabaseKeyManager& DatabaseKeyManager::Get(base::PassKey<EncryptedDatabase>) {
+   return *g_active_instance;
+ }
+ 
++// static
++DatabaseKeyManager& DatabaseKeyManager::Get(base::PassKey<EncryptedStore>) {
++  CHECK(g_active_instance);
++  return *g_active_instance;
++}
++
++// static
++bool DatabaseKeyManager::IsInitialized() {
++  return g_active_instance;
++}
++
+ DatabaseKeyManager::DatabaseKeyManager(
+     os_crypt_async::OSCryptAsync& os_crypt_async)
+     : previous_active_instance_(std::exchange(g_active_instance, this)) {
+diff --git a/components/sqlite_encrypted_vfs/database_key_manager.h b/components/sqlite_encrypted_vfs/database_key_manager.h
+index b63d31db81b014a9d15b087c506303518b36eaf7..2725a196dbd318eca4636772c3b2bee11c773185 100644
+--- a/components/sqlite_encrypted_vfs/database_key_manager.h
++++ b/components/sqlite_encrypted_vfs/database_key_manager.h
+@@ -34,6 +34,7 @@ class OSCryptAsync;
+ namespace sqlite_encrypted_vfs {
+ 
+ class EncryptedDatabase;
++class EncryptedStore;
+ 
+ // The 32-byte (256-bit) data encrypting key (DEK) that protects a single
+ // SQLite database (sized for AES-256 page encryption and HMAC-SHA256 IV
+@@ -80,6 +81,9 @@ class DatabaseKey {
+   COMPONENT_EXPORT(SQLITE_ENCRYPTED_VFS)
+   bool operator==(const DatabaseKey& other) const;
+ 
++  // Stainless: for `FileCiphers`, which derives the keys of the files.
++  base::span<const uint8_t, kSize> bytes() const { return bytes_; }
++
+  private:
+   using KeyBytes = std::array<uint8_t, kSize>;
+ 
+@@ -176,6 +180,10 @@ class DatabaseKeyManager {
+   // (enforced by a `CHECK`). Restricted to `EncryptedDatabase` and not exported
+   // outside the component.
+   static DatabaseKeyManager& Get(base::PassKey<EncryptedDatabase>);
++  static DatabaseKeyManager& Get(base::PassKey<EncryptedStore>);
++
++  // Stainless: whether `Init()` was called.
++  static bool IsInitialized();
+ 
+   DatabaseKeyManager(const DatabaseKeyManager&) = delete;
+   DatabaseKeyManager& operator=(const DatabaseKeyManager&) = delete;
+diff --git a/components/sqlite_encrypted_vfs/encrypted_database.cc b/components/sqlite_encrypted_vfs/encrypted_database.cc
+index 6fea9d2bf962fb6e027a10746c9905b57311a6b1..6b1c952a9edd8c375a97ecaf6eda91edb58a7b53 100644
+--- a/components/sqlite_encrypted_vfs/encrypted_database.cc
++++ b/components/sqlite_encrypted_vfs/encrypted_database.cc
+@@ -104,7 +104,10 @@ EncryptedDatabase::OpenResult EncryptedDatabase::OpenImpl(
+   // through the encryption layer at all.
+   vfs_ = std::move(vfs);
+   sql::DatabaseOptions options = options_;
+-  options.set_vfs_name_discouraged(vfs_->vfs_name()).set_mmap_enabled(false);
++  // Stainless: a write-ahead log would reuse the key stream of the journal.
++  options.set_vfs_name_discouraged(vfs_->vfs_name())
++      .set_mmap_enabled(false)
++      .set_wal_mode(false);
+   db_ = std::make_unique<sql::Database>(std::move(options), tag_);
+   if (error_callback_) {
+     db_->set_error_callback(error_callback_);
+diff --git a/components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.cc b/components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.cc
+index 078fbe68fad8a958e15b41319b2ce2aa1f702b6f..046e591c17ba8e719136b3953315c36587f2b61c 100644
+--- a/components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.cc
++++ b/components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.cc
+@@ -5,6 +5,7 @@
+ #include "components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <cstring>
+ #include <memory>
+@@ -13,13 +14,20 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/bits.h"
+ #include "base/check.h"
+ #include "base/check_op.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
+ #include "base/files/file_path.h"
+ #include "base/hash/hash.h"
++#include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/raw_ptr_exclusion.h"
++#include "base/numerics/safe_conversions.h"
+ #include "base/strings/stringprintf.h"
++#include "crypto/random.h"
++#include "sql/database.h"
+ #include "sql/initialization.h"
+ #include "third_party/sqlite/sqlite3.h"
+ 
+@@ -73,11 +81,12 @@ struct SqliteEncryptedVfsFile {
+   // `SqliteEncryptedVfs` `CHECK`s that all of its files are closed before it is
+   // destroyed.
+   RAW_PTR_EXCLUSION SqliteEncryptedVfs* vfs = nullptr;
+-  // Key of the database this file belongs to, including its journal and WAL
+-  // files. Used by the page and stream ciphers.
+-  std::optional<DatabaseKey> key;
++  // Stainless: the ciphers of the database this file belongs to.
++  RAW_PTR_EXCLUSION FileCiphers* ciphers = nullptr;
+   // True for the main database file, as reported by `SQLITE_OPEN_MAIN_DB`.
+   bool is_main_db = false;
++  // Stainless: a journal starts with the nonce, which SQLite doesn't see.
++  std::optional<std::array<uint8_t, JournalCipher::kNonceSize>> nonce;
+ };
+ 
+ SqliteEncryptedVfs* GetInstance(sqlite3_vfs* vfs) {
+@@ -113,20 +122,178 @@ int Close(sqlite3_file* sqlite_file) {
+   return r;
+ }
+ 
++constexpr sqlite3_int64 kNonceSize = JournalCipher::kNonceSize;
++constexpr sqlite3_int64 kSectorSize = PageCipher::kSectorSize;
++
++base::span<uint8_t> AsSpan(void* buffer, int size) {
++  // SAFETY: SQLite gives a buffer of this size to xRead.
++  return UNSAFE_BUFFERS(base::span(static_cast<uint8_t*>(buffer),
++                                   base::checked_cast<size_t>(size)));
++}
++
++base::span<const uint8_t> AsSpan(const void* buffer, int size) {
++  // SAFETY: SQLite gives a buffer of this size to xWrite.
++  return UNSAFE_BUFFERS(base::span(static_cast<const uint8_t*>(buffer),
++                                   base::checked_cast<size_t>(size)));
++}
++
++// Reads whole sectors and decrypts those that exist. The rest is zero.
++int ReadSectors(SqliteEncryptedVfsFile* file,
++                base::span<uint8_t> data,
++                sqlite3_int64 offset) {
++  sqlite3_file* wrapped_file = file->wrapped_file;
++  const int size = base::checked_cast<int>(data.size());
++  int rc =
++      wrapped_file->pMethods->xRead(wrapped_file, data.data(), size, offset);
++  if (rc == SQLITE_IOERR_SHORT_READ) {
++    sqlite3_int64 file_size = 0;
++    if (wrapped_file->pMethods->xFileSize(wrapped_file, &file_size) !=
++        SQLITE_OK) {
++      return SQLITE_IOERR_READ;
++    }
++    const sqlite3_int64 existing =
++        std::clamp<sqlite3_int64>(file_size - offset, 0, size) / kSectorSize *
++        kSectorSize;
++    std::ranges::fill(data.subspan(static_cast<size_t>(existing)), 0);
++    data = data.first(static_cast<size_t>(existing));
++  } else if (rc != SQLITE_OK) {
++    return rc;
++  }
++  file->ciphers->pages.Decrypt(offset / kSectorSize, data);
++  return rc;
++}
++
++int ReadPages(SqliteEncryptedVfsFile* file,
++              base::span<uint8_t> data,
++              sqlite3_int64 offset) {
++  if (offset % kSectorSize == 0 && data.size() % kSectorSize == 0) {
++    return ReadSectors(file, data, offset);
++  }
++  // SQLite reads parts of the first page before it knows the size of a page.
++  const size_t skip = offset % kSectorSize;
++  std::vector<uint8_t> sectors(
++      base::bits::AlignUp(skip + data.size(), PageCipher::kSectorSize));
++  int rc = ReadSectors(file, sectors, offset - skip);
++  if (rc == SQLITE_OK || rc == SQLITE_IOERR_SHORT_READ) {
++    data.copy_from(base::span(sectors).subspan(skip, data.size()));
++  }
++  return rc;
++}
++
++int WritePages(SqliteEncryptedVfsFile* file,
++               base::span<const uint8_t> data,
++               sqlite3_int64 offset) {
++  const size_t skip = offset % kSectorSize;
++  std::vector<uint8_t> sectors(
++      base::bits::AlignUp(skip + data.size(), PageCipher::kSectorSize));
++  if (sectors.size() != data.size()) {
++    int rc = ReadSectors(file, sectors, offset - skip);
++    if (rc != SQLITE_OK && rc != SQLITE_IOERR_SHORT_READ) {
++      return rc;
++    }
++  }
++  base::span(sectors).subspan(skip, data.size()).copy_from(data);
++  file->ciphers->pages.Encrypt(offset / kSectorSize, sectors);
++  return file->wrapped_file->pMethods->xWrite(
++      file->wrapped_file, sectors.data(),
++      base::checked_cast<int>(sectors.size()), offset - skip);
++}
++
++// Loads the nonce of a journal. An empty journal has none.
++int LoadNonce(SqliteEncryptedVfsFile* file) {
++  if (file->nonce) {
++    return SQLITE_OK;
++  }
++  sqlite3_file* wrapped_file = file->wrapped_file;
++  std::array<uint8_t, JournalCipher::kNonceSize> nonce;
++  int rc =
++      wrapped_file->pMethods->xRead(wrapped_file, nonce.data(), kNonceSize, 0);
++  if (rc == SQLITE_OK) {
++    file->nonce = nonce;
++  }
++  return rc == SQLITE_IOERR_SHORT_READ ? SQLITE_OK : rc;
++}
++
++int ReadJournal(SqliteEncryptedVfsFile* file,
++                base::span<uint8_t> data,
++                sqlite3_int64 offset) {
++  if (int rc = LoadNonce(file); rc != SQLITE_OK) {
++    return rc;
++  }
++  std::ranges::fill(data, 0);
++  if (!file->nonce) {
++    return SQLITE_IOERR_SHORT_READ;
++  }
++  sqlite3_file* wrapped_file = file->wrapped_file;
++  sqlite3_int64 file_size = 0;
++  if (int rc = wrapped_file->pMethods->xFileSize(wrapped_file, &file_size);
++      rc != SQLITE_OK) {
++    return rc;
++  }
++  const size_t existing = static_cast<size_t>(std::clamp<sqlite3_int64>(
++      file_size - kNonceSize - offset, 0, data.size()));
++  const bool is_short = existing < data.size();
++  data = data.first(existing);
++  if (!data.empty()) {
++    int rc = wrapped_file->pMethods->xRead(wrapped_file, data.data(),
++                                           base::checked_cast<int>(data.size()),
++                                           offset + kNonceSize);
++    if (rc != SQLITE_OK) {
++      return rc;
++    }
++    file->ciphers->journal.Apply(*file->nonce, offset, data, data);
++  }
++  return is_short ? SQLITE_IOERR_SHORT_READ : SQLITE_OK;
++}
++
++int WriteJournal(SqliteEncryptedVfsFile* file,
++                 base::span<const uint8_t> data,
++                 sqlite3_int64 offset) {
++  if (int rc = LoadNonce(file); rc != SQLITE_OK) {
++    return rc;
++  }
++  sqlite3_file* wrapped_file = file->wrapped_file;
++  if (!file->nonce) {
++    std::array<uint8_t, JournalCipher::kNonceSize> nonce;
++    crypto::RandBytes(nonce);
++    if (int rc = wrapped_file->pMethods->xWrite(wrapped_file, nonce.data(),
++                                                kNonceSize, 0);
++        rc != SQLITE_OK) {
++      return rc;
++    }
++    file->nonce = nonce;
++  }
++  std::vector<uint8_t> encrypted(data.size());
++  file->ciphers->journal.Apply(*file->nonce, offset, data, encrypted);
++  return wrapped_file->pMethods->xWrite(
++      wrapped_file, encrypted.data(), base::checked_cast<int>(encrypted.size()),
++      offset + kNonceSize);
++}
++
+ int Read(sqlite3_file* sqlite_file, void* buf, int amt, sqlite3_int64 ofs) {
+-  sqlite3_file* wrapped_file = GetWrappedFile(sqlite_file);
+-  return wrapped_file->pMethods->xRead(wrapped_file, buf, amt, ofs);
++  SqliteEncryptedVfsFile* file = AsVfsFile(sqlite_file);
++  return file->is_main_db ? ReadPages(file, AsSpan(buf, amt), ofs)
++                          : ReadJournal(file, AsSpan(buf, amt), ofs);
+ }
+ 
+ int Write(sqlite3_file* sqlite_file,
+           const void* buf,
+           int amt,
+           sqlite3_int64 ofs) {
+-  sqlite3_file* wrapped_file = GetWrappedFile(sqlite_file);
+-  return wrapped_file->pMethods->xWrite(wrapped_file, buf, amt, ofs);
++  SqliteEncryptedVfsFile* file = AsVfsFile(sqlite_file);
++  return file->is_main_db ? WritePages(file, AsSpan(buf, amt), ofs)
++                          : WriteJournal(file, AsSpan(buf, amt), ofs);
+ }
+ 
+ int Truncate(sqlite3_file* sqlite_file, sqlite3_int64 size) {
++  if (!AsVfsFile(sqlite_file)->is_main_db) {
++    if (size == 0) {
++      // The next journal in this file gets a new nonce.
++      AsVfsFile(sqlite_file)->nonce.reset();
++    } else {
++      size += kNonceSize;
++    }
++  }
+   sqlite3_file* wrapped_file = GetWrappedFile(sqlite_file);
+   return wrapped_file->pMethods->xTruncate(wrapped_file, size);
+ }
+@@ -138,7 +305,11 @@ int Sync(sqlite3_file* sqlite_file, int flags) {
+ 
+ int FileSize(sqlite3_file* sqlite_file, sqlite3_int64* size) {
+   sqlite3_file* wrapped_file = GetWrappedFile(sqlite_file);
+-  return wrapped_file->pMethods->xFileSize(wrapped_file, size);
++  int rc = wrapped_file->pMethods->xFileSize(wrapped_file, size);
++  if (rc == SQLITE_OK && !AsVfsFile(sqlite_file)->is_main_db) {
++    *size = std::max<sqlite3_int64>(*size - kNonceSize, 0);
++  }
++  return rc;
+ }
+ 
+ int Lock(sqlite3_file* sqlite_file, int file_lock) {
+@@ -218,11 +389,20 @@ int Open(sqlite3_vfs* vfs,
+   CHECK(instance);
+ 
+   const bool is_main_db = (desired_flags & SQLITE_OPEN_MAIN_DB) != 0;
+-  if (is_main_db) {
+-    // This VFS holds the key for exactly one database. Opening any other main
+-    // database through it is a programming error.
+-    CHECK(file_name);
+-    CHECK(instance->IsMainDatabase(base::FilePath::FromUTF8Unsafe(file_name)));
++  FileCiphers* ciphers = nullptr;
++  if (file_name && (is_main_db || (desired_flags & SQLITE_OPEN_MAIN_JOURNAL))) {
++    ciphers = instance->GetCiphers(base::FilePath::FromUTF8Unsafe(file_name),
++                                   !is_main_db);
++  }
++  // This VFS holds the key for exactly one database. Opening any other main
++  // database through it is a programming error.
++  CHECK(!is_main_db || ciphers);
++  if (!ciphers) {
++    // Stainless: no file without encryption. SQLite keeps temporary ones in
++    // memory, and the write-ahead log is off.
++    LOG(ERROR) << "SQLite asked for a file that would not be encrypted: "
++               << desired_flags;
++    return SQLITE_CANTOPEN;
+   }
+ 
+   sqlite3_vfs* wrapped_vfs = instance->wrapped_vfs();
+@@ -249,8 +429,7 @@ int Open(sqlite3_vfs* vfs,
+   file->wrapped_file = wrapped_file;
+   file->vfs = instance;
+   file->is_main_db = is_main_db;
+-  // Journal, WAL and temporary files of this database inherit its key.
+-  file->key = instance->key();
++  file->ciphers = ciphers;
+   instance->OnFileOpened();
+ 
+   // TODO(crbug.com/476343961): Consider deduplicating `sqlite3_io_methods`
+@@ -437,7 +616,9 @@ SqliteEncryptedVfs::SqliteEncryptedVfs(base::FilePath db_path,
+     : db_path_(std::move(db_path)),
+       key_(std::move(key)),
+       vfs_name_(std::move(vfs_name)),
+-      wrapped_vfs_(wrapped_vfs) {
++      wrapped_vfs_(wrapped_vfs),
++      database_ciphers_(key_, FileCiphers::Use::kDatabase),
++      recovery_ciphers_(key_, FileCiphers::Use::kRecovery) {
+   constexpr int kSqliteVfsApiVersion = 3;
+   DCHECK_GE(wrapped_vfs->iVersion, kSqliteVfsApiVersion);
+   vfs_.iVersion = kSqliteVfsApiVersion;
+@@ -482,6 +663,19 @@ bool SqliteEncryptedVfs::IsMainDatabase(const base::FilePath& path) const {
+   return NormalizePath(wrapped_vfs_, path) == db_path_;
+ }
+ 
++FileCiphers* SqliteEncryptedVfs::GetCiphers(const base::FilePath& path,
++                                            bool is_journal) {
++  const base::FilePath normalized = NormalizePath(wrapped_vfs_, path);
++  const base::FilePath recovery = sql::Database::RecoveryPath(db_path_);
++  auto is = [&](const base::FilePath& database) {
++    return normalized ==
++           (is_journal ? sql::Database::JournalPath(database) : database);
++  };
++  return is(db_path_)   ? &database_ciphers_
++         : is(recovery) ? &recovery_ciphers_
++                        : nullptr;
++}
++
+ void SqliteEncryptedVfs::OnFileOpened() {
+   open_file_count_.fetch_add(1);
+ }
+diff --git a/components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.h b/components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.h
+index 43146583698928d027dfd5544444e59c9bca3114..dbd90e22b8b3d581d58028c53a50ffad62ab3ae4 100644
+--- a/components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.h
++++ b/components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.h
+@@ -12,6 +12,7 @@
+ #include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
+ #include "components/sqlite_encrypted_vfs/database_key_manager.h"
++#include "components/sqlite_encrypted_vfs/stainless_file_cipher.h"
+ #include "third_party/sqlite/sqlite3.h"
+ 
+ namespace sqlite_encrypted_vfs {
+@@ -45,8 +46,12 @@ bool IsEncryptedVfsRegisteredForPath(const base::FilePath& normalized_db_path);
+ // Standard filesystem operations (locking, sync, truncation) are delegated to
+ // the underlying OS VFS. Memory-mapped I/O is disabled by returning a null
+ // buffer from `xFetch`, because mmap bypasses `xRead` and would expose
+-// ciphertext to SQLite. Reads and writes are pass-through cleartext until the
+-// page cryptography lands.
++// ciphertext to SQLite.
++//
++// Stainless: the database is encrypted by `PageCipher` and its rollback journal
++// by `JournalCipher`. The copy that `sql::Recovery` makes to repair the
++// database is encrypted too. All other files are refused, so nothing of the
++// database gets to the disk in plain text.
+ //
+ // Instances must outlive every `sql::Database` opened against `vfs_name()`.
+ // Prefer `EncryptedDatabase`, which enforces that ordering for you.
+@@ -79,6 +84,9 @@ class SqliteEncryptedVfs {
+ 
+   sqlite3_vfs* wrapped_vfs() const { return wrapped_vfs_; }
+ 
++  // Stainless: the ciphers for a file, or null if it must not be opened.
++  FileCiphers* GetCiphers(const base::FilePath& path, bool is_journal);
++
+   // Called by the VFS callbacks to track open handles, so that destroying an
+   // instance out from under a live `sql::Database` trips a `CHECK` instead of
+   // becoming a use-after-free.
+@@ -96,6 +104,8 @@ class SqliteEncryptedVfs {
+   const std::string vfs_name_;
+   const raw_ptr<sqlite3_vfs> wrapped_vfs_;
+   std::atomic<int> open_file_count_{0};
++  FileCiphers database_ciphers_;
++  FileCiphers recovery_ciphers_;
+ 
+   // Registered with SQLite while this object is alive. Must stay at a stable
+   // address, hence this class is neither copyable nor movable.
+diff --git a/components/sqlite_encrypted_vfs/stainless_encrypted_store.cc b/components/sqlite_encrypted_vfs/stainless_encrypted_store.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6819c5fedacd12d28f8b8b5d9c45d3bc0d45b837
+--- /dev/null
++++ b/components/sqlite_encrypted_vfs/stainless_encrypted_store.cc
+@@ -0,0 +1,302 @@
++// Copyright 2026 The Stainless Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
++
++#include <algorithm>
++#include <array>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/check.h"
++#include "base/containers/span.h"
++#include "base/files/file.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/strings/strcat.h"
++#include "base/task/deferred_sequenced_task_runner.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/types/pass_key.h"
++#include "components/sqlite_encrypted_vfs/database_key_manager.h"
++#include "components/sqlite_encrypted_vfs/sqlite_encrypted_vfs.h"
++#include "components/sqlite_encrypted_vfs/stainless_file_cipher.h"
++#include "sql/database.h"
++
++namespace sqlite_encrypted_vfs {
++
++namespace {
++
++constexpr std::string_view kSqliteHeader("SQLite format 3\0", 16);
++constexpr size_t kChunkSize = 2048 * PageCipher::kSectorSize;
++
++base::FilePath WithSuffix(const base::FilePath& path, std::string_view suffix) {
++  return base::FilePath(base::StrCat({path.value(), suffix}));
++}
++
++base::FilePath KeyPath(const base::FilePath& path) {
++  return WithSuffix(path, "-key");
++}
++
++int64_t FileSize(const base::FilePath& path) {
++  return base::GetFileSize(path).value_or(0);
++}
++
++bool DeleteWithKey(const base::FilePath& path) {
++  return sql::Database::Delete(path) && base::DeleteFile(KeyPath(path));
++}
++
++// Moves a database that nobody can read out of the way.
++bool SetAside(const base::FilePath& path) {
++  const base::FilePath kept =
++      base::GetUniquePath(WithSuffix(path, ".unreadable"));
++  LOG(ERROR) << "Cannot decrypt " << path.BaseName() << ". It is kept as "
++             << kept.BaseName();
++  // The journal is of no use without the key.
++  return !kept.empty() && base::Move(path, kept) &&
++         (!base::PathExists(KeyPath(path)) ||
++          base::Move(KeyPath(path), KeyPath(kept))) &&
++         base::DeleteFile(sql::Database::JournalPath(path));
++}
++
++// SQLite ignores what comes after the last whole page.
++int64_t SizeInSectors(const base::File& file) {
++  return file.GetLength() / PageCipher::kSectorSize * PageCipher::kSectorSize;
++}
++
++// Reads the next sectors of `file` into `buffer`.
++base::span<uint8_t> ReadSectors(base::File& file,
++                                int64_t offset,
++                                base::span<uint8_t> buffer) {
++  const std::optional<size_t> size = file.Read(offset, buffer);
++  return buffer.first(size.value_or(0) / PageCipher::kSectorSize *
++                      PageCipher::kSectorSize);
++}
++
++// Reads `plain` and `encrypted` until they differ.
++bool SameContents(const base::FilePath& plain,
++                  const base::FilePath& encrypted,
++                  PageCipher& cipher) {
++  base::File plain_file(plain, base::File::FLAG_OPEN | base::File::FLAG_READ);
++  base::File encrypted_file(encrypted,
++                            base::File::FLAG_OPEN | base::File::FLAG_READ);
++  if (!plain_file.IsValid() || !encrypted_file.IsValid() ||
++      SizeInSectors(plain_file) != encrypted_file.GetLength()) {
++    return false;
++  }
++  std::vector<uint8_t> expected(kChunkSize);
++  std::vector<uint8_t> actual(kChunkSize);
++  for (int64_t offset = 0; offset < encrypted_file.GetLength();
++       offset += kChunkSize) {
++    const auto wanted = ReadSectors(plain_file, offset, expected);
++    const auto read = ReadSectors(encrypted_file, offset, actual);
++    cipher.Decrypt(offset / PageCipher::kSectorSize, read);
++    if (wanted.empty() || read != wanted) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool CopyEncrypted(const base::FilePath& plain,
++                   const base::FilePath& encrypted,
++                   PageCipher& cipher) {
++  base::File from(plain, base::File::FLAG_OPEN | base::File::FLAG_READ);
++  base::File to(encrypted,
++                base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_WRITE);
++  if (!from.IsValid() || !to.IsValid()) {
++    return false;
++  }
++  std::vector<uint8_t> buffer(kChunkSize);
++  for (int64_t offset = 0; offset < SizeInSectors(from); offset += kChunkSize) {
++    const auto data = ReadSectors(from, offset, buffer);
++    cipher.Encrypt(offset / PageCipher::kSectorSize, data);
++    if (data.empty() || !to.WriteAndCheck(offset, data)) {
++      return false;
++    }
++  }
++  return to.Flush();
++}
++
++// Makes `encrypted` from `plain` and deletes `plain`.
++bool Encrypt(DatabaseKeyManager& keys,
++             const base::FilePath& plain,
++             const base::FilePath& encrypted) {
++  {
++    // Opening applies what a crash may have left in the journal.
++    sql::Database database(sql::DatabaseOptions(),
++                           sql::Database::Tag("StainlessEncryption"));
++    if (!database.Open(plain)) {
++      LOG(WARNING) << plain.BaseName() << " is damaged. It is encrypted as is";
++    }
++  }
++  const base::FilePath copy = WithSuffix(encrypted, ".new");
++  if (!DeleteWithKey(copy)) {
++    return false;
++  }
++  DatabaseKeyManager::KeyResult key = keys.GetKeyForDatabase(copy);
++  if (!key.has_value()) {
++    return false;
++  }
++  FileCiphers ciphers(*key, FileCiphers::Use::kDatabase);
++  if (!CopyEncrypted(plain, copy, ciphers.pages) ||
++      !SameContents(plain, copy, ciphers.pages) ||
++      // The key goes first: a key without a database does no harm.
++      !base::ReplaceFile(KeyPath(copy), KeyPath(encrypted), nullptr) ||
++      !base::ReplaceFile(copy, encrypted, nullptr)) {
++    DeleteWithKey(copy);
++    return false;
++  }
++  if (!sql::Database::Delete(plain)) {
++    LOG(ERROR) << "Could not delete the plain " << plain.BaseName();
++  }
++  return true;
++}
++
++// Both files are there: the last start could not delete the plain one, or an
++// older version made a new one since. What that one has is kept, encrypted.
++void PutAwayPlain(DatabaseKeyManager& keys,
++                  const base::FilePath& plain,
++                  const base::FilePath& encrypted,
++                  const DatabaseKey& key) {
++  FileCiphers ciphers(key, FileCiphers::Use::kDatabase);
++  if (FileSize(plain) == 0 || SameContents(plain, encrypted, ciphers.pages)) {
++    if (!sql::Database::Delete(plain)) {
++      LOG(ERROR) << "Could not delete the plain " << plain.BaseName();
++    }
++    return;
++  }
++  const base::FilePath kept =
++      base::GetUniquePath(WithSuffix(encrypted, ".older"));
++  if (kept.empty() || !Encrypt(keys, plain, kept)) {
++    LOG(ERROR) << "Could not encrypt the plain " << plain.BaseName();
++    return;
++  }
++  LOG(WARNING) << "An older version made a new " << plain.BaseName()
++               << ". It is kept as " << kept.BaseName();
++}
++
++bool HasSqliteHeader(const base::FilePath& path, const DatabaseKey& key) {
++  std::array<uint8_t, PageCipher::kSectorSize> sector;
++  base::File file(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
++  if (!file.IsValid() || file.Read(0, sector) != sector.size()) {
++    return false;
++  }
++  FileCiphers(key, FileCiphers::Use::kDatabase).pages.Decrypt(0, sector);
++  return base::span(sector).first(kSqliteHeader.size()) ==
++         base::as_byte_span(kSqliteHeader);
++}
++
++}  // namespace
++
++EncryptedStore::EncryptedStore() = default;
++
++EncryptedStore::~EncryptedStore() = default;
++
++// static
++base::FilePath EncryptedStore::PathFor(const base::FilePath& plain_path) {
++  if (!DatabaseKeyManager::IsInitialized()) {
++    return plain_path;
++  }
++  return plain_path.DirName().Append(
++      base::StrCat({"Encrypted ", plain_path.BaseName().value()}));
++}
++
++// static
++scoped_refptr<base::SequencedTaskRunner> EncryptedStore::StartWhenReady(
++    scoped_refptr<base::SequencedTaskRunner> task_runner) {
++  if (!DatabaseKeyManager::IsInitialized()) {
++    return task_runner;
++  }
++  auto deferred = base::MakeRefCounted<base::DeferredSequencedTaskRunner>(
++      std::move(task_runner));
++  DatabaseKeyManager::WhenReady(
++      base::BindOnce(&base::DeferredSequencedTaskRunner::Start, deferred));
++  return deferred;
++}
++
++std::optional<base::FilePath> EncryptedStore::Prepare(
++    sql::Database& database,
++    const base::FilePath& plain_path) {
++  CHECK(!database.is_open());
++  if (!DatabaseKeyManager::IsInitialized()) {
++    return plain_path;
++  }
++  if (!vfs_) {
++    DatabaseKeyManager& keys =
++        DatabaseKeyManager::Get(base::PassKey<EncryptedStore>());
++    // The plain path is only gone once the encrypted file exists.
++    const base::FilePath plain = NormalizeDatabasePath(plain_path);
++    path_ = NormalizeDatabasePath(PathFor(plain_path));
++    if (plain.empty() || path_.empty()) {
++      return std::nullopt;
++    }
++    if (!base::PathExists(path_) && FileSize(plain) > 0 &&
++        !Encrypt(keys, plain, path_)) {
++      LOG(ERROR) << "Could not encrypt " << plain.BaseName()
++                 << ". It is not used until that works";
++      return std::nullopt;
++    }
++    if (FileSize(path_) > 0 && !base::PathExists(KeyPath(path_)) &&
++        !SetAside(path_)) {
++      return std::nullopt;
++    }
++    DatabaseKeyManager::KeyResult key = keys.GetKeyForDatabase(path_);
++    const bool lost =
++        key.has_value()
++            ? FileSize(path_) > 0 && !HasSqliteHeader(path_, *key)
++            : key.error() == DatabaseKeyManager::KeyError::kKeyUnrecoverable;
++    if (lost) {
++      if (base::PathExists(path_) ? !SetAside(path_)
++                                  : !base::DeleteFile(KeyPath(path_))) {
++        return std::nullopt;
++      }
++      key = keys.GetKeyForDatabase(path_);
++    }
++    if (!key.has_value()) {
++      LOG(ERROR) << "The key of " << path_.BaseName() << " is not available";
++      return std::nullopt;
++    }
++    if (base::PathExists(plain)) {
++      PutAwayPlain(keys, plain, path_, *key);
++    }
++    vfs_ = SqliteEncryptedVfs::Create(path_, *key);
++    if (!vfs_) {
++      LOG(ERROR) << path_.BaseName() << " is already open";
++      return std::nullopt;
++    }
++  }
++  database.UseVfs(vfs_->vfs_name());
++  return path_;
++}
++
++// static
++bool EncryptedStore::Delete(const base::FilePath& plain_path) {
++  const bool deleted = sql::Database::Delete(plain_path);
++  return (PathFor(plain_path) == plain_path ||
++          DeleteWithKey(PathFor(plain_path))) &&
++         deleted;
++}
++
++// static
++bool EncryptedStore::DeleteKept(const base::FilePath& folder) {
++  bool deleted = true;
++  for (const char* pattern :
++       {"Encrypted *.older*", "Encrypted *.unreadable*"}) {
++    base::FileEnumerator files(folder, /*recursive=*/false,
++                               base::FileEnumerator::FILES, pattern);
++    for (base::FilePath file = files.Next(); !file.empty();
++         file = files.Next()) {
++      if (!base::DeleteFile(file)) {
++        LOG(ERROR) << "Could not delete " << file.BaseName();
++        deleted = false;
++      }
++    }
++  }
++  return deleted;
++}
++
++}  // namespace sqlite_encrypted_vfs
+diff --git a/components/sqlite_encrypted_vfs/stainless_encrypted_store.h b/components/sqlite_encrypted_vfs/stainless_encrypted_store.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b42431c260978ee1b770e075e94dc7967e3c63e3
+--- /dev/null
++++ b/components/sqlite_encrypted_vfs/stainless_encrypted_store.h
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Stainless Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef COMPONENTS_SQLITE_ENCRYPTED_VFS_STAINLESS_ENCRYPTED_STORE_H_
++#define COMPONENTS_SQLITE_ENCRYPTED_VFS_STAINLESS_ENCRYPTED_STORE_H_
++
++#include <memory>
++#include <optional>
++
++#include "base/component_export.h"
++#include "base/files/file_path.h"
++#include "base/memory/scoped_refptr.h"
++
++namespace base {
++class SequencedTaskRunner;
++}
++
++namespace sql {
++class Database;
++}
++
++namespace sqlite_encrypted_vfs {
++
++class DatabaseKeyManager;
++class SqliteEncryptedVfs;
++
++// Keeps a database encrypted that Chromium has in plain text, such as the
++// history. The encrypted file is "Encrypted History", its key is in
++// "Encrypted History-key", sealed with the key in the Keychain. The first time,
++// the plain file is encrypted, compared and only then deleted.
++//
++// Only the browser process sets up `DatabaseKeyManager`. Without it, as in
++// Chromium's own unit tests, nothing here has an effect.
++//
++// Must outlive the connection of the database.
++class COMPONENT_EXPORT(SQLITE_ENCRYPTED_VFS) EncryptedStore {
++ public:
++  EncryptedStore();
++  EncryptedStore(const EncryptedStore&) = delete;
++  EncryptedStore& operator=(const EncryptedStore&) = delete;
++  ~EncryptedStore();
++
++  // The file that holds what Chromium would have in `plain_path`.
++  static base::FilePath PathFor(const base::FilePath& plain_path);
++
++  // `task_runner`, but it starts only once the key can be read. Call it on the
++  // UI thread.
++  static scoped_refptr<base::SequencedTaskRunner> StartWhenReady(
++      scoped_refptr<base::SequencedTaskRunner> task_runner);
++
++  // Prepares `database`, which is closed, and returns the path to open it with.
++  // Returns nothing if it has to stay closed: the key isn't available now, or
++  // the plain file could not be encrypted. Nothing is lost then, the next start
++  // tries again.
++  //
++  // A file whose key is lost for good is kept under another name.
++  std::optional<base::FilePath> Prepare(sql::Database& database,
++                                        const base::FilePath& plain_path);
++
++  // Deletes a database that is closed, encrypted or not.
++  static bool Delete(const base::FilePath& plain_path);
++
++  // Deletes the files in `folder` that `Prepare()` kept under another name.
++  static bool DeleteKept(const base::FilePath& folder);
++
++ private:
++  base::FilePath path_;
++  std::unique_ptr<SqliteEncryptedVfs> vfs_;
++};
++
++}  // namespace sqlite_encrypted_vfs
++
++#endif  // COMPONENTS_SQLITE_ENCRYPTED_VFS_STAINLESS_ENCRYPTED_STORE_H_
+diff --git a/components/sqlite_encrypted_vfs/stainless_encrypted_store_unittest.cc b/components/sqlite_encrypted_vfs/stainless_encrypted_store_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..97f81c78f6790677f5e671775d834713aa771003
+--- /dev/null
++++ b/components/sqlite_encrypted_vfs/stainless_encrypted_store_unittest.cc
+@@ -0,0 +1,358 @@
++// Copyright 2026 The Stainless Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/sqlite_encrypted_vfs/stainless_encrypted_store.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/files/file.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/memory/raw_ptr.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/test/task_environment.h"
++#include "components/os_crypt/async/browser/test_utils.h"
++#include "components/os_crypt/async/common/algorithm.mojom.h"
++#include "components/os_crypt/async/common/encryptor.h"
++#include "components/sqlite_encrypted_vfs/database_key_manager.h"
++#include "sql/database.h"
++#include "sql/initialization.h"
++#include "sql/recovery.h"
++#include "sql/statement.h"
++#include "sql/test/test_helpers.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/sqlite/sqlite3.h"
++
++namespace sqlite_encrypted_vfs {
++
++namespace {
++
++using ::testing::UnorderedElementsAre;
++
++constexpr std::string_view kSecret = "https://secret.test/page";
++
++class KeyRingEncryptor : public os_crypt_async::Encryptor {
++ public:
++  KeyRingEncryptor(KeyRing keys, const std::string& provider)
++      : Encryptor(std::move(keys), provider) {}
++
++ private:
++  ~KeyRingEncryptor() override = default;
++};
++
++// An encryptor with one key, or without any that is available now.
++scoped_refptr<os_crypt_async::Encryptor> EncryptorWithKey(
++    const std::string& tag,
++    bool available = true) {
++  os_crypt_async::Encryptor::KeyRing keys;
++  std::optional<os_crypt_async::Encryptor::Key> key;
++  if (available) {
++    key.emplace(
++        std::vector<uint8_t>(os_crypt_async::Encryptor::Key::kAES256GCMKeySize,
++                             tag.back()),
++        os_crypt_async::mojom::Algorithm::kAES256GCM);
++  }
++  keys.emplace(tag, std::move(key));
++  return base::MakeRefCounted<KeyRingEncryptor>(std::move(keys), tag);
++}
++
++// What was in the copy for the repair when it was deleted.
++std::string* g_deleted_copy = nullptr;
++int (*g_original_delete)(sqlite3_vfs*, const char*, int) = nullptr;
++
++int RecordingDelete(sqlite3_vfs* vfs, const char* path, int sync) {
++  if (std::string_view(path).ends_with(".recovery")) {
++    base::ReadFileToString(base::FilePath(path), g_deleted_copy);
++  }
++  return g_original_delete(vfs, path, sync);
++}
++
++}  // namespace
++
++class StainlessEncryptedStoreTest : public testing::Test {
++ public:
++  void SetUp() override {
++    ASSERT_TRUE(folder_.CreateUniqueTempDir());
++    plain_ = folder_.GetPath().Append("History");
++    encrypted_ = folder_.GetPath().Append("Encrypted History");
++    keys_ = DatabaseKeyManager::CreateForTesting(EncryptorWithKey("KEY_1"));
++  }
++
++  static bool AddPages(sql::Database& database, int count) {
++    if (!database.Execute("CREATE TABLE IF NOT EXISTS urls (url TEXT)")) {
++      return false;
++    }
++    for (int i = 0; i < count; ++i) {
++      sql::Statement insert(
++          database.GetUniqueStatement("INSERT INTO urls VALUES (?)"));
++      insert.BindString(0, base::StrCat({kSecret, base::NumberToString(i)}));
++      if (!insert.Run()) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  static int CountPages(sql::Database& database) {
++    sql::Statement count(
++        database.GetUniqueStatement("SELECT count(*) FROM urls"));
++    return count.Step() ? count.ColumnInt(0) : -1;
++  }
++
++  void WritePlain(int pages) {
++    sql::Database database(sql::test::kTestTag);
++    ASSERT_TRUE(database.Open(plain_));
++    ASSERT_TRUE(AddPages(database, pages));
++  }
++
++  // The number of pages in the store after adding `add` of them.
++  std::optional<int> OpenStore(int add = 0) {
++    EncryptedStore store;
++    sql::Database database(sql::test::kTestTag);
++    const std::optional<base::FilePath> path = store.Prepare(database, plain_);
++    if (!path || !database.Open(*path) || !AddPages(database, add)) {
++      return std::nullopt;
++    }
++    return CountPages(database);
++  }
++
++  std::vector<std::string> Files() const {
++    std::vector<std::string> names;
++    base::FileEnumerator files(folder_.GetPath(), /*recursive=*/false,
++                               base::FileEnumerator::FILES);
++    for (base::FilePath file = files.Next(); !file.empty();
++         file = files.Next()) {
++      std::string contents;
++      EXPECT_TRUE(base::ReadFileToString(file, &contents));
++      EXPECT_FALSE(contents.contains("secret.test")) << file;
++      EXPECT_FALSE(contents.contains("SQLite format")) << file;
++      if (!contents.empty()) {
++        names.push_back(file.BaseName().value());
++      }
++    }
++    return names;
++  }
++
++ protected:
++  base::test::TaskEnvironment task_environment_;
++  base::ScopedTempDir folder_;
++  base::FilePath plain_;
++  base::FilePath encrypted_;
++  std::unique_ptr<DatabaseKeyManager> keys_;
++};
++
++TEST_F(StainlessEncryptedStoreTest, StaysPlainWithoutKeyManager) {
++  keys_.reset();
++  EXPECT_EQ(EncryptedStore::PathFor(plain_), plain_);
++  EXPECT_EQ(OpenStore(/*add=*/2), 2);
++  EXPECT_TRUE(base::PathExists(plain_));
++  EXPECT_FALSE(base::PathExists(encrypted_));
++}
++
++TEST_F(StainlessEncryptedStoreTest, NewDatabaseIsEncrypted) {
++  EXPECT_EQ(EncryptedStore::PathFor(plain_), encrypted_);
++  EXPECT_EQ(OpenStore(/*add=*/500), 500);
++  EXPECT_THAT(Files(), UnorderedElementsAre("Encrypted History",
++                                            "Encrypted History-key"));
++  EXPECT_EQ(OpenStore(), 500);
++}
++
++TEST_F(StainlessEncryptedStoreTest, EncryptsWhatIsThere) {
++  // More than the piece that is copied at once.
++  WritePlain(40000);
++  ASSERT_GT(base::GetFileSize(plain_).value_or(0), 1024 * 1024);
++  EXPECT_EQ(OpenStore(/*add=*/1), 40001);
++  EXPECT_THAT(Files(), UnorderedElementsAre("Encrypted History",
++                                            "Encrypted History-key"));
++  EXPECT_EQ(OpenStore(), 40001);
++}
++
++TEST_F(StainlessEncryptedStoreTest, EncryptsOneWithAWriteAheadLog) {
++  {
++    sql::Database database(sql::DatabaseOptions().set_wal_mode(true),
++                           sql::test::kTestTag);
++    ASSERT_TRUE(database.Open(plain_));
++    ASSERT_TRUE(AddPages(database, 10));
++    // The log is still there after a crash.
++    ASSERT_TRUE(base::CopyFile(plain_, folder_.GetPath().Append("copy")));
++    ASSERT_TRUE(base::CopyFile(sql::Database::WriteAheadLogPath(plain_),
++                               folder_.GetPath().Append("copy-wal")));
++  }
++  ASSERT_TRUE(sql::Database::Delete(plain_));
++  ASSERT_TRUE(base::Move(folder_.GetPath().Append("copy"), plain_));
++  ASSERT_TRUE(base::Move(folder_.GetPath().Append("copy-wal"),
++                         sql::Database::WriteAheadLogPath(plain_)));
++  EXPECT_EQ(OpenStore(/*add=*/1), 11);
++  EXPECT_THAT(Files(), UnorderedElementsAre("Encrypted History",
++                                            "Encrypted History-key"));
++}
++
++TEST_F(StainlessEncryptedStoreTest, FinishesAnInterruptedStart) {
++  WritePlain(5);
++  std::string before;
++  ASSERT_TRUE(base::ReadFileToString(plain_, &before));
++  // It stopped in the middle of the copy.
++  ASSERT_TRUE(base::WriteFile(folder_.GetPath().Append("Encrypted History.new"),
++                              "half a copy"));
++  ASSERT_TRUE(base::WriteFile(encrypted_.AddExtensionASCII("x"), ""));
++  EXPECT_EQ(OpenStore(), 5);
++  // It stopped before the plain file was deleted.
++  ASSERT_TRUE(base::WriteFile(plain_, before));
++  EXPECT_EQ(OpenStore(), 5);
++  EXPECT_THAT(Files(), UnorderedElementsAre("Encrypted History",
++                                            "Encrypted History-key"));
++}
++
++TEST_F(StainlessEncryptedStoreTest, KeepsWhatAnOlderVersionAdded) {
++  EXPECT_EQ(OpenStore(/*add=*/3), 3);
++  WritePlain(7);
++  EXPECT_EQ(OpenStore(), 3);
++  EXPECT_THAT(Files(),
++              UnorderedElementsAre("Encrypted History", "Encrypted History-key",
++                                   "Encrypted History.older",
++                                   "Encrypted History.older-key"));
++}
++
++TEST_F(StainlessEncryptedStoreTest, KeepsEverythingWhileTheKeyIsUnavailable) {
++  EXPECT_EQ(OpenStore(/*add=*/3), 3);
++  const std::vector<std::string> files = Files();
++  keys_.reset();
++  keys_ = DatabaseKeyManager::CreateForTesting(
++      EncryptorWithKey("KEY_1", /*available=*/false));
++  EXPECT_EQ(OpenStore(), std::nullopt);
++  EXPECT_THAT(Files(), testing::UnorderedElementsAreArray(files));
++  keys_.reset();
++  keys_ = DatabaseKeyManager::CreateForTesting(EncryptorWithKey("KEY_1"));
++  EXPECT_EQ(OpenStore(), 3);
++}
++
++TEST_F(StainlessEncryptedStoreTest, PlainFileStaysWithoutAKeyToEncryptIt) {
++  WritePlain(3);
++  keys_.reset();
++  keys_ = DatabaseKeyManager::CreateForTesting(
++      EncryptorWithKey("KEY_1", /*available=*/false));
++  EXPECT_EQ(OpenStore(), std::nullopt);
++  EXPECT_TRUE(base::PathExists(plain_));
++  EXPECT_FALSE(base::PathExists(encrypted_));
++}
++
++TEST_F(StainlessEncryptedStoreTest, SetsAsideWhatNobodyCanRead) {
++  EXPECT_EQ(OpenStore(/*add=*/3), 3);
++  // The key in the Keychain is another one.
++  keys_.reset();
++  keys_ = DatabaseKeyManager::CreateForTesting(EncryptorWithKey("KEY_2"));
++  EXPECT_EQ(OpenStore(/*add=*/1), 1);
++  EXPECT_THAT(Files(),
++              UnorderedElementsAre("Encrypted History", "Encrypted History-key",
++                                   "Encrypted History.unreadable",
++                                   "Encrypted History.unreadable-key"));
++  // The key file is gone.
++  ASSERT_TRUE(
++      base::DeleteFile(folder_.GetPath().Append("Encrypted History-key")));
++  EXPECT_EQ(OpenStore(/*add=*/2), 2);
++  // The key file is that of another database.
++  EXPECT_EQ(Files().size(), 5u);
++  ASSERT_TRUE(base::CopyFile(folder_.GetPath().Append("Encrypted History-key"),
++                             folder_.GetPath().Append("other")));
++  ASSERT_TRUE(base::DeleteFile(encrypted_));
++  ASSERT_TRUE(
++      base::DeleteFile(folder_.GetPath().Append("Encrypted History-key")));
++  EXPECT_EQ(OpenStore(/*add=*/4), 4);
++  ASSERT_TRUE(base::Move(folder_.GetPath().Append("other"),
++                         folder_.GetPath().Append("Encrypted History-key")));
++  EXPECT_EQ(OpenStore(/*add=*/1), 1);
++  EXPECT_EQ(Files().size(), 7u);
++
++  EXPECT_TRUE(EncryptedStore::DeleteKept(folder_.GetPath()));
++  EXPECT_THAT(Files(), UnorderedElementsAre("Encrypted History",
++                                            "Encrypted History-key"));
++  EXPECT_TRUE(base::WriteFile(plain_, "text"));
++  EXPECT_TRUE(EncryptedStore::Delete(plain_));
++  EXPECT_THAT(Files(), UnorderedElementsAre());
++}
++
++TEST_F(StainlessEncryptedStoreTest, JournalIsEncryptedAndRollsBack) {
++  EXPECT_EQ(OpenStore(/*add=*/2000), 2000);
++  base::ScopedTempDir crashed;
++  ASSERT_TRUE(crashed.CreateUniqueTempDir());
++  {
++    EncryptedStore store;
++    // With a small cache, SQLite writes to the file before the end.
++    sql::Database database(sql::DatabaseOptions().set_cache_size(5),
++                           sql::test::kTestTag);
++    const std::optional<base::FilePath> path = store.Prepare(database, plain_);
++    ASSERT_TRUE(path);
++    ASSERT_TRUE(database.Open(*path));
++    ASSERT_TRUE(database.BeginTransactionDeprecated());
++    ASSERT_TRUE(database.Execute("UPDATE urls SET url = 'x' || url"));
++    EXPECT_THAT(Files(), UnorderedElementsAre("Encrypted History",
++                                              "Encrypted History-journal",
++                                              "Encrypted History-key"));
++    ASSERT_TRUE(base::CopyDirectory(folder_.GetPath(), crashed.GetPath(),
++                                    /*recursive=*/false));
++    database.RollbackTransactionDeprecated();
++  }
++  EncryptedStore store;
++  sql::Database database(sql::test::kTestTag);
++  const base::FilePath folder =
++      base::PathExists(crashed.GetPath().Append("Encrypted History"))
++          ? crashed.GetPath()
++          : crashed.GetPath().Append(folder_.GetPath().BaseName());
++  const std::optional<base::FilePath> path =
++      store.Prepare(database, folder.Append("History"));
++  ASSERT_TRUE(path);
++  ASSERT_TRUE(database.Open(*path));
++  EXPECT_EQ(CountPages(database), 2000);
++  sql::Statement changed(database.GetUniqueStatement(
++      "SELECT count(*) FROM urls WHERE url LIKE 'x%'"));
++  ASSERT_TRUE(changed.Step());
++  EXPECT_EQ(changed.ColumnInt(0), 0);
++  EXPECT_EQ(sql::test::IntegrityCheck(database), "ok");
++}
++
++TEST_F(StainlessEncryptedStoreTest, RepairsWithoutAPlainCopy) {
++  EXPECT_EQ(OpenStore(/*add=*/2000), 2000);
++  {
++    // Damages one page in the middle.
++    base::File file(encrypted_, base::File::FLAG_OPEN | base::File::FLAG_READ |
++                                    base::File::FLAG_WRITE);
++    const int64_t middle = file.GetLength() / 2 / 4096 * 4096;
++    ASSERT_TRUE(file.WriteAndCheck(middle, std::vector<uint8_t>(4096, 7)));
++  }
++  std::string copy;
++  sqlite3_vfs* vfs = sqlite3_vfs_find(nullptr);
++  g_deleted_copy = &copy;
++  g_original_delete = std::exchange(vfs->xDelete, &RecordingDelete);
++  {
++    EncryptedStore store;
++    sql::Database database(sql::test::kTestTag);
++    const std::optional<base::FilePath> path = store.Prepare(database, plain_);
++    ASSERT_TRUE(path);
++    ASSERT_TRUE(database.Open(*path));
++    EXPECT_TRUE(sql::Recovery::RecoverIfPossible(
++        &database, SQLITE_CORRUPT, sql::Recovery::Strategy::kRecoverOrRaze));
++  }
++  vfs->xDelete = std::exchange(g_original_delete, nullptr);
++  g_deleted_copy = nullptr;
++  EXPECT_GT(copy.size(), 4096u);
++  EXPECT_FALSE(copy.contains("secret.test"));
++  EXPECT_FALSE(copy.contains("SQLite format"));
++  const std::optional<int> pages = OpenStore();
++  ASSERT_TRUE(pages);
++  EXPECT_GT(*pages, 1000);
++  EXPECT_LT(*pages, 2000);
++  EXPECT_THAT(Files(), UnorderedElementsAre("Encrypted History",
++                                            "Encrypted History-key"));
++}
++
++}  // namespace sqlite_encrypted_vfs
+diff --git a/components/sqlite_encrypted_vfs/stainless_file_cipher.cc b/components/sqlite_encrypted_vfs/stainless_file_cipher.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..086ca3eeb425a84316930a621ab3aba89b49e013
+--- /dev/null
++++ b/components/sqlite_encrypted_vfs/stainless_file_cipher.cc
+@@ -0,0 +1,151 @@
++// Copyright 2026 The Stainless Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/sqlite_encrypted_vfs/stainless_file_cipher.h"
++
++#include <string_view>
++#include <vector>
++
++#include "base/check.h"
++#include "base/check_op.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/strcat.h"
++#include "components/sqlite_encrypted_vfs/database_key_manager.h"
++#include "crypto/aes_ctr.h"
++#include "crypto/hash.h"
++#include "crypto/kdf.h"
++#include "crypto/secure_util.h"
++
++namespace sqlite_encrypted_vfs {
++
++namespace {
++
++constexpr size_t kBlockSize = 16;
++
++template <size_t Size>
++struct DerivedKey {
++  DerivedKey(const DatabaseKey& key,
++             FileCiphers::Use use,
++             std::string_view purpose) {
++    const std::string info = base::StrCat(
++        {"stainless sqlite ",
++         use == FileCiphers::Use::kDatabase ? "database " : "recovery ",
++         purpose});
++    crypto::kdf::Hkdf(crypto::hash::HashKind::kSha256, key.bytes(),
++                      /*salt=*/{}, base::as_byte_span(info), bytes);
++  }
++  ~DerivedKey() { crypto::SecureZeroBuffer(bytes); }
++
++  std::array<uint8_t, Size> bytes;
++};
++
++void InitBlockCipher(EVP_CIPHER_CTX* context,
++                     base::span<const uint8_t> key,
++                     bool encrypt) {
++  CHECK_EQ(key.size(), 32u);
++  CHECK(EVP_CipherInit_ex(context, EVP_aes_256_ecb(), nullptr, key.data(),
++                          nullptr, encrypt));
++  CHECK(EVP_CIPHER_CTX_set_padding(context, 0));
++}
++
++void ApplyBlockCipher(EVP_CIPHER_CTX* context, base::span<uint8_t> data) {
++  const int size = base::checked_cast<int>(data.size());
++  int written = 0;
++  CHECK(EVP_CipherUpdate(context, data.data(), &written, data.data(), size));
++  CHECK_EQ(written, size);
++}
++
++void Xor(base::span<uint8_t> data, base::span<const uint8_t> other) {
++  CHECK_EQ(data.size(), other.size());
++  for (size_t i = 0; i < data.size(); ++i) {
++    data[i] ^= other[i];
++  }
++}
++
++}  // namespace
++
++PageCipher::PageCipher(base::span<const uint8_t, kKeySize> key) {
++  InitBlockCipher(encrypt_.get(), key.first<32>(), /*encrypt=*/true);
++  InitBlockCipher(decrypt_.get(), key.first<32>(), /*encrypt=*/false);
++  InitBlockCipher(tweak_.get(), key.last<32>(), /*encrypt=*/true);
++}
++
++PageCipher::~PageCipher() = default;
++
++void PageCipher::Encrypt(uint64_t sector, base::span<uint8_t> data) {
++  Apply(encrypt_.get(), sector, data);
++}
++
++void PageCipher::Decrypt(uint64_t sector, base::span<uint8_t> data) {
++  Apply(decrypt_.get(), sector, data);
++}
++
++void PageCipher::Apply(EVP_CIPHER_CTX* data_context,
++                       uint64_t sector,
++                       base::span<uint8_t> data) {
++  CHECK_EQ(data.size() % kSectorSize, 0u);
++  std::array<uint8_t, kSectorSize> tweaks;
++  while (!data.empty()) {
++    // The first tweak is the encrypted number of the sector. Each next one is
++    // the one before times x in GF(2^128), all in little endian.
++    std::array<uint8_t, kBlockSize> tweak = {};
++    base::span(tweak).first<8>().copy_from(base::U64ToLittleEndian(sector));
++    ApplyBlockCipher(tweak_.get(), tweak);
++    uint64_t low = base::U64FromLittleEndian(base::span(tweak).first<8>());
++    uint64_t high = base::U64FromLittleEndian(base::span(tweak).last<8>());
++    for (size_t i = 0; i < kSectorSize; i += kBlockSize) {
++      auto block = base::span(tweaks).subspan(i).first<kBlockSize>();
++      block.first<8>().copy_from(base::U64ToLittleEndian(low));
++      block.last<8>().copy_from(base::U64ToLittleEndian(high));
++      const uint64_t carry = high >> 63;
++      high = (high << 1) | (low >> 63);
++      low = (low << 1) ^ (carry * 0x87);
++    }
++
++    base::span<uint8_t> current = data.first(kSectorSize);
++    Xor(current, tweaks);
++    ApplyBlockCipher(data_context, current);
++    Xor(current, tweaks);
++    data = data.subspan(kSectorSize);
++    ++sector;
++  }
++}
++
++JournalCipher::JournalCipher(base::span<const uint8_t, kKeySize> key) {
++  base::span(key_).copy_from(key);
++}
++
++JournalCipher::~JournalCipher() {
++  crypto::SecureZeroBuffer(key_);
++}
++
++void JournalCipher::Apply(base::span<const uint8_t, kNonceSize> nonce,
++                          uint64_t offset,
++                          base::span<const uint8_t> in,
++                          base::span<uint8_t> out) const {
++  CHECK_EQ(in.size(), out.size());
++  std::array<uint8_t, kNonceSize> counter;
++  base::span(counter).copy_from(nonce);
++  // Adds the number of blocks before `offset`, in big endian.
++  uint64_t carry = offset / kBlockSize;
++  for (size_t i = counter.size(); i > 0 && carry > 0; --i) {
++    carry += counter[i - 1];
++    counter[i - 1] = carry & 0xff;
++    carry >>= 8;
++  }
++  const size_t skip = offset % kBlockSize;
++  std::vector<uint8_t> buffer(skip + in.size());
++  base::span(buffer).subspan(skip).copy_from(in);
++  crypto::aes_ctr::Encrypt(key_, counter, buffer, buffer);
++  out.copy_from(base::span(buffer).subspan(skip));
++}
++
++FileCiphers::FileCiphers(const DatabaseKey& key, Use use)
++    : pages(DerivedKey<PageCipher::kKeySize>(key, use, "pages").bytes),
++      journal(DerivedKey<JournalCipher::kKeySize>(key, use, "journal").bytes) {}
++
++FileCiphers::~FileCiphers() = default;
++
++}  // namespace sqlite_encrypted_vfs
+diff --git a/components/sqlite_encrypted_vfs/stainless_file_cipher.h b/components/sqlite_encrypted_vfs/stainless_file_cipher.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5ce5ae1589d6fe295d3935e434c93ec80395789
+--- /dev/null
++++ b/components/sqlite_encrypted_vfs/stainless_file_cipher.h
+@@ -0,0 +1,86 @@
++// Copyright 2026 The Stainless Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef COMPONENTS_SQLITE_ENCRYPTED_VFS_STAINLESS_FILE_CIPHER_H_
++#define COMPONENTS_SQLITE_ENCRYPTED_VFS_STAINLESS_FILE_CIPHER_H_
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++#include "base/component_export.h"
++#include "base/containers/span.h"
++#include "third_party/boringssl/src/include/openssl/cipher.h"
++
++namespace sqlite_encrypted_vfs {
++
++class DatabaseKey;
++
++// Encrypts a database file with AES-256-XTS (IEEE 1619) in sectors of 512
++// bytes, the smallest page of SQLite. The size stays the same, so SQLite can
++// write any page in place.
++//
++// This hides the contents. It doesn't notice when somebody changes or puts back
++// parts of the file.
++class COMPONENT_EXPORT(SQLITE_ENCRYPTED_VFS) PageCipher {
++ public:
++  static constexpr size_t kSectorSize = 512;
++  static constexpr size_t kKeySize = 64;
++
++  explicit PageCipher(base::span<const uint8_t, kKeySize> key);
++  PageCipher(const PageCipher&) = delete;
++  PageCipher& operator=(const PageCipher&) = delete;
++  ~PageCipher();
++
++  // `data` holds whole sectors, the first of which is number `sector`.
++  void Encrypt(uint64_t sector, base::span<uint8_t> data);
++  void Decrypt(uint64_t sector, base::span<uint8_t> data);
++
++ private:
++  void Apply(EVP_CIPHER_CTX* data_context,
++             uint64_t sector,
++             base::span<uint8_t> data);
++
++  bssl::ScopedEVP_CIPHER_CTX encrypt_;
++  bssl::ScopedEVP_CIPHER_CTX decrypt_;
++  bssl::ScopedEVP_CIPHER_CTX tweak_;
++};
++
++// Encrypts a rollback journal with AES-256-CTR. SQLite writes journals in
++// pieces of any size, one after another, and starts each from an empty file.
++// Each start needs a new random nonce.
++class COMPONENT_EXPORT(SQLITE_ENCRYPTED_VFS) JournalCipher {
++ public:
++  static constexpr size_t kKeySize = 32;
++  static constexpr size_t kNonceSize = 16;
++
++  explicit JournalCipher(base::span<const uint8_t, kKeySize> key);
++  JournalCipher(const JournalCipher&) = delete;
++  JournalCipher& operator=(const JournalCipher&) = delete;
++  ~JournalCipher();
++
++  // Encrypts or decrypts `in`, which is `offset` bytes into the journal.
++  void Apply(base::span<const uint8_t, kNonceSize> nonce,
++             uint64_t offset,
++             base::span<const uint8_t> in,
++             base::span<uint8_t> out) const;
++
++ private:
++  std::array<uint8_t, kKeySize> key_;
++};
++
++// The ciphers of a database, or of the copy that SQLite makes to repair it.
++struct COMPONENT_EXPORT(SQLITE_ENCRYPTED_VFS) FileCiphers {
++  enum class Use { kDatabase, kRecovery };
++
++  FileCiphers(const DatabaseKey& key, Use use);
++  ~FileCiphers();
++
++  PageCipher pages;
++  JournalCipher journal;
++};
++
++}  // namespace sqlite_encrypted_vfs
++
++#endif  // COMPONENTS_SQLITE_ENCRYPTED_VFS_STAINLESS_FILE_CIPHER_H_
+diff --git a/components/sqlite_encrypted_vfs/stainless_file_cipher_unittest.cc b/components/sqlite_encrypted_vfs/stainless_file_cipher_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7448eed78216c49ddebe43e550901fb6d25514d0
+--- /dev/null
++++ b/components/sqlite_encrypted_vfs/stainless_file_cipher_unittest.cc
+@@ -0,0 +1,111 @@
++// Copyright 2026 The Stainless Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "components/sqlite_encrypted_vfs/stainless_file_cipher.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/strings/string_number_conversions.h"
++#include "crypto/aes_ctr.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace sqlite_encrypted_vfs {
++
++namespace {
++
++// Vector 10 of IEEE 1619: sector 255, whose plain text counts up from 0.
++constexpr char kKey[] =
++    "2718281828459045235360287471352662497757247093699959574966967627314159"
++    "2653589793238462643383279502884197169399375105820974944592";
++constexpr char kEncrypted[] =
++    "1c3b3a102f770386e4836c99e370cf9bea00803f5e482357a4ae12d414a3e63b5d31e2"
++    "76f8fe4a8d66b317f9ac683f44680a86ac35adfc3345befecb4bb188fd5776926c49a3"
++    "095eb108fd1098baec70aaa66999a72a82f27d848b21d4a741b0c5cd4d5fff9dac89ae"
++    "ba122961d03a757123e9870f8acf1000020887891429ca2a3e7a7d7df7b10355165c8b"
++    "9a6d0a7de8b062c4500dc4cd120c0f7418dae3d0b5781c34803fa75421c790dfe1de18"
++    "34f280d7667b327f6c8cd7557e12ac3a0f93ec05c52e0493ef31a12d3d9260f79a289d"
++    "6a379bc70c50841473d1a8cc81ec583e9645e07b8d9670655ba5bbcfecc6dc3966380a"
++    "d8fecb17b6ba02469a020a84e18e8f84252070c13e9f1f289be54fbc481457778f6160"
++    "15e1327a02b140f1505eb309326d68378f8374595c849d84f4c333ec4423885143cb47"
++    "bd71c5edae9be69a2ffeceb1bec9de244fbe15992b11b77c040f12bd8f6a975a44a0f9"
++    "0c29a9abc3d4d893927284c58754cce294529f8614dcd2aba991925fedc4ae74ffac6e"
++    "333b93eb4aff0479da9a410e4450e0dd7ae4c6e2910900575da401fc07059f645e8b7e"
++    "9bfdef33943054ff84011493c27b3429eaedb4ed5376441a77ed43851ad77f16f541df"
++    "d269d50d6a5f14fb0aab1cbb4c1550be97f7ab4066193c4caa773dad38014bd2092fa7"
++    "55c824bb5e54c4f36ffda9fcea70b9c6e693e148c151";
++
++std::array<uint8_t, PageCipher::kKeySize> Key() {
++  std::array<uint8_t, PageCipher::kKeySize> key;
++  EXPECT_TRUE(base::HexStringToSpan(kKey, key));
++  return key;
++}
++
++std::vector<uint8_t> Counting(size_t size) {
++  std::vector<uint8_t> data(size);
++  for (size_t i = 0; i < size; ++i) {
++    data[i] = i & 0xff;
++  }
++  return data;
++}
++
++}  // namespace
++
++TEST(StainlessFileCipherTest, MatchesTheStandard) {
++  PageCipher cipher(Key());
++  std::vector<uint8_t> data = Counting(PageCipher::kSectorSize);
++  cipher.Encrypt(255, data);
++  std::vector<uint8_t> expected;
++  ASSERT_TRUE(base::HexStringToBytes(kEncrypted, &expected));
++  EXPECT_EQ(data, expected);
++  cipher.Decrypt(255, data);
++  EXPECT_EQ(data, Counting(PageCipher::kSectorSize));
++}
++
++TEST(StainlessFileCipherTest, EverySectorIsDifferent) {
++  PageCipher cipher(Key());
++  std::vector<uint8_t> data(3 * PageCipher::kSectorSize);
++  cipher.Encrypt(7, data);
++  auto sector = [&](size_t i) {
++    return base::span(data).subspan(i * PageCipher::kSectorSize,
++                                    PageCipher::kSectorSize);
++  };
++  EXPECT_NE(sector(0), sector(1));
++  EXPECT_NE(sector(1), sector(2));
++  // Sectors can be read one by one, in any order.
++  cipher.Decrypt(9, sector(2));
++  cipher.Decrypt(8, sector(1));
++  cipher.Decrypt(7, sector(0));
++  EXPECT_EQ(std::ranges::count(data, 0), static_cast<ptrdiff_t>(data.size()));
++}
++
++TEST(StainlessFileCipherTest, JournalInPiecesOfAnySize) {
++  std::array<uint8_t, JournalCipher::kKeySize> key;
++  key.fill(3);
++  // The counter has to carry over into the next bytes.
++  std::array<uint8_t, JournalCipher::kNonceSize> nonce;
++  nonce.fill(0xff);
++  const std::vector<uint8_t> plain = Counting(1000);
++  const std::vector<uint8_t> expected =
++      crypto::aes_ctr::Encrypt(key, nonce, plain);
++
++  JournalCipher cipher(key);
++  std::vector<uint8_t> encrypted(plain.size());
++  size_t offset = 0;
++  for (size_t size : {4u, 512u, 4u, 28u, 1u, 0u, 451u}) {
++    cipher.Apply(nonce, offset, base::span(plain).subspan(offset, size),
++                 base::span(encrypted).subspan(offset, size));
++    offset += size;
++  }
++  ASSERT_EQ(offset, plain.size());
++  EXPECT_EQ(encrypted, expected);
++
++  cipher.Apply(nonce, 0, encrypted, encrypted);
++  EXPECT_EQ(encrypted, plain);
++}
++
++}  // namespace sqlite_encrypted_vfs
+diff --git a/sql/database.cc b/sql/database.cc
+index b0b351345b736d931929bb74edd17cc7aec104e3..8cd73068e458f71dbff2f7932220fd9bc40b50c2 100644
+--- a/sql/database.cc
++++ b/sql/database.cc
+@@ -288,6 +288,19 @@ base::FilePath Database::SharedMemoryFilePath(const base::FilePath& db_path) {
+   return base::FilePath(db_path.value() + FILE_PATH_LITERAL("-shm"));
+ }
+ 
++// static
++base::FilePath Database::RecoveryPath(const base::FilePath& db_path) {
++  return db_path.AddExtensionASCII(".recovery");
++}
++
++void Database::UseVfs(const char* name) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  CHECK(!db_);
++  options_.set_vfs_name_discouraged(name)
++      .set_mmap_enabled(false)
++      .set_wal_mode(false);
++}
++
+ // static
+ int Database::WalCommitHook(void* db_ptr,
+                             sqlite3* db_handle,
+diff --git a/sql/database.h b/sql/database.h
+index b012c155c8d9cea47819f1521aad6fef89f991c6..3de7b1c759762f0eaa5cb37cf08958c34bf40740 100644
+--- a/sql/database.h
++++ b/sql/database.h
+@@ -946,6 +946,18 @@ class COMPONENT_EXPORT(SQL) Database {
+   // the existence of specific files.
+   static base::FilePath SharedMemoryFilePath(const base::FilePath& db_path);
+ 
++  // Stainless: the copy that `Recovery` makes of a damaged database.
++  static base::FilePath RecoveryPath(const base::FilePath& db_path);
++
++  // Stainless: opens the file with the SQLite VFS `name` from now on. The name
++  // has to outlive the database. Only for a closed database.
++  void UseVfs(const char* name);
++
++  // Stainless: null for the default VFS of SQLite.
++  const char* vfs_name(InternalApiToken) const {
++    return options_.vfs_name_discouraged_;
++  }
++
+   // Returns a `WeakPtr` pointing to this Database instance. The `WeakPtr` is
+   // only valid if the database is open: `GetWeakPtr()` returns `nullptr` if
+   // the database isn't open and all `WeakPtr` returned by `GetWeakPtr()` are
+@@ -1260,8 +1272,8 @@ class COMPONENT_EXPORT(SQL) Database {
+   // Init resulted in an error.
+   raw_ptr<sqlite3> db_ GUARDED_BY_CONTEXT(sequence_checker_) = nullptr;
+ 
+-  // Immutable options for the database.
+-  const DatabaseOptions options_;
++  // Options for the database. Stainless: only `UseVfs()` changes them.
++  DatabaseOptions options_;
+ 
+   // Holds references to all cached statements so they remain active.
+   //
+diff --git a/sql/recovery.cc b/sql/recovery.cc
+index 740342ec4b6c1ad183ad149e349c74f3394f8df0..d3b759bacc23e030d786b8bde738ad7352b55574 100644
+--- a/sql/recovery.cc
++++ b/sql/recovery.cc
+@@ -14,6 +14,7 @@
+ #include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/notreached.h"
++#include "base/strings/escape.h"
+ #include "base/strings/strcat.h"
+ #include "build/build_config.h"
+ #include "sql/database.h"
+@@ -76,6 +77,11 @@ Recovery::Recovery(Database* database, Strategy strategy)
+       recover_db_(
+           DatabaseOptions().set_page_size(database ? database->page_size() : 0),
+           "Recovery") {
++  // Stainless: the copy goes through the same VFS, which may encrypt it.
++  if (const char* vfs_name =
++          database ? database->vfs_name(InternalApiToken()) : nullptr) {
++    recover_db_.UseVfs(vfs_name);
++  }
+   CHECK(db_);
+   CHECK(db_->is_open());
+   // Recovery is likely to be used in error handling. To prevent re-entry due to
+@@ -91,7 +97,7 @@ Recovery::Recovery(Database* database, Strategy strategy)
+   // Cache the database's histogram tag while the database is open.
+   database_uma_name_ = db_->histogram_tag();
+ 
+-  recovery_database_path_ = db_path.AddExtensionASCII(".recovery");
++  recovery_database_path_ = Database::RecoveryPath(db_path);
+ 
+   // Break any outstanding transactions on the original database, since the
+   // recovery module opens a transaction on the database while recovery is in
+@@ -205,9 +211,13 @@ SqliteResultCode Recovery::AttemptToRecoverDatabaseToBackup() {
+   // memory for the recovery object itself could not be allocated. If it does
+   // fail, `recover` will be nullptr and an error code will surface when
+   // attempting to configure the recovery object below.
+-  sqlite3_recover* recover =
+-      sqlite3_recover_init(db_->db(InternalApiToken()), kMainDatabaseName,
+-                           recovery_database_path_.AsUTF8Unsafe().c_str());
++  std::string output = recovery_database_path_.AsUTF8Unsafe();
++  if (const char* vfs_name = db_->vfs_name(InternalApiToken())) {
++    output =
++        base::StrCat({"file:", base::EscapePath(output), "?vfs=", vfs_name});
++  }
++  sqlite3_recover* recover = sqlite3_recover_init(
++      db_->db(InternalApiToken()), kMainDatabaseName, output.c_str());
+ 
+   // sqlite3_recover_config() configures the sqlite3_recover object.
+   //
+diff --git a/tools/metrics/histograms/metadata/sql/histograms.xml b/tools/metrics/histograms/metadata/sql/histograms.xml
+index 6ee03ae515c05e63a6f17cf842e4f8a1431555d2..d29053c5c1e7b29fc6f8477e19670688598c098c 100644
+--- a/tools/metrics/histograms/metadata/sql/histograms.xml
++++ b/tools/metrics/histograms/metadata/sql/histograms.xml
+@@ -97,6 +97,7 @@ chromium-metrics-reviews@google.com.
+   <variant name="SharedDictionary" summary="SharedDictionary"/>
+   <variant name="Shortcuts" summary="Shortcuts"/>
+   <variant name="SQLiteDiagnostics" summary="SQLiteDiagnostics"/>
++  <variant name="StainlessEncryption" summary="StainlessEncryption"/>
+   <variant name="StainlessImporter" summary="StainlessImporter"/>
+   <variant name="StainlessSync" summary="StainlessSync"/>
+   <variant name="StainlessVault" summary="StainlessVault"/>

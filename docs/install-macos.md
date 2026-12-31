@@ -265,8 +265,8 @@ Every unsigned build has a new ad-hoc identity, so after an update or a manual i
 can ask for your login Keychain password to let Stainless use **Stainless Safe Storage**.
 Check that the dialog names Stainless. In *current source*, a profile that
 [moved to a new key](profile-isolation.md#moving-to-a-new-key) uses two items, so macOS can ask
-twice. If you deny it, bookmarks and tabs still load and
-Stainless asks you to relaunch so it can load encrypted profile data such as cookies.
+twice. If you deny it, Stainless has no cookies, bookmarks, history or earlier tabs, saves none, and
+asks you to relaunch. Nothing is deleted.
 
 ### Restart from the browser
 

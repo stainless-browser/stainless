@@ -1,5 +1,6 @@
 //! "Always use Incognito": each way to open a page that works without a window.
 
+use super::saved_history::history_rows;
 use super::{BrowserMode, Driver, Fixture, ProcessGuard, Session, check_network_log};
 use crate::output;
 use anyhow::{Context, Result, ensure};
@@ -233,7 +234,7 @@ pub(super) fn rows(database: &Path, query: &str) -> Result<String> {
 /// Nothing of the pages after `/normal` may be in the profile.
 fn check_storage(profile: &Path, fixture: &Fixture) -> Result<()> {
     let default = profile.join("Default");
-    let history = rows(&default.join("History"), "SELECT url FROM urls;")?;
+    let history = history_rows(&default, "SELECT url FROM urls;")?;
     ensure!(
         history == fixture.url("/normal"),
         "History has pages from Incognito: {history}"
