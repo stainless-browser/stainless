@@ -346,7 +346,7 @@ ordinary browser usable when these optional tools are disabled and ship the next
    ([sync design](sync-design.md), reviewed). Validate
    two-device pairing, conflict handling, revocation, offline use, and recovery without a
    server-side reset. Later workspace/extension data integrates only when implemented.
-3. Implement #14 after the mode, network, audit, and clean-search foundations. Clearly separate
+3. Implement #14 ([proposed design](tor-design.md), waiting for review) after the mode, network, audit, and clean-search foundations. Clearly separate
    convenient Tor Proxy from experimental Hardened Onion; verify route/DNS/WebRTC/storage
    isolation, daemon/bridge failure, and no clearnet fallback before enabling a mode.
 4. Gate Hardened Onion's availability and claims on its specific review and tests. Chromium over
