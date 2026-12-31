@@ -4,6 +4,7 @@ mod import_preview;
 mod macros;
 mod page_keys;
 mod relay;
+mod secret_fields;
 mod site_separation;
 mod spaces;
 mod vpn;
@@ -179,6 +180,8 @@ impl Fixture {
                     (clean_search::RESULTS, "text/html; charset=utf-8", "")
                 } else if path == "/search?q=unknown" {
                     (clean_search::UNKNOWN, "text/html; charset=utf-8", "")
+                } else if path == "/secret-fields" {
+                    (secret_fields::PAGE, "text/html; charset=utf-8", "")
                 } else if path == "/download" {
                     (
                         "synthetic Stainless download\n",
@@ -4707,6 +4710,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     )?;
     import_preview::check(workspace, app, &temporary.path().join("import-preview"))?;
     macros::check(&driver, app, &temporary.path().join("macros"), &downloads)?;
+    secret_fields::check(
+        &driver,
+        app,
+        &temporary.path().join("secret-fields"),
+        &downloads,
+        &fixture,
+    )?;
     spaces::check(
         &driver,
         app,
