@@ -16,6 +16,8 @@ password, a recovery key or a screenshot that shows one.
 | 3 | Sign out, go back and click the user name field | The account is offered. Choosing it fills both fields |
 | 4 | Lock the vault and click the field again | **Unlock vault** is offered, and after the prompt the account |
 | 5 | Import a CSV file with made-up passwords | A preview first. Nothing is saved before you agree |
+| 5a | From preview.20: add a password by hand and press **Show password** while typing it. Save, then open it again | It is shown and can be hidden again. The saved password is never shown, only copied |
+| 5b | From preview.20: type a part of a user name or website into **Search** | Only the matching items stay in the list |
 | 6 | Copy a password and wait one minute | A prompt before copying. Afterwards the clipboard is empty |
 | 6a | From preview.19: add a key for one-time codes to the test account, sign in and click the code field | **Fill one-time code** is offered. Choosing it fills the current code |
 | 6b | From preview.19: open the login page in Incognito. Then turn on **Fill in Incognito windows too** in the vault and open it again | At first the vault offers nothing. Afterwards it offers the account, and does not offer to save |

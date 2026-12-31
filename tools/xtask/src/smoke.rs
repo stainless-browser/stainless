@@ -2809,6 +2809,12 @@ fn check_vault(
         $('sites').value = 'http://vault.example.test';
         $('username').value = 'synthetic-user';
         $('password').value = text;
+        const passwordShown = () => $('password').type === 'text';
+        if ($('show-password').hidden || passwordShown()) throw new Error('A new password cannot be shown, or is at once');
+        $('show-password').click();
+        if (!passwordShown() || $('show-password').textContent !== 'Hide password') throw new Error('The new password is not shown');
+        $('show-password').click();
+        if (passwordShown()) throw new Error('The new password is not hidden again');
         submit('password-editor');
         await until(() => status().includes('need HTTPS'));
         $('sites').value = 'vault.example.test/login\n' + site;
@@ -2823,8 +2829,19 @@ fn check_vault(
         await until(() => status().includes('could not confirm'));
         saved.querySelector('button').click();
         const sites = $('sites').value.split('\n');
-        $('show-password').click();
-        await until(() => status().includes('could not confirm'));
+        // Nothing shows a saved password, also not the browser when it is asked directly.
+        const {sendWithPromise} = await import('chrome://resources/js/cr.js');
+        const revealed = await sendWithPromise('reveal', saved.dataset.id, 'password');
+        if (!$('show-password').hidden || passwordShown() || $('password').value || revealed.result !== 'failed' || revealed.text) {
+          throw new Error('A saved password can be shown: ' + revealed.result);
+        }
+        const found = text => {
+            $('search').value = text;
+            $('search').dispatchEvent(new Event('input'));
+            return [...$('items').children].filter(item => item.checkVisibility()).length;
+        };
+        const counts = ['SYNTHETIC-usér', 'vault.example login', title, 'login ' + title, ''].map(found);
+        if (counts.join() !== '1,1,1,0,2') throw new Error('The search finds ' + counts);
         $('new-token').click();
         $('token-title').value = 'Synthetic token';
         $('token').value = text;
