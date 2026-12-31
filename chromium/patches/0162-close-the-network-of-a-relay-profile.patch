@@ -1,0 +1,984 @@
+diff --git a/content/browser/service_host/utility_process_host.cc b/content/browser/service_host/utility_process_host.cc
+index 6f8241035859c37681a2af0c4afa86a8d23c0c1b..38490bc4adce083cfe9684589aa977cb6beac630 100644
+--- a/content/browser/service_host/utility_process_host.cc
++++ b/content/browser/service_host/utility_process_host.cc
+@@ -46,6 +46,7 @@
+ #include "media/base/media_switches.h"
+ #include "media/capture/capture_switches.h"
+ #include "media/media_buildflags.h"
++#include "net/base/stainless_relay.h"
+ #include "sandbox/policy/mojom/sandbox.mojom.h"
+ #include "sandbox/policy/sandbox_type.h"
+ #include "sandbox/policy/switches.h"
+@@ -405,6 +406,7 @@ bool UtilityProcessHost::StartProcess() {
+ 
+   // Browser command-line switches to propagate to the utility process.
+   static const char* const kSwitchNames[] = {
++      net::kStainlessManagedMode,
+       network::switches::kAdditionalTrustTokenKeyCommitments,
+       network::switches::kForceEffectiveConnectionType,
+       network::switches::kHostResolverRules,
+diff --git a/net/BUILD.gn b/net/BUILD.gn
+index c31b73489960251272818cf1063244a05f1b902e..9abae98f61660116c6a6f5b72f66110e9f0d7f4a 100644
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -373,6 +373,8 @@ component("net") {
+     "base/proxy_chain.h",
+     "base/proxy_delegate.cc",
+     "base/proxy_delegate.h",
++    "base/stainless_relay.cc",
++    "base/stainless_relay.h",
+     "base/proxy_server.cc",
+     "base/proxy_server.h",
+     "base/proxy_string_util.cc",
+diff --git a/net/base/proxy_delegate.h b/net/base/proxy_delegate.h
+index ff614802f7bb14b2054d14ef44bee1ea7bfdd3f0..279352f69584e543545b4931c509c1de5261e458 100644
+--- a/net/base/proxy_delegate.h
++++ b/net/base/proxy_delegate.h
+@@ -106,6 +106,13 @@ class NET_EXPORT ProxyDelegate {
+       const HttpResponseHeaders& response_headers,
+       CompletionOnceCallback callback) = 0;
+ 
++  // Called before a request is sent to an HTTP proxy, for a tunnel or without
++  // one. Adds what only the proxy gets to know about the website that it
++  // belongs to.
++  virtual void AddCircuitHeader(
++      const NetworkAnonymizationKey& network_anonymization_key,
++      HttpRequestHeaders& headers) {}
++
+   // Associates a `ProxyResolutionService` with this `ProxyDelegate`.
+   // `proxy_resolution_service` must outlive `this`.
+   virtual void SetProxyResolutionService(
+diff --git a/net/base/stainless_relay.cc b/net/base/stainless_relay.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..86fcf2564e7a320abbaeb8ee16e3f589db4f27f0
+--- /dev/null
++++ b/net/base/stainless_relay.cc
+@@ -0,0 +1,49 @@
++// Copyright 2026 Synctune Open
++
++#include "net/base/stainless_relay.h"
++
++#include <atomic>
++
++#include "base/check.h"
++#include "base/command_line.h"
++#include "net/base/ip_address.h"
++#include "net/base/ip_endpoint.h"
++
++namespace net {
++
++namespace {
++
++std::atomic<uint16_t> g_port = 0;
++std::atomic<bool> g_relay_for_testing = false;
++
++}  // namespace
++
++bool IsStainlessRelay() {
++  static const bool relay =
++      base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          kStainlessManagedMode) == "relay";
++  return relay || g_relay_for_testing;
++}
++
++void SetStainlessRelayPort(uint16_t port) {
++  g_port = port;
++}
++
++bool IsStainlessRelayAddress(const IPEndPoint& address) {
++  const uint16_t port = g_port;
++  return port != 0 && address.port() == port &&
++         address.address() == IPAddress::IPv4Localhost();
++}
++
++ScopedStainlessRelayForTesting::ScopedStainlessRelayForTesting() {
++  CHECK(!g_relay_for_testing);
++  g_relay_for_testing = true;
++}
++
++ScopedStainlessRelayForTesting::~ScopedStainlessRelayForTesting() {
++  g_relay_for_testing = false;
++  g_port = 0;
++}
++
++}  // namespace net
+diff --git a/net/base/stainless_relay.h b/net/base/stainless_relay.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d03e5322887b2eeef39b7a1791654049e29481a
+--- /dev/null
++++ b/net/base/stainless_relay.h
+@@ -0,0 +1,40 @@
++// Copyright 2026 Synctune Open
++
++#ifndef NET_BASE_STAINLESS_RELAY_H_
++#define NET_BASE_STAINLESS_RELAY_H_
++
++#include <stdint.h>
++
++#include "net/base/net_export.h"
++
++namespace net {
++
++class IPEndPoint;
++
++// The browsing mode, which the browser gives to its other processes too.
++inline constexpr char kStainlessManagedMode[] = "stainless-managed-mode";
++
++// Whether this process belongs to a Relay profile, which may reach the network
++// only through the helper that connects it to Tor. So the places that open
++// connections and look up names refuse everything else, whoever asks them.
++NET_EXPORT bool IsStainlessRelay();
++
++// Where the helper listens on this computer. 0 while there is none.
++NET_EXPORT void SetStainlessRelayPort(uint16_t port);
++
++// Only for a Relay profile.
++NET_EXPORT bool IsStainlessRelayAddress(const IPEndPoint& address);
++
++class NET_EXPORT ScopedStainlessRelayForTesting {
++ public:
++  ScopedStainlessRelayForTesting();
++  ScopedStainlessRelayForTesting(const ScopedStainlessRelayForTesting&) =
++      delete;
++  ScopedStainlessRelayForTesting& operator=(
++      const ScopedStainlessRelayForTesting&) = delete;
++  ~ScopedStainlessRelayForTesting();
++};
++
++}  // namespace net
++
++#endif  // NET_BASE_STAINLESS_RELAY_H_
+diff --git a/net/dns/host_resolver_system_task.cc b/net/dns/host_resolver_system_task.cc
+index 19b572c6a9e451a14feade086f7557a887a05eee..3c9af2a240df71da21e21c3ebaf1eb78a62e28a1 100644
+--- a/net/dns/host_resolver_system_task.cc
++++ b/net/dns/host_resolver_system_task.cc
+@@ -37,6 +37,7 @@
+ #include "net/base/network_anonymization_key.h"
+ #include "net/base/network_handle.h"
+ #include "net/base/network_interfaces.h"
++#include "net/base/stainless_relay.h"
+ #include "net/base/sys_addrinfo.h"
+ #include "net/base/trace_constants.h"
+ #include "net/dns/address_info.h"
+@@ -556,6 +557,11 @@ int SystemHostResolverCall(const std::string& host,
+                            AddressList* addrlist,
+                            int* os_error_opt,
+                            handles::NetworkHandle network) {
++  if (IsStainlessRelay()) {
++    // Only Tor looks up names.
++    return ERR_NAME_NOT_RESOLVED;
++  }
++
+   struct addrinfo hints = {0};
+   hints.ai_family = AddressFamilyToAF(address_family);
+ 
+diff --git a/net/http/http_network_transaction.cc b/net/http/http_network_transaction.cc
+index fc09b8dc3c703372d43f97bf6b63e3ff7c120548..322051891b15244443869352a247c51f39652b4a 100644
+--- a/net/http/http_network_transaction.cc
++++ b/net/http/http_network_transaction.cc
+@@ -45,6 +45,7 @@
+ #include "net/base/load_timing_internal_info.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/proxy_chain.h"
++#include "net/base/proxy_delegate.h"
+ #include "net/base/proxy_server.h"
+ #include "net/base/transport_info.h"
+ #include "net/base/upload_data_stream.h"
+@@ -1537,6 +1538,9 @@ int HttpNetworkTransaction::BuildRequestHeaders(
+   if (using_http_proxy_without_tunnel) {
+     request_headers_.SetHeader(HttpRequestHeaders::kProxyConnection,
+                                "keep-alive");
++    if (ProxyDelegate* const delegate = session_->context().proxy_delegate) {
++      delegate->AddCircuitHeader(network_anonymization_key_, request_headers_);
++    }
+   } else {
+     request_headers_.SetHeader(HttpRequestHeaders::kConnection, "keep-alive");
+   }
+diff --git a/net/http/http_proxy_client_socket.cc b/net/http/http_proxy_client_socket.cc
+index 9164c6c7bf48c84eb0cdbe80b656269a87bed1fa..f8a77e53834791b2dcff870042a680fdb53efbda 100644
+--- a/net/http/http_proxy_client_socket.cc
++++ b/net/http/http_proxy_client_socket.cc
+@@ -44,11 +44,13 @@ HttpProxyClientSocket::HttpProxyClientSocket(
+     size_t proxy_chain_index,
+     scoped_refptr<HttpAuthController> http_auth_controller,
+     ProxyDelegate* proxy_delegate,
+-    const NetworkTrafficAnnotationTag& traffic_annotation)
++    const NetworkTrafficAnnotationTag& traffic_annotation,
++    HttpRequestHeaders circuit_headers)
+     : user_agent_(user_agent),
+       socket_(std::move(socket)),
+       endpoint_(endpoint),
+       auth_(std::move(http_auth_controller)),
++      circuit_headers_(std::move(circuit_headers)),
+       proxy_chain_(proxy_chain),
+       proxy_chain_index_(proxy_chain_index),
+       proxy_delegate_(proxy_delegate),
+@@ -422,6 +424,7 @@ int HttpProxyClientSocket::DoSendRequest() {
+     HttpRequestHeaders extra_headers;
+     extra_headers.MergeFrom(authorization_headers_);
+     extra_headers.MergeFrom(proxy_delegate_headers_);
++    extra_headers.MergeFrom(circuit_headers_);
+ 
+     BuildTunnelRequest(endpoint_, extra_headers, user_agent_, &request_line_,
+                        &request_headers_);
+diff --git a/net/http/http_proxy_client_socket.h b/net/http/http_proxy_client_socket.h
+index d7a7094eb880df39c97067290b6ba75d593a0f16..722c7d699eb69f5cc8e4d9f41bce832832e285d6 100644
+--- a/net/http/http_proxy_client_socket.h
++++ b/net/http/http_proxy_client_socket.h
+@@ -51,7 +51,8 @@ class NET_EXPORT_PRIVATE HttpProxyClientSocket : public ProxyClientSocket {
+                         size_t proxy_chain_index,
+                         scoped_refptr<HttpAuthController> http_auth_controller,
+                         ProxyDelegate* proxy_delegate,
+-                        const NetworkTrafficAnnotationTag& traffic_annotation);
++                        const NetworkTrafficAnnotationTag& traffic_annotation,
++                        HttpRequestHeaders circuit_headers);
+ 
+   HttpProxyClientSocket(const HttpProxyClientSocket&) = delete;
+   HttpProxyClientSocket& operator=(const HttpProxyClientSocket&) = delete;
+@@ -175,6 +176,8 @@ class NET_EXPORT_PRIVATE HttpProxyClientSocket : public ProxyClientSocket {
+ 
+   HttpRequestHeaders authorization_headers_;
+   HttpRequestHeaders proxy_delegate_headers_;
++  // From ProxyDelegate::AddCircuitHeader.
++  const HttpRequestHeaders circuit_headers_;
+ 
+   const ProxyChain proxy_chain_;
+   const size_t proxy_chain_index_;
+diff --git a/net/http/http_proxy_connect_job.cc b/net/http/http_proxy_connect_job.cc
+index d38d2c1825462121fc23fd26c2f0401245b3b8e1..7f163bed6e78639a4e0e7a25be88ff8e8dff7053 100644
+--- a/net/http/http_proxy_connect_job.cc
++++ b/net/http/http_proxy_connect_job.cc
+@@ -31,6 +31,7 @@
+ #include "net/base/net_errors.h"
+ #include "net/base/port_util.h"
+ #include "net/base/proxy_chain.h"
++#include "net/base/proxy_delegate.h"
+ #include "net/base/scheduler/task_runner.h"
+ #include "net/base/session_usage.h"
+ #include "net/dns/public/secure_dns_policy.h"
+@@ -635,11 +636,17 @@ int HttpProxyConnectJob::DoHttpProxyConnect() {
+   ResetTimer(kHttpProxyConnectJobTunnelTimeout);
+ 
+   // Add a HttpProxy connection on top of the tcp socket.
++  HttpRequestHeaders circuit_headers;
++  if (ProxyDelegate* const delegate =
++          common_connect_job_params()->proxy_delegate) {
++    delegate->AddCircuitHeader(params_->network_anonymization_key(),
++                               circuit_headers);
++  }
+   transport_socket_ = std::make_unique<HttpProxyClientSocket>(
+       nested_connect_job_->PassSocket(), GetUserAgent(), params_->endpoint(),
+       params_->proxy_chain(), params_->proxy_chain_index(),
+       http_auth_controller_, common_connect_job_params()->proxy_delegate,
+-      params_->traffic_annotation());
++      params_->traffic_annotation(), std::move(circuit_headers));
+   nested_connect_job_.reset();
+   return transport_socket_->Connect(base::BindOnce(
+       &HttpProxyConnectJob::OnIOComplete, base::Unretained(this)));
+diff --git a/net/socket/socket_posix.cc b/net/socket/socket_posix.cc
+index d8139fcb7050033bef6381c465e293907c6bed07..43624a0c5b82c97518dbfcd9b45d7b33528e0d5f 100644
+--- a/net/socket/socket_posix.cc
++++ b/net/socket/socket_posix.cc
+@@ -27,6 +27,7 @@
+ #include "net/base/ip_endpoint.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/sockaddr_storage.h"
++#include "net/base/stainless_relay.h"
+ #include "net/base/trace_constants.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ 
+@@ -224,6 +225,13 @@ int SocketPosix::Connect(const SockaddrStorage& address,
+   DCHECK(!waiting_connect_);
+   DCHECK(!callback.is_null());
+ 
++  if (IPEndPoint endpoint;
++      IsStainlessRelay() &&
++      endpoint.FromSockAddr(address.addr(), address.addr_len) &&
++      !IsStainlessRelayAddress(endpoint)) {
++    return ERR_NETWORK_ACCESS_DENIED;
++  }
++
+   SetPeerAddress(address);
+ 
+   int rv = DoConnect();
+diff --git a/net/socket/udp_socket_posix.cc b/net/socket/udp_socket_posix.cc
+index 7976919f105db3a7797a641792b011123c3e63be..073a77d001192307c5d890c7f2b482f45af32dd4 100644
+--- a/net/socket/udp_socket_posix.cc
++++ b/net/socket/udp_socket_posix.cc
+@@ -47,6 +47,7 @@
+ #include "net/base/network_activity_monitor.h"
+ #include "net/base/network_interfaces.h"
+ #include "net/base/sockaddr_storage.h"
++#include "net/base/stainless_relay.h"
+ #include "net/base/trace_constants.h"
+ #include "net/log/net_log.h"
+ #include "net/log/net_log_event_type.h"
+@@ -242,6 +243,11 @@ int UDPSocketPosix::Open(AddressFamily address_family) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+   DCHECK_EQ(socket_, kInvalidSocket);
+ 
++  if (IsStainlessRelay()) {
++    // Tor does not carry it.
++    return ERR_NETWORK_ACCESS_DENIED;
++  }
++
+   auto owned_socket_count = TryAcquireGlobalUDPSocketCount();
+   if (owned_socket_count.empty())
+     return ERR_INSUFFICIENT_RESOURCES;
+diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
+index 1065568c16ebb3a3439ae2813b9c333a9c38362d..43804564fd8898e8bf2a14482082358ec35eba93 100644
+--- a/services/network/BUILD.gn
++++ b/services/network/BUILD.gn
+@@ -143,6 +143,8 @@ component("network_service") {
+     "proxy_checking_host_resolver_request.h",
+     "proxy_config_service_mojo.cc",
+     "proxy_config_service_mojo.h",
++    "stainless_relay.cc",
++    "stainless_relay.h",
+     "stainless_vpn.cc",
+     "stainless_vpn.h",
+     "proxy_lookup_request.cc",
+@@ -473,6 +475,7 @@ source_set("stainless_unit_tests") {
+   sources = [
+     "network_context_stainless_onion_unittest.cc",
+     "network_context_stainless_vpn_unittest.cc",
++    "stainless_relay_unittest.cc",
+     "stainless_vpn_unittest.cc",
+   ]
+   deps = [
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index 8aa34b3159c6cdd3113cc1d650dcb09f6d73bc7d..eb7ccc26a403a41997e0cc3db13828fbfe35bd8b 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -80,6 +80,7 @@
+ #include "net/base/port_util.h"
+ #include "net/base/reconnect_notifier.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "net/base/stainless_relay.h"
+ #include "net/base/url_util.h"
+ #include "net/cert/caching_cert_verifier.h"
+ #include "net/cert/cert_verifier.h"
+@@ -181,6 +182,7 @@
+ #include "services/network/shared_dictionary/shared_dictionary_manager.h"
+ #include "services/network/shared_dictionary/shared_dictionary_storage.h"
+ #include "services/network/ssl_config_service_mojo.h"
++#include "services/network/stainless_relay.h"
+ #include "services/network/stainless_vpn.h"
+ #include "services/network/throttling/network_conditions.h"
+ #include "services/network/throttling/throttling_controller.h"
+@@ -2545,6 +2547,10 @@ void NetworkContext::SetStainlessVpn(mojom::StainlessVpnPtr vpn) {
+     // Only in tests with their own proxy resolution.
+     return;
+   }
++  if (net::IsStainlessRelay()) {
++    // The same for all contexts, so none can have another way.
++    vpn = GetStainlessRelayRoute();
++  }
+   const bool was_on = IsVpnOn();
+   stainless_vpn_->SetVpn(std::move(vpn));
+   AddVpnPassword();
+@@ -3573,6 +3579,10 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+     OnURLRequestContextBuilderConfiguredCallback
+         on_url_request_context_builder_configured) {
+   URLRequestContextBuilderMojo builder;
++  if (net::IsStainlessRelay()) {
++    UseOnlyStainlessRelay(*params_);
++    builder.set_proxy_delegate(std::make_unique<StainlessCircuits>());
++  }
+   const base::CommandLine* command_line =
+       base::CommandLine::ForCurrentProcess();
+ 
+diff --git a/services/network/network_service.cc b/services/network/network_service.cc
+index 9141c9d755610ad4e887d85cc0835fab1386355f..18af78c9f61b371d8aa603748d57c0d904f1c4c8 100644
+--- a/services/network/network_service.cc
++++ b/services/network/network_service.cc
+@@ -58,6 +58,7 @@
+ #include "net/base/network_change_notifier_passive.h"
+ #include "net/base/port_util.h"
+ #include "net/base/scheduler/net_task_scheduler.h"
++#include "net/base/stainless_relay.h"
+ #include "net/cert/cert_database.h"
+ #include "net/cert/ct_log_response_parser.h"
+ #include "net/cert/internal/system_trust_store.h"
+@@ -117,6 +118,7 @@
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+ #include "net/http/transport_security_state.h"
+ #include "services/network/sct_auditing/sct_auditing_cache.h"
++#include "services/network/stainless_relay.h"
+ #endif
+ 
+ #if BUILDFLAG(CHROME_KEY_PINNING_SUPPORTED)
+@@ -991,6 +993,16 @@ void NetworkService::SetIPv6ReachabilityOverride(bool reachability_override) {
+   host_resolver_manager_->SetIPv6ReachabilityOverride(reachability_override);
+ }
+ 
++void NetworkService::SetStainlessRelay(mojom::StainlessVpnPtr route) {
++  if (!net::IsStainlessRelay()) {
++    return;
++  }
++  SetStainlessRelayRoute(std::move(route));
++  for (NetworkContext* const context : network_contexts_) {
++    context->SetStainlessVpn(nullptr);
++  }
++}
++
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+ void NetworkService::ClearSCTAuditingCache() {
+   sct_auditing_cache_->ClearCache();
+diff --git a/services/network/network_service.h b/services/network/network_service.h
+index 966aa6c2aa2160a961cf0cffa677a3f48345fd20..0569fd8115fd8352ce6597bede67c2992282f44a 100644
+--- a/services/network/network_service.h
++++ b/services/network/network_service.h
+@@ -221,6 +221,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkService
+                     ParseHeadersCallback callback) override;
+   void EnableDataUseUpdates(bool enable) override;
+   void SetIPv6ReachabilityOverride(bool reachability_override) override;
++  void SetStainlessRelay(mojom::StainlessVpnPtr route) override;
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+   void ClearSCTAuditingCache() override;
+   void ConfigureSCTAuditing(
+diff --git a/services/network/public/mojom/network_service.mojom b/services/network/public/mojom/network_service.mojom
+index 1a4380a30e3314eebf2003a8c304fb4d62873752..3267421d3bcaedb3c919d20bdc2f90a3c4694867 100644
+--- a/services/network/public/mojom/network_service.mojom
++++ b/services/network/public/mojom/network_service.mojom
+@@ -367,6 +367,11 @@ interface NetworkService {
+   // https://docs.google.com/document/d/1TNnya6B8pyomDK2F1R9CL3dY10OAmqWlnCxsWyOBDVQ/edit#heading=h.z52drgpfgulz.
+   SetTrustTokenKeyCommitments(string raw_commitments) => ();
+ 
++  // The way of a Relay profile to the network, for all network contexts. They
++  // have none before this call. Does nothing in other browsing modes. See
++  // services/network/stainless_relay.h.
++  SetStainlessRelay(StainlessVpn? route);
++
+   // Clears the SCT auditing cache.
+   [EnableIf=is_ct_supported]
+   ClearSCTAuditingCache();
+diff --git a/services/network/stainless_relay.cc b/services/network/stainless_relay.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..295b2d41a3afc93e4e104e5c352fdbbb59f1efb2
+--- /dev/null
++++ b/services/network/stainless_relay.cc
+@@ -0,0 +1,108 @@
++// Copyright 2026 Synctune Open
++
++#include "services/network/stainless_relay.h"
++
++#include "base/check.h"
++#include "base/containers/span.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "crypto/hmac.h"
++#include "crypto/random.h"
++#include "net/base/net_errors.h"
++#include "net/base/network_anonymization_key.h"
++#include "net/base/schemeful_site.h"
++#include "net/base/stainless_relay.h"
++#include "net/http/http_request_headers.h"
++
++namespace network {
++
++namespace {
++
++// As in components/local-proxy of the Stainless repository, which does not
++// send it on.
++constexpr char kLabelHeader[] = "Stainless-Circuit";
++constexpr size_t kLabelBytes = 16;
++
++std::array<uint8_t, 32> MakeSecret() {
++  std::array<uint8_t, 32> secret;
++  crypto::RandBytes(secret);
++  return secret;
++}
++
++mojom::StainlessVpn& Route() {
++  static base::NoDestructor<mojom::StainlessVpn> route;
++  return *route;
++}
++
++}  // namespace
++
++void SetStainlessRelayRoute(mojom::StainlessVpnPtr route) {
++  CHECK(net::IsStainlessRelay());
++  if (route && !net::NetworkAnonymizationKey::IsPartitioningEnabled()) {
++    LOG(ERROR) << "Websites could share connections, so this Relay profile "
++                  "stays without a network";
++    route.reset();
++  }
++  Route() = route ? std::move(*route) : mojom::StainlessVpn();
++  net::SetStainlessRelayPort(Route().port);
++}
++
++mojom::StainlessVpnPtr GetStainlessRelayRoute() {
++  return Route().Clone();
++}
++
++void UseOnlyStainlessRelay(mojom::NetworkContextParams& params) {
++  params.stainless_vpn = GetStainlessRelayRoute();
++  params.stainless_uses_tor = true;
++  // These could bring a proxy of their own, or its helper code.
++  params.proxy_config_client_receiver.reset();
++  params.proxy_config_poller_client.reset();
++  params.initial_proxy_config.reset();
++  params.initial_custom_proxy_config.reset();
++  params.custom_proxy_config_client_receiver.reset();
++  params.custom_proxy_connection_observer_remote.reset();
++  params.enable_certificate_reporting = false;
++  params.enable_domain_reliability = false;
++}
++
++StainlessCircuits::StainlessCircuits() : secret_(MakeSecret()) {}
++
++StainlessCircuits::~StainlessCircuits() = default;
++
++std::string StainlessCircuits::GetLabel(
++    const net::NetworkAnonymizationKey& key) const {
++  std::array<uint8_t, 32> label;
++  const std::optional<net::SchemefulSite>& site = key.GetTopFrameSite();
++  if (site && !site->opaque()) {
++    label = crypto::hmac::SignSha256(secret_,
++                                     base::as_byte_span(site->Serialize()));
++  } else {
++    crypto::RandBytes(label);
++  }
++  return base::HexEncodeLower(base::span(label).first<kLabelBytes>());
++}
++
++void StainlessCircuits::AddCircuitHeader(
++    const net::NetworkAnonymizationKey& key,
++    net::HttpRequestHeaders& headers) {
++  headers.SetHeader(kLabelHeader, GetLabel(key));
++}
++
++base::expected<net::HttpRequestHeaders, net::Error>
++StainlessCircuits::OnBeforeTunnelRequest(
++    const net::ProxyChain& proxy_chain,
++    size_t proxy_index,
++    OnBeforeTunnelRequestCallback callback) {
++  return net::HttpRequestHeaders();
++}
++
++net::Error StainlessCircuits::OnTunnelHeadersReceived(
++    const net::ProxyChain& proxy_chain,
++    size_t proxy_index,
++    const net::HttpResponseHeaders& response_headers,
++    net::CompletionOnceCallback callback) {
++  return net::OK;
++}
++
++}  // namespace network
+diff --git a/services/network/stainless_relay.h b/services/network/stainless_relay.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8d550dd9dfbffa98b2506c79bf96ff3c4af1f71
+--- /dev/null
++++ b/services/network/stainless_relay.h
+@@ -0,0 +1,69 @@
++// Copyright 2026 Synctune Open
++
++#ifndef SERVICES_NETWORK_STAINLESS_RELAY_H_
++#define SERVICES_NETWORK_STAINLESS_RELAY_H_
++
++#include <array>
++#include <string>
++
++#include "base/component_export.h"
++#include "net/base/proxy_delegate.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++
++namespace network {
++
++// The way of a Relay profile to the network, the same for all its network
++// contexts. Without a route, or if websites could share connections, it leads
++// nowhere. Only on the sequence of the network service.
++COMPONENT_EXPORT(NETWORK_SERVICE)
++void SetStainlessRelayRoute(mojom::StainlessVpnPtr route);
++COMPONENT_EXPORT(NETWORK_SERVICE)
++mojom::StainlessVpnPtr GetStainlessRelayRoute();
++
++// Changes `params` so that a network context of a Relay profile uses nothing
++// but that route.
++COMPONENT_EXPORT(NETWORK_SERVICE)
++void UseOnlyStainlessRelay(mojom::NetworkContextParams& params);
++
++// Tells the helper of a Relay profile which connections belong to the same
++// website, so that Tor uses other circuits for each.
++class COMPONENT_EXPORT(NETWORK_SERVICE) StainlessCircuits final
++    : public net::ProxyDelegate {
++ public:
++  StainlessCircuits();
++  ~StainlessCircuits() override;
++
++  // The same for everything on a website, and it does not say which one. Made
++  // anew for each call if there is no website.
++  std::string GetLabel(const net::NetworkAnonymizationKey& key) const;
++
++  // net::ProxyDelegate:
++  void AddCircuitHeader(const net::NetworkAnonymizationKey& key,
++                        net::HttpRequestHeaders& headers) override;
++  void OnResolveProxy(const GURL& url,
++                      const net::NetworkAnonymizationKey& key,
++                      const std::string& method,
++                      const net::ProxyRetryInfoMap& proxy_retry_info,
++                      net::ProxyInfo* result) override {}
++  void OnFallback(const net::ProxyChain& bad_chain, int net_error) override {}
++  void OnSuccessfulRequestAfterFailures(
++      const net::ProxyRetryInfoMap& proxy_retry_info) override {}
++  base::expected<net::HttpRequestHeaders, net::Error> OnBeforeTunnelRequest(
++      const net::ProxyChain& proxy_chain,
++      size_t proxy_index,
++      OnBeforeTunnelRequestCallback callback) override;
++  net::Error OnTunnelHeadersReceived(
++      const net::ProxyChain& proxy_chain,
++      size_t proxy_index,
++      const net::HttpResponseHeaders& response_headers,
++      net::CompletionOnceCallback callback) override;
++  void SetProxyResolutionService(
++      net::ProxyResolutionService* proxy_resolution_service) override {}
++
++ private:
++  const std::array<uint8_t, 32> secret_;
++};
++
++}  // namespace network
++
++#endif  // SERVICES_NETWORK_STAINLESS_RELAY_H_
+diff --git a/services/network/stainless_relay_unittest.cc b/services/network/stainless_relay_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec1eda1e4b5acedf22ebd41a767c26e510245a3a
+--- /dev/null
++++ b/services/network/stainless_relay_unittest.cc
+@@ -0,0 +1,285 @@
++// Copyright 2026 Synctune Open
++
++#include "services/network/stainless_relay.h"
++
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/test/bind.h"
++#include "base/test/scoped_feature_list.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "mojo/core/embedder/embedder.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "net/base/address_list.h"
++#include "net/base/features.h"
++#include "net/base/ip_address.h"
++#include "net/base/ip_endpoint.h"
++#include "net/base/isolation_info.h"
++#include "net/base/net_errors.h"
++#include "net/base/network_anonymization_key.h"
++#include "net/base/network_change_notifier.h"
++#include "net/base/network_handle.h"
++#include "net/base/schemeful_site.h"
++#include "net/base/stainless_relay.h"
++#include "net/base/test_completion_callback.h"
++#include "net/dns/host_resolver_system_task.h"
++#include "net/log/net_log_source.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/socket/tcp_socket.h"
++#include "net/socket/udp_socket.h"
++#include "net/test/embedded_test_server/embedded_test_server.h"
++#include "net/test/embedded_test_server/http_request.h"
++#include "net/test/embedded_test_server/http_response.h"
++#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
++#include "services/network/network_context.h"
++#include "services/network/network_service.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
++#include "services/network/test/fake_test_cert_verifier_params_factory.h"
++#include "services/network/test/test_utils.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace network {
++namespace {
++
++constexpr char kPassword[] = "synthetic-password";
++
++net::NetworkAnonymizationKey KeyOf(const char* top, const char* frame) {
++  return net::NetworkAnonymizationKey::CreateFromFrameSite(
++      net::SchemefulSite(GURL(top)), net::SchemefulSite(GURL(frame)));
++}
++
++class StainlessRelayTest : public testing::Test {
++ protected:
++  explicit StainlessRelayTest(bool separates_sites = true) {
++    features_.InitWithFeatureState(
++        net::features::kPartitionConnectionsByNetworkIsolationKey,
++        separates_sites);
++  }
++
++  static void SetUpTestSuite() { mojo::core::Init(); }
++
++  // The helper, which is an HTTP proxy.
++  void SetUp() override {
++    helper_.RegisterRequestHandler(base::BindLambdaForTesting(
++        [&](const net::test_server::HttpRequest& request)
++            -> std::unique_ptr<net::test_server::HttpResponse> {
++          requests_.push_back(request);
++          auto response =
++              std::make_unique<net::test_server::BasicHttpResponse>();
++          response->set_content("through the helper");
++          return response;
++        }));
++    other_.RegisterRequestMonitor(base::BindLambdaForTesting(
++        [&](const net::test_server::HttpRequest&) { ++reached_directly_; }));
++    ASSERT_TRUE(helper_.Start());
++    ASSERT_TRUE(other_.Start());
++  }
++
++  void TearDown() override { service_->SetStainlessRelay(nullptr); }
++
++  // The proxies that somebody else wants must not matter.
++  void Start(mojom::StainlessVpnPtr route) {
++    service_->SetStainlessRelay(std::move(route));
++    mojom::NetworkContextParamsPtr params =
++        CreateNetworkContextParamsForTesting();
++    params->cert_verifier_params =
++        FakeTestCertVerifierParamsFactory::GetCertVerifierParams();
++    params->initial_proxy_config =
++        net::ProxyConfigWithAnnotation::CreateDirect();
++    params->initial_custom_proxy_config = mojom::CustomProxyConfig::New();
++    params->stainless_vpn = mojom::StainlessVpn::New(other_.port(), kPassword);
++    context_ = std::make_unique<NetworkContext>(
++        service_.get(), remote_.BindNewPipeAndPassReceiver(),
++        std::move(params));
++    auto factory_params = mojom::URLLoaderFactoryParams::New();
++    factory_params->process_id = OriginatingProcessId::browser();
++    factory_params->is_trusted = true;
++    context_->CreateURLLoaderFactory(factory_.BindNewPipeAndPassReceiver(),
++                                     std::move(factory_params));
++  }
++
++  mojom::StainlessVpnPtr Route() {
++    return mojom::StainlessVpn::New(helper_.port(), kPassword);
++  }
++
++  // On a page of `top`, or on none.
++  std::optional<std::string> Load(const GURL& url, const char* top = nullptr) {
++    auto request = std::make_unique<ResourceRequest>();
++    request->url = url;
++    if (top) {
++      const auto origin = url::Origin::Create(GURL(top));
++      request->trusted_params = ResourceRequest::TrustedParams();
++      request->trusted_params->isolation_info = net::IsolationInfo::Create(
++          net::IsolationInfo::RequestType::kOther, origin,
++          url::Origin::Create(url), net::SiteForCookies());
++    }
++    auto loader = SimpleURLLoader::Create(std::move(request),
++                                          TRAFFIC_ANNOTATION_FOR_TESTS);
++    base::test::TestFuture<std::optional<std::string>> body;
++    loader->DownloadToString(factory_.get(), body.GetCallback(), 1024);
++    return body.Take();
++  }
++
++  std::string LabelOfLastRequest() {
++    return requests_.empty() ? ""
++                             : requests_.back().headers["Stainless-Circuit"];
++  }
++
++  static int ConnectTo(const net::IPEndPoint& address) {
++    const auto socket =
++        net::TCPSocket::Create(nullptr, nullptr, net::NetLogSource());
++    EXPECT_EQ(socket->Open(address.GetFamily()), net::OK);
++    net::TestCompletionCallback connected;
++    return connected.GetResult(socket->Connect(address, connected.callback()));
++  }
++
++  base::test::ScopedFeatureList features_;
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::MainThreadType::IO};
++  net::ScopedStainlessRelayForTesting relay_;
++  std::unique_ptr<net::NetworkChangeNotifier> notifier_ =
++      net::NetworkChangeNotifier::CreateMockIfNeeded();
++  net::EmbeddedTestServer helper_;
++  net::EmbeddedTestServer other_;
++  std::vector<net::test_server::HttpRequest> requests_;
++  int reached_directly_ = 0;
++  std::unique_ptr<NetworkService> service_ = NetworkService::CreateForTesting();
++  mojo::Remote<mojom::NetworkContext> remote_;
++  std::unique_ptr<NetworkContext> context_;
++  mojo::Remote<mojom::URLLoaderFactory> factory_;
++};
++
++TEST_F(StainlessRelayTest, EachWebsiteHasItsOwnLabel) {
++  const StainlessCircuits circuits;
++  const std::string label = circuits.GetLabel(
++      KeyOf("https://site.example/", "https://site.example/"));
++  EXPECT_EQ(label.size(), 32u);
++  // Also for what other sites show there.
++  EXPECT_EQ(label, circuits.GetLabel(KeyOf("https://www.site.example/",
++                                           "https://ads.example/")));
++  EXPECT_NE(label, circuits.GetLabel(
++                       KeyOf("https://ads.example/", "https://ads.example/")));
++  // Another start, or another profile.
++  EXPECT_NE(label, StainlessCircuits().GetLabel(KeyOf(
++                       "https://site.example/", "https://site.example/")));
++
++  // No website, or one that has no name.
++  std::set<std::string> labels;
++  for (int i = 0; i < 2; ++i) {
++    labels.insert(circuits.GetLabel(net::NetworkAnonymizationKey()));
++    labels.insert(
++        circuits.GetLabel(net::NetworkAnonymizationKey::CreateSameSite(
++            net::SchemefulSite(GURL("data:text/html,x")))));
++  }
++  EXPECT_EQ(labels.size(), 4u);
++}
++
++TEST_F(StainlessRelayTest, EverythingGoesToTheHelperWithALabel) {
++  Start(Route());
++  EXPECT_EQ(Load(GURL("http://site.example/"), "https://one.example/"),
++            "through the helper");
++  const std::string label = LabelOfLastRequest();
++  EXPECT_EQ(label.size(), 32u);
++  EXPECT_EQ(requests_.back().headers["Proxy-Authorization"],
++            "Basic " + base::Base64Encode("stainless:synthetic-password"));
++  EXPECT_EQ(Load(GURL("http://other.example/"), "https://one.example/"),
++            "through the helper");
++  EXPECT_EQ(LabelOfLastRequest(), label);
++  // The same address on another website.
++  EXPECT_EQ(Load(GURL("http://site.example/"), "https://two.example/"),
++            "through the helper");
++  EXPECT_NE(LabelOfLastRequest(), label);
++  EXPECT_EQ(Load(GURL("http://site.example/")), "through the helper");
++  EXPECT_NE(LabelOfLastRequest(), label);
++  // Names of onion services are for Tor.
++  EXPECT_EQ(Load(GURL("http://synthetic.onion/")), "through the helper");
++  // A tunnel, which this helper does not offer.
++  const size_t before = requests_.size();
++  EXPECT_EQ(Load(GURL("https://site.example/"), "https://one.example/"),
++            std::nullopt);
++  ASSERT_GT(requests_.size(), before);
++  EXPECT_EQ(requests_[before].method_string, "CONNECT");
++  EXPECT_EQ(requests_[before].headers["Stainless-Circuit"], label);
++}
++
++TEST_F(StainlessRelayTest, ReachesNoOtherProgramOnThisComputer) {
++  Start(Route());
++  // The helper decides, and refuses it.
++  EXPECT_EQ(Load(other_.GetURL("/")), "through the helper");
++  EXPECT_EQ(Load(other_.GetURL("a.localhost", "/")), "through the helper");
++  EXPECT_EQ(reached_directly_, 0);
++}
++
++TEST_F(StainlessRelayTest, WithoutARouteThereIsNoNetwork) {
++  Start(nullptr);
++  EXPECT_EQ(Load(GURL("http://site.example/")), std::nullopt);
++  EXPECT_EQ(Load(other_.GetURL("/")), std::nullopt);
++  service_->SetStainlessRelay(Route());
++  EXPECT_EQ(Load(GURL("http://site.example/")), "through the helper");
++  // As if somebody turned a VPN off.
++  service_->SetStainlessRelay(nullptr);
++  EXPECT_EQ(Load(GURL("http://site.example/")), std::nullopt);
++  EXPECT_EQ(Load(other_.GetURL("/")), std::nullopt);
++  EXPECT_EQ(requests_.size(), 1u);
++  // A context cannot choose its own way.
++  context_->SetStainlessVpn(mojom::StainlessVpn::New(other_.port(), kPassword));
++  EXPECT_EQ(Load(GURL("http://site.example/")), std::nullopt);
++  EXPECT_EQ(reached_directly_, 0);
++}
++
++TEST_F(StainlessRelayTest, NothingElseConnectsOrLooksUpNames) {
++  Start(Route());
++  EXPECT_EQ(ConnectTo(net::IPEndPoint(net::IPAddress::IPv4Localhost(),
++                                      helper_.port())),
++            net::OK);
++  for (const net::IPEndPoint& address :
++       {net::IPEndPoint(net::IPAddress::IPv4Localhost(), other_.port()),
++        net::IPEndPoint(net::IPAddress::IPv6Localhost(), helper_.port()),
++        net::IPEndPoint(net::IPAddress(203, 0, 113, 1), helper_.port())}) {
++    EXPECT_EQ(ConnectTo(address), net::ERR_NETWORK_ACCESS_DENIED)
++        << address.ToString();
++  }
++  net::UDPSocket datagrams(net::DatagramSocket::DEFAULT_BIND, nullptr,
++                           net::NetLogSource());
++  EXPECT_EQ(datagrams.Open(net::ADDRESS_FAMILY_IPV4),
++            net::ERR_NETWORK_ACCESS_DENIED);
++  net::AddressList addresses;
++  EXPECT_EQ(net::SystemHostResolverCall(
++                "localhost", net::ADDRESS_FAMILY_UNSPECIFIED, 0, &addresses,
++                nullptr, net::handles::kInvalidNetworkHandle),
++            net::ERR_NAME_NOT_RESOLVED);
++
++  // The port may belong to another program soon.
++  service_->SetStainlessRelay(mojom::StainlessVpn::New());
++  EXPECT_EQ(ConnectTo(net::IPEndPoint(net::IPAddress::IPv4Localhost(),
++                                      helper_.port())),
++            net::ERR_NETWORK_ACCESS_DENIED);
++}
++
++class StainlessRelaySharedConnectionsTest : public StainlessRelayTest {
++ protected:
++  StainlessRelaySharedConnectionsTest()
++      : StainlessRelayTest(/*separates_sites=*/false) {}
++};
++
++TEST_F(StainlessRelaySharedConnectionsTest, StaysWithoutANetwork) {
++  Start(Route());
++  EXPECT_EQ(Load(GURL("http://site.example/")), std::nullopt);
++  service_->SetStainlessRelay(Route());
++  EXPECT_EQ(Load(GURL("http://site.example/")), std::nullopt);
++  EXPECT_TRUE(requests_.empty());
++}
++
++}  // namespace
++}  // namespace network
+diff --git a/services/network/stainless_vpn.cc b/services/network/stainless_vpn.cc
+index 55f175915ce2f4c7b7cefa837edea6ef620e29d4..30e9c2a71c3fc010b6473a1a51aa918df29af8fb 100644
+--- a/services/network/stainless_vpn.cc
++++ b/services/network/stainless_vpn.cc
+@@ -8,6 +8,7 @@
+ #include "net/base/auth.h"
+ #include "net/base/network_anonymization_key.h"
+ #include "net/base/proxy_server.h"
++#include "net/base/stainless_relay.h"
+ #include "net/base/url_util.h"
+ #include "net/http/http_auth.h"
+ #include "net/http/http_auth_cache.h"
+@@ -26,6 +27,8 @@ constexpr char kHost[] = "127.0.0.1";
+ constexpr char16_t kUser[] = u"stainless";
+ constexpr char kRealm[] = "Stainless VPN";
+ constexpr char kChallenge[] = "Basic realm=\"Stainless VPN\"";
++constexpr char kRelayRealm[] = "Stainless Tor";
++constexpr char kRelayChallenge[] = "Basic realm=\"Stainless Tor\"";
+ 
+ constexpr net::NetworkTrafficAnnotationTag kAnnotation =
+     net::DefineNetworkTrafficAnnotation("stainless_vpn", R"(
+@@ -56,6 +59,11 @@ net::ProxyConfigWithAnnotation VpnConfig(const mojom::StainlessVpn& vpn) {
+         net::ProxyServer::FromSchemeHostAndPort(net::ProxyServer::SCHEME_HTTP,
+                                                 kHost, vpn.port));
+   }
++  if (net::IsStainlessRelay()) {
++    // Tor also refuses this computer. A page could learn there who the user is.
++    rules.bypass_rules.AddRulesToSubtractImplicit();
++    return net::ProxyConfigWithAnnotation(config, kAnnotation);
++  }
+   // The usual exceptions also cover link-local addresses, which are other
+   // devices.
+   rules.bypass_rules.ParseFromString(
+@@ -94,9 +102,11 @@ void StainlessVpnProxyConfigService::AddPassword(
+   if (!vpn_ || vpn_->port == 0) {
+     return;
+   }
++  const bool relay = net::IsStainlessRelay();
+   cache.Add(url::SchemeHostPort(url::kHttpScheme, kHost, vpn_->port),
+-            net::HttpAuth::AUTH_PROXY, kRealm, net::HttpAuth::AUTH_SCHEME_BASIC,
+-            net::NetworkAnonymizationKey(), kChallenge,
++            net::HttpAuth::AUTH_PROXY, relay ? kRelayRealm : kRealm,
++            net::HttpAuth::AUTH_SCHEME_BASIC, net::NetworkAnonymizationKey(),
++            relay ? kRelayChallenge : kChallenge,
+             net::AuthCredentials(kUser, base::UTF8ToUTF16(vpn_->password)),
+             // Of the proxy's address, so that already the first request has it.
+             /*path=*/"/");

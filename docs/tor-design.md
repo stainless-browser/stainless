@@ -160,6 +160,18 @@ Each row needs a test before the mode can be used by anyone.
 | A policy or an extension sets another proxy | The profile does not load pages and says why |
 | VPN and own proxy | Not available in a Relay profile |
 
+The network layer closes itself in every process of a Relay profile, so the rows above do not depend on each feature
+behaving. In such a process:
+
+- a TCP connection opens only to the helper's port on this Mac, and to nothing while there is no helper,
+- UDP does not open at all, which ends HTTP/3, WebTransport, WebRTC and lookups of names in the local network,
+- the lookup of names at macOS fails,
+- all requests share one route, which only the browser sets. A page, a policy or an extension cannot give it another proxy,
+- without a separation of connections by website, the profile stays without a network,
+- the helper gets a random label for each website. The label does not say which one, and it changes at each start.
+
+What macOS connects on behalf of the browser does not pass there. Step 3 turns those features off one by one.
+
 **What still connects directly:** updates of Stainless and the lists of dangerous sites. They belong to no profile and
 carry nothing about it. They show that this address uses Stainless, not what a Relay profile does.
 
@@ -244,7 +256,7 @@ Each step is a change of its own and useful or harmless alone.
 1. **`.onion` outside Tor** is refused before any lookup.
 2. **Helper** (done) with your own Tor, circuit labels and the stand-in for tests: [`components/tor`](../components/tor). Not
    in the app yet.
-3. **Closed profile**: its own process in memory, with every row of [no way around it](#no-way-around-it) tested. Not reachable from
+3. **Closed profile** (network layer done): its own process in memory, with every row of [no way around it](#no-way-around-it) tested. Not reachable from
    the app.
 4. **The same for everyone**: every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
 5. **Tor in the app**: pin, signature check, sandbox, SBOM, state.
