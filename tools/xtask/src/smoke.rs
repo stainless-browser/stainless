@@ -10,7 +10,7 @@ mod spaces;
 mod vpn;
 
 use crate::{Workspace, output, run};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, blocking::Client};
 use serde_json::{Value, json};
 use stainless_sync::{Change, GroupKeys, Role};
@@ -818,7 +818,46 @@ fn synthetic_bookmarks(
         .with_context(|| format!("Unexpected bookmark search result: {result}"))
 }
 
-/// The addresses saved under `title` on the bookmarks bar of a profile's `Bookmarks` file.
+/// The bookmarks that a profile has on disk, which are only there encrypted.
+fn saved_bookmarks(profile: &Path) -> Result<Option<Value>> {
+    // Chromium derives this from the password of its mock Keychain.
+    const MOCK_KEY: &str = "af0f762aaf6d7d11581b7aa8ce7218de";
+    const SPACES: &str = "20202020202020202020202020202020";
+    let folder = profile.join("Default");
+    ensure!(
+        !folder.join("Bookmarks").exists(),
+        "The profile has its bookmarks in plain text"
+    );
+    let path = folder.join("EncryptedBookmarks2");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let saved = fs::read(path)?;
+    // The name of the key: `v10`, or `s`, eight digits and a dot after a rotation.
+    let tag = match saved.as_slice() {
+        [b'v', b'1', b'0', ..] => 3,
+        [b's', id @ .., _] if id.get(8) == Some(&b'.') => 10,
+        _ => bail!("The saved bookmarks are not encrypted"),
+    };
+    let mut openssl = Command::new("/usr/bin/openssl")
+        .args(["enc", "-d", "-aes-128-cbc", "-K", MOCK_KEY, "-iv", SPACES])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    openssl
+        .stdin
+        .take()
+        .context("No input")?
+        .write_all(&saved[tag..])?;
+    let decrypted = openssl.wait_with_output()?;
+    ensure!(
+        decrypted.status.success(),
+        "Cannot decrypt the saved bookmarks"
+    );
+    Ok(Some(serde_json::from_slice(&decrypted.stdout)?))
+}
+
+/// The addresses saved under `title` on the bookmarks bar.
 fn bookmarks_bar_addresses(file: &Value, title: &str) -> Vec<String> {
     file["roots"]["bookmark_bar"]["children"]
         .as_array()
@@ -2361,11 +2400,9 @@ fn check_sync(driver: &Driver, session: &str, profile: &Path) -> Result<()> {
     };
     // Chromium writes this file a few seconds after a change.
     let stored = |agreed: bool| -> Result<bool> {
-        let path = profile.join("Default/Bookmarks");
-        if !path.exists() {
+        let Some(file) = saved_bookmarks(profile)? else {
             return Ok(false);
-        }
-        let file: Value = serde_json::from_slice(&fs::read(path)?)?;
+        };
         Ok(
             bookmarks_bar_addresses(&file, SYNCED_BOOKMARK) == [bookmarked]
                 && file["roots"]["bookmark_bar"]["meta_info"]["stainless_sync"].is_string()
@@ -3735,7 +3772,7 @@ fn check_managed_guest(
 
 fn session_inventory(profile: &Path) -> Result<BTreeMap<std::ffi::OsString, String>> {
     let mut files = BTreeMap::new();
-    for entry in fs::read_dir(profile.join("Default/Sessions"))? {
+    for entry in fs::read_dir(profile.join("Default/Sessions_Encrypted"))? {
         let entry = entry?;
         ensure!(
             entry.file_type()?.is_file(),
@@ -4610,10 +4647,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_network_log(&profile)?;
     check_tor_lookups(&profile)?;
     check_vault_storage(&profile)?;
-    let saved: Value = serde_json::from_slice(
-        &fs::read(profile.join("Default/Bookmarks"))
-            .context("The normal profile has no Bookmarks file after the browser quit")?,
-    )?;
+    let saved = saved_bookmarks(&profile)?
+        .context("The normal profile has no saved bookmarks after the browser quit")?;
+    let plain_tabs = profile.join("Default/Sessions");
+    ensure!(
+        !plain_tabs.exists() || fs::read_dir(plain_tabs)?.next().is_none(),
+        "The normal profile has its tabs in plain text"
+    );
     ensure!(
         bookmarks_bar_addresses(&saved, SYNTHETIC_BOOKMARK) == [bookmarked.as_str()],
         "The synthetic bookmark was not written to the normal profile"

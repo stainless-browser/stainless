@@ -1,0 +1,512 @@
+diff --git a/chrome/browser/ui/views/stainless_session_review_browsertest.cc b/chrome/browser/ui/views/stainless_session_review_browsertest.cc
+index 700f99f1d44ffddcde15cfa1fb4ed67d63cd6c86..31687fc676241eb4e71e26102c447055a2a0ab24 100644
+--- a/chrome/browser/ui/views/stainless_session_review_browsertest.cc
++++ b/chrome/browser/ui/views/stainless_session_review_browsertest.cc
+@@ -84,7 +84,7 @@ class StainlessSessionReviewBrowserTest : public InProcessBrowserTest {
+     base::ScopedAllowBlockingForTesting allow_blocking;
+     std::map<base::FilePath, std::string> files;
+     base::FileEnumerator sessions(
+-        browser()->GetProfile()->GetPath().AppendASCII("Sessions"),
++        browser()->GetProfile()->GetPath().AppendASCII("Sessions_Encrypted"),
+         /*recursive=*/false, base::FileEnumerator::FILES);
+     for (base::FilePath path = sessions.Next(); !path.empty();
+          path = sessions.Next()) {
+diff --git a/chrome/browser/ui/views/stainless_session_review_view.cc b/chrome/browser/ui/views/stainless_session_review_view.cc
+index 321682da5eca9bd770f1692b0c38e71160ab90c5..e4674ff0fb85d5f012e8145978d7e01b98f80b3d 100644
+--- a/chrome/browser/ui/views/stainless_session_review_view.cc
++++ b/chrome/browser/ui/views/stainless_session_review_view.cc
+@@ -13,6 +13,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/thread_pool.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_restore.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -21,6 +22,8 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/common/stainless_switches.h"
+ #include "chrome/grit/branded_strings.h"
++#include "components/os_crypt/async/browser/os_crypt_async.h"
++#include "components/os_crypt/async/common/encryptor.h"
+ #include "components/sessions/core/command_storage_backend.h"
+ #include "components/sessions/core/command_storage_manager.h"
+ #include "components/sessions/core/command_storage_read_status.h"
+@@ -161,26 +164,36 @@ StainlessSessionReviewView::StainlessSessionReviewView(
+       Text(IDS_STAINLESS_SESSION_REVIEW_LIST));
+   UpdateControls();
+ 
++  g_browser_process->os_crypt_async()->GetInstance(base::BindOnce(
++      &StainlessSessionReviewView::StartReading, weak_factory_.GetWeakPtr(),
++      browser->GetProfile()->GetPath()));
++}
++
++StainlessSessionReviewView::~StainlessSessionReviewView() = default;
++
++void StainlessSessionReviewView::StartReading(
++    const base::FilePath& profile_path,
++    scoped_refptr<os_crypt_async::Encryptor> encryptor) {
+   base::ThreadPool::PostTaskAndReplyWithResult(
+       FROM_HERE,
+       {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+        base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+-      base::BindOnce(&StainlessSessionReviewView::Read,
+-                     browser->GetProfile()->GetPath()),
++      base::BindOnce(&StainlessSessionReviewView::Read, profile_path,
++                     std::move(encryptor)),
+       base::BindOnce(&StainlessSessionReviewView::OnRead,
+                      weak_factory_.GetWeakPtr()));
+ }
+ 
+-StainlessSessionReviewView::~StainlessSessionReviewView() = default;
+-
+ // static
+ StainlessSessionReviewView::ReadResult StainlessSessionReviewView::Read(
+-    const base::FilePath& profile_path) {
++    const base::FilePath& profile_path,
++    scoped_refptr<os_crypt_async::Encryptor> encryptor) {
+   ReadResult result;
+   sessions::CommandStorageBackend::ReadCommandsResult read =
+       sessions::CommandStorageBackend::ReadLastSessionCommandsWithoutCleanup(
+           profile_path,
+-          sessions::CommandStorageManager::SessionType::kSessionRestore);
++          sessions::CommandStorageManager::SessionType::kSessionRestore,
++          std::move(encryptor));
+   if (read.status == sessions::CommandStorageReadStatus::kNoFile) {
+     return result;
+   }
+diff --git a/chrome/browser/ui/views/stainless_session_review_view.h b/chrome/browser/ui/views/stainless_session_review_view.h
+index 66fe4fd2c95b622ae90af6cbcc77ed1666ec969b..8362e308bd1f694c9d502b7b77c4b7ebfb391889 100644
+--- a/chrome/browser/ui/views/stainless_session_review_view.h
++++ b/chrome/browser/ui/views/stainless_session_review_view.h
+@@ -8,6 +8,7 @@
+ 
+ #include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/views/view.h"
+@@ -15,6 +16,10 @@
+ class BrowserWindowInterface;
+ class StainlessSessionReviewBrowserTest;
+ 
++namespace os_crypt_async {
++class Encryptor;
++}  // namespace os_crypt_async
++
+ namespace sessions {
+ struct SessionWindow;
+ }  // namespace sessions
+@@ -66,7 +71,11 @@ class StainlessSessionReviewView : public views::View {
+     std::vector<std::unique_ptr<sessions::SessionWindow>> windows;
+   };
+ 
+-  static ReadResult Read(const base::FilePath& profile_path);
++  static ReadResult Read(const base::FilePath& profile_path,
++                         scoped_refptr<os_crypt_async::Encryptor> encryptor);
++
++  void StartReading(const base::FilePath& profile_path,
++                    scoped_refptr<os_crypt_async::Encryptor> encryptor);
+ 
+   void OnRead(ReadResult result);
+   void SetAll(bool checked);
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 1f9406e7fcc07b38379ac2d5694494615a3eb8db..fef0a42095b7fdeb7c1b79c1ce5af915c0a2360a 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1471,6 +1471,8 @@ if (!is_android) {
+         "//chrome/browser/importer:stainless_unit_tests",
+         "//chrome/browser/stainless_incognito:unit_tests",
+         "//chrome/utility:stainless_unit_tests",
++        "//components/bookmarks/browser:unit_tests",
++        "//components/sessions:stainless_unit_tests",
+         "//chrome/browser/stainless_new_tab:unit_tests",
+         "//chrome/browser/stainless_resources:controls_unit_tests",
+         "//chrome/browser/sessions:tab_restore_unit_tests",
+diff --git a/components/bookmarks/browser/bookmark_storage.cc b/components/bookmarks/browser/bookmark_storage.cc
+index 1290d5b7b36d99212f7c719382b077ce68a76a44..c7f955abc3d5fba81b15c0f35b6091878aab45fc 100644
+--- a/components/bookmarks/browser/bookmark_storage.cc
++++ b/components/bookmarks/browser/bookmark_storage.cc
+@@ -16,6 +16,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/json/json_file_value_serializer.h"
+ #include "base/json/json_writer.h"
++#include "base/logging.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/notreached.h"
+ #include "base/numerics/safe_conversions.h"
+@@ -37,6 +38,8 @@ namespace {
+ 
+ // Extension used for backup files (copy of main file created during startup).
+ const base::FilePath::CharType kBackupExtension[] = FILE_PATH_LITERAL("bak");
++constexpr char kNotEncrypted[] =
++    "The bookmarks cannot be encrypted, so the last change is not saved";
+ constexpr char kBookmarkStorageHistogramSuffix[] = "BookmarkStorage";
+ constexpr char kBookmarkStorageEncryptedHistogramSuffix[] =
+     "BookmarkStorageEncrypted";
+@@ -150,6 +153,7 @@ void SaveJsonContentToFile(
+   if (encryption_type == StorageFileEncryptionType::kEncrypted) {
+     std::string encrypted_json_content;
+     if (!encryptor->EncryptString(json_content, &encrypted_json_content)) {
++      LOG(ERROR) << kNotEncrypted;
+       RecordSerializationResult(
+           start_time,
+           GetImmediateImportantFileWriterTypeForMetrics(encryption_type),
+@@ -264,6 +268,7 @@ BookmarkStorage::GetSerializedDataProducerForBackgroundSequence() {
+                       kBookmarkStorageHistogramSuffix));
+             }
+             if (!encryption_succeeded) {
++              LOG(ERROR) << kNotEncrypted;
+               RecordSerializationResult(
+                   start_time,
+                   metrics::ImportantFileWriterType::kBookmarkStorageEncrypted,
+diff --git a/components/bookmarks/browser/model_loader.cc b/components/bookmarks/browser/model_loader.cc
+index 68168fffbdf5e58a5a11777ad060d5f3dbdcc3e5..21854747443d1039a12e0f6b11c523b647cc929f 100644
+--- a/components/bookmarks/browser/model_loader.cc
++++ b/components/bookmarks/browser/model_loader.cc
+@@ -12,8 +12,11 @@
+ #include "base/hash/hash.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_string_value_serializer.h"
++#include "base/logging.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/numerics/clamped_math.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/synchronization/waitable_event.h"
+ #include "base/task/bind_post_task.h"
+ #include "base/task/task_traits.h"
+@@ -35,6 +38,23 @@ namespace {
+ 
+ const base::FilePath::CharType kBackupExtension[] = FILE_PATH_LITERAL("bak");
+ 
++// The next change writes the file anew, and there is no cleartext copy. Keeps
++// the bookmarks for when their key is back.
++void KeepUnreadableFile(const base::FilePath& path, std::string_view content) {
++  // The name depends on the content, so each file is kept once.
++  const base::FilePath kept = path.AddExtensionASCII(base::StrCat(
++      {base::NumberToString(base::PersistentHash(content)), ".unreadable"}));
++  if (base::PathExists(kept)) {
++    return;
++  }
++  if (base::CopyFile(path, kept)) {
++    LOG(ERROR) << "The bookmarks cannot be decrypted. They are kept in "
++               << kept.BaseName();
++  } else {
++    PLOG(ERROR) << "The bookmarks cannot be decrypted, nor copied";
++  }
++}
++
+ // Loads a JSON file determined by `file_path` and returns its content as a
+ // string or an error code if something fails.
+ // No kSuccess result is returned in case of success, it is implied by having a
+@@ -66,6 +86,9 @@ base::expected<std::string, metrics::BookmarksFileLoadResult> ReadFile(
+   CHECK(encryptor);
+   std::string decrypted_json_string;
+   if (!encryptor->DecryptString(json_string, &decrypted_json_string)) {
++    if (ShouldDeleteClearTextBookmarksFile()) {
++      KeepUnreadableFile(file_path, json_string);
++    }
+     return base::unexpected(
+         metrics::BookmarksFileLoadResult::kDecryptionFailed);
+   }
+diff --git a/components/bookmarks/browser/model_loader_unittest.cc b/components/bookmarks/browser/model_loader_unittest.cc
+index 3243cbdf234a1194a815ef9b9eb83a86f6583b1d..673d771d53fa79f343986aae0c3b1650300d89aa 100644
+--- a/components/bookmarks/browser/model_loader_unittest.cc
++++ b/components/bookmarks/browser/model_loader_unittest.cc
+@@ -5,10 +5,15 @@
+ #include "components/bookmarks/browser/model_loader.h"
+ 
+ #include <memory>
++#include <set>
++#include <string>
+ 
++#include "base/files/file_enumerator.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/no_destructor.h"
+ #include "base/path_service.h"
+@@ -23,6 +28,7 @@
+ #include "components/bookmarks/browser/bookmark_load_details.h"
+ #include "components/bookmarks/browser/bookmark_node.h"
+ #include "components/bookmarks/browser/id_index.h"
++#include "components/bookmarks/common/bookmark_features.h"
+ #include "components/bookmarks/common/bookmark_metrics.h"
+ #include "components/bookmarks/common/storage_file_encryption_type.h"
+ #include "components/bookmarks/test/bookmark_test_with_encryption_stages.h"
+@@ -2103,6 +2109,47 @@ INSTANTIATE_TEST_SUITE_P(
+         BookmarkEncryptionStage::kWriteBothReadPreferEncrypted,
+         BookmarkEncryptionStage::kWriteOnlyEncryptedReadPreferEncrypted));
+ 
++TEST(ModelLoaderWithEncryptionWriteOnly, StainlessKeepsUnreadableBookmarks) {
++  EXPECT_TRUE(ShouldDeleteClearTextBookmarksFile());
++  EXPECT_FALSE(ShouldWriteBookmarksToSecondaryFileOnDisk());
++  base::test::TaskEnvironment task_environment{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  base::ScopedTempDir folder;
++  ASSERT_TRUE(folder.CreateUniqueTempDir());
++  const base::FilePath encrypted = folder.GetPath().AppendASCII("Encrypted");
++  auto load = [&](std::string_view content) {
++    ASSERT_TRUE(base::WriteFile(encrypted, content));
++    base::test::TestFuture<std::unique_ptr<BookmarkLoadDetails>> details;
++    scoped_refptr<ModelLoader> loader = ModelLoader::Create();
++    loader->Load(os_crypt_async::GetTestEncryptorForTesting(),
++                 folder.GetPath().AppendASCII("Clear"), encrypted,
++                 base::FilePath(), base::FilePath(), LoadManagedNodeCallback(),
++                 base::DoNothing(), base::DoNothing(), /*files_to_delete=*/{},
++                 details.GetCallback());
++    ASSERT_TRUE(details.Take());
++  };
++  auto kept = [&] {
++    std::set<std::string> contents;
++    base::FileEnumerator files(folder.GetPath(), /*recursive=*/false,
++                               base::FileEnumerator::FILES,
++                               FILE_PATH_LITERAL("Encrypted.*.unreadable"));
++    for (auto path = files.Next(); !path.empty(); path = files.Next()) {
++      std::string content;
++      EXPECT_TRUE(base::ReadFileToString(path, &content));
++      EXPECT_TRUE(contents.insert(content).second);
++    }
++    return contents;
++  };
++
++  load("written with a lost key");
++  load("written with a lost key");
++  EXPECT_EQ(std::set<std::string>({"written with a lost key"}), kept());
++  load("written with another lost key");
++  EXPECT_EQ(std::set<std::string>(
++                {"written with a lost key", "written with another lost key"}),
++            kept());
++}
++
+ TEST(ModelLoaderWithEncryptionWriteOnly,
+      LoadBookmarks_ShouldNeverLoadOrSaveClearTextFile) {
+   base::test::ScopedFeatureList features;
+diff --git a/components/bookmarks/common/bookmark_features.cc b/components/bookmarks/common/bookmark_features.cc
+index f94c78785c556c2ab93081babf33dcb9ff1e7080..7b282ee56afa9444de4ca559b3b433a6e23ac0cb 100644
+--- a/components/bookmarks/common/bookmark_features.cc
++++ b/components/bookmarks/common/bookmark_features.cc
+@@ -50,7 +50,8 @@ BASE_FEATURE_PARAM(std::string,
+                    kBookmarkEncryptionStageParam,
+                    &kEncryptBookmarks,
+                    "stage",
+-                   "write_both_read_prefer_encrypted");
++                   // Stainless keeps no cleartext copy.
++                   "write_only_encrypted_read_prefer_encrypted");
+ 
+ constexpr auto kBookmarkEncryptionStageMap =
+     base::MakeFixedFlatMap<std::string_view, BookmarkEncryptionStage>(
+diff --git a/components/sessions/BUILD.gn b/components/sessions/BUILD.gn
+index 1cb1bb3d429def5f9da40c9b1aa9fe58dedfe2d9..4a40135bb6132d0c1361a0d75ce2db5319f955fc 100644
+--- a/components/sessions/BUILD.gn
++++ b/components/sessions/BUILD.gn
+@@ -197,6 +197,24 @@ static_library("test_support") {
+   }
+ }
+ 
++# The tests of the files that Stainless changes. The others need the setup of
++# components_unittests.
++source_set("stainless_unit_tests") {
++  testonly = true
++  sources = [
++    "core/command_storage_backend_unittest.cc",
++    "core/command_storage_manager_unittest.cc",
++  ]
++  deps = [
++    ":sessions",
++    ":test_support",
++    "//base/test:test_support",
++    "//components/os_crypt/async/browser:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+diff --git a/components/sessions/core/command_storage_backend.cc b/components/sessions/core/command_storage_backend.cc
+index a749ec43368aa6a5e6f5749a3864d549fde9b059..9886f7ddbb8f71e3ee239892fd8abf2b3be5e325 100644
+--- a/components/sessions/core/command_storage_backend.cc
++++ b/components/sessions/core/command_storage_backend.cc
+@@ -612,24 +612,28 @@ CommandStorageBackend::ReadLastSessionCommands() {
+ CommandStorageBackend::ReadCommandsResult
+ CommandStorageBackend::ReadLastSessionCommandsWithoutCleanup(
+     const base::FilePath& path,
+-    CommandStorageManager::SessionType type) {
++    CommandStorageManager::SessionType type,
++    scoped_refptr<os_crypt_async::Encryptor> encryptor) {
+   ReadCommandsResult result;
+   result.status = CommandStorageReadStatus::kNoFile;
+-  for (const SessionInfo& session : GetSessionFilesSortedByReverseTimestamp(
+-           path, type, /*encrypted=*/false)) {
+-    const CommandStorageReadStatus marker_status =
+-        SessionFileReader::GetMarkerStatus(session.path, /*encryptor=*/nullptr);
+-    if (marker_status != CommandStorageReadStatus::kSuccess) {
+-      if (result.status == CommandStorageReadStatus::kNoFile) {
+-        result.status = marker_status;
++  for (const auto& key :
++       {encryptor, scoped_refptr<os_crypt_async::Encryptor>()}) {
++    for (const SessionInfo& session : GetSessionFilesSortedByReverseTimestamp(
++             path, type, /*encrypted=*/!!key)) {
++      const CommandStorageReadStatus marker_status =
++          SessionFileReader::GetMarkerStatus(session.path, key);
++      if (marker_status != CommandStorageReadStatus::kSuccess) {
++        if (result.status == CommandStorageReadStatus::kNoFile) {
++          result.status = marker_status;
++        }
++        continue;
+       }
+-      continue;
++      SessionFileReader::ReadResult read =
++          SessionFileReader::Read(session.path, key);
++      result.commands = std::move(read.commands);
++      result.status = read.status;
++      return result;
+     }
+-    SessionFileReader::ReadResult read =
+-        SessionFileReader::Read(session.path, /*encryptor=*/nullptr);
+-    result.commands = std::move(read.commands);
+-    result.status = read.status;
+-    return result;
+   }
+   return result;
+ }
+@@ -709,6 +713,14 @@ void CommandStorageBackend::InitIfNecessary() {
+   // TODO(sky): this is expensive. See if it can be delayed.
+   last_session_info_ = FindLastSessionFile();
+ 
++  if (!last_session_info_ &&
++      last_session_info_.error() ==
++          CommandStorageReadStatus::kDecryptionUnavailable) {
++    // There is no cleartext copy, so keep the files for when the key is back.
++    LOG(ERROR) << "The previous session cannot be decrypted. It is kept";
++    return;
++  }
++
+   // Best effort delete all sessions except the current & last.
+   DeleteLastSessionFiles();
+ }
+diff --git a/components/sessions/core/command_storage_backend.h b/components/sessions/core/command_storage_backend.h
+index 2cc64631b0030482c7705264df2ead329463c0fd..c76dc551b1764f03f3cbe718984e4f33baeb30df 100644
+--- a/components/sessions/core/command_storage_backend.h
++++ b/components/sessions/core/command_storage_backend.h
+@@ -127,12 +127,14 @@ class SESSIONS_EXPORT CommandStorageBackend
+   // Returns the commands from the last session file.
+   ReadCommandsResult ReadLastSessionCommands();
+ 
+-  // Stainless: reads the newest cleartext session file of `type` under `path`
+-  // that has a valid marker, without creating, truncating, moving or deleting
+-  // any session file. Safe Mode uses it to review a session it keeps.
++  // Stainless: reads the newest session file of `type` under `path` that has a
++  // valid marker, without creating, truncating, moving or deleting any session
++  // file. Encrypted files come first, then the cleartext ones that earlier
++  // versions wrote. Safe Mode uses it to review a session it keeps.
+   static ReadCommandsResult ReadLastSessionCommandsWithoutCleanup(
+       const base::FilePath& path,
+-      CommandStorageManager::SessionType type);
++      CommandStorageManager::SessionType type,
++      scoped_refptr<os_crypt_async::Encryptor> encryptor);
+ 
+   // Deletes the file containing the commands for the last session.
+   void DeleteLastSession();
+diff --git a/components/sessions/core/command_storage_backend_unittest.cc b/components/sessions/core/command_storage_backend_unittest.cc
+index 185dff895e851439d80dc8ace7f4b3ec9519248d..ed4bead99814c4f031e2ebb1e801574281eb4ba4 100644
+--- a/components/sessions/core/command_storage_backend_unittest.cc
++++ b/components/sessions/core/command_storage_backend_unittest.cc
+@@ -28,11 +28,13 @@
+ #include "base/test/simple_test_clock.h"
+ #include "base/test/task_environment.h"
+ #include "base/test/test_file_util.h"
++#include "base/test/test_future.h"
+ #include "base/time/time.h"
+ #include "components/os_crypt/async/browser/test_key_provider.h"
+ #include "components/os_crypt/async/browser/test_utils.h"
+ #include "components/os_crypt/async/common/algorithm.mojom.h"
+ #include "components/os_crypt/async/common/encryptor.h"
++#include "components/sessions/core/command_storage_features.h"
+ #include "components/sessions/core/command_storage_manager.h"
+ #include "components/sessions/core/session_constants.h"
+ #include "components/sessions/core/session_service_commands.h"
+@@ -499,6 +501,62 @@ TEST_F(CommandStorageBackendTest, ReadSessionFileV5FailsWithoutEncryptor) {
+       ReadStatus::kUnsupportedVersion, 1);
+ }
+ 
++TEST_F(CommandStorageBackendTest, StainlessReviewReadsBothKindsOfFiles) {
++  const auto review = [&](scoped_refptr<os_crypt_async::Encryptor> encryptor) {
++    return CommandStorageBackend::ReadLastSessionCommandsWithoutCleanup(
++        init_path(), SessionType::kSessionRestore, std::move(encryptor));
++  };
++  const auto save = [&](bool encrypted, SessionCommand::id_type id) {
++    std::vector<std::unique_ptr<SessionCommand>> commands;
++    commands.push_back(std::make_unique<SessionCommand>(id, 0));
++    CreateBackend(SessionType::kSessionRestore, encrypted)
++        ->AppendCommands(std::move(commands), /*truncate=*/true,
++                         base::OnceClosure());
++  };
++  const auto encryptor = os_crypt_async::GetTestEncryptorForTesting();
++  EXPECT_EQ(ReadStatus::kNoFile, review(encryptor).status);
++
++  // A session that an earlier version saved.
++  save(/*encrypted=*/false, 1);
++  ReadCommandsResult result = review(encryptor);
++  EXPECT_EQ(ReadStatus::kSuccess, result.status);
++  ASSERT_EQ(1u, result.commands.size());
++  EXPECT_EQ(1, result.commands[0]->id());
++
++  save(/*encrypted=*/true, 2);
++  base::test::TestFuture<scoped_refptr<os_crypt_async::Encryptor>> key;
++  os_crypt_->GetInstance(key.GetCallback());
++  result = review(key.Take());
++  EXPECT_EQ(ReadStatus::kSuccess, result.status);
++  ASSERT_EQ(1u, result.commands.size());
++  EXPECT_EQ(2, result.commands[0]->id());
++}
++
++TEST_F(CommandStorageBackendTest, StainlessKeepsSessionWithoutItsKey) {
++  EXPECT_EQ(EncryptSessionStorageStage::kWriteEncryptedReadPreferEncrypted,
++            GetEncryptSessionStorageStage());
++  std::vector<std::unique_ptr<SessionCommand>> commands;
++  commands.push_back(std::make_unique<SessionCommand>(1, 0));
++  CreateBackend(SessionType::kSessionRestore, /*encrypted=*/true)
++      ->AppendCommands(std::move(commands), /*truncate=*/true,
++                       base::OnceClosure());
++
++  auto locked = base::MakeRefCounted<CommandStorageBackend>(
++      base::SequencedTaskRunner::GetCurrentDefault(), init_path(),
++      SessionType::kSessionRestore,
++      os_crypt_async::GetTestEncryptorWithoutKeysForTesting());
++  EXPECT_EQ(ReadStatus::kDecryptionUnavailable,
++            locked->ReadLastSessionCommands().status);
++  locked->MoveCurrentSessionToLastSession();
++  locked.reset();
++
++  const ReadCommandsResult result =
++      CreateBackend(SessionType::kSessionRestore, /*encrypted=*/true)
++          ->ReadLastSessionCommands();
++  EXPECT_EQ(ReadStatus::kSuccess, result.status);
++  EXPECT_EQ(1u, result.commands.size());
++}
++
+ TEST_F(CommandStorageBackendTest, GetHistogramName) {
+   // An error when AppendCommands fails for a SessionRestore, Cleartext
+   // backend.
+diff --git a/components/sessions/core/command_storage_features.cc b/components/sessions/core/command_storage_features.cc
+index ceb73b542eec97243e669eb3dfe39ae91889e5b2..8e8ff75855e3eee88414fa8495b8c986b44ac08e 100644
+--- a/components/sessions/core/command_storage_features.cc
++++ b/components/sessions/core/command_storage_features.cc
+@@ -16,7 +16,8 @@ BASE_FEATURE_PARAM(std::string,
+                    kEncryptSessionStorageStageParam,
+                    &kEncryptSessionStorage,
+                    "stage",
+-                   "write_both_read_prefer_encrypted");
++                   // Stainless keeps no cleartext copy.
++                   "write_encrypted_read_prefer_encrypted");
+ 
+ using ::sessions::internal::kEncryptSessionStorageStageWriteBothReadOnlyClear;
+ using ::sessions::internal::

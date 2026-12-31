@@ -210,6 +210,21 @@ can do this up to eight times.
 - Browsers up to preview.14 refuse to start a root that moved, because they cannot read its new
   values. The updater's rollback restores the root from before the update, with its old record.
 
+### Bookmarks and tabs
+
+*From preview.20* (`0180-encrypt-tabs-and-bookmarks-only.patch`). Chromium encrypts the bookmarks, the
+open tabs and the recently closed tabs with the same key, but for safety it also writes a copy of each in plain
+text. Stainless writes only the encrypted files.
+
+- The first start reads the encrypted file. If that works, the old plain copy is deleted. If there is no
+  encrypted file yet, it is made from the plain one, which the next start deletes.
+- Without the key, nothing can be read or saved, and nothing is deleted. The files are used again once the
+  key is back. Bookmarks written with a key that is lost for good stay beside the new file, with a name that ends in
+  `.unreadable`.
+- `EncryptedBookmarks2` and `Sessions_Encrypted` in the Chromium profile's folder have the data. Copies of
+  the folder, such as Time Machine backups, need the key from the Keychain too.
+- History, site icons, top sites and settings are still plain.
+
 ## Managed browsing modes
 
 `profiles modes` reports the policy matrix without opening a registry or reading browsing
@@ -718,11 +733,12 @@ check the files; `import` does. `import` always makes a new profile and never ch
 
 - **The passphrase** needs at least 12 characters and is only asked for in the dialog or terminal, never
   taken from arguments or the environment. Nobody can open the file without it, and there is no reset.
-- **Keychain keys:** cookies, passwords and cards saved in Chromium's own manager and Web Push state are
+- **Keychain keys:** cookies, passwords and cards saved in Chromium's own manager, bookmarks, tabs and Web Push state are
   encrypted with keys in the [login Keychain](#per-root-safe-storage-keys). The file includes those keys, so
   that everything works on another Mac too. macOS asks before the tool may read each key: answer **Allow**.
-  Add `without-keys` to leave them out. Then those values stay readable only on this Mac and user;
-  history, bookmarks, settings and sessions move in any case. The output says how many keys are in the file
+  Add `without-keys` to leave them out. Then those values stay readable only on this Mac and user, **including
+  the bookmarks and tabs**; history and settings move in any case. To keep bookmarks apart from the keys, export them
+  in the bookmark manager. The output says how many keys are in the file
   and how many are missing.
 - **Restoring keys:** a key that is already in the Keychain is not replaced. The key that older profiles share
   gets an item of its own, because the other Mac may have a shared one with another value. No program may
