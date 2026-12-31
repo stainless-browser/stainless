@@ -63,7 +63,7 @@ pub fn enter_for_tor(program: &Path, data: &Path, sockets: &Path) -> Result<()> 
 }
 
 fn start(profile: String) -> Result<()> {
-    stainless_local_proxy::sandbox::enter(&CString::new(profile)?)
+    stainless_sandbox::enter(&CString::new(profile)?)
 }
 
 fn quoted(path: &Path) -> Result<String> {

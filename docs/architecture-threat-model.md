@@ -22,7 +22,7 @@ windows: run it only in the
 `./tools/stainless smoke APP` ([`tools/xtask/src/smoke.rs`](../tools/xtask/src/smoke.rs)).
 "Rust" tests run in `./tools/stainless test` and CI.
 
-## Architecture version 12
+## Architecture version 13
 
 ```mermaid
 flowchart LR
@@ -94,7 +94,7 @@ flowchart LR
 ```
 
 Every process inside the user account runs as the same macOS user. Only Chromium's child
-processes and the Stainless local worker are sandboxed. The browser process, the AppKit helper
+processes, the Stainless local worker, the VPN and Tor programs and the process that lists profiles are sandboxed. The browser process, the AppKit helper
 and the Rust runtime are trusted and can read every store shown. The
 [profile process and key boundaries](profile-isolation.md#process-and-key-boundaries) diagram
 is the detailed profile sub-view. Its "architecture version 4" counts revisions of that sub-view
@@ -110,7 +110,7 @@ only; this whole-system map has its own version.
 | Stainless local worker | Mojo `LocalWorker` with `ServiceSandbox=sandbox.mojom.Sandbox.kUtility` and `RequireContext=kBrowser`. Hosts fixed C ABI translation, OCR, speech and vision libraries; the vision library also runs [local summaries](local-services.md#local-page-and-search-result-summaries). One admitted job, not reused, killed above 2 GiB. | [`0017-sandboxed-local-runtime.patch`](../chromium/patches/0017-sandboxed-local-runtime.patch), [worker evidence](local-services.md#sandboxed-worker-evidence) |
 | Crashpad handler | Inherited Chromium crash capture. Uploads are denied; dumps stay local. | Inherited; [enforced paths](history-privacy.md#enforced-paths) |
 | `Stainless Updater.app` (Swift/AppKit) | Unsandboxed menu-bar app with no App Sandbox entitlements and no privilege escalation. Started by the default-root browser. Hosts the update menu and managed-profile chooser. | [`components/updater/macos/`](../components/updater/macos/), `tools/xtask/src/package.rs` |
-| `stainless-update` (Rust) | Unsandboxed and trusted. Short-lived update operations; a foreground supervisor per managed launch; cold backup, restore and rollback with file access to every root. Runs `hdiutil` and `diskutil` for Guest. | [`components/updater/src/`](../components/updater/src/), [`components/profiles/src/`](../components/profiles/src/) |
+| `stainless-update` (Rust) | Unsandboxed and trusted. Short-lived update operations; a foreground supervisor per managed launch; cold backup, restore and rollback with file access to every root. [Listing and creating profiles](profile-isolation.md#listing-profiles-without-reading-them) runs in a sandbox without the data of any profile. Runs `hdiutil` and `diskutil` for Guest. | [`components/updater/src/`](../components/updater/src/), [`components/profiles/src/`](../components/profiles/src/) |
 | `stainless-vpn` (Rust) | One for each connected profile, started by its browser. Puts itself in a Seatbelt sandbox before it reads anything: UDP to the VPN server, connections from this computer, name lookups, no files, no other programs, no outgoing TCP. Ends when the browser closes its input. | [`components/vpn/`](../components/vpn/) |
 | `stainless-tor` (Rust) | Only for a [Relay profile](tor-design.md), which cannot be opened yet. Connects it to a Tor on this Mac. In a Seatbelt sandbox before it contacts anything: only TCP to the port of that Tor and connections from this computer. No name lookups, no files, no other programs. It can also start a Tor of its own, which gets a separate sandbox: outgoing TCP and its own two folders. The app does not contain that Tor yet. | [`components/tor/`](../components/tor/) |
 | Developer `./tools/stainless profiles` | The same Rust profile runtime from a checkout, for developers only. | `tools/xtask/src/profiles.rs` |
@@ -254,9 +254,9 @@ This page covers #4's first two acceptance criteria. Still open:
 - Encryption at rest for the other profile stores ([what is still plain](profile-isolation.md#history)), retiring old Safe Storage keys after a rotation and migration from the plaintext preview root.
 - The vault's passwords, filling and agent handles (#11). Its worker is isolated, overwrites its keys and turns off
   its crash dumps.
-- A sandboxed metadata-only coordinator that cannot request plaintext browsing or vault data.
-  The registry and chooser requests are metadata-only by shape, but the Rust runtime and updater
-  still have full file access.
+- A sandboxed metadata-only coordinator for windows, updates and links too. Listing and creating profiles
+  [is sandboxed](profile-isolation.md#listing-profiles-without-reading-them); launches, backups, restores and updates still
+  have full file access.
 - Security-sensitive Rust components as sandboxed utility processes behind versioned Mojo IPC
   with peer identity bound to each connection. The VPN and Tor programs
   are in a Seatbelt sandbox, but speak JSON over pipes; the local worker is C/C++ behind an unversioned interface.
@@ -289,3 +289,4 @@ This page covers #4's first two acceptance criteria. Still open:
 | 10 | 2026-12-27 | Backup files include the profile's Safe Storage keys, and a restore adds them to the Keychain |
 | 11 | 2026-12-31 | Bookmarks and tabs are only saved encrypted with the root's Safe Storage key |
 | 12 | 2026-12-31 | History, site icons, top sites and shortcuts are encrypted databases with their own sealed keys (patch 0181) |
+| 13 | 2026-12-31 | The process that lists or creates managed profiles is in a Seatbelt sandbox without their data and the network |

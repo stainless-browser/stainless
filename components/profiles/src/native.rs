@@ -1,4 +1,5 @@
 use crate::archive::{self, ArchivePreview, ArchiveSource};
+use crate::confine::Task;
 use crate::modes::{LaunchRequest, Mode};
 use crate::protocol::{MAX_REQUEST_BYTES, MetadataOperation, MetadataRequest, MetadataResponse};
 use crate::{BackupCatalog, BackupId, ProfileId, REGISTRY_VERSION, Store, age, app, safe_storage};
@@ -263,6 +264,13 @@ pub fn execute(
         _ => None,
     };
     let store = Store::at_home(home)?;
+    if let Some(request) = &metadata {
+        let task = match request.request {
+            MetadataOperation::List {} => Task::List,
+            MetadataOperation::Create { .. } => Task::Create,
+        };
+        store.confine(task, home, app_path)?;
+    }
     let exclusive = matches!(
         recovery,
         Some(

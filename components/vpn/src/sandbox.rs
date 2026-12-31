@@ -18,5 +18,5 @@ const PROFILE: &std::ffi::CStr = c"
 
 /// For the whole process, and for good. The TCP listener has to be there already.
 pub fn enter() -> std::io::Result<()> {
-    stainless_local_proxy::sandbox::enter(PROFILE)
+    stainless_sandbox::enter(PROFILE)
 }
