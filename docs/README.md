@@ -33,6 +33,7 @@ from which preview a newer feature is available.
 | [Saved-history privacy](history-privacy.md) | How saved history stays local |
 | [Internal addresses](internal-urls.md) | `stainless://` pages and compatibility |
 | [Stainless Search](search-aggregator.md) | Optional search page that merges results from sources you choose, sent straight from your Mac (*experimental*) |
+| [Clean search results](clean-search.md) | Google, DuckDuckGo, Bing and Ecosia without ads, AI answers, suggestions and tracking links |
 | [Resource overview](resource-overview.md) | Tab and process resources with safe hibernate, wake, end-process, pause and resume controls, automatic tab sleep and an opt-in background tab memory limit |
 | [Resource benchmark](benchmarks.md) | Memory, CPU and page-load comparison with Google Chrome on the same tabs, with the harness to reproduce it |
 | [Settings transfer](settings-transfer.md) | Exporting and importing an allowlist of settings with a preview |

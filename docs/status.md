@@ -166,6 +166,7 @@ New since that preview:
 - One look for all Stainless pages, dark by default.
 - The [new tab page](new-tab-dashboard.md) with your choice of sites and background.
 - [Always use Incognito](profile-isolation.md#always-use-incognito) for a profile.
+- [Clean search results](clean-search.md) on Google, DuckDuckGo, Bing and Ecosia.
 
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
@@ -183,6 +184,8 @@ Open for the current source:
   the encryption rules of each mode, the spaces, and Always use Incognito from the Dock, New Window, New Tab, a link from another
   app, a second start, a bookmark and a web app. They compile. The smoke covers its other ways to open a page: links, redirects,
   typed addresses, a file, a start with an address, a restart after a crash and lost settings.
+- The native browser tests for the address bar icon, list and original page of clean search results. They compile. The
+  rules for Google, DuckDuckGo and Ecosia on their real pages, which ask a test browser to prove that it is human.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
 - A SOCKS5 or HTTPS proxy, and a proxy that asks for a password. The smoke uses an HTTP proxy.
@@ -245,7 +248,7 @@ completed phase; see [the Phase 1 contract](phase-one.md#release-evidence).
 ## Scope
 
 Phase 1 retains ordinary Chromium browsing. Encrypted profiles, custom privacy modes, Tor,
-agents, enhanced DevTools, AI and clean-search transforms are later features, not current
+agents, enhanced DevTools, and AI are later features, not current
 privacy guarantees. Linux and Windows are later targets; mobile is outside v1. See the
 [roadmap](roadmap.md) for delivery phases and non-goals.
 
