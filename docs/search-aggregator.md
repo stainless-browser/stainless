@@ -188,9 +188,9 @@ Not done in this slice: AMP link rewriting, redirect links outside the table abo
 links and unknown services would need a request to resolve), and per-site exceptions. DuckDuckGo's Apache-2.0
 [`tracking-parameters`](https://github.com/duckduckgo/privacy-configuration) rules were
 reviewed (2026-12-11) and overlap this list, but no file is vendored: vendoring adds an update
-and attribution duty and site exceptions that need their own tests. That decision, the wider
-clean view of provider pages and removal reports stay with
-[#13](https://github.com/stainless-browser/stainless/issues/13). The JSON sources used here
+and attribution duty and site exceptions that need their own tests. That decision stays with
+[#13](https://github.com/stainless-browser/stainless/issues/13). The pages of other search engines
+have [their own cleaning](clean-search.md). The JSON sources used here
 return no ads or sponsored placements.
 
 ## Failures
@@ -243,7 +243,7 @@ with it; there is no separate compatibility surface.
 | --- | --- |
 | R1 Stainless integration | Done for the in-browser page and engine entry. |
 | R2 Genuine aggregation | Done for two adapter kinds and three sources. General web coverage depends on a user-run SearXNG instance. |
-| R3 Clean, inspectable results | Partly: tracking parameters, known redirect links, plain-text results, original-source links and removal notes. AMP rewriting, other redirect services and provider-page cleaning remain in #13. |
+| R3 Clean, inspectable results | Partly: tracking parameters, known redirect links, plain-text results, original-source links and removal notes. AMP rewriting and other redirect services remain in #13. |
 | R4 Explicit privacy boundaries | Done for this slice and tested against synthetic endpoints. |
 | R5 Optional local summaries | Works through the existing summary feature, from snippets only. |
 | R6 Honest failures | Done for the listed cases. |

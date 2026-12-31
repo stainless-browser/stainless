@@ -1,4 +1,5 @@
 mod always_incognito;
+mod clean_search;
 mod vpn;
 
 use crate::{Workspace, output, run};
@@ -168,6 +169,10 @@ impl Fixture {
                     (SEARXNG_CONFIG, "application/json", "")
                 } else if path.starts_with("/searxng/search?safesearch=2&engines=alpha%2Cmissing&q=") {
                     (SEARXNG_RESULTS, "application/json", "")
+                } else if path.starts_with("/search?q=results") {
+                    (clean_search::RESULTS, "text/html; charset=utf-8", "")
+                } else if path == "/search?q=unknown" {
+                    (clean_search::UNKNOWN, "text/html; charset=utf-8", "")
                 } else if path == "/download" {
                     (
                         "synthetic Stainless download\n",
@@ -512,7 +517,8 @@ impl Driver {
             ),
             format!("--user-data-dir={}", profile.display()),
             format!(
-                "--host-resolver-rules=MAP {THREAT_TEST_HOST} 127.0.0.1, MAP *.{THREAT_TEST_HOST} 127.0.0.1, MAP {BLOCKER_TEST_HOST} 127.0.0.1"
+                "--host-resolver-rules=MAP {THREAT_TEST_HOST} 127.0.0.1, MAP *.{THREAT_TEST_HOST} 127.0.0.1, MAP {BLOCKER_TEST_HOST} 127.0.0.1, MAP {} 127.0.0.1",
+                clean_search::HOST
             ),
         ];
         if matches!(
@@ -4679,6 +4685,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &downloads,
         &fixture,
     )?;
+    clean_search::check(
+        &driver,
+        app,
+        &temporary.path().join("clean-search"),
+        &downloads,
+        &fixture,
+    )?;
     let live_storage = check_live_storage_denial(workspace, &driver, app, &downloads, &fixture)?;
     let session = driver.start_session(app, &profile, &downloads, BrowserMode::Standard)?;
     driver.post(&session, "/url", json!({"url":fixture.url("/normal")}))?;
@@ -4769,6 +4782,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     // Added here because one `json!` with every entry exceeds the macro recursion limit.
     record["ad_and_tracker_blocker"] = blocker;
     record["public_root_not_reported_as_added"] = json!(true);
+    record["clean_search_hides_by_rule_and_skips_tracking_links"] = json!(true);
     record["always_incognito_opens_every_page_in_incognito_and_keeps_nothing"] = json!(true);
     fs::write(report, serde_json::to_vec_pretty(&record)?)?;
     println!("Synthetic full-browser smoke record: {}", report.display());

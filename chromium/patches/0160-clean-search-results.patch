@@ -1,0 +1,1667 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 134790b3a18a9ae408b4eeeaaa49ccb68e67405e..d78887e400a0247bc4dc17c0c61ed90df5767f6e 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3534,6 +3534,12 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_EXTENSION_UPDATES_UNAVAILABLE" desc="Disabled extension update control in Stainless." translateable="false">
+         Extension updates unavailable
+       </message>
++      <message name="IDS_STAINLESS_CLEAN_RESULTS" desc="Setting that hides ads, AI answers and suggestions on search results pages." translateable="false">
++        Clean search results
++      </message>
++      <message name="IDS_STAINLESS_CLEAN_RESULTS_DESCRIPTION" desc="Explains the setting that cleans search results pages." translateable="false">
++        Hides ads, AI answers and suggestions on Google, DuckDuckGo, Bing and Ecosia, and opens results without their tracking links. The icon in the address bar lists what was hidden.
++      </message>
+       <message name="IDS_STAINLESS_HOLD_RISKY_DOWNLOADS" desc="Setting that makes downloaded programs wait for confirmation." translateable="false">
+         Ask before keeping programs, installers and scripts
+       </message>
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index be6f25b6af2c152f95b2d66a8a3ce78cb9ac4358..3b899b5e31ca13fbcbbfeba40e6fd597e32dd255 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1855,6 +1855,7 @@ source_set("core") {
+       "//chrome/browser/stainless_local",
+       "//chrome/browser/stainless_resources",
+       "//chrome/browser/stainless_search",
++      "//chrome/browser/stainless_search:clean",
+       "//chrome/browser/stainless_search:engine",
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_startup",
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index d1300c019fcc9130d99d5f376be851588a9b1f9d..a93e432de0b0a1e6a6169d6e2051f1e060746ddf 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -1841,7 +1841,7 @@ void ChromeContentBrowserClient::RegisterLocalStatePrefs(
+ void ChromeContentBrowserClient::RegisterProfilePrefs(
+     user_prefs::PrefRegistrySyncable* registry) {
+   registry->RegisterBooleanPref(prefs::kDisable3DAPIs, false);
+-  registry->RegisterBooleanPref(prefs::kEnableHyperlinkAuditing, true);
++  registry->RegisterBooleanPref(prefs::kEnableHyperlinkAuditing, false);
+   // Register user prefs for mapping SitePerProcess and IsolateOrigins in
+   // user policy in addition to the same named ones in Local State (which are
+   // used for mapping the command-line flags).
+diff --git a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+index fc4959d073871ab1808819b515cd291e6c570a8c..eb521dbcc3282ec466229f9960561b24cad89b52 100644
+--- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
++++ b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+@@ -171,6 +171,7 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/mac/auth_session_request.h"
+ #include "chrome/browser/stainless_incognito/always_incognito_throttle.h"
++#include "chrome/browser/stainless_search/clean_page.h"
+ #include "chrome/browser/stainless_threats/threat_navigation_throttle.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+@@ -425,6 +426,7 @@ void CreateAndAddChromeThrottlesForNavigation(
+ 
+ #if BUILDFLAG(IS_MAC)
+   stainless_incognito::AlwaysIncognitoThrottle::MaybeCreateAndAdd(registry);
++  stainless_search::ResultLinkThrottle::MaybeCreateAndAdd(registry);
+   stainless_threats::ThreatNavigationThrottle::MaybeCreateAndAdd(registry);
+ #endif
+ 
+diff --git a/chrome/browser/extensions/BUILD.gn b/chrome/browser/extensions/BUILD.gn
+index 2da6031cbf0260f560b52e054decad583204453c..f5dfdef577b35bbdc7b9fa54355e4c050c8c63cd 100644
+--- a/chrome/browser/extensions/BUILD.gn
++++ b/chrome/browser/extensions/BUILD.gn
+@@ -679,6 +679,7 @@ source_set("extensions") {
+   if (is_mac) {
+     deps += [
+       "//chrome/browser/mac",
++      "//chrome/browser/stainless_search:core",
+       "//chrome/browser/stainless_threats:prefs",
+     ]
+   }
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index 16ded832eaa63ce03a05b90338f31d0208d8ec01..5955caceb792465b8aa5cfbf7e5c52a20000bcda 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -85,6 +85,7 @@
+ #include "extensions/common/extension.h"
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_search/search_prefs.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #endif
+ 
+@@ -374,6 +375,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kStainlessHoldRiskyDownloads] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[stainless_search::kCleanResultsPref] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[drive::prefs::kDisableDrive] =
+       settings_api::PrefType::kBoolean;
+ #if BUILDFLAG(IS_CHROMEOS)
+diff --git a/chrome/browser/resources/settings/search_page/search_page.html.ts b/chrome/browser/resources/settings/search_page/search_page.html.ts
+index 87040c40c731287b413c3c88bbccc3f50c8ffa1e..79287c189b1688942c810e6a70f5d261ce0879ac 100644
+--- a/chrome/browser/resources/settings/search_page/search_page.html.ts
++++ b/chrome/browser/resources/settings/search_page/search_page.html.ts
+@@ -84,6 +84,12 @@ ${this.settingsRefresh2026Enabled_ ? html`
+       `}
+     ` : ''}
+ 
++    <settings-toggle-button id="cleanResults" class="hr"
++        pref-key="stainless.search.clean_results"
++        label="$i18n{stainlessCleanResults}"
++        sub-label="$i18n{stainlessCleanResultsDescription}">
++    </settings-toggle-button>
++
+     ${!this.searchSettingsUpdateEnabled_ ? html`
+       <!-- Manage search engines -->
+       <cr-link-row class="hr" id="enginesSubpageTrigger"
+diff --git a/chrome/browser/resources/settings/search_page/search_page.ts b/chrome/browser/resources/settings/search_page/search_page.ts
+index c9483e02b17feca33835cf45f2f3d7a3c2a43119..61627afb46563e04dff9517df327ff6a6f82adf8 100644
+--- a/chrome/browser/resources/settings/search_page/search_page.ts
++++ b/chrome/browser/resources/settings/search_page/search_page.ts
+@@ -11,6 +11,7 @@ import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
+ import 'chrome://resources/cr_elements/cr_toast/cr_toast.js';
+ import '/shared/settings/controls/cr_policy_pref_indicator.js';
+ import '/shared/settings/controls/extension_controlled_indicator.js';
++import '../controls/settings_toggle_button.js';
+ import './extension_controlled_message.js';
+ import './search_engine_icon.js';
+ import './search_engine_list_dialog.js';
+diff --git a/chrome/browser/stainless_search/BUILD.gn b/chrome/browser/stainless_search/BUILD.gn
+index c05f6766d652c3850c60afb0bbb626bb9b083f1a..5d7af260915f4827988145133a19c16d7a693fc5 100644
+--- a/chrome/browser/stainless_search/BUILD.gn
++++ b/chrome/browser/stainless_search/BUILD.gn
+@@ -4,6 +4,8 @@ source_set("core") {
+   sources = [
+     "adapters.cc",
+     "adapters.h",
++    "clean_rules.cc",
++    "clean_rules.h",
+     "instance_check.cc",
+     "instance_check.h",
+     "result_merger.cc",
+@@ -29,6 +31,7 @@ source_set("core") {
+     "//url",
+   ]
+   deps = [
++    "//components/google/core/common",
+     "//components/prefs",
+     "//net/traffic_annotation",
+     "//services/network/public/cpp",
+@@ -36,6 +39,32 @@ source_set("core") {
+   ]
+ }
+ 
++source_set("clean") {
++  sources = [
++    "clean_page.cc",
++    "clean_page.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//content/public/browser",
++    "//url",
++  ]
++  deps = [
++    "//chrome/browser/content_settings:content_settings_factory",
++    "//chrome/browser/profiles:profile",
++    "//chrome/common",
++    "//chrome/common:stainless_search_hider",
++    "//components/content_settings/browser",
++    "//components/content_settings/core/browser",
++    "//components/prefs",
++    "//components/subresource_filter/content/browser",
++    "//content/public/common",
++    "//mojo/public/cpp/bindings",
++    "//third_party/blink/public/common",
++  ]
++}
++
+ source_set("engine") {
+   sources = [
+     "search_engine.cc",
+@@ -83,7 +112,10 @@ source_set("stainless_search") {
+ 
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "search_unittest.cc" ]
++  sources = [
++    "clean_rules_unittest.cc",
++    "search_unittest.cc",
++  ]
+   deps = [
+     ":core",
+     ":engine",
+diff --git a/chrome/browser/stainless_search/clean_page.cc b/chrome/browser/stainless_search/clean_page.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..52f9eb274875f1797c2046211d668098168a3086
+--- /dev/null
++++ b/chrome/browser/stainless_search/clean_page.cc
+@@ -0,0 +1,224 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_search/clean_page.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_search/search_prefs.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "chrome/common/stainless_search_hider.mojom.h"
++#include "components/content_settings/browser/page_specific_content_settings.h"
++#include "components/prefs/pref_service.h"
++#include "components/subresource_filter/content/browser/subresource_filter_content_settings_manager.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle_registry.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/page_navigator.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/referrer.h"
++#include "mojo/public/cpp/bindings/associated_remote.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace stainless_search {
++namespace {
++
++constexpr int kInspections = 4;
++constexpr base::TimeDelta kInspectionInterval = base::Milliseconds(1500);
++
++mojo::AssociatedRemote<chrome::mojom::StainlessSearchHider> HiderOf(
++    content::RenderFrameHost& frame) {
++  mojo::AssociatedRemote<chrome::mojom::StainlessSearchHider> hider;
++  frame.GetRemoteAssociatedInterfaces()->GetInterface(&hider);
++  return hider;
++}
++
++const CleanProvider* ProviderToClean(content::NavigationHandle& navigation) {
++  const CleanProvider* provider = ProviderForResultsPage(navigation.GetURL());
++  return provider && !navigation.IsErrorPage() &&
++                 CleansSite(*navigation.GetWebContents()->GetBrowserContext(),
++                            navigation.GetURL())
++             ? provider
++             : nullptr;
++}
++
++}  // namespace
++
++bool CleansSite(content::BrowserContext& context, const GURL& url) {
++  Profile* profile = Profile::FromBrowserContext(&context);
++  return profile->GetPrefs()->GetBoolean(kCleanResultsPref) &&
++         subresource_filter::SubresourceFilterContentSettingsManager(
++             HostContentSettingsMapFactory::GetForProfile(profile))
++                 .GetSitePermission(url) != CONTENT_SETTING_ALLOW;
++}
++
++CleanPage::CleanPage(content::Page& page, const CleanProvider& provider)
++    : content::PageUserData<CleanPage>(page), provider_(provider) {}
++
++CleanPage::~CleanPage() = default;
++
++void CleanPage::ShowOriginal(bool original) {
++  SetState(original ? State::kOriginal : State::kClean);
++}
++
++void CleanPage::StartInspecting() {
++  inspections_ = 0;
++  timer_.Start(FROM_HERE, kInspectionInterval, this, &CleanPage::Inspect);
++  Inspect();
++}
++
++void CleanPage::Inspect() {
++  const bool last = ++inspections_ >= kInspections;
++  if (last) {
++    timer_.Stop();
++  }
++  // Scripts do not run in a page kept for the back button.
++  if (state_ != State::kClean || !page().IsPrimary()) {
++    return;
++  }
++  page().GetMainDocument().ExecuteJavaScriptInIsolatedWorld(
++      InspectionScript(*provider_),
++      base::BindOnce(&CleanPage::OnInspected, weak_factory_.GetWeakPtr(), last),
++      ISOLATED_WORLD_ID_CHROME_INTERNAL);
++}
++
++void CleanPage::OnInspected(bool last, base::Value answer) {
++  if (state_ != State::kClean) {
++    return;
++  }
++  report_ = ReadInspection(*provider_, answer);
++  // Until then the results may still be on their way.
++  if (last && !report_.recognized) {
++    SetState(State::kNotRecognized);
++  }
++  if (report_.hidden.empty() && state_ == State::kClean) {
++    return;
++  }
++  // Shows the icon in the address bar.
++  if (auto* settings =
++          content_settings::PageSpecificContentSettings::GetForFrame(
++              &page().GetMainDocument())) {
++    settings->OnContentBlocked(ContentSettingsType::ADS);
++  }
++}
++
++void CleanPage::SetState(State state) {
++  state_ = state;
++  HiderOf(page().GetMainDocument())
++      ->SetStyleSheet(state == State::kClean ? CleanStyleSheet(*provider_)
++                                             : std::string());
++}
++
++PAGE_USER_DATA_KEY_IMPL(CleanPage);
++
++CleanSearchTabHelper::CleanSearchTabHelper(content::WebContents* contents)
++    : content::WebContentsObserver(contents),
++      content::WebContentsUserData<CleanSearchTabHelper>(*contents) {}
++
++CleanSearchTabHelper::~CleanSearchTabHelper() = default;
++
++void CleanSearchTabHelper::ReadyToCommitNavigation(
++    content::NavigationHandle* navigation) {
++  if (!navigation->IsInOutermostMainFrame() || navigation->IsSameDocument() ||
++      navigation->IsPageActivation()) {
++    return;
++  }
++  if (const CleanProvider* provider = ProviderToClean(*navigation)) {
++    // Arrives before the document does, so nothing flashes up.
++    HiderOf(*navigation->GetRenderFrameHost())
++        ->HideOnNextDocument(CleanStyleSheet(*provider));
++  }
++}
++
++void CleanSearchTabHelper::DidFinishNavigation(
++    content::NavigationHandle* navigation) {
++  if (!navigation->IsInPrimaryMainFrame() || !navigation->HasCommitted() ||
++      navigation->IsSameDocument() ||
++      navigation->IsServedFromBackForwardCache()) {
++    return;
++  }
++  const CleanProvider* provider = ProviderToClean(*navigation);
++  if (!provider) {
++    return;
++  }
++  content::RenderFrameHost* frame = navigation->GetRenderFrameHost();
++  CleanPage::CreateForPage(frame->GetPage(), *provider);
++  if (frame->IsDOMContentLoaded()) {
++    DOMContentLoaded(frame);
++  }
++}
++
++void CleanSearchTabHelper::DOMContentLoaded(content::RenderFrameHost* frame) {
++  if (!frame->IsInPrimaryMainFrame()) {
++    return;
++  }
++  if (CleanPage* page = CleanPage::GetForPage(frame->GetPage())) {
++    page->StartInspecting();
++  }
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(CleanSearchTabHelper);
++
++// static
++void ResultLinkThrottle::MaybeCreateAndAdd(
++    content::NavigationThrottleRegistry& registry) {
++  content::NavigationHandle& navigation = registry.GetNavigationHandle();
++  const std::optional<url::Origin>& initiator = navigation.GetInitiatorOrigin();
++  if (!navigation.IsInPrimaryMainFrame() || navigation.IsPost() || !initiator) {
++    return;
++  }
++  const std::optional<GURL> destination =
++      UnwrapResultLink(navigation.GetURL(), initiator->GetURL());
++  if (destination &&
++      CleansSite(*navigation.GetWebContents()->GetBrowserContext(),
++                 navigation.GetURL())) {
++    registry.AddThrottle(
++        std::make_unique<ResultLinkThrottle>(registry, *destination));
++  }
++}
++
++ResultLinkThrottle::ResultLinkThrottle(
++    content::NavigationThrottleRegistry& registry,
++    const GURL& destination)
++    : content::NavigationThrottle(registry), destination_(destination) {}
++
++ResultLinkThrottle::~ResultLinkThrottle() = default;
++
++content::NavigationThrottle::ThrottleCheckResult
++ResultLinkThrottle::WillStartRequest() {
++  content::OpenURLParams params =
++      content::OpenURLParams::FromNavigationHandle(navigation_handle());
++  params.url = destination_;
++  params.referrer =
++      content::Referrer::SanitizeForRequest(destination_, params.referrer);
++  params.redirect_chain.clear();
++  // Not from inside the navigation that this one replaces.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](base::WeakPtr<content::WebContents> contents,
++                        const content::OpenURLParams& params) {
++                       if (contents) {
++                         contents->OpenURL(params, base::DoNothing());
++                       }
++                     },
++                     navigation_handle()->GetWebContents()->GetWeakPtr(),
++                     std::move(params)));
++  return CANCEL_AND_IGNORE;
++}
++
++const char* ResultLinkThrottle::GetNameForLogging() {
++  return "StainlessResultLinkThrottle";
++}
++
++}  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/clean_page.h b/chrome/browser/stainless_search/clean_page.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..177adb58cd9dfec1f8aef0c76db320b18dea2014
+--- /dev/null
++++ b/chrome/browser/stainless_search/clean_page.h
+@@ -0,0 +1,113 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SEARCH_CLEAN_PAGE_H_
++#define CHROME_BROWSER_STAINLESS_SEARCH_CLEAN_PAGE_H_
++
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/stainless_search/clean_rules.h"
++#include "content/public/browser/navigation_throttle.h"
++#include "content/public/browser/page_user_data.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++
++class GURL;
++
++namespace content {
++class BrowserContext;
++class NavigationThrottleRegistry;
++}  // namespace content
++
++namespace stainless_search {
++
++// Whether results pages of this site are cleaned. Off for a site where the user
++// allows ads.
++bool CleansSite(content::BrowserContext& context, const GURL& url);
++
++// A search results page that Stainless cleans.
++class CleanPage : public content::PageUserData<CleanPage> {
++ public:
++  enum class State {
++    kClean,
++    // The user asked for the page as the search engine sent it.
++    kOriginal,
++    // Shown as it was sent, because the rules do not fit it.
++    kNotRecognized,
++  };
++
++  CleanPage(const CleanPage&) = delete;
++  CleanPage& operator=(const CleanPage&) = delete;
++  ~CleanPage() override;
++
++  State state() const { return state_; }
++  const CleanProvider& provider() const { return *provider_; }
++  // What was hidden when the page was last looked at.
++  const CleanReport& report() const { return report_; }
++
++  // Switches between the clean and the original page, without a request.
++  void ShowOriginal(bool original);
++
++  // Looks at the page now and for a few seconds: answers arrive late.
++  void StartInspecting();
++
++ private:
++  friend class content::PageUserData<CleanPage>;
++  CleanPage(content::Page& page, const CleanProvider& provider);
++
++  void Inspect();
++  void OnInspected(bool last, base::Value answer);
++  void SetState(State state);
++
++  const raw_ref<const CleanProvider> provider_;
++  State state_ = State::kClean;
++  CleanReport report_;
++  int inspections_ = 0;
++  base::RepeatingTimer timer_;
++  base::WeakPtrFactory<CleanPage> weak_factory_{this};
++
++  PAGE_USER_DATA_KEY_DECL();
++};
++
++// Cleans the results pages that open in a tab.
++class CleanSearchTabHelper
++    : public content::WebContentsObserver,
++      public content::WebContentsUserData<CleanSearchTabHelper> {
++ public:
++  CleanSearchTabHelper(const CleanSearchTabHelper&) = delete;
++  CleanSearchTabHelper& operator=(const CleanSearchTabHelper&) = delete;
++  ~CleanSearchTabHelper() override;
++
++  // content::WebContentsObserver:
++  void ReadyToCommitNavigation(content::NavigationHandle* navigation) override;
++  void DidFinishNavigation(content::NavigationHandle* navigation) override;
++  void DOMContentLoaded(content::RenderFrameHost* frame) override;
++
++ private:
++  friend class content::WebContentsUserData<CleanSearchTabHelper>;
++  explicit CleanSearchTabHelper(content::WebContents* contents);
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++// Opens the page behind a result link, not the address of the search engine
++// that records the click.
++class ResultLinkThrottle : public content::NavigationThrottle {
++ public:
++  static void MaybeCreateAndAdd(content::NavigationThrottleRegistry& registry);
++
++  ResultLinkThrottle(content::NavigationThrottleRegistry& registry,
++                     const GURL& destination);
++  ~ResultLinkThrottle() override;
++
++  // content::NavigationThrottle:
++  ThrottleCheckResult WillStartRequest() override;
++  const char* GetNameForLogging() override;
++
++ private:
++  const GURL destination_;
++};
++
++}  // namespace stainless_search
++
++#endif  // CHROME_BROWSER_STAINLESS_SEARCH_CLEAN_PAGE_H_
+diff --git a/chrome/browser/stainless_search/clean_rules.cc b/chrome/browser/stainless_search/clean_rules.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3ceb960c0c77d4a702b8cf496a81ccdcc36276f
+--- /dev/null
++++ b/chrome/browser/stainless_search/clean_rules.cc
+@@ -0,0 +1,268 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_search/clean_rules.h"
++
++#include <algorithm>
++#include <array>
++#include <utility>
++
++#include "base/json/json_writer.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_split.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/stainless_search/url_cleaner.h"
++#include "components/google/core/common/google_util.h"
++#include "net/base/url_util.h"
++
++namespace stainless_search {
++namespace {
++
++// Many selectors come from EasyList and its list against AI suggestions
++// (https://easylist.to), whose authors keep them current.
++
++constexpr auto kGoogleRules = std::to_array<CleanRule>({
++    {"google-ads", CleanCategory::kAd,
++     "#tads,#tadsb,#bottomads,[data-text-ad],.cu-container,"
++     ".commercial-unit-desktop-rhs,.commercial-unit-desktop-top"},
++    // The part has only generated class names, so its heading identifies it.
++    {"google-ai-overview", CleanCategory::kAiAnswer, "",
++     "AI Overview|\u00dcbersicht mit KI|Visi\u00f3n general creada por IA|"
++     "Vis\u00e3o geral criada por IA|AI \u306b\u3088\u308b\u6982\u8981"},
++    {"google-people-also-ask", CleanCategory::kSuggestion, "div[data-initq]"},
++});
++
++constexpr auto kDuckDuckGoRules = std::to_array<CleanRule>({
++    {"duckduckgo-ads", CleanCategory::kAd,
++     "[data-layout=\"ad\"],[data-layout$=\"_ads\"],"
++     "[data-layout^=\"products\"],[data-testid=\"ad\"],.result--ad,"
++     ".results--ads,.js-results-ads,.js-sidebar-ads,"
++     ".module--carousel-products"},
++    {"duckduckgo-search-assist", CleanCategory::kAiAnswer,
++     "li:has([data-testid=\"duckassist-answer-content\"])"},
++    {"duckduckgo-duck-ai", CleanCategory::kPromotion,
++     "#react-ai-button-slot,[data-testid=\"aichat-button\"],"
++     "a[href^=\"https://duck.ai\"],a[href^=\"/?ia=chat\"]"},
++    {"duckduckgo-promotions", CleanCategory::kPromotion,
++     "[data-testid=\"serp-popover-promo\"],[data-testid=\"feedback-prompt\"],"
++     "[data-testid=\"floating-feedback-prompt\"]"},
++});
++
++constexpr auto kBingRules = std::to_array<CleanRule>({
++    {"bing-ads", CleanCategory::kAd, "li.b_ad,.b_adLastChild"},
++    {"bing-copilot-answer", CleanCategory::kAiAnswer,
++     "#b_copilot_search,#b_copilot_search_container,"
++     ".b_ans:has(#b_copilot_search),.b_ans:has(#b_copilot_search_container)"},
++    {"bing-copilot-links", CleanCategory::kPromotion,
++     "#b-scopeListItem-copilotsearch,#b-scopeListItem-conv,"
++     "#chat_upsell_bubble_icon"},
++    {"bing-related", CleanCategory::kSuggestion,
++     ".b_ans:has(#relatedQnAListDisplay),.b_ans:has(.b_rs),"
++     "#b_context .b_rs"},
++});
++
++constexpr auto kEcosiaRules = std::to_array<CleanRule>({
++    {"ecosia-ads", CleanCategory::kAd,
++     "[data-test-id=\"mainline-result-ad\"],"
++     "[data-test-id=\"mainline-result-productAds\"],.product-ads-carousel"},
++    {"ecosia-ai-search", CleanCategory::kPromotion,
++     ".ai-search-button,.omnibox-search-form__ai-search,"
++     "[data-test-id=\"search-form-ai-suggestion\"]"},
++});
++
++constexpr auto kProviders = std::to_array<CleanProvider>({
++    {"google", "#rcnt,#search", "#rso a h3", kGoogleRules},
++    {"duckduckgo", "[data-testid=\"mainline\"],#links",
++     "article[data-testid=\"result\"],.result__body", kDuckDuckGoRules},
++    {"bing", "#b_results", "li.b_algo", kBingRules},
++    {"ecosia", "[data-test-id^=\"mainline\"]",
++     "[data-test-id=\"mainline-result-web\"]", kEcosiaRules},
++});
++
++const CleanProvider& Provider(std::string_view id) {
++  return *std::ranges::find(kProviders, id, &CleanProvider::id);
++}
++
++std::string Parameter(const GURL& url, std::string_view name) {
++  std::string value;
++  return net::GetValueForKeyInQuery(url, name, &value) ? value : std::string();
++}
++
++// The provider a site belongs to, whatever the page.
++const CleanProvider* ProviderForSite(const GURL& url) {
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return nullptr;
++  }
++  if (google_util::IsGoogleDomainUrl(url, google_util::DISALLOW_SUBDOMAIN,
++                                     google_util::ALLOW_NON_STANDARD_PORTS)) {
++    return &Provider("google");
++  }
++  std::string_view host = url.host();
++  if (host.starts_with("www.")) {
++    host.remove_prefix(4);
++  }
++  if (host == "duckduckgo.com" || host == "noai.duckduckgo.com" ||
++      host == "html.duckduckgo.com") {
++    return &Provider("duckduckgo");
++  }
++  if (host == "bing.com") {
++    return &Provider("bing");
++  }
++  if (host == "ecosia.org") {
++    return &Provider("ecosia");
++  }
++  return nullptr;
++}
++
++// A part hidden by its heading carries the rule's id in this attribute.
++constexpr char kMark[] = "data-stainless-hidden";
++
++// `rules` is an object with the provider's selectors.
++constexpr char kScript[] = R"((() => {
++  const mark = 'data-stainless-hidden';
++  const count = selector => {
++    const found = [...document.querySelectorAll(selector)]
++        .filter(e => e.childElementCount || e.textContent.trim());
++    return found.filter(e => !found.some(o => o !== e && o.contains(e))).length;
++  };
++  const isOutside = e => !e || e === document.body ||
++      e.matches(rules.container) ||
++      e.querySelector(`${rules.container},${rules.result},input,textarea`);
++  const hideByHeading = () => {
++    // Before the first result it is unknown where the part ends.
++    if (!document.querySelector(rules.result)) return;
++    for (const heading of
++         document.querySelectorAll('h1,h2,h3,[role="heading"],strong')) {
++      const text = heading.textContent.trim();
++      const rule = rules.headings.find(r => r.texts.includes(text));
++      if (!rule || heading.closest(`[${mark}],${rules.result}`)) continue;
++      let part = heading;
++      while (!isOutside(part.parentElement)) part = part.parentElement;
++      part.setAttribute(mark, rule.id);
++    }
++  };
++  if (rules.headings.length && !globalThis.stainlessCleanSearch) {
++    globalThis.stainlessCleanSearch = true;
++    let waiting = false;
++    new MutationObserver(() => {
++      if (waiting) return;
++      waiting = true;
++      setTimeout(() => { waiting = false; hideByHeading(); }, 100);
++    }).observe(document, {childList: true, subtree: true});
++  }
++  hideByHeading();
++  const hidden = {};
++  for (const {id, selector} of rules.selectors) hidden[id] = count(selector);
++  const results = [...document.querySelectorAll(rules.result)];
++  return {
++    hidden,
++    recognized: !!document.querySelector(rules.container) &&
++        (!results.length || results.some(e => e.getClientRects().length)),
++  };
++})())";
++
++}  // namespace
++
++base::span<const CleanProvider> CleanProviders() {
++  return kProviders;
++}
++
++const CleanProvider* ProviderForResultsPage(const GURL& url) {
++  const CleanProvider* provider = ProviderForSite(url);
++  if (!provider || Parameter(url, "q").empty()) {
++    return nullptr;
++  }
++  const std::string_view path = url.path();
++  if (provider->id == "duckduckgo") {
++    const std::string page = Parameter(url, "ia");
++    return (path == "/" || path == "/html/") &&
++                   (page.empty() || page == "web") &&
++                   Parameter(url, "iax").empty()
++               ? provider
++               : nullptr;
++  }
++  if (path != "/search") {
++    return nullptr;
++  }
++  if (provider->id == "google") {
++    // 14 is Google's own "Web" page.
++    const std::string page = Parameter(url, "udm");
++    if (!Parameter(url, "tbm").empty() || (!page.empty() && page != "14")) {
++      return nullptr;
++    }
++  }
++  return provider;
++}
++
++std::string CleanStyleSheet(const CleanProvider& provider) {
++  // One block for each rule: a selector that cannot be read drops its block.
++  std::string sheet;
++  for (const CleanRule& rule : provider.rules) {
++    if (!rule.selector.empty()) {
++      base::StrAppend(&sheet, {rule.selector, "{display:none!important}"});
++    }
++    if (!rule.headings.empty()) {
++      base::StrAppend(
++          &sheet, {"[", kMark, "=\"", rule.id, "\"]{display:none!important}"});
++    }
++  }
++  return sheet;
++}
++
++std::u16string InspectionScript(const CleanProvider& provider) {
++  base::ListValue selectors;
++  base::ListValue headings;
++  for (const CleanRule& rule : provider.rules) {
++    std::string selector(rule.selector);
++    if (!rule.headings.empty()) {
++      base::StrAppend(&selector, {selector.empty() ? "" : ",", "[", kMark,
++                                  "=\"", rule.id, "\"]"});
++      base::ListValue texts;
++      for (std::string_view text :
++           base::SplitStringPiece(rule.headings, "|", base::TRIM_WHITESPACE,
++                                  base::SPLIT_WANT_NONEMPTY)) {
++        texts.Append(text);
++      }
++      headings.Append(
++          base::DictValue().Set("id", rule.id).Set("texts", std::move(texts)));
++    }
++    selectors.Append(
++        base::DictValue().Set("id", rule.id).Set("selector", selector));
++  }
++  const std::optional<std::string> rules =
++      base::WriteJson(base::DictValue()
++                          .Set("container", provider.container)
++                          .Set("result", provider.result)
++                          .Set("selectors", std::move(selectors))
++                          .Set("headings", std::move(headings)));
++  return base::UTF8ToUTF16(
++      base::StrCat({"{const rules=", rules.value(), ";", kScript, "}"}));
++}
++
++CleanReport ReadInspection(const CleanProvider& provider,
++                           const base::Value& answer) {
++  CleanReport report;
++  if (!answer.is_dict()) {
++    return report;
++  }
++  const base::DictValue& dict = answer.GetDict();
++  report.recognized = dict.FindBool("recognized").value_or(false);
++  if (const base::DictValue* hidden = dict.FindDict("hidden")) {
++    for (const CleanRule& rule : provider.rules) {
++      const int count = hidden->FindInt(rule.id).value_or(0);
++      if (count > 0) {
++        report.hidden.emplace(rule.id, count);
++      }
++    }
++  }
++  return report;
++}
++
++std::optional<GURL> UnwrapResultLink(const GURL& link, const GURL& page) {
++  const CleanProvider* provider = ProviderForSite(link);
++  if (!provider || provider != ProviderForSite(page)) {
++    return std::nullopt;
++  }
++  return UnwrapRedirect(link);
++}
++
++}  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/clean_rules.h b/chrome/browser/stainless_search/clean_rules.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8022fab2f41f221e3263283d1531503c36507f8d
+--- /dev/null
++++ b/chrome/browser/stainless_search/clean_rules.h
+@@ -0,0 +1,75 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SEARCH_CLEAN_RULES_H_
++#define CHROME_BROWSER_STAINLESS_SEARCH_CLEAN_RULES_H_
++
++#include <map>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/containers/span.h"
++#include "base/memory/raw_ptr_exclusion.h"
++#include "base/values.h"
++#include "url/gurl.h"
++
++namespace stainless_search {
++
++enum class CleanCategory { kAd, kAiAnswer, kSuggestion, kPromotion };
++
++// One reason to hide something on a results page.
++struct CleanRule {
++  // Shown in the report and listed in docs/clean-search.md.
++  std::string_view id;
++  CleanCategory category;
++  // CSS selectors. Empty if the part has no lasting name in the page.
++  std::string_view selector;
++  // Headings, separated by "|". The part around such a heading is hidden, up to
++  // where the ordinary results start.
++  std::string_view headings;
++};
++
++struct CleanProvider {
++  std::string_view id;
++  // Present on every results page, also on one without results.
++  std::string_view container;
++  // An ordinary result.
++  std::string_view result;
++  // Constant data of the program.
++  RAW_PTR_EXCLUSION base::span<const CleanRule> rules;
++};
++
++// Every provider, for tests.
++base::span<const CleanProvider> CleanProviders();
++
++// The provider of a page with web results; null for its other pages, such as
++// images and maps.
++const CleanProvider* ProviderForResultsPage(const GURL& url);
++
++// A style sheet that hides what the rules name.
++std::string CleanStyleSheet(const CleanProvider& provider);
++
++// A script that applies the heading rules, then says what is hidden. It runs
++// apart from the page's own scripts.
++std::u16string InspectionScript(const CleanProvider& provider);
++
++struct CleanReport {
++  // Rule id to the number of parts it hides. Without the rules that hide
++  // nothing.
++  std::map<std::string, int, std::less<>> hidden;
++  // False if the page is not built the way the rules expect, or if no result is
++  // left to see. The page must then be shown as it is.
++  bool recognized = false;
++};
++
++// Reads the script's answer.
++CleanReport ReadInspection(const CleanProvider& provider,
++                           const base::Value& answer);
++
++// The page behind a link on a results page that goes through the search engine
++// first, to record the click.
++std::optional<GURL> UnwrapResultLink(const GURL& link, const GURL& page);
++
++}  // namespace stainless_search
++
++#endif  // CHROME_BROWSER_STAINLESS_SEARCH_CLEAN_RULES_H_
+diff --git a/chrome/browser/stainless_search/clean_rules_unittest.cc b/chrome/browser/stainless_search/clean_rules_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..23aa50954d449d6436a6ab9c3db3232f138fee0a
+--- /dev/null
++++ b/chrome/browser/stainless_search/clean_rules_unittest.cc
+@@ -0,0 +1,120 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_search/clean_rules.h"
++
++#include <set>
++#include <string>
++
++#include "base/test/values_test_util.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_search {
++namespace {
++
++std::string_view ProviderId(const char* url) {
++  const CleanProvider* provider = ProviderForResultsPage(GURL(url));
++  return provider ? provider->id : "";
++}
++
++TEST(StainlessCleanRulesTest, OnlyWebResultsPagesHaveAProvider) {
++  EXPECT_EQ("google", ProviderId("https://www.google.com/search?q=varnel"));
++  EXPECT_EQ("google", ProviderId("https://www.google.co.uk/search?q=varnel"));
++  EXPECT_EQ("google",
++            ProviderId("https://www.google.it/search?q=varnel&udm=14"));
++  EXPECT_EQ("duckduckgo", ProviderId("https://duckduckgo.com/?q=varnel"));
++  EXPECT_EQ("duckduckgo",
++            ProviderId("https://duckduckgo.com/?t=h_&q=varnel&ia=web"));
++  EXPECT_EQ("duckduckgo",
++            ProviderId("https://html.duckduckgo.com/html/?q=varnel"));
++  EXPECT_EQ("bing", ProviderId("https://www.bing.com/search?q=varnel"));
++  EXPECT_EQ("ecosia", ProviderId("https://www.ecosia.org/search?q=varnel"));
++
++  for (const char* url : {
++           "https://www.google.com/",
++           "https://www.google.com/search?q=",
++           "https://www.google.com/search?q=varnel&udm=2",
++           "https://www.google.com/search?q=varnel&tbm=isch",
++           "https://www.google.com/maps?q=varnel",
++           "https://mail.google.com/search?q=varnel",
++           "https://duckduckgo.com/?q=varnel&ia=chat",
++           "https://duckduckgo.com/?q=varnel&iax=images&ia=images",
++           "https://duckduckgo.com/settings?q=varnel",
++           "https://www.bing.com/images/search?q=varnel",
++           "https://www.ecosia.org/images?q=varnel",
++           // Look-alikes.
++           "https://google.com.attacker.example/search?q=varnel",
++           "https://bing.com.attacker.example/search?q=varnel",
++           "https://attacker.example/search?q=varnel",
++           "ftp://www.bing.com/search?q=varnel",
++       }) {
++    EXPECT_EQ("", ProviderId(url)) << url;
++  }
++}
++
++TEST(StainlessCleanRulesTest, EveryRuleHasItsOwnNameAndHidesSomething) {
++  std::set<std::string_view> ids;
++  for (const CleanProvider& provider : CleanProviders()) {
++    const std::string sheet = CleanStyleSheet(provider);
++    const std::u16string script = InspectionScript(provider);
++    EXPECT_FALSE(provider.container.empty());
++    EXPECT_FALSE(provider.result.empty());
++    for (const CleanRule& rule : provider.rules) {
++      EXPECT_TRUE(ids.insert(rule.id).second) << rule.id;
++      EXPECT_TRUE(rule.id.starts_with(provider.id)) << rule.id;
++      EXPECT_NE(rule.selector.empty(), rule.headings.empty()) << rule.id;
++      EXPECT_NE(std::string::npos,
++                sheet.find(rule.selector.empty() ? rule.id : rule.selector))
++          << rule.id;
++      EXPECT_NE(std::u16string::npos,
++                script.find(std::u16string(rule.id.begin(), rule.id.end())))
++          << rule.id;
++    }
++  }
++}
++
++TEST(StainlessCleanRulesTest, ReadsOnlyWhatTheRulesCanSay) {
++  const CleanProvider& provider =
++      *ProviderForResultsPage(GURL("https://www.bing.com/search?q=varnel"));
++  const CleanReport report = ReadInspection(provider, base::test::ParseJson(R"({
++        "recognized": true,
++        "hidden": {"bing-ads": 3, "bing-related": 0, "other": 7}
++      })"));
++  EXPECT_TRUE(report.recognized);
++  ASSERT_EQ(1u, report.hidden.size());
++  EXPECT_EQ(3, report.hidden.find("bing-ads")->second);
++
++  // A page that does not answer is not a clean page.
++  EXPECT_FALSE(ReadInspection(provider, base::Value()).recognized);
++  EXPECT_FALSE(
++      ReadInspection(provider, base::test::ParseJson("{}")).recognized);
++}
++
++TEST(StainlessCleanRulesTest, UnwrapsLinksOnlyOnTheProvidersOwnPages) {
++  const GURL target("https://news.example/varnel?id=7");
++  const char kEscaped[] = "https%3A%2F%2Fnews.example%2Fvarnel%3Fid%3D7";
++  const GURL google(std::string("https://www.google.de/url?q=") + kEscaped);
++  EXPECT_EQ(target, UnwrapResultLink(google, GURL("https://www.google.de/")));
++  EXPECT_EQ(target,
++            UnwrapResultLink(
++                GURL("https://www.bing.com/ck/"
++                     "a?u=a1aHR0cHM6Ly9uZXdzLmV4YW1wbGUvdmFybmVsP2lkPTc"),
++                GURL("https://www.bing.com/")));
++  EXPECT_EQ(target,
++            UnwrapResultLink(
++                GURL(std::string("https://duckduckgo.com/l/?uddg=") + kEscaped),
++                GURL("https://html.duckduckgo.com/")));
++
++  // From another site, the search engine's warning page may matter.
++  EXPECT_FALSE(UnwrapResultLink(google, GURL("https://mail.example/")));
++  EXPECT_FALSE(UnwrapResultLink(google, GURL("https://www.bing.com/")));
++  EXPECT_FALSE(UnwrapResultLink(google, GURL()));
++  // Not a search engine.
++  EXPECT_FALSE(UnwrapResultLink(
++      GURL(std::string("https://www.youtube.com/redirect?q=") + kEscaped),
++      GURL("https://www.youtube.com/")));
++  EXPECT_FALSE(UnwrapResultLink(target, GURL("https://www.google.de/")));
++}
++
++}  // namespace
++}  // namespace stainless_search
+diff --git a/chrome/browser/stainless_search/search_prefs.cc b/chrome/browser/stainless_search/search_prefs.cc
+index 74123afb883650d70447f5ae08f9fc85f033d661..52f5e594401f240a53ca4bf7718a7019077cf49e 100644
+--- a/chrome/browser/stainless_search/search_prefs.cc
++++ b/chrome/browser/stainless_search/search_prefs.cc
+@@ -49,6 +49,7 @@ std::map<std::string, GURL, std::less<>>& TestBases() {
+ 
+ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterDictionaryPref(kSourcesPref);
++  registry->RegisterBooleanPref(kCleanResultsPref, true);
+   registry->RegisterStringPref(kSearxngUrlPref, "");
+   registry->RegisterDictionaryPref(kSearxngOptionsPref);
+   registry->RegisterStringPref(kTorPref, "");
+diff --git a/chrome/browser/stainless_search/search_prefs.h b/chrome/browser/stainless_search/search_prefs.h
+index 29bcfeb9edceab9b4d2cc21039576ff8a87709bb..d41a0dcc4e3d61f5e0257cc7182b32f020834aed 100644
+--- a/chrome/browser/stainless_search/search_prefs.h
++++ b/chrome/browser/stainless_search/search_prefs.h
+@@ -30,6 +30,9 @@ inline constexpr char kWikiLanguagePref[] = "stainless.search.wiki_language";
+ inline constexpr char kSourcesReviewedPref[] =
+     "stainless.search.sources_reviewed";
+ 
++// Hides ads, AI answers and suggestions on the pages of other search engines.
++inline constexpr char kCleanResultsPref[] = "stainless.search.clean_results";
++
+ // Set once Stainless Search has been offered as a selectable engine.
+ inline constexpr char kSearchEngineInstalledPref[] =
+     "stainless.search.engine_installed";
+diff --git a/chrome/browser/stainless_search/url_cleaner.cc b/chrome/browser/stainless_search/url_cleaner.cc
+index 3e5ee66459d307733e12f94e9e8d18a102add2f7..28d229b6d808807cde65ccee0207552383eef218 100644
+--- a/chrome/browser/stainless_search/url_cleaner.cc
++++ b/chrome/browser/stainless_search/url_cleaner.cc
+@@ -8,6 +8,7 @@
+ #include "base/base64url.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
++#include "components/google/core/common/google_util.h"
+ #include "net/base/url_util.h"
+ 
+ namespace stainless_search {
+@@ -50,6 +51,11 @@ std::optional<GURL> UnwrapRedirect(const GURL& url) {
+   if (host.starts_with("www.")) {
+     host.remove_prefix(4);
+   }
++  if (google_util::IsGoogleDomainUrl(url, google_util::DISALLOW_SUBDOMAIN,
++                                     google_util::ALLOW_NON_STANDARD_PORTS)) {
++    // One rule for the domains of all countries.
++    host = "google.com";
++  }
+   for (const auto& rule : kRedirectRules) {
+     std::string value;
+     if (host != rule.host || url.path() != rule.path ||
+diff --git a/chrome/browser/ui/content_settings/BUILD.gn b/chrome/browser/ui/content_settings/BUILD.gn
+index 5688d791b5615bfeec5ba5a5bb7ad8d617bbd4d9..dd59cdd7140f2b715c8f75042038c4b0c96c8c10 100644
+--- a/chrome/browser/ui/content_settings/BUILD.gn
++++ b/chrome/browser/ui/content_settings/BUILD.gn
+@@ -50,6 +50,7 @@ source_set("impl") {
+     ]
+     deps += [
+       "//chrome/browser/custom_handlers",
++      "//chrome/browser/stainless_search:clean",
+       "//chrome/browser/ui/views/site_data",
+       "//chrome/browser/ui/web_applications",
+     ]
+diff --git a/chrome/browser/ui/content_settings/content_setting_bubble_model.cc b/chrome/browser/ui/content_settings/content_setting_bubble_model.cc
+index c54f54a5d5939b66e3d9ced4f93f0e4e2b3b38df..4ea1cd65112577c2b8c46a29558ef077fdc499fd 100644
+--- a/chrome/browser/ui/content_settings/content_setting_bubble_model.cc
++++ b/chrome/browser/ui/content_settings/content_setting_bubble_model.cc
+@@ -21,6 +21,7 @@
+ #include "base/notreached.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/scoped_observation.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+@@ -38,6 +39,7 @@
+ #include "chrome/browser/permissions/quiet_notification_permission_ui_config.h"
+ #include "chrome/browser/permissions/system/system_permission_settings.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_search/clean_page.h"
+ #include "chrome/browser/ui/content_settings/content_setting_bubble_model_delegate.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/url_identity.h"
+@@ -1615,6 +1617,7 @@ ContentSettingSubresourceFilterBubbleModel::
+   SetTitle();
+   SetMessage();
+   SetManageText();
++  AddCleanResults();
+   AddBlockedHosts();
+   set_done_button_text(l10n_util::GetStringUTF16(IDS_OK));
+   subresource_filter::ContentSubresourceFilterThrottleManager::LogAction(
+@@ -1637,6 +1640,64 @@ void ContentSettingSubresourceFilterBubbleModel::SetMessage() {
+   set_message(l10n_util::GetStringUTF16(IDS_BLOCKED_ADS_PROMPT_EXPLANATION));
+ }
+ 
++void ContentSettingSubresourceFilterBubbleModel::AddCleanResults() {
++  using stainless_search::CleanCategory;
++  using stainless_search::CleanPage;
++  const CleanPage* clean = CleanPage::GetForPage(GetPage());
++  if (!clean) {
++    return;
++  }
++  if (clean->state() == CleanPage::State::kNotRecognized) {
++    set_title(l10n_util::GetStringUTF16(IDS_STAINLESS_CLEAN_SEARCH_FAILED));
++    set_message(
++        l10n_util::GetStringUTF16(IDS_STAINLESS_CLEAN_SEARCH_FAILED_BODY));
++    return;
++  }
++  const bool original = clean->state() == CleanPage::State::kOriginal;
++  set_title(l10n_util::GetStringUTF16(
++      original ? IDS_STAINLESS_CLEAN_SEARCH_ORIGINAL
++               : IDS_STAINLESS_CLEAN_SEARCH_TITLE));
++  set_message(l10n_util::GetStringUTF16(IDS_STAINLESS_CLEAN_SEARCH_BODY));
++  set_custom_link(l10n_util::GetStringUTF16(
++      original ? IDS_STAINLESS_CLEAN_SEARCH_SHOW_CLEAN
++               : IDS_STAINLESS_CLEAN_SEARCH_SHOW_ORIGINAL));
++  set_custom_link_enabled(true);
++  if (original) {
++    return;
++  }
++  const auto name = [](CleanCategory category) {
++    switch (category) {
++      case CleanCategory::kAd:
++        return IDS_STAINLESS_CLEAN_SEARCH_ADS;
++      case CleanCategory::kAiAnswer:
++        return IDS_STAINLESS_CLEAN_SEARCH_AI_ANSWERS;
++      case CleanCategory::kSuggestion:
++        return IDS_STAINLESS_CLEAN_SEARCH_SUGGESTIONS;
++      case CleanCategory::kPromotion:
++        return IDS_STAINLESS_CLEAN_SEARCH_PROMOTIONS;
++    }
++  };
++  for (const auto& rule : clean->provider().rules) {
++    const auto found = clean->report().hidden.find(rule.id);
++    if (found != clean->report().hidden.end()) {
++      AddListItem(ListItem(
++          /*image=*/nullptr, l10n_util::GetStringUTF16(name(rule.category)),
++          l10n_util::GetStringFUTF16(IDS_STAINLESS_CLEAN_SEARCH_RULE,
++                                     base::NumberToString16(found->second),
++                                     base::UTF8ToUTF16(rule.id)),
++          /*has_link=*/false, /*has_blocked_badge=*/false, /*item_id=*/0));
++    }
++  }
++}
++
++void ContentSettingSubresourceFilterBubbleModel::OnCustomLinkClicked() {
++  if (auto* clean =
++          stainless_search::CleanPage::GetForPage(GetPage())) {
++    clean->ShowOriginal(clean->state() ==
++                        stainless_search::CleanPage::State::kClean);
++  }
++}
++
+ void ContentSettingSubresourceFilterBubbleModel::AddBlockedHosts() {
+   const auto* manager =
+       subresource_filter::ContentSubresourceFilterThrottleManager::FromPage(
+diff --git a/chrome/browser/ui/content_settings/content_setting_bubble_model.h b/chrome/browser/ui/content_settings/content_setting_bubble_model.h
+index c7c7b24f616d8a43018866e36acd24d0a38a90b2..c4b6363531d521461b313a39486b633ed806bc92 100644
+--- a/chrome/browser/ui/content_settings/content_setting_bubble_model.h
++++ b/chrome/browser/ui/content_settings/content_setting_bubble_model.h
+@@ -524,12 +524,15 @@ class ContentSettingSubresourceFilterBubbleModel
+   void SetManageText();
+   // Lists the hosts that were blocked on the page.
+   void AddBlockedHosts();
++  // Says what was hidden on a search results page, if this is one.
++  void AddCleanResults();
+ 
+   // ContentSettingBubbleModel:
+   void OnManageCheckboxChecked(bool is_checked) override;
+   ContentSettingSubresourceFilterBubbleModel* AsSubresourceFilterBubbleModel()
+       override;
+   void OnLearnMoreClicked() override;
++  void OnCustomLinkClicked() override;
+   void CommitChanges() override;
+ 
+   bool is_checked_ = false;
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+index a514b1bc4092ab4791544fb6cd63024ff6f50de3..a311cd1ab4b384bbbea59eba557aee4f3b367d69 100644
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -550,6 +550,7 @@ if (!is_android) {
+ 
+     deps = [
+       "//chrome/browser/stainless_connection",
++      "//chrome/browser/stainless_search:clean",
+       "//chrome/browser/stainless_site_compatibility",
+       ":tab_group",
+       ":tab_model",
+diff --git a/chrome/browser/ui/tabs/tab_features.cc b/chrome/browser/ui/tabs/tab_features.cc
+index 899782b8b108a8690cfac8498aa720f1a39a4f6c..f0b3be89e4b2484a7882c14ee274bc96ab21889b 100644
+--- a/chrome/browser/ui/tabs/tab_features.cc
++++ b/chrome/browser/ui/tabs/tab_features.cc
+@@ -97,6 +97,7 @@
+ #include "chrome/browser/signin/identity_manager_factory.h"
+ #include "chrome/browser/site_protection/site_protection_metrics_observer.h"
+ #include "chrome/browser/stainless_connection/connection_tab_helper.h"
++#include "chrome/browser/stainless_search/clean_page.h"
+ #include "chrome/browser/stainless_site_compatibility/site_compatibility_tab_helper.h"
+ #include "chrome/browser/ssl/ask_before_http_dialog_controller.h"
+ #include "chrome/browser/ssl/connection_help_tab_helper.h"
+@@ -445,6 +446,8 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+   infobars::ContentInfoBarManager::CreateForWebContents(tab.GetContents());
+ 
+   stainless::ConnectionTabHelper::CreateForWebContents(tab.GetContents());
++  stainless_search::CleanSearchTabHelper::CreateForWebContents(
++      tab.GetContents());
+ 
+   if (!profile->IsOffTheRecord()) {
+     stainless::SiteCompatibilityTabHelper::CreateForWebContents(
+@@ -1552,6 +1555,7 @@ void TabFeatures::WillDiscardContents(tabs::TabInterface* tab,
+   infobars::ContentInfoBarManager::CreateForWebContents(new_contents);
+ 
+   stainless::ConnectionTabHelper::CreateForWebContents(new_contents);
++  stainless_search::CleanSearchTabHelper::CreateForWebContents(new_contents);
+ 
+   if (!profile->IsOffTheRecord()) {
+     stainless::SiteCompatibilityTabHelper::CreateForWebContents(new_contents);
+diff --git a/chrome/browser/ui/views/stainless_clean_search_browsertest.cc b/chrome/browser/ui/views/stainless_clean_search_browsertest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..80c1cc9f588bae80e12eef0d04d92c8720784674
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_clean_search_browsertest.cc
+@@ -0,0 +1,146 @@
++// Copyright 2026 Synctune Open
++
++#include <memory>
++#include <string>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/test/run_until.h"
++#include "chrome/browser/stainless_search/clean_page.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/browser_content_setting_bubble_model_delegate.h"
++#include "chrome/browser/ui/content_settings/content_setting_bubble_model.h"
++#include "chrome/browser/ui/content_settings/content_setting_image_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/test/base/in_process_browser_test.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/content_settings/core/common/content_settings_types.h"
++#include "components/strings/grit/components_strings.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "content/public/test/test_navigation_observer.h"
++#include "net/dns/mock_host_resolver.h"
++#include "net/test/embedded_test_server/embedded_test_server.h"
++#include "net/test/embedded_test_server/http_request.h"
++#include "net/test/embedded_test_server/http_response.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/display/screen.h"
++#include "url/gurl.h"
++
++namespace {
++
++using stainless_search::CleanPage;
++
++constexpr char kResults[] =
++    "<div id=rcnt><div id=tads><p id=ad>Synthetic ad</p></div>"
++    "<div id=rso><a href='/'><h3>Synthetic result</h3></a></div></div>";
++constexpr char kUnknown[] = "<div id=tads><p id=ad>Synthetic ad</p></div>";
++
++class StainlessCleanSearchBrowserTest : public InProcessBrowserTest {
++ public:
++  void SetUpCommandLine(base::CommandLine* command) override {
++    command->AppendSwitchASCII("headless", "new");
++    command->AppendSwitch("use-mock-keychain");
++    command->AppendSwitchASCII("lang", "en-US");
++  }
++
++  void SetUpOnMainThread() override {
++    ASSERT_TRUE(display::Screen::Get()->IsHeadless());
++    host_resolver()->AddRule("*", "127.0.0.1");
++    embedded_test_server()->RegisterRequestHandler(base::BindRepeating(
++        [](const net::test_server::HttpRequest& request)
++            -> std::unique_ptr<net::test_server::HttpResponse> {
++          auto response =
++              std::make_unique<net::test_server::BasicHttpResponse>();
++          response->set_content_type("text/html");
++          response->set_content(
++              request.relative_url.ends_with("unknown") ? kUnknown : kResults);
++          return response;
++        }));
++    ASSERT_TRUE(embedded_test_server()->Start());
++  }
++
++ protected:
++  content::WebContents* contents() {
++    return browser()->tab_strip_model()->GetActiveWebContents();
++  }
++
++  CleanPage* Open(const std::string& query) {
++    EXPECT_TRUE(ui_test_utils::NavigateToURL(
++        browser(),
++        embedded_test_server()->GetURL("www.google.fr", "/search?q=" + query)));
++    return CleanPage::GetForPage(contents()->GetPrimaryPage());
++  }
++
++  bool IsAdVisible() {
++    return content::EvalJs(contents(), "ad.getClientRects().length > 0")
++        .ExtractBool();
++  }
++
++  bool HasIcon() {
++    auto icon = ContentSettingImageModel::CreateForContentType(
++        ContentSettingImageModel::ImageType::kAds);
++    icon->Update(contents());
++    return icon->is_visible();
++  }
++
++  std::unique_ptr<ContentSettingBubbleModel> Bubble() {
++    return ContentSettingBubbleModel::CreateContentSettingBubbleModel(
++        BrowserContentSettingBubbleModelDelegate::From(browser()),
++        contents()->GetPrimaryPage(), ContentSettingsType::ADS);
++  }
++};
++
++IN_PROC_BROWSER_TEST_F(StainlessCleanSearchBrowserTest,
++                       TheBubbleNamesTheRuleAndShowsTheOriginal) {
++  CleanPage* page = Open("results");
++  ASSERT_TRUE(page);
++  ASSERT_TRUE(
++      base::test::RunUntil([&] { return !page->report().hidden.empty(); }));
++  EXPECT_FALSE(IsAdVisible());
++  EXPECT_TRUE(HasIcon());
++
++  auto bubble = Bubble();
++  EXPECT_EQ(l10n_util::GetStringUTF16(IDS_STAINLESS_CLEAN_SEARCH_TITLE),
++            bubble->bubble_content().title);
++  ASSERT_FALSE(bubble->bubble_content().list_items.empty());
++  EXPECT_EQ(u"Ads", bubble->bubble_content().list_items[0].title);
++  EXPECT_EQ(u"1 hidden by google-ads",
++            bubble->bubble_content().list_items[0].description);
++
++  bubble->OnCustomLinkClicked();
++  EXPECT_TRUE(base::test::RunUntil([&] { return IsAdVisible(); }));
++  bubble = Bubble();
++  EXPECT_EQ(l10n_util::GetStringUTF16(IDS_STAINLESS_CLEAN_SEARCH_ORIGINAL),
++            bubble->bubble_content().title);
++  bubble->OnCustomLinkClicked();
++  EXPECT_TRUE(base::test::RunUntil([&] { return !IsAdVisible(); }));
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessCleanSearchBrowserTest,
++                       AnUnknownLayoutIsShownAndSaidSo) {
++  CleanPage* page = Open("unknown");
++  ASSERT_TRUE(page);
++  ASSERT_TRUE(base::test::RunUntil(
++      [&] { return page->state() == CleanPage::State::kNotRecognized; }));
++  EXPECT_TRUE(base::test::RunUntil([&] { return IsAdVisible(); }));
++  EXPECT_TRUE(HasIcon());
++  EXPECT_EQ(l10n_util::GetStringUTF16(IDS_STAINLESS_CLEAN_SEARCH_FAILED),
++            Bubble()->bubble_content().title);
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessCleanSearchBrowserTest,
++                       AllowingAdsTurnsCleaningOffForTheSite) {
++  ASSERT_TRUE(Open("results"));
++  auto bubble = Bubble();
++  bubble->OnManageCheckboxChecked(true);
++  content::TestNavigationObserver reload(contents());
++  bubble->CommitChanges();
++  reload.Wait();
++  EXPECT_FALSE(CleanPage::GetForPage(contents()->GetPrimaryPage()));
++  EXPECT_TRUE(IsAdVisible());
++}
++
++}  // namespace
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index 4fa65b80a0ffa0e1d26fcbdd8a3e8dd1ec037188..221e03ba591c534731691c7e1f2f4cb4cbb5e71f 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -3172,6 +3172,9 @@ void AddSearchStrings(content::WebUIDataSource* html_source, Profile* profile) {
+       {"searchEnginesManageSiteSearch",
+        IDS_SETTINGS_SEARCH_MANAGE_SEARCH_ENGINES_AND_SITE_SEARCH},
+       {"searchPageTitle", IDS_SETTINGS_SEARCH},
++      {"stainlessCleanResults", IDS_STAINLESS_CLEAN_RESULTS},
++      {"stainlessCleanResultsDescription",
++       IDS_STAINLESS_CLEAN_RESULTS_DESCRIPTION},
+       {"searchExplanationLearnMoreA11yLabel",
+        IDS_SETTINGS_SEARCH_EXPLANATION_ACCESSIBILITY_LABEL},
+       {"searchExplanationLearnMore",
+diff --git a/chrome/common/BUILD.gn b/chrome/common/BUILD.gn
+index 7474306efcd95b0630f420e5199870a4fc053b70..fc9cd3edc5d2e925413165bf649d800e63f2ecab 100644
+--- a/chrome/common/BUILD.gn
++++ b/chrome/common/BUILD.gn
+@@ -680,6 +680,10 @@ if (is_mac) {
+   }
+ }
+ 
++mojom("stainless_search_hider") {
++  sources = [ "stainless_search_hider.mojom" ]
++}
++
+ mojom("stainless_local_image") {
+   sources = [ "stainless_local_image.mojom" ]
+   public_deps = [
+diff --git a/chrome/common/stainless_search_hider.mojom b/chrome/common/stainless_search_hider.mojom
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d42a29dcd140af45afdf5070ea4e5499a62cce2
+--- /dev/null
++++ b/chrome/common/stainless_search_hider.mojom
+@@ -0,0 +1,12 @@
++module chrome.mojom;
++
++// Hides parts of a search results page in one frame. The browser picks the
++// style sheet, so the renderer knows no search engine.
++interface StainlessSearchHider {
++  // For the document of the navigation that commits next, before it has any
++  // content. Later documents need a call of their own.
++  HideOnNextDocument(string style_sheet);
++
++  // Replaces the style sheet of the current document. Empty shows everything.
++  SetStyleSheet(string style_sheet);
++};
+diff --git a/chrome/renderer/chrome_content_renderer_client.cc b/chrome/renderer/chrome_content_renderer_client.cc
+index 3cb87a7ff5ca657ed9470fc92ef6fe01b5f2781f..9b5293f47571e91e6062f1a0408b15fc144d0b7d 100644
+--- a/chrome/renderer/chrome_content_renderer_client.cc
++++ b/chrome/renderer/chrome_content_renderer_client.cc
+@@ -67,6 +67,7 @@
+ #include "chrome/renderer/plugins/pdf_plugin_placeholder.h"
+ #include "chrome/renderer/process_state.h"
+ #include "chrome/renderer/stainless_hiding/element_hider.h"
++#include "chrome/renderer/stainless_hiding/search_hider.h"
+ #include "chrome/renderer/supervised_user/supervised_user_error_page_controller_delegate_impl.h"
+ #include "chrome/renderer/tab_context_decryption_token_extension.h"
+ #include "chrome/renderer/trusted_vault_encryption_keys_extension.h"
+@@ -832,6 +833,9 @@ void ChromeContentRendererClient::RenderFrameCreated(
+     subresource_filter_agent->Initialize();
+     new stainless_hiding::ElementHider(render_frame);
+   }
++  if (render_frame->IsMainFrame()) {
++    new stainless_hiding::SearchHider(render_frame);
++  }
+ 
+ #if BUILDFLAG(ENABLE_WEBUI_NTP)
+   if (process_state::IsInstantProcess() && render_frame->IsMainFrame()) {
+diff --git a/chrome/renderer/stainless_hiding/BUILD.gn b/chrome/renderer/stainless_hiding/BUILD.gn
+index cb41e7688efc4427fc99e3beb5026e79c7124117..54103508b1c56572c0dca7a4f1a107bfd08b6d18 100644
+--- a/chrome/renderer/stainless_hiding/BUILD.gn
++++ b/chrome/renderer/stainless_hiding/BUILD.gn
+@@ -38,6 +38,12 @@ source_set("stainless_hiding") {
+   sources = [
+     "element_hider.cc",
+     "element_hider.h",
++    "search_hider.cc",
++    "search_hider.h",
++  ]
++  public_deps = [
++    "//chrome/common:stainless_search_hider",
++    "//mojo/public/cpp/bindings",
+   ]
+   deps = [
+     ":hiding_rules",
+diff --git a/chrome/renderer/stainless_hiding/search_hider.cc b/chrome/renderer/stainless_hiding/search_hider.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6b6468d55c51fa802baee3e80b1b56e514c2053
+--- /dev/null
++++ b/chrome/renderer/stainless_hiding/search_hider.cc
+@@ -0,0 +1,65 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/renderer/stainless_hiding/search_hider.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "content/public/renderer/render_frame.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
++#include "third_party/blink/public/platform/web_string.h"
++#include "third_party/blink/public/web/web_local_frame.h"
++
++namespace stainless_hiding {
++
++SearchHider::SearchHider(content::RenderFrame* render_frame)
++    : content::RenderFrameObserver(render_frame) {
++  render_frame->GetAssociatedInterfaceRegistry()
++      ->AddInterface<chrome::mojom::StainlessSearchHider>(
++          base::BindRepeating(&SearchHider::Bind, base::Unretained(this)));
++}
++
++SearchHider::~SearchHider() = default;
++
++void SearchHider::Bind(
++    mojo::PendingAssociatedReceiver<chrome::mojom::StainlessSearchHider>
++        receiver) {
++  receiver_.reset();
++  receiver_.Bind(std::move(receiver));
++}
++
++void SearchHider::HideOnNextDocument(const std::string& style_sheet) {
++  next_ = style_sheet;
++}
++
++void SearchHider::SetStyleSheet(const std::string& style_sheet) {
++  blink::WebDocument document = render_frame()->GetWebFrame()->GetDocument();
++  if (!key_.IsNull()) {
++    document.RemoveInsertedStyleSheet(key_, blink::WebCssOrigin::kUser);
++    key_ = blink::WebStyleSheetKey();
++  }
++  current_ = style_sheet;
++  if (!current_.empty()) {
++    key_ =
++        document.InsertStyleSheet(blink::WebString::FromUtf8(current_),
++                                  /*key=*/nullptr, blink::WebCssOrigin::kUser);
++  }
++}
++
++void SearchHider::DidCreateNewDocument() {
++  key_ = blink::WebStyleSheetKey();
++  current_ = std::exchange(next_, std::string());
++}
++
++void SearchHider::DidCreateDocumentElement() {
++  // document.open() creates another document element in the same document.
++  if (key_.IsNull() && !current_.empty()) {
++    SetStyleSheet(std::string(current_));
++  }
++}
++
++void SearchHider::OnDestruct() {
++  delete this;
++}
++
++}  // namespace stainless_hiding
+diff --git a/chrome/renderer/stainless_hiding/search_hider.h b/chrome/renderer/stainless_hiding/search_hider.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5bdeba59cea317d7c4ab6dec5eb3e1895f0b90f0
+--- /dev/null
++++ b/chrome/renderer/stainless_hiding/search_hider.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_RENDERER_STAINLESS_HIDING_SEARCH_HIDER_H_
++#define CHROME_RENDERER_STAINLESS_HIDING_SEARCH_HIDER_H_
++
++#include <string>
++
++#include "chrome/common/stainless_search_hider.mojom.h"
++#include "content/public/renderer/render_frame_observer.h"
++#include "mojo/public/cpp/bindings/associated_receiver.h"
++#include "mojo/public/cpp/bindings/pending_associated_receiver.h"
++#include "third_party/blink/public/web/web_document.h"
++
++namespace stainless_hiding {
++
++// Applies the style sheet the browser sends for a search results page. Deletes
++// itself with the frame.
++class SearchHider : public content::RenderFrameObserver,
++                    public chrome::mojom::StainlessSearchHider {
++ public:
++  explicit SearchHider(content::RenderFrame* render_frame);
++  SearchHider(const SearchHider&) = delete;
++  SearchHider& operator=(const SearchHider&) = delete;
++
++ private:
++  ~SearchHider() override;
++
++  void Bind(mojo::PendingAssociatedReceiver<chrome::mojom::StainlessSearchHider>
++                receiver);
++
++  // chrome::mojom::StainlessSearchHider:
++  void HideOnNextDocument(const std::string& style_sheet) override;
++  void SetStyleSheet(const std::string& style_sheet) override;
++
++  // content::RenderFrameObserver:
++  void DidCreateNewDocument() override;
++  void DidCreateDocumentElement() override;
++  void OnDestruct() override;
++
++  std::string next_;
++  std::string current_;
++  // Of the inserted sheet; null while there is none.
++  blink::WebStyleSheetKey key_;
++  mojo::AssociatedReceiver<chrome::mojom::StainlessSearchHider> receiver_{this};
++};
++
++}  // namespace stainless_hiding
++
++#endif  // CHROME_RENDERER_STAINLESS_HIDING_SEARCH_HIDER_H_
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 060ca9f89360b7d9d043d135d65e3e3ba03c529a..87a7b0214e9a1dbe5e08d5dfc4be62b5f1c48383 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1263,6 +1263,7 @@ if (!is_android) {
+         "../services/stainless_local/image_description_unittest.cc",
+         "../services/stainless_local/summary_text_unittest.cc",
+         "../browser/ui/views/stainless_always_incognito_browsertest.mm",
++        "../browser/ui/views/stainless_clean_search_browsertest.cc",
+         "../browser/ui/views/stainless_command_palette_view_browsertest.mm",
+         "../browser/ui/views/stainless_history_privacy_browsertest.cc",
+         "../browser/ui/views/stainless_internal_urls_browsertest.cc",
+@@ -1324,6 +1325,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_incognito:prefs",
+         "//chrome/browser/stainless_local",
+         "//chrome/browser/stainless_resources",
++        "//chrome/browser/stainless_search:clean",
+         "//chrome/browser/stainless_site_compatibility",
+         "//chrome/browser/stainless_startup",
+         "//chrome/browser/stainless_threats:prefs",
+diff --git a/components/subresource_filter_strings.grdp b/components/subresource_filter_strings.grdp
+index b90f7191818b67be583d00456dbf9224f2f4a795..4a5be290fba6d19778462830433121379ab3472a 100644
+--- a/components/subresource_filter_strings.grdp
++++ b/components/subresource_filter_strings.grdp
+@@ -17,6 +17,42 @@
+     <message name="IDS_STAINLESS_BLOCKED_OTHER_HOSTS" desc="Last entry of the list of sites that were blocked on a page, if there are too many to name.">
+       Other sites
+     </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_TITLE" desc="Title of the bubble about a search results page where Stainless hid ads, AI answers and suggestions.">
++      Search results cleaned
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_BODY" desc="Explains the list of what was hidden on a search results page.">
++      Stainless hid these parts of the page on this Mac. Nothing was sent anywhere for it.
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_ORIGINAL" desc="Title of the bubble while a search results page is shown the way the search engine sent it.">
++      Original search page
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_SHOW_ORIGINAL" desc="Link that shows the hidden parts of a search results page again.">
++      Show original page
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_SHOW_CLEAN" desc="Link that hides the ads, AI answers and suggestions of a search results page again.">
++      Show clean page
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_FAILED" desc="Title of the bubble about a search results page that could not be cleaned.">
++      Search page not cleaned
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_FAILED_BODY" desc="Explains why a search results page was not cleaned.">
++      Stainless does not recognize the layout of this page, so it shows everything the search engine sent, ads included.
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_ADS" desc="A kind of thing hidden on a search results page.">
++      Ads
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_AI_ANSWERS" desc="A kind of thing hidden on a search results page.">
++      AI answers
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_SUGGESTIONS" desc="A kind of thing hidden on a search results page: other searches and questions.">
++      Suggestions
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_PROMOTIONS" desc="A kind of thing hidden on a search results page: links to the search engine&apos;s own products.">
++      Promotions
++    </message>
++    <message name="IDS_STAINLESS_CLEAN_SEARCH_RULE" desc="Under a kind of thing hidden on a search results page: how many, and the name of the rule that hid them.">
++      <ph name="COUNT">$1<ex>3</ex></ph> hidden by <ph name="RULE">$2<ex>google-ads</ex></ph>
++    </message>
+   </if>
+ 
+   <if expr="is_android">
