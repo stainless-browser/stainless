@@ -38,6 +38,7 @@ from which preview a newer feature is available.
 | [Clean search results](clean-search.md) | Google, DuckDuckGo, Bing and Ecosia without ads, AI answers, suggestions and tracking links |
 | [Resource overview](resource-overview.md) | Tab and process resources with safe hibernate, wake, end-process, pause and resume controls, automatic tab sleep and an opt-in background tab memory limit |
 | [Resource benchmark](benchmarks.md) | Memory, CPU and page-load comparison with Google Chrome on the same tabs, with the harness to reproduce it |
+| [Import](import.md) | Bookmarks, history and form entries from Chrome, Edge, Brave, Firefox and others, with a preview |
 | [Settings transfer](settings-transfer.md) | Exporting and importing an allowlist of settings with a preview |
 | [Portable keymaps](keymaps.md) | Keyboard shortcut export, import and format |
 | [File format schemas](schemas/README.md) | JSON Schemas, conformance cases and compatibility rules for keymaps, settings files and the update feed |

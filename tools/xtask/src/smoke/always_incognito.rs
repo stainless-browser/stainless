@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const FIND: &str = r#"
+pub(super) const FIND: &str = r#"
     const find = (selector, root = document) => {
         const found = root.querySelector(selector);
         if (found) return found;
@@ -28,9 +28,9 @@ struct Page {
     context: String,
 }
 
-struct Browser<'a> {
-    driver: &'a Driver,
-    session: &'a str,
+pub(super) struct Browser<'a> {
+    pub(super) driver: &'a Driver,
+    pub(super) session: &'a str,
 }
 
 impl Browser<'_> {
@@ -80,7 +80,7 @@ impl Browser<'_> {
     }
 
     /// Clicks once the element is there.
-    fn click(&self, element: &str) -> Result<()> {
+    pub(super) fn click(&self, element: &str) -> Result<()> {
         let clicked = self.driver.post(
             self.session,
             "/execute/async",
@@ -222,7 +222,7 @@ fn stop(process: &mut ProcessGuard, session: Session) -> Result<()> {
     }
 }
 
-fn rows(database: &Path, query: &str) -> Result<String> {
+pub(super) fn rows(database: &Path, query: &str) -> Result<String> {
     Ok(
         output(Command::new("/usr/bin/sqlite3").arg(database).arg(query))?
             .trim()
