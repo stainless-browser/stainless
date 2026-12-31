@@ -45,10 +45,12 @@ fn main() -> Result<()> {
         }
     });
     let control = UnixListener::bind(socket("ControlPort"))?;
-    follow(control.accept()?.0, data)
+    // Ends with the connection, as Tor does for its owner. It can break in the middle of an answer.
+    let followed = follow(control.accept()?.0, data);
+    fs::write(data.join("ended"), "")?;
+    followed
 }
 
-/// Ends with the connection, as Tor does for its owner.
 fn follow(mut control: UnixStream, data: &Path) -> Result<()> {
     let password: String = COOKIE.iter().map(|byte| format!("{byte:02x}")).collect();
     let mut owned = false;
@@ -81,7 +83,7 @@ fn follow(mut control: UnixStream, data: &Path) -> Result<()> {
             break;
         }
     }
-    fs::write(data.join("ended"), "")
+    Ok(())
 }
 
 fn pass_on(client: &UnixStream, server: &str) -> Result<()> {

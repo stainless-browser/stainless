@@ -32,6 +32,8 @@ autocomplete off. Stainless also leaves out:
 
 You have to type those again. A secret in a field that the page does not mark is still saved.
 
+The saved tabs are [encrypted](profile-isolation.md#bookmarks-and-tabs).
+
 ## Pictures of tabs
 
 The pictures shown when the pointer rests on a tab stay in memory. Stainless on the Mac writes
@@ -46,8 +48,8 @@ does not restore the previous session but keeps its files. **History > Review Pr
 Session...** (also in the three-dot menu) appears only in Safe Mode, in normal windows of a
 regular profile. The Safe Mode notice points to it.
 
-1. The review reads the newest complete session file in the profile's `Sessions` folder off
-   the main thread. It opens no file for writing and moves or deletes nothing: Chromium's own
+1. The review reads the newest complete session file in the profile's `Sessions_Encrypted` folder off
+   the main thread, or in `Sessions` if only an earlier version saved one. It opens no file for writing and moves or deletes nothing: Chromium's own
    session reader would delete older session files on startup, so the review uses a read-only
    path instead.
 2. It lists each normal window of that session and its tabs by title, with the address in

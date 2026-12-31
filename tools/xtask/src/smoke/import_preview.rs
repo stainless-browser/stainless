@@ -1,7 +1,7 @@
 //! Imports from a made-up profile of another browser, which shows a preview first.
 
 use super::always_incognito::{Browser, FIND, rows};
-use super::{BrowserMode, Driver, Session, check_network_log};
+use super::{BrowserMode, Driver, Session, check_network_log, saved_bookmarks};
 use crate::{Workspace, output};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -83,10 +83,8 @@ fn wait(browser: &Browser, condition: &str) -> Result<()> {
 
 fn check_profile(profile: &Path, imported: bool) -> Result<()> {
     let default = profile.join("Default");
-    let bookmarks = ["Bookmarks", "AccountBookmarks"]
-        .iter()
-        .filter_map(|name| fs::read_to_string(default.join(name)).ok())
-        .any(|text| text.contains("https://news.test/"));
+    let bookmarks = saved_bookmarks(profile)?
+        .is_some_and(|saved| saved.to_string().contains("https://news.test/"));
     let count =
         |file: &str, query: &str| -> Result<bool> { Ok(rows(&default.join(file), query)? == "1") };
     let history = count(

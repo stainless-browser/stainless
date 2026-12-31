@@ -136,7 +136,7 @@ only; this whole-system map has its own version.
 
 | Key or secret | Location | Used by | Protects | Does not protect |
 | --- | --- | --- | --- | --- |
-| `Stainless Safe Storage` / `Stainless KEY-ID` | Login Keychain, one item per persistent root, plus one per [rotation](profile-isolation.md#moving-to-a-new-key) ([per-root keys](profile-isolation.md#per-root-safe-storage-keys)) | Chromium OSCrypt in that root's browser process; the backup tool, after macOS asked the user | That root's encrypted values, such as cookies and saved passwords; Web Push state | History, bookmarks, preferences, sessions, Local State, caches, backups, snapshots. Same-user processes the Keychain trusts can still read the item. |
+| `Stainless Safe Storage` / `Stainless KEY-ID` | Login Keychain, one item per persistent root, plus one per [rotation](profile-isolation.md#moving-to-a-new-key) ([per-root keys](profile-isolation.md#per-root-safe-storage-keys)) | Chromium OSCrypt in that root's browser process; the backup tool, after macOS asked the user | That root's encrypted values, such as cookies and saved passwords; bookmarks; open and closed tabs; Web Push state | History, preferences, Local State, caches, backups, snapshots. Same-user processes the Keychain trusts can still read the item. |
 | `Stainless Safe Storage` / `Stainless` | Login Keychain, one per macOS user | Managed Incognito and Guest; roots that held data before per-root keys, to read old values only | Those sessions' values and old values not yet rewritten | The same, and it is shared by all of them |
 | `dev.stainless.browser.preview-updates` / `github-read-token` | Login Keychain, optional | `stainless-update` only, in zeroizing memory | Read-only GitHub access | Nothing about browsing. Never in arguments, feeds or logs. |
 | `Stainless Audit Log` / `app` | Login Keychain, one per macOS user, held by Apple's `security` tool | `stainless-update`, and any program of this user without a prompt | The [audit log](audit-log.md#storage), its evidence, its signing key and bundles encrypted for this Mac | Anything from a program running as this user. Never in arguments. |
@@ -288,3 +288,4 @@ This page covers #4's first two acceptance criteria. Still open:
 | 8 | 2026-12-25 | The browser starts the updater's helper to record a changed privacy setting, from a fixed set of values without sites (patch 0064) |
 | 9 | 2026-12-27 | Encrypted backup files that the user saves anywhere |
 | 10 | 2026-12-27 | Backup files include the profile's Safe Storage keys, and a restore adds them to the Keychain |
+| 11 | 2026-12-31 | Bookmarks and tabs are only saved encrypted with the root's Safe Storage key |
