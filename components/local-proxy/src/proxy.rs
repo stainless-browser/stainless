@@ -1,6 +1,5 @@
 //! The HTTP proxy on this computer that the browser uses.
 
-use crate::tunnel::{Broken, OpenError, Reader, Stream, Tunnel, Writer};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -17,14 +16,66 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLIENTS: usize = 1024;
 const READ: usize = 16 * 1024;
 /// These are about one connection, not about the request or its answer.
-const HOP_HEADERS: [&str; 6] = [
+const HOP_HEADERS: [&str; 7] = [
     "connection",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
     "proxy-connection",
     "upgrade",
+    LABEL_HEADER,
 ];
+/// Which requests may share a way through the network. The browser sets it, and no site sees it.
+const LABEL_HEADER: &str = "stainless-circuit";
+const MAX_LABEL: usize = 128;
+
+/// Where the connections of the proxy go.
+pub trait Network: Send + Sync + 'static {
+    /// For messages to the user, after "Stainless" also the realm of the password.
+    const NAME: &str;
+    type Reader: Reader;
+    type Writer: Writer;
+
+    fn open(
+        &self,
+        to: &Destination,
+    ) -> impl Future<Output = Result<Stream<Self::Reader, Self::Writer>, Failure>> + Send;
+}
+
+pub struct Destination {
+    pub host: String,
+    pub port: u16,
+    pub label: Option<String>,
+}
+
+/// A connection to a site.
+pub struct Stream<R, W> {
+    pub reader: R,
+    pub writer: W,
+}
+
+pub trait Reader: Send {
+    /// `None` at the end that the other side chose.
+    fn read(&mut self) -> impl Future<Output = Result<Option<Vec<u8>>, Broken>> + Send;
+}
+
+/// Ends its direction of the connection when dropped.
+pub trait Writer: Send {
+    fn write(&mut self, chunk: &[u8]) -> impl Future<Output = Result<(), Broken>> + Send;
+}
+
+/// The connection broke, so what came before may not be complete.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Broken;
+
+/// Why there is no connection, for the page that the browser shows.
+pub enum Failure {
+    TimedOut(String),
+    /// The network itself is not there.
+    Unavailable(String),
+    /// The site is not reached.
+    Failed(String),
+}
 
 /// What the browser has to send, as other programs on this computer reach the proxy too.
 /// Has no `Debug`, so that it does not end up in a log.
@@ -47,9 +98,9 @@ impl Password {
 }
 
 /// Answers until it is dropped or the listener fails.
-pub async fn serve(
+pub async fn serve<N: Network>(
     listener: TcpListener,
-    tunnel: Arc<Tunnel>,
+    network: Arc<N>,
     password: Arc<Password>,
 ) -> std::io::Result<()> {
     let places = Arc::new(Semaphore::new(MAX_CLIENTS));
@@ -61,18 +112,17 @@ pub async fn serve(
         if !from.ip().is_loopback() {
             continue;
         }
-        let (tunnel, password) = (tunnel.clone(), password.clone());
+        let (network, password) = (network.clone(), password.clone());
         clients.spawn(async move {
             let _place = place;
             let _ = client.set_nodelay(true);
-            handle(client, &tunnel, &password).await;
+            handle(client, &*network, &password).await;
         });
     }
 }
 
 struct Target {
-    host: String,
-    port: u16,
+    to: Destination,
     /// What to send first. None for a connection that the proxy does not look into.
     head: Option<Vec<u8>>,
     body: u64,
@@ -85,7 +135,7 @@ enum Refusal {
     Unsupported,
 }
 
-async fn handle(mut client: TcpStream, tunnel: &Tunnel, password: &Password) {
+async fn handle<N: Network>(mut client: TcpStream, network: &N, password: &Password) {
     let mut buffer = Vec::new();
     let head = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client, &mut buffer)).await;
     let Ok(Some(length)) = head else {
@@ -99,34 +149,32 @@ async fn handle(mut client: TcpStream, tunnel: &Tunnel, password: &Password) {
                 Refusal::BadRequest => answer("400 Bad Request", "The request is not valid.", ""),
                 Refusal::Unsupported => answer(
                     "501 Not Implemented",
-                    "The VPN cannot send this request.",
+                    &format!("{} cannot send this request.", N::NAME),
                     "",
                 ),
                 Refusal::NeedsPassword => answer(
                     "407 Proxy Authentication Required",
-                    "Only the browser that started this VPN can use it.",
-                    "Proxy-Authenticate: Basic realm=\"Stainless VPN\"\r\n",
+                    "Only the browser that started this proxy can use it.",
+                    &format!(
+                        "Proxy-Authenticate: Basic realm=\"Stainless {}\"\r\n",
+                        N::NAME
+                    ),
                 ),
             };
             let _ = client.write_all(answer.as_bytes()).await;
             return;
         }
     };
-    let Target {
-        host,
-        port,
-        head,
-        body,
-    } = target;
-    let stream = match tunnel.open(&host, port).await {
+    let Target { to, head, body } = target;
+    let stream = match network.open(&to).await {
         Ok(stream) => stream,
-        Err(error) => {
-            let status = match error {
-                OpenError::TimedOut => "504 Gateway Timeout",
-                OpenError::TooMany | OpenError::Stopped => "503 Service Unavailable",
-                _ => "502 Bad Gateway",
+        Err(failure) => {
+            let (status, reason) = match failure {
+                Failure::TimedOut(reason) => ("504 Gateway Timeout", reason),
+                Failure::Unavailable(reason) => ("503 Service Unavailable", reason),
+                Failure::Failed(reason) => ("502 Bad Gateway", reason),
             };
-            let answer = answer(status, &format!("{error}."), "");
+            let answer = answer(status, &format!("{reason}."), "");
             let _ = client.write_all(answer.as_bytes()).await;
             return;
         }
@@ -179,11 +227,11 @@ fn read_request(head: &[u8], password: &Password) -> Result<Target, Refusal> {
     if !allowed {
         return Err(Refusal::NeedsPassword);
     }
+    let label = read_label(request.headers)?;
     if method == "CONNECT" {
         let (host, port) = split_host(target, None).ok_or(Refusal::BadRequest)?;
         return Ok(Target {
-            host,
-            port,
+            to: Destination { host, port, label },
             head: None,
             body: 0,
         });
@@ -214,11 +262,28 @@ fn read_request(head: &[u8], password: &Password) -> Result<Target, Refusal> {
     let mut line = String::new();
     write!(line, "{method} {slash}{path} HTTP/1.1\r\n").map_err(|_| Refusal::BadRequest)?;
     Ok(Target {
-        host,
-        port,
+        to: Destination { host, port, label },
         head: Some(with_one_connection(line.as_bytes(), request.headers)),
         body: body.unwrap_or(0),
     })
+}
+
+fn read_label(headers: &[httparse::Header]) -> Result<Option<String>, Refusal> {
+    let mut labels = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(LABEL_HEADER));
+    let Some(label) = labels.next() else {
+        return Ok(None);
+    };
+    std::str::from_utf8(label.value)
+        .ok()
+        .filter(|label| {
+            (1..=MAX_LABEL).contains(&label.len())
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        .filter(|_| labels.next().is_none())
+        .map(|label| Some(label.to_owned()))
+        .ok_or(Refusal::BadRequest)
 }
 
 /// The head for the other side, which may use the connection only for this one exchange.
@@ -265,26 +330,33 @@ fn answer(status: &str, text: &str, headers: &str) -> String {
     )
 }
 
-async fn pass_through(mut client: TcpStream, stream: Stream, rest: &[u8]) -> Result<(), Broken> {
+async fn pass_through<R: Reader, W: Writer>(
+    mut client: TcpStream,
+    stream: Stream<R, W>,
+    rest: &[u8],
+) -> Result<(), Broken> {
     client
         .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
         .await
         .map_err(|_| Broken)?;
-    let Stream { reader, writer } = stream;
+    let Stream { reader, mut writer } = stream;
     writer.write(rest).await?;
     let (from, to) = client.into_split();
     let result = tokio::try_join!(upload(from, writer, None), download(reader, to, Vec::new()));
     result.map(|_| ())
 }
 
-async fn pass_request(
+async fn pass_request<R: Reader, W: Writer>(
     client: TcpStream,
-    stream: Stream,
+    stream: Stream<R, W>,
     head: &[u8],
     rest: &[u8],
     body: u64,
 ) -> Result<(), Broken> {
-    let Stream { mut reader, writer } = stream;
+    let Stream {
+        mut reader,
+        mut writer,
+    } = stream;
     writer.write(head).await?;
     let ready = usize::try_from(body).unwrap_or(usize::MAX).min(rest.len());
     writer.write(&rest[..ready]).await?;
@@ -308,7 +380,7 @@ async fn pass_request(
 /// Passes the heads of the answer on, changed so that the browser does not send another request on
 /// this connection. Returns the start of the body.
 async fn pass_answer_heads(
-    reader: &mut Reader,
+    reader: &mut impl Reader,
     client: &mut OwnedWriteHalf,
 ) -> Result<Vec<u8>, Broken> {
     let mut buffer = Vec::new();
@@ -353,7 +425,7 @@ async fn pass_answer_heads(
 /// Up to `left` bytes, or all.
 async fn upload(
     mut client: OwnedReadHalf,
-    writer: Writer,
+    mut writer: impl Writer,
     mut left: Option<u64>,
 ) -> Result<(), Broken> {
     let mut buffer = vec![0; READ];
@@ -377,7 +449,7 @@ async fn upload(
 }
 
 async fn download(
-    mut reader: Reader,
+    mut reader: impl Reader,
     mut client: OwnedWriteHalf,
     first: Vec<u8>,
 ) -> Result<(), Broken> {

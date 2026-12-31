@@ -1,6 +1,6 @@
 # Browsing through Tor: design
 
-*Design from 31 December 2026, [reviewed](#decisions-from-the-review) the same day. Nothing here is built.* It covers
+*Design from 31 December 2026, [reviewed](#decisions-from-the-review) the same day. Nothing here can be used yet.* It covers
 [#14](https://github.com/stainless-browser/stainless/issues/14): a mode that sends everything through the Tor network
 and also hides who you are, as far as a browser can.
 
@@ -136,6 +136,10 @@ Tor 0.4.9.18 (BSD-3-Clause) in the Tor Expert Bundle 16.0.4, and Arti 2.9.0 (MIT
 With your own Tor, you enter its SOCKS address, on this Mac only. A Tor elsewhere would see your traffic unprotected on the
 way there. The state then shows less, because Stainless does not control that Tor.
 
+The helper makes sure that the address is a Tor before it uses it: it asks for the lookup of a fixed address, which only Tor
+answers. A server that is not Tor, or takes no labels, gets no request. The check is repeated only when Tor was gone, because
+Tor writes a warning about it into its log. Someone else's program at that address could still pretend to be Tor.
+
 ## No way around it
 
 Each row needs a test before the mode can be used by anyone.
@@ -238,7 +242,8 @@ Comparing packets on a separate Mac comes before the "experimental" mark can go.
 Each step is a change of its own and useful or harmless alone.
 
 1. **`.onion` outside Tor** is refused before any lookup.
-2. **Helper** with your own Tor, circuit labels and the stand-in for tests. Not reachable from the app.
+2. **Helper** (done) with your own Tor, circuit labels and the stand-in for tests: [`components/tor`](../components/tor). Not
+   in the app yet.
 3. **Closed profile**: its own process in memory, with every row of [no way around it](#no-way-around-it) tested. Not reachable from
    the app.
 4. **The same for everyone**: every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
