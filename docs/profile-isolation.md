@@ -237,8 +237,8 @@ Managed Incognito and Guest also use [stricter encryption rules](connection-deta
 a question before every unencrypted site, and no way past a certificate error. In Standard your
 settings decide.
 
-AI and agents are unavailable in every mode. Only Standard has the [vault](vault.md). Standard inherits Chromium's
-ordinary behavior; this does not implement #7's future tracker-blocking/partitioning guarantees.
+AI and agents are unavailable in every mode. Only Standard has the [vault](vault.md). Every mode keeps
+[third parties on different websites apart](#third-parties-on-websites).
 Chromium's own Guest stays unavailable in the browser's native picker and through `--guest`;
 the managed [memory-only Guest](#memory-only-guest) replaces it.
 
@@ -267,6 +267,29 @@ or artifacts are read or copied. Repeating the operation creates a fresh private
 URLs can themselves contain sensitive query/fragment values; review them before transferring.
 A Standard destination still uses **its own** existing identity; close it first if already
 owned. No in-place tab conversion is provided.
+
+### Third parties on websites
+
+A website often loads parts from another one, such as an ad, a video or a "Like" button. In every mode, what such a third
+party keeps or measures on one website is not there on the next:
+
+| What | How |
+| --- | --- |
+| Cookies | Third-party cookies are blocked. A third party that asks for a separate cookie for each website (`Partitioned`) gets that |
+| Storage, such as `localStorage` and service workers | Separate for each website, as in Chromium |
+| Cache, also of compiled scripts | Separate for each website. Chromium shares it by default |
+| Connections, TLS sessions and what is known of servers | Separate for each website. Chromium shares them by default |
+
+The smoke run checks this in a real browser: cookies, cache and connections of a third party are used again on the same
+website and not on another one.
+
+- Some websites need third-party cookies, mostly embedded sign-ins, comments and players. The icon in the address bar allows
+  them for one website. **Settings > Privacy and security > Third-party cookies** allows them everywhere outside
+  Incognito.
+- A profile where you made a choice before keeps it.
+- Pages can load a little slower the first time, because nothing is shared with other websites.
+- This does not hide your address or your browser's traits, and it does not block trackers. The
+  [ad and tracker blocker](ad-tracker-blocking.md) does that.
 
 ## Memory-only Guest
 

@@ -19,7 +19,7 @@ or Chromium's importer for those. [Keyboard shortcuts](keymaps.md) have their ow
 | `spell_check` | Spell check | `true`, `false` |
 | `default_font_size` | Font size | integer 9 to 72 |
 | `minimum_font_size` | Minimum font size | integer 0 to 24 |
-| `cookie_controls` | Third-party cookies | `default`, `block_third_party_in_incognito`, `block_third_party` |
+| `cookie_controls` | [Third-party cookies](profile-isolation.md#third-parties-on-websites) | `block_third_party` (what new profiles use), `block_third_party_in_incognito`, and `default`, which does the same as the one before |
 | `do_not_track` | Send Do Not Track | `true`, `false` |
 | `password_breach_checks` | [Password breach checks](threat-protection.md#password-breach-checks) | `true`, `false` |
 | `threat_lists` | [Threat lists](threat-protection.md); applies to every profile of the browser | `true`, `false` |
