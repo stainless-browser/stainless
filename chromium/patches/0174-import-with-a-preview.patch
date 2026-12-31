@@ -1,0 +1,1552 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 31b11f7e4568b70464fb329e6bcc3f90230a820f..9a78c7fa0d8afa6da7747dc9314f856be2b4af2d 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4125,6 +4125,15 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_VAULT_LOCK_MENU" desc="Locks the encrypted vault." translateable="false">
+         Lock Vault
+       </message>
++      <message name="IDS_STAINLESS_IMPORT_PREVIEW" desc="Button that shows what there is to import from another browser." translateable="false">
++        Preview
++      </message>
++      <message name="IDS_STAINLESS_IMPORT_FOUND" desc="How many entries of one kind there are to import." translateable="false">
++        <ph name="COUNT">$1<ex>12</ex></ph> found
++      </message>
++      <message name="IDS_STAINLESS_IMPORT_FOUND_EXAMPLES" desc="How many entries of one kind there are to import, and a few of them." translateable="false">
++        <ph name="COUNT">$1<ex>12</ex></ph> found, such as <ph name="EXAMPLES">$2<ex>News, Weather</ex></ph>
++      </message>
+       <message name="IDS_STAINLESS_SCREEN_PRIVACY_MENU" desc="Turns hiding of private details in all windows on or off." translateable="false">
+         Hide Private Details on Screen
+       </message>
+diff --git a/chrome/browser/importer/BUILD.gn b/chrome/browser/importer/BUILD.gn
+index 441d4cfe923dcb82645e79bd1154d921db8ac5d3..1f5a47f786c8c832383e0e024fa6df1675cee573 100644
+--- a/chrome/browser/importer/BUILD.gn
++++ b/chrome/browser/importer/BUILD.gn
+@@ -15,6 +15,7 @@ source_set("importer") {
+     "importer_uma.h",
+     "in_process_importer_bridge.h",
+     "profile_writer.h",
++    "stainless_import_preview.h",
+   ]
+ 
+   public_deps = [
+@@ -42,6 +43,7 @@ source_set("impl") {
+     "importer_uma.cc",
+     "in_process_importer_bridge.cc",
+     "profile_writer.cc",
++    "stainless_import_preview.cc",
+   ]
+ 
+   deps = [
+@@ -154,3 +156,18 @@ source_set("unit_tests") {
+     "//testing/gtest",
+   ]
+ }
++
++source_set("stainless_unit_tests") {
++  testonly = true
++  sources = [ "stainless_import_preview_unittest.cc" ]
++  deps = [
++    ":importer",
++    "//base",
++    "//components/autofill/core/browser",
++    "//components/history/core/browser",
++    "//components/user_data_importer/common",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+diff --git a/chrome/browser/importer/importer_list.cc b/chrome/browser/importer/importer_list.cc
+index 1d7c9bca117843a2a869bac43de3b4e53ceedf65..007486f2c3a0a6a83d5e8f22b562c707e41ff1e7 100644
+--- a/chrome/browser/importer/importer_list.cc
++++ b/chrome/browser/importer/importer_list.cc
+@@ -6,6 +6,9 @@
+ 
+ #include <stdint.h>
+ 
++#include <algorithm>
++#include <iterator>
++
+ #include "base/functional/bind.h"
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
+@@ -21,6 +24,7 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "base/apple/foundation_util.h"
+ #include "chrome/common/importer/safari_importer_utils.h"
++#include "chrome/common/importer/stainless_chromium_profiles.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -183,6 +187,9 @@ std::vector<user_data_importer::SourceProfile> DetectSourceProfilesWorker(
+     DetectSafariProfiles(&profiles);
+     DetectFirefoxProfiles(locale, &profiles);
+   }
++  std::ranges::copy(FindChromiumProfiles(base::apple::GetUserLibraryPath()
++                                             .AppendASCII("Application Support")),
++                    std::back_inserter(profiles));
+ #else
+   DetectFirefoxProfiles(locale, &profiles);
+ #endif
+diff --git a/chrome/browser/importer/importer_uma.cc b/chrome/browser/importer/importer_uma.cc
+index d50675a79eb60f86b0278934884add02407a725a..8072d4ce925f1a39588f146a8a4ffbb44255b26e 100644
+--- a/chrome/browser/importer/importer_uma.cc
++++ b/chrome/browser/importer/importer_uma.cc
+@@ -38,6 +38,7 @@ void LogImporterUseToMetrics(const std::string& metric_postfix,
+   ImporterTypeMetrics metrics_type = IMPORTER_METRICS_UNKNOWN;
+   switch (type) {
+     case user_data_importer::TYPE_UNKNOWN:
++    case user_data_importer::TYPE_STAINLESS_CHROMIUM:
+       metrics_type = IMPORTER_METRICS_UNKNOWN;
+       break;
+ #if BUILDFLAG(IS_WIN)
+diff --git a/chrome/browser/importer/in_process_importer_bridge.cc b/chrome/browser/importer/in_process_importer_bridge.cc
+index da614f0e7db5628e258f07fe0d7f2967dc1207f1..90eebc50f55522e1b158a30e1a32aaf19a3afff6 100644
+--- a/chrome/browser/importer/in_process_importer_bridge.cc
++++ b/chrome/browser/importer/in_process_importer_bridge.cc
+@@ -53,6 +53,8 @@ history::VisitSource ConvertImporterVisitSourceToHistoryVisitSource(
+       return history::SOURCE_IE_IMPORTED;
+     case user_data_importer::VISIT_SOURCE_SAFARI_IMPORTED:
+       return history::SOURCE_SAFARI_IMPORTED;
++    case user_data_importer::VISIT_SOURCE_STAINLESS_CHROMIUM_IMPORTED:
++      return history::SOURCE_OS_MIGRATION_IMPORTED;
+   }
+   NOTREACHED();
+ }
+diff --git a/chrome/browser/importer/stainless_import_preview.cc b/chrome/browser/importer/stainless_import_preview.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3588ce4ba683c1cc5049fc72546d901a3ccfb7b7
+--- /dev/null
++++ b/chrome/browser/importer/stainless_import_preview.cc
+@@ -0,0 +1,91 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/importer/stainless_import_preview.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "components/autofill/core/browser/webdata/autocomplete/autocomplete_entry.h"
++#include "components/history/core/browser/history_backend.h"
++#include "components/password_manager/core/browser/password_form.h"
++#include "components/search_engines/template_url.h"
++#include "components/user_data_importer/common/imported_bookmark_entry.h"
++
++namespace {
++constexpr size_t kExamples = 3;
++}
++
++StainlessImportPreview::StainlessImportPreview(Profile* profile)
++    : ProfileWriter(profile) {}
++
++StainlessImportPreview::~StainlessImportPreview() = default;
++
++bool StainlessImportPreview::BookmarkModelIsLoaded() const {
++  return true;
++}
++
++bool StainlessImportPreview::TemplateURLServiceIsLoaded() const {
++  return true;
++}
++
++void StainlessImportPreview::AddPasswordForm(
++    const password_manager::PasswordForm& form) {
++  Add(user_data_importer::PASSWORDS, base::UTF8ToUTF16(form.url.host()));
++}
++
++void StainlessImportPreview::AddHistoryPage(const history::URLRows& page,
++                                            history::VisitSource visit_source) {
++  // The history would leave out older pages.
++  const base::Time oldest =
++      base::Time::Now() -
++      base::Days(history::HistoryBackend::kExpireDaysThreshold);
++  for (const history::URLRow& row : page) {
++    if (row.last_visit() < oldest) {
++      continue;
++    }
++    Add(user_data_importer::HISTORY, base::UTF8ToUTF16(row.url().host()));
++  }
++}
++
++void StainlessImportPreview::AddHomepage(const GURL& homepage) {}
++
++void StainlessImportPreview::AddBookmarks(
++    const std::vector<user_data_importer::ImportedBookmarkEntry>& bookmarks,
++    const std::u16string& top_level_folder_name) {
++  for (const auto& bookmark : bookmarks) {
++    if (!bookmark.is_folder && bookmark.url.is_valid()) {
++      Add(user_data_importer::FAVORITES, bookmark.title);
++    }
++  }
++}
++
++void StainlessImportPreview::AddFavicons(
++    const favicon_base::FaviconUsageDataList& favicons) {}
++
++void StainlessImportPreview::AddKeywords(
++    TemplateURLService::OwnedTemplateURLVector template_urls,
++    bool unique_on_host_and_path) {
++  for (const auto& engine : template_urls) {
++    Add(user_data_importer::SEARCH_ENGINES, engine->short_name());
++  }
++}
++
++void StainlessImportPreview::AddAutocompleteFormDataEntries(
++    const std::vector<autofill::AutocompleteEntry>& entries) {
++  for (const auto& entry : entries) {
++    // Only the name of the field. What was typed there can be private.
++    Add(user_data_importer::AUTOFILL_FORM_DATA, entry.key().name());
++  }
++}
++
++void StainlessImportPreview::Add(user_data_importer::ImportItem item,
++                                 std::u16string example) {
++  Found& found = found_[item];
++  ++found.count;
++  if (found.examples.size() < kExamples && !example.empty() &&
++      !std::ranges::contains(found.examples, example)) {
++    found.examples.push_back(std::move(example));
++  }
++}
+diff --git a/chrome/browser/importer/stainless_import_preview.h b/chrome/browser/importer/stainless_import_preview.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e07df65e0308a3c427768e7a673e3eff64a4b94f
+--- /dev/null
++++ b/chrome/browser/importer/stainless_import_preview.h
+@@ -0,0 +1,53 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_IMPORTER_STAINLESS_IMPORT_PREVIEW_H_
++#define CHROME_BROWSER_IMPORTER_STAINLESS_IMPORT_PREVIEW_H_
++
++#include <map>
++#include <string>
++#include <vector>
++
++#include "chrome/browser/importer/profile_writer.h"
++#include "components/user_data_importer/common/importer_data_types.h"
++
++// Takes the place of ProfileWriter to find out what an import would add. It
++// writes nothing.
++class StainlessImportPreview : public ProfileWriter {
++ public:
++  struct Found {
++    size_t count = 0;
++    // A few of them, to recognize the data.
++    std::vector<std::u16string> examples;
++  };
++
++  explicit StainlessImportPreview(Profile* profile);
++
++  const std::map<user_data_importer::ImportItem, Found>& found() const {
++    return found_;
++  }
++
++  // ProfileWriter:
++  bool BookmarkModelIsLoaded() const override;
++  bool TemplateURLServiceIsLoaded() const override;
++  void AddPasswordForm(const password_manager::PasswordForm& form) override;
++  void AddHistoryPage(const history::URLRows& page,
++                      history::VisitSource visit_source) override;
++  void AddHomepage(const GURL& homepage) override;
++  void AddBookmarks(
++      const std::vector<user_data_importer::ImportedBookmarkEntry>& bookmarks,
++      const std::u16string& top_level_folder_name) override;
++  void AddFavicons(const favicon_base::FaviconUsageDataList& favicons) override;
++  void AddKeywords(TemplateURLService::OwnedTemplateURLVector template_urls,
++                   bool unique_on_host_and_path) override;
++  void AddAutocompleteFormDataEntries(
++      const std::vector<autofill::AutocompleteEntry>& entries) override;
++
++ private:
++  ~StainlessImportPreview() override;
++
++  void Add(user_data_importer::ImportItem item, std::u16string example);
++
++  std::map<user_data_importer::ImportItem, Found> found_;
++};
++
++#endif  // CHROME_BROWSER_IMPORTER_STAINLESS_IMPORT_PREVIEW_H_
+diff --git a/chrome/browser/importer/stainless_import_preview_unittest.cc b/chrome/browser/importer/stainless_import_preview_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..476cc619b278593913f34ceea1ecc5ef34634f3d
+--- /dev/null
++++ b/chrome/browser/importer/stainless_import_preview_unittest.cc
+@@ -0,0 +1,49 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/importer/stainless_import_preview.h"
++
++#include "base/memory/scoped_refptr.h"
++#include "base/time/time.h"
++#include "components/autofill/core/browser/webdata/autocomplete/autocomplete_entry.h"
++#include "components/history/core/browser/url_row.h"
++#include "components/user_data_importer/common/imported_bookmark_entry.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace {
++
++// Without a profile, writing anything would crash.
++TEST(StainlessImportPreviewTest, CountsAndWritesNothing) {
++  auto preview = base::MakeRefCounted<StainlessImportPreview>(nullptr);
++  history::URLRows rows;
++  for (const char* url :
++       {"https://a.test/1", "https://a.test/2", "https://b.test/",
++        "https://c.test/", "https://d.test/"}) {
++    rows.emplace_back(GURL(url));
++    rows.back().set_last_visit(base::Time::Now());
++  }
++  rows.emplace_back(GURL("https://old.test/"));
++  rows.back().set_last_visit(base::Time::Now() - base::Days(100));
++  preview->AddHistoryPage(rows, history::SOURCE_OS_MIGRATION_IMPORTED);
++  user_data_importer::ImportedBookmarkEntry folder;
++  folder.is_folder = true;
++  user_data_importer::ImportedBookmarkEntry bookmark;
++  bookmark.is_folder = false;
++  bookmark.url = GURL("https://a.test/");
++  bookmark.title = u"News";
++  preview->AddBookmarks({folder, bookmark}, u"Imported");
++  preview->AddAutocompleteFormDataEntries(
++      {autofill::AutocompleteEntry({u"city", u"Rome"}, {}, {})});
++
++  const auto& found = preview->found();
++  ASSERT_EQ(3u, found.size());
++  EXPECT_EQ(5u, found.at(user_data_importer::HISTORY).count);
++  EXPECT_THAT(found.at(user_data_importer::HISTORY).examples,
++              testing::ElementsAre(u"a.test", u"b.test", u"c.test"));
++  EXPECT_EQ(1u, found.at(user_data_importer::FAVORITES).count);
++  EXPECT_THAT(found.at(user_data_importer::AUTOFILL_FORM_DATA).examples,
++              testing::ElementsAre(u"city"));
++}
++
++}  // namespace
+diff --git a/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts b/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts
+index ca628e702953f73b9fbebcdc716b845c7978f1ba..dcdad1b6bba55c3b5d9aa25d5c53ab710068dd0c 100644
+--- a/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts
+@@ -37,6 +37,12 @@ export interface ImportDataBrowserProxy {
+    */
+   initializeImportDialog(): Promise<BrowserProfile[]>;
+ 
++  /**
++   * Finds out what there is to import. The C++ responds with the
++   * 'import-preview-ready' WebUIListener event. An import needs that first.
++   */
++  previewImport(sourceBrowserProfileIndex: number): void;
++
+   /**
+    * Starts importing data for the specified source browser profile. The C++
+    * responds with the 'import-data-status-changed' WebUIListener event.
+@@ -47,7 +53,7 @@ export interface ImportDataBrowserProxy {
+       types: {[type: string]: boolean}): void;
+ 
+   /**
+-   * Prompts the user to choose a bookmarks file to import bookmarks from.
++   * Prompts the user to choose a bookmarks file and shows a preview of it.
+    */
+   importFromBookmarksFile(): void;
+ }
+@@ -57,6 +63,10 @@ export class ImportDataBrowserProxyImpl implements ImportDataBrowserProxy {
+     return sendWithPromise<BrowserProfile[]>('initializeImportDialog');
+   }
+ 
++  previewImport(sourceBrowserProfileIndex: number) {
++    chrome.send('previewImport', [sourceBrowserProfileIndex]);
++  }
++
+   importData(
+       sourceBrowserProfileIndex: number, types: {[type: string]: boolean}) {
+     chrome.send('importData', [sourceBrowserProfileIndex, types]);
+diff --git a/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts b/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts
+index a368f7d22dab9635a5a9eba5b65f0b18ea381227..43ff2bcaaaead1f7e62e18ab50fb64399cfbb908 100644
+--- a/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts
+@@ -25,6 +25,7 @@ export function getHtml(this: SettingsImportDataDialogElement) {
+     <div ?hidden="${this.hasImportStatus_(ImportDataStatus.SUCCEEDED)}">
+       <select id="browserSelect" class="md-select"
+           aria-label="$i18n{importFromLabel}"
++          ?disabled="${this.hasImportStatus_(ImportDataStatus.IN_PROGRESS)}"
+           @change="${this.onBrowserProfileSelectionChange_}">
+         ${this.browserProfiles_.map(item => html`
+           <option value="${item.index}">
+@@ -44,27 +45,32 @@ export function getHtml(this: SettingsImportDataDialogElement) {
+       <div>
+         <settings-checkbox id="importDialogHistory"
+             ?hidden="${!this.selected_.history}"
+-            pref-key="import_dialog_history" label="$i18n{importHistory}"
+-            no-set-pref>
++            pref-key="import_dialog_history"
++            sub-label="${this.found_?.['import_dialog_history'] || ''}"
++            label="$i18n{importHistory}" no-set-pref>
+         </settings-checkbox>
+         <settings-checkbox id="importDialogBookmarks"
+             ?hidden="${!this.selected_.favorites}"
+-            pref-key="import_dialog_bookmarks" label="$i18n{importFavorites}"
+-            no-set-pref>
++            pref-key="import_dialog_bookmarks"
++            sub-label="${this.found_?.['import_dialog_bookmarks'] || ''}"
++            label="$i18n{importFavorites}" no-set-pref>
+         </settings-checkbox>
+         <settings-checkbox id="importDialogSavedPasswords"
+             ?hidden="${!this.selected_.passwords}"
+             pref-key="import_dialog_saved_passwords"
++            sub-label="${this.found_?.['import_dialog_saved_passwords'] || ''}"
+             label="$i18n{importPasswords}" no-set-pref>
+         </settings-checkbox>
+         <settings-checkbox id="importDialogSearchEngine"
+             ?hidden="${!this.selected_.search}"
+-            pref-key="import_dialog_search_engine" label="$i18n{importSearch}"
+-            no-set-pref>
++            pref-key="import_dialog_search_engine"
++            sub-label="${this.found_?.['import_dialog_search_engine'] || ''}"
++            label="$i18n{importSearch}" no-set-pref>
+         </settings-checkbox>
+         <settings-checkbox id="importDialogAutofillFormData"
+             ?hidden="${!this.selected_.autofillFormData}"
+             pref-key="import_dialog_autofill_form_data"
++            sub-label="${this.found_?.['import_dialog_autofill_form_data'] || ''}"
+             label="$i18n{importAutofillFormData}" no-set-pref>
+         </settings-checkbox>
+       </div>
+diff --git a/chrome/browser/resources/settings/people_page/import_data_dialog.ts b/chrome/browser/resources/settings/people_page/import_data_dialog.ts
+index 515cea435e5c09065f4be554b1627d7be243f58f..8b66c47be995db0b10a5a959b4fd95cf4f9deb57 100644
+--- a/chrome/browser/resources/settings/people_page/import_data_dialog.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_dialog.ts
+@@ -63,6 +63,7 @@ export class SettingsImportDataDialogElement extends
+       selected_: {type: Object},
+       noImportDataTypeSelected_: {type: Boolean},
+       importStatus_: {type: String},
++      found_: {type: Object},
+     };
+   }
+ 
+@@ -81,6 +82,8 @@ export class SettingsImportDataDialogElement extends
+   };
+   private accessor noImportDataTypeSelected_: boolean = false;
+   private accessor importStatus_: ImportDataStatus = ImportDataStatus.INITIAL;
++  // What the preview of the selected browser found, by preference.
++  protected accessor found_: {[pref: string]: string}|null = null;
+   private browserProxy_: ImportDataBrowserProxy =
+       ImportDataBrowserProxyImpl.getInstance();
+ 
+@@ -123,6 +126,14 @@ export class SettingsImportDataDialogElement extends
+             this.$.dialog.close();
+           }
+         });
++
++    this.addWebUiListener(
++        'import-preview-ready',
++        (index: number, found: {[pref: string]: string}) => {
++          if (index === this.selected_.index) {
++            this.found_ = found;
++          }
++        });
+   }
+ 
+   override firstUpdated(changedProperties: PropertyValues<this>) {
+@@ -167,25 +178,34 @@ export class SettingsImportDataDialogElement extends
+   }
+ 
+   protected getActionButtonText_(): string {
++    if (this.found_) {
++      return this.i18n('importCommit');
++    }
+     return this.i18n(
+-        this.isImportFromFileSelected_() ? 'importChooseFile' : 'importCommit');
++        this.isImportFromFileSelected_() ? 'importChooseFile' :
++                                           'importPreview');
+   }
+ 
+   protected onBrowserProfileSelectionChange_() {
++    this.found_ = null;
+     this.selected_ = this.browserProfiles_[this.$.browserSelect.selectedIndex];
+   }
+ 
+   protected onActionButtonClick_() {
+-    const checkboxes = this.shadowRoot.querySelectorAll('settings-checkbox');
+-    if (this.isImportFromFileSelected_()) {
+-      this.browserProxy_.importFromBookmarksFile();
+-    } else {
+-      const types: {[type: string]: boolean} = {};
+-      checkboxes.forEach(checkbox => {
+-        types[checkbox.pref!.key] = checkbox.checked && !checkbox.hidden;
+-      });
+-      this.browserProxy_.importData(this.$.browserSelect.selectedIndex, types);
++    if (!this.found_) {
++      if (this.isImportFromFileSelected_()) {
++        this.browserProxy_.importFromBookmarksFile();
++      } else {
++        this.browserProxy_.previewImport(this.selected_.index);
++      }
++      return;
+     }
++    const checkboxes = this.shadowRoot.querySelectorAll('settings-checkbox');
++    const types: {[type: string]: boolean} = {};
++    checkboxes.forEach(checkbox => {
++      types[checkbox.pref!.key] = checkbox.checked && !checkbox.hidden;
++    });
++    this.browserProxy_.importData(this.selected_.index, types);
+     checkboxes.forEach(checkbox => checkbox.sendPrefChange());
+   }
+ 
+@@ -198,7 +218,7 @@ export class SettingsImportDataDialogElement extends
+    */
+   protected shouldDisableImport_(): boolean {
+     return this.hasImportStatus_(ImportDataStatus.IN_PROGRESS) ||
+-        this.noImportDataTypeSelected_;
++        (!!this.found_ && this.noImportDataTypeSelected_);
+   }
+ }
+ 
+diff --git a/chrome/browser/ui/webui/settings/import_data_handler.cc b/chrome/browser/ui/webui/settings/import_data_handler.cc
+index 9e8523ea452d31c56e1109ef18818e210889e5ee..981647dd1d29a1e41ef1d5d262403ad273d4505d 100644
+--- a/chrome/browser/ui/webui/settings/import_data_handler.cc
++++ b/chrome/browser/ui/webui/settings/import_data_handler.cc
+@@ -13,6 +13,7 @@
+ #include "base/check_op.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/i18n/number_formatting.h"
+ #include "base/logging.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+@@ -29,8 +30,10 @@
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ #include "chrome/browser/ui/select_file_policy/chrome_select_file_policy.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/grit/branded_strings.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/web_ui.h"
++#include "ui/base/l10n/l10n_util.h"
+ #include "ui/shell_dialogs/selected_file_info.h"
+ 
+ using content::BrowserThread;
+@@ -38,6 +41,7 @@ using content::BrowserThread;
+ namespace settings {
+ 
+ namespace {
++const char kImportStatusInitial[] = "initial";
+ const char kImportStatusInProgress[] = "inProgress";
+ const char kImportStatusSucceeded[] = "succeeded";
+ const char kImportStatusFailed[] = "failed";
+@@ -66,6 +70,10 @@ void ImportDataHandler::RegisterMessages() {
+       "initializeImportDialog",
+       base::BindRepeating(&ImportDataHandler::HandleInitializeImportDialog,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "previewImport",
++      base::BindRepeating(&ImportDataHandler::HandlePreviewImport,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "importData", base::BindRepeating(&ImportDataHandler::HandleImportData,
+                                         base::Unretained(this)));
+@@ -78,6 +86,9 @@ void ImportDataHandler::RegisterMessages() {
+ void ImportDataHandler::OnJavascriptDisallowed() {
+   // Cancels outstanding profile list detections.
+   importer_list_.reset();
++  importer_list_loaded_ = false;
++  previewed_.reset();
++  preview_.reset();
+ 
+   // When the WebUI is unloading, we ignore all further updates from the host.
+   // Because we're no longer listening to the `ImportEnded` callback, we must
+@@ -117,6 +128,61 @@ void ImportDataHandler::StartImport(
+                                     source_profile.importer_type);
+ }
+ 
++void ImportDataHandler::HandlePreviewImport(const base::ListValue& args) {
++  CHECK_EQ(1u, args.size());
++  const int browser_index = args[0].GetInt();
++  // The last one is a file, which the user has to choose first.
++  if (importer_list_loaded_ && browser_index >= 0 &&
++      browser_index + 1 < static_cast<int>(importer_list_->count())) {
++    StartPreview(browser_index,
++                 importer_list_->GetSourceProfileAt(browser_index));
++  }
++}
++
++void ImportDataHandler::StartPreview(
++    int browser_index,
++    const user_data_importer::SourceProfile& source) {
++  if (importer_host_) {
++    return;
++  }
++  previewed_.emplace(browser_index, source);
++  Profile* profile = Profile::FromWebUI(web_ui());
++  preview_ = base::MakeRefCounted<StainlessImportPreview>(profile);
++  FireWebUIListener("import-data-status-changed",
++                    base::Value(kImportStatusInProgress));
++  importer_host_ = new ExternalProcessImporterHost();
++  importer_host_->set_observer(this);
++  importer_host_->StartImportSettings(
++      source, profile, source.services_supported, preview_.get());
++}
++
++void ImportDataHandler::SendPreview() {
++  const auto preview = std::exchange(preview_, nullptr);
++  base::DictValue found;
++  for (const auto& [item, key] :
++       {std::pair{user_data_importer::HISTORY, prefs::kImportDialogHistory},
++        std::pair{user_data_importer::FAVORITES, prefs::kImportDialogBookmarks},
++        std::pair{user_data_importer::PASSWORDS,
++                  prefs::kImportDialogSavedPasswords},
++        std::pair{user_data_importer::SEARCH_ENGINES,
++                  prefs::kImportDialogSearchEngine},
++        std::pair{user_data_importer::AUTOFILL_FORM_DATA,
++                  prefs::kImportDialogAutofillFormData}}) {
++    const auto it = preview->found().find(item);
++    const std::u16string count = base::FormatNumber(
++        it == preview->found().end() ? 0 : it->second.count);
++    found.Set(key, it == preview->found().end() || it->second.examples.empty()
++                       ? l10n_util::GetStringFUTF16(
++                             IDS_STAINLESS_IMPORT_FOUND, count)
++                       : l10n_util::GetStringFUTF16(
++                             IDS_STAINLESS_IMPORT_FOUND_EXAMPLES, count,
++                             base::JoinString(it->second.examples, u", ")));
++  }
++  FireWebUIListener("import-data-status-changed",
++                    base::Value(kImportStatusInitial));
++  FireWebUIListener("import-preview-ready", previewed_->first, found);
++}
++
+ void ImportDataHandler::HandleImportData(const base::ListValue& args) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M162);
+   const auto& list = args;
+@@ -127,9 +193,9 @@ void ImportDataHandler::HandleImportData(const base::ListValue& args) {
+   const base::Value& types = list[1];
+   CHECK(types.is_dict());
+ 
+-  if (!importer_list_loaded_ || browser_index < 0 ||
+-      browser_index >= static_cast<int>(importer_list_->count())) {
+-    // Prevent out-of-bounds access.
++  // Nothing is imported that the user did not see a preview of.
++  if (preview_ || !previewed_ || previewed_->first != browser_index) {
++    LOG(ERROR) << "An import needs a preview first";
+     return;
+   }
+ 
+@@ -151,8 +217,7 @@ void ImportDataHandler::HandleImportData(const base::ListValue& args) {
+     selected_items |= user_data_importer::SEARCH_ENGINES;
+   }
+ 
+-  const user_data_importer::SourceProfile& source_profile =
+-      importer_list_->GetSourceProfileAt(browser_index);
++  const user_data_importer::SourceProfile source_profile = previewed_->second;
+   uint16_t supported_items = source_profile.services_supported;
+ 
+   uint16_t imported_items = (selected_items & supported_items);
+@@ -171,6 +236,8 @@ void ImportDataHandler::HandleInitializeImportDialog(
+   CHECK_EQ(1U, args.size());
+   const std::string& callback_id = args[0].GetString();
+ 
++  previewed_.reset();
++  importer_list_loaded_ = false;
+   importer_list_ = std::make_unique<ImporterList>();
+   importer_list_->DetectSourceProfiles(
+       g_browser_process->GetApplicationLocale(),
+@@ -261,6 +328,11 @@ void ImportDataHandler::ImportEnded() {
+   importer_host_->set_observer(nullptr);
+   importer_host_ = nullptr;
+ 
++  if (preview_) {
++    SendPreview();
++    return;
++  }
++
+   FireWebUIListener("import-data-status-changed",
+                     base::Value(import_did_succeed_ ? kImportStatusSucceeded
+                                                     : kImportStatusFailed));
+@@ -275,8 +347,11 @@ void ImportDataHandler::FileSelected(const ui::SelectedFileInfo& file,
+   user_data_importer::SourceProfile source_profile;
+   source_profile.importer_type = user_data_importer::TYPE_BOOKMARKS_FILE;
+   source_profile.source_path = file.path();
++  source_profile.services_supported = user_data_importer::FAVORITES;
+ 
+-  StartImport(source_profile, user_data_importer::FAVORITES);
++  if (importer_list_loaded_) {
++    StartPreview(static_cast<int>(importer_list_->count()) - 1, source_profile);
++  }
+ }
+ 
+ void ImportDataHandler::FileSelectionCanceled() {
+diff --git a/chrome/browser/ui/webui/settings/import_data_handler.h b/chrome/browser/ui/webui/settings/import_data_handler.h
+index 89cd5efda8587ca522e7d1b96c7b219654d20865..b6dff59ac07c24dc503e5162d0135bf8b8973fde 100644
+--- a/chrome/browser/ui/webui/settings/import_data_handler.h
++++ b/chrome/browser/ui/webui/settings/import_data_handler.h
+@@ -11,6 +11,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "chrome/browser/importer/importer_progress_observer.h"
++#include "chrome/browser/importer/stainless_import_preview.h"
+ #include "chrome/browser/ui/webui/settings/settings_page_ui_handler.h"
+ #include "components/user_data_importer/common/importer_data_types.h"
+ #include "ui/shell_dialogs/select_file_dialog.h"
+@@ -41,6 +42,16 @@ class ImportDataHandler : public SettingsPageUIHandler,
+   void StartImport(const user_data_importer::SourceProfile& source_profile,
+                    uint16_t imported_items);
+ 
++  // Finds out what an import from `source` with this index would add. Only then
++  // it can be imported.
++  void StartPreview(int browser_index,
++                    const user_data_importer::SourceProfile& source);
++  void SendPreview();
++
++  // Handler for the "previewImport" message. The argument is the selected
++  // browser index.
++  void HandlePreviewImport(const base::ListValue& args);
++
+   // Handler for the "importData" message. First argument is the selected
+   // browser index, and second argument is the types of data to import.
+   void HandleImportData(const base::ListValue& args);
+@@ -71,6 +82,11 @@ class ImportDataHandler : public SettingsPageUIHandler,
+   // of deleting itself when import is complete.
+   raw_ptr<ExternalProcessImporterHost> importer_host_;  // weak
+ 
++  // Set while the running import is a preview.
++  scoped_refptr<StainlessImportPreview> preview_;
++  // What the user saw a preview of, and its index.
++  std::optional<std::pair<int, user_data_importer::SourceProfile>> previewed_;
++
+   bool import_did_succeed_{false};
+   bool importer_list_loaded_{false};
+ 
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index 221e03ba591c534731691c7e1f2f4cb4cbb5e71f..a194348f95ba498c8d0a747904a9f058b499b759 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -1402,6 +1402,7 @@ void AddImportDataStrings(content::WebUIDataSource* html_source) {
+        IDS_SETTINGS_IMPORT_AUTOFILL_FORM_DATA_CHECKBOX},
+       {"importChooseFile", IDS_SETTINGS_IMPORT_CHOOSE_FILE},
+       {"importCommit", IDS_SETTINGS_IMPORT_COMMIT},
++      {"importPreview", IDS_STAINLESS_IMPORT_PREVIEW},
+       {"noProfileFound", IDS_SETTINGS_IMPORT_NO_PROFILE_FOUND},
+       {"importSuccess", IDS_SETTINGS_IMPORT_SUCCESS},
+   };
+diff --git a/chrome/common/importer/BUILD.gn b/chrome/common/importer/BUILD.gn
+index 9aecb7847e3f707853bdc2db0fd05bc41223a0b0..f289724df0f7386e68e070aafd7792fcb2e1e67a 100644
+--- a/chrome/common/importer/BUILD.gn
++++ b/chrome/common/importer/BUILD.gn
+@@ -96,6 +96,8 @@ source_set("importer") {
+       "firefox_importer_utils_mac.mm",
+       "safari_importer_utils.h",
+       "safari_importer_utils.mm",
++      "stainless_chromium_profiles.cc",
++      "stainless_chromium_profiles.h",
+     ]
+   } else if (is_win) {
+     sources += [
+diff --git a/chrome/common/importer/profile_import_process_param_traits_macros.h b/chrome/common/importer/profile_import_process_param_traits_macros.h
+index b19a5aa8cee272d0c37e227e163f2481ac33b5f6..240e0d3f5aaf7ab45394d0170dd5f8597b423930 100644
+--- a/chrome/common/importer/profile_import_process_param_traits_macros.h
++++ b/chrome/common/importer/profile_import_process_param_traits_macros.h
+@@ -20,15 +20,9 @@
+ #undef IPC_MESSAGE_EXPORT
+ #define IPC_MESSAGE_EXPORT
+ 
+-#if BUILDFLAG(IS_WIN)
+ IPC_ENUM_TRAITS_MIN_MAX_VALUE(user_data_importer::ImporterType,
+                               user_data_importer::TYPE_UNKNOWN,
+-                              user_data_importer::TYPE_EDGE)
+-#else
+-IPC_ENUM_TRAITS_MIN_MAX_VALUE(user_data_importer::ImporterType,
+-                              user_data_importer::TYPE_UNKNOWN,
+-                              user_data_importer::TYPE_BOOKMARKS_FILE)
+-#endif
++                              user_data_importer::TYPE_STAINLESS_CHROMIUM)
+ 
+ IPC_ENUM_TRAITS_MIN_MAX_VALUE(user_data_importer::ImportItem,
+                               user_data_importer::NONE,
+diff --git a/chrome/common/importer/stainless_chromium_profiles.cc b/chrome/common/importer/stainless_chromium_profiles.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..105cb5e02fe31170093fc6c25d376b231347f238
+--- /dev/null
++++ b/chrome/common/importer/stainless_chromium_profiles.cc
+@@ -0,0 +1,100 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/common/importer/stainless_chromium_profiles.h"
++
++#include <optional>
++#include <string>
++
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++
++namespace {
++
++using user_data_importer::SourceProfile;
++
++struct Browser {
++  const char16_t* name;
++  const char* path;
++};
++
++constexpr Browser kBrowsers[] = {
++    {u"Google Chrome", "Google/Chrome"},
++    {u"Microsoft Edge", "Microsoft Edge"},
++    {u"Brave", "BraveSoftware/Brave-Browser"},
++    {u"Arc", "Arc/User Data"},
++    {u"Vivaldi", "Vivaldi"},
++    {u"Opera", "com.operasoftware.Opera"},
++    {u"Chromium", "Chromium"},
++};
++
++constexpr size_t kMaxLocalStateSize = 16 * 1024 * 1024;
++
++void AddProfile(const Browser& browser,
++                const base::FilePath& path,
++                const std::string& name,
++                std::vector<SourceProfile>& profiles) {
++  uint16_t items = user_data_importer::NONE;
++  if (base::PathExists(path.AppendASCII("Bookmarks"))) {
++    items |= user_data_importer::FAVORITES;
++  }
++  if (base::PathExists(path.AppendASCII("History"))) {
++    items |= user_data_importer::HISTORY;
++  }
++  if (base::PathExists(path.AppendASCII("Web Data"))) {
++    items |= user_data_importer::AUTOFILL_FORM_DATA;
++  }
++  if (items == user_data_importer::NONE) {
++    return;
++  }
++  SourceProfile profile;
++  profile.importer_name = browser.name;
++  profile.importer_type = user_data_importer::TYPE_STAINLESS_CHROMIUM;
++  profile.source_path = path;
++  profile.services_supported = items;
++  profile.profile = base::UTF8ToUTF16(name);
++  profiles.push_back(profile);
++}
++
++}  // namespace
++
++std::vector<SourceProfile> FindChromiumProfiles(
++    const base::FilePath& application_support) {
++  std::vector<SourceProfile> profiles;
++  for (const Browser& browser : kBrowsers) {
++    const base::FilePath root = application_support.AppendASCII(browser.path);
++    std::string json;
++    std::optional<base::DictValue> state;
++    if (base::ReadFileToStringWithMaxSize(root.AppendASCII("Local State"),
++                                          &json, kMaxLocalStateSize)) {
++      state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++    }
++    const base::DictValue* cache =
++        state ? state->FindDictByDottedPath("profile.info_cache") : nullptr;
++    const size_t before = profiles.size();
++    if (cache) {
++      for (const auto [folder, info] : *cache) {
++        const base::FilePath part = base::FilePath::FromUTF8Unsafe(folder);
++        // The name of a folder, not a way to another one.
++        if (part.empty() || part.IsAbsolute() || part.ReferencesParent() ||
++            part.BaseName() != part) {
++          continue;
++        }
++        const std::string* name =
++            info.is_dict() ? info.GetDict().FindString("name") : nullptr;
++        AddProfile(browser, root.Append(part),
++                   cache->size() > 1 && name ? *name : std::string(), profiles);
++      }
++    }
++    if (profiles.size() == before) {
++      AddProfile(browser, root.AppendASCII("Default"), std::string(), profiles);
++    }
++    // Opera can keep its only profile right there.
++    if (profiles.size() == before) {
++      AddProfile(browser, root, std::string(), profiles);
++    }
++  }
++  return profiles;
++}
+diff --git a/chrome/common/importer/stainless_chromium_profiles.h b/chrome/common/importer/stainless_chromium_profiles.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..08ff55695bdcf0aead5737d58c53859f83958cb6
+--- /dev/null
++++ b/chrome/common/importer/stainless_chromium_profiles.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_COMMON_IMPORTER_STAINLESS_CHROMIUM_PROFILES_H_
++#define CHROME_COMMON_IMPORTER_STAINLESS_CHROMIUM_PROFILES_H_
++
++#include <vector>
++
++#include "components/user_data_importer/common/importer_data_types.h"
++
++namespace base {
++class FilePath;
++}
++
++// The profiles of Chrome, Edge, Brave and other browsers based on Chromium that
++// keep their data in `application_support`, each with what it has to import.
++std::vector<user_data_importer::SourceProfile> FindChromiumProfiles(
++    const base::FilePath& application_support);
++
++#endif  // CHROME_COMMON_IMPORTER_STAINLESS_CHROMIUM_PROFILES_H_
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 68655ce90a72c9700c255aa9e97b3da26885ce36..588ac31e5694380e8e3f9403198466154aaa63bd 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1467,7 +1467,9 @@ if (!is_android) {
+         ":test_support_unit",
+         "//chrome:packed_resources",
+         "//chrome/browser/stainless_dashboard:unit_tests",
++        "//chrome/browser/importer:stainless_unit_tests",
+         "//chrome/browser/stainless_incognito:unit_tests",
++        "//chrome/utility:stainless_unit_tests",
+         "//chrome/browser/stainless_new_tab:unit_tests",
+         "//chrome/browser/stainless_resources:controls_unit_tests",
+         "//chrome/browser/stainless_screen_privacy:profile_unit_tests",
+diff --git a/chrome/test/data/webui/settings/import_data_dialog_test.ts b/chrome/test/data/webui/settings/import_data_dialog_test.ts
+index 6682602ff88dbd6afad53bb518837f0412ff4e50..aefad65f3fd60a8731094fef5eb2855734db64b9 100644
+--- a/chrome/test/data/webui/settings/import_data_dialog_test.ts
++++ b/chrome/test/data/webui/settings/import_data_dialog_test.ts
+@@ -24,6 +24,7 @@ class TestImportDataBrowserProxy extends TestBrowserProxy implements
+       'initializeImportDialog',
+       'importFromBookmarksFile',
+       'importData',
++      'previewImport',
+     ]);
+   }
+ 
+@@ -40,6 +41,10 @@ class TestImportDataBrowserProxy extends TestBrowserProxy implements
+     this.methodCalled('importFromBookmarksFile');
+   }
+ 
++  previewImport(browserProfileIndex: number) {
++    this.methodCalled('previewImport', browserProfileIndex);
++  }
++
+   importData(browserProfileIndex: number, types: {[type: string]: boolean}) {
+     this.methodCalled('importData', [browserProfileIndex, types]);
+   }
+@@ -138,6 +143,34 @@ suite('ImportDataDialog', function() {
+     await microtasksFinished();
+   }
+ 
++  async function simulatePreview(index: number) {
++    webUIListenerCallback(
++        'import-preview-ready', index,
++        {'import_dialog_bookmarks': '2 found, such as News, Weather'});
++    await microtasksFinished();
++  }
++
++  test('NothingIsImportedBeforeThePreview', async function() {
++    await simulateBrowserProfileChange(1);
++    dialog.$.import.click();
++    assertEquals(1, await browserProxy.whenCalled('previewImport'));
++    assertEquals(0, browserProxy.getCallCount('importData'));
++
++    // The preview of another browser does not count.
++    await simulatePreview(0);
++    const bookmarks = dialog.shadowRoot.querySelector<SettingsCheckboxElement>(
++        '#importDialogBookmarks')!;
++    assertFalse(!!bookmarks.subLabel);
++    await simulatePreview(1);
++    assertEquals('2 found, such as News, Weather', bookmarks.subLabel);
++
++    // Neither does this one after another choice.
++    await simulateBrowserProfileChange(0);
++    assertFalse(!!bookmarks.subLabel);
++    dialog.$.import.click();
++    assertEquals(0, browserProxy.getCallCount('importData'));
++  });
++
+   test('Initialization', function() {
+     assertFalse(dialog.$.import.hidden);
+     assertFalse(dialog.$.import.disabled);
+@@ -169,6 +202,7 @@ suite('ImportDataDialog', function() {
+ 
+   test('ImportButton', async function() {
+     assertFalse(dialog.$.import.disabled);
++    await simulatePreview(0);
+ 
+     // Flip all prefs to false.
+     for (const key of prefNames) {
+@@ -178,6 +212,8 @@ suite('ImportDataDialog', function() {
+ 
+     // Change browser selection to "Import from Bookmarks HTML file".
+     await simulateBrowserProfileChange(2);
++    assertFalse(dialog.$.import.disabled);
++    await simulatePreview(2);
+     assertTrue(dialog.$.import.disabled);
+ 
+     // Ensure everything except |import_dialog_bookmarks| is ignored.
+@@ -217,6 +253,10 @@ suite('ImportDataDialog', function() {
+     await simulateBrowserProfileChange(2);
+     dialog.$.import.click();
+     await browserProxy.whenCalled('importFromBookmarksFile');
++    await simulatePreview(2);
++    dialog.$.import.click();
++    const [index] = await browserProxy.whenCalled('importData');
++    assertEquals(2, index);
+     await simulateImportStatusChange(ImportDataStatus.IN_PROGRESS);
+     assertInProgressButtons();
+ 
+@@ -236,6 +276,7 @@ suite('ImportDataDialog', function() {
+ 
+     const expectedIndex = 0;
+     await simulateBrowserProfileChange(expectedIndex);
++    await simulatePreview(expectedIndex);
+     dialog.$.import.click();
+ 
+     const [actualIndex, types] = await browserProxy.whenCalled('importData');
+@@ -264,6 +305,7 @@ suite('ImportDataDialog', function() {
+ 
+     const expectedIndex = 1;
+     await simulateBrowserProfileChange(expectedIndex);
++    await simulatePreview(expectedIndex);
+     dialog.$.import.click();
+ 
+     const [actualIndex, types] = await browserProxy.whenCalled('importData');
+diff --git a/chrome/utility/BUILD.gn b/chrome/utility/BUILD.gn
+index 8943032a3fa6b35401a855f53e4a64cb6a505590..37a39bc99b0dcbcbadb8942d8f5968c4625521a6 100644
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -118,6 +118,8 @@ static_library("utility") {
+       sources += [
+         "importer/safari_importer.h",
+         "importer/safari_importer.mm",
++        "importer/stainless_chromium_importer.cc",
++        "importer/stainless_chromium_importer.h",
+       ]
+     }
+     if (!is_mac && !is_chromeos) {
+@@ -318,3 +320,21 @@ if (!is_android) {
+     ]
+   }
+ }
++
++source_set("stainless_unit_tests") {
++  testonly = true
++  sources = [ "importer/stainless_chromium_importer_unittest.cc" ]
++  deps = [
++    ":utility",
++    "//base",
++    "//base/test:test_support",
++    "//chrome/common/importer",
++    "//chrome/common/importer:test_support",
++    "//components/user_data_importer/common",
++    "//sql",
++    "//sql:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+diff --git a/chrome/utility/importer/importer_creator.cc b/chrome/utility/importer/importer_creator.cc
+index 5f8f27c70bafe3eb6377350bcab26b51aae1cc7f..6161436474f9e53e618a383556512c1ae82043c7 100644
+--- a/chrome/utility/importer/importer_creator.cc
++++ b/chrome/utility/importer/importer_creator.cc
+@@ -18,6 +18,7 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "base/apple/foundation_util.h"
+ #include "chrome/utility/importer/safari_importer.h"
++#include "chrome/utility/importer/stainless_chromium_importer.h"
+ #endif
+ 
+ namespace importer {
+@@ -43,6 +44,8 @@ scoped_refptr<Importer> CreateImporterByType(
+ #if BUILDFLAG(IS_MAC)
+     case user_data_importer::TYPE_SAFARI:
+       return new SafariImporter(base::apple::GetUserLibraryPath());
++    case user_data_importer::TYPE_STAINLESS_CHROMIUM:
++      return new StainlessChromiumImporter();
+ #endif
+     default:
+       NOTREACHED();
+diff --git a/chrome/utility/importer/stainless_chromium_importer.cc b/chrome/utility/importer/stainless_chromium_importer.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f98d40033b0683f65b28516e74abb86c6b315ad
+--- /dev/null
++++ b/chrome/utility/importer/stainless_chromium_importer.cc
+@@ -0,0 +1,233 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/utility/importer/stainless_chromium_importer.h"
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/logging.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/common/importer/importer_autofill_form_data_entry.h"
++#include "chrome/common/importer/importer_bridge.h"
++#include "components/user_data_importer/common/imported_bookmark_entry.h"
++#include "components/user_data_importer/common/importer_data_types.h"
++#include "components/user_data_importer/common/importer_url_row.h"
++#include "sql/database.h"
++#include "sql/statement.h"
++#include "url/gurl.h"
++#include "url/url_constants.h"
++
++namespace {
++
++using user_data_importer::ImportedBookmarkEntry;
++
++inline constexpr sql::Database::Tag kDatabaseTag{"StainlessImporter"};
++
++constexpr size_t kMaxBookmarksSize = 256 * 1024 * 1024;
++
++base::Time ToTime(int64_t microseconds) {
++  return base::Time::FromDeltaSinceWindowsEpoch(
++      base::Microseconds(microseconds));
++}
++
++// Pages of the other browser itself mean nothing here.
++bool CanImport(const GURL& url) {
++  return url.is_valid() && !url.SchemeIs("chrome") && !url.SchemeIs("edge") &&
++         !url.SchemeIs("brave") && !url.SchemeIs("arc") &&
++         !url.SchemeIs("vivaldi") && !url.SchemeIs("opera") &&
++         !url.SchemeIs("chrome-extension") && !url.SchemeIs(url::kAboutScheme);
++}
++
++void AddBookmarks(const base::DictValue& folder,
++                  bool in_toolbar,
++                  std::vector<std::u16string>& path,
++                  std::vector<ImportedBookmarkEntry>& bookmarks) {
++  const base::ListValue* children = folder.FindList("children");
++  if (!children) {
++    return;
++  }
++  for (const base::Value& value : *children) {
++    const base::DictValue* node = value.GetIfDict();
++    const std::string* type = node ? node->FindString("type") : nullptr;
++    const std::string* name = node ? node->FindString("name") : nullptr;
++    if (!type || !name) {
++      continue;
++    }
++    ImportedBookmarkEntry entry;
++    entry.in_toolbar = in_toolbar;
++    entry.title = base::UTF8ToUTF16(*name);
++    entry.path = path;
++    int64_t added = 0;
++    if (const std::string* text = node->FindString("date_added");
++        text && base::StringToInt64(*text, &added)) {
++      entry.creation_time = ToTime(added);
++    }
++    if (*type == "url") {
++      const std::string* url = node->FindString("url");
++      entry.is_folder = false;
++      entry.url = GURL(url ? *url : std::string());
++      if (CanImport(entry.url)) {
++        bookmarks.push_back(entry);
++      }
++    } else if (*type == "folder") {
++      const base::ListValue* inner = node->FindList("children");
++      if (!inner || inner->empty()) {
++        entry.is_folder = true;
++        bookmarks.push_back(entry);
++        continue;
++      }
++      path.push_back(entry.title);
++      AddBookmarks(*node, in_toolbar, path, bookmarks);
++      path.pop_back();
++    }
++  }
++}
++
++}  // namespace
++
++StainlessChromiumImporter::StainlessChromiumImporter() = default;
++
++StainlessChromiumImporter::~StainlessChromiumImporter() = default;
++
++void StainlessChromiumImporter::StartImport(
++    const user_data_importer::SourceProfile& source_profile,
++    uint16_t items,
++    ImporterBridge* bridge) {
++  bridge_ = bridge;
++  source_path_ = source_profile.source_path;
++  source_name_ = source_profile.importer_name;
++
++  bridge_->NotifyStarted();
++  if (!copies_.CreateUniqueTempDir()) {
++    LOG(ERROR) << "No folder for copies of the data to import";
++    bridge_->NotifyEnded();
++    return;
++  }
++  auto import = [&](user_data_importer::ImportItem item,
++                    void (StainlessChromiumImporter::*run)()) {
++    if ((items & item) && !cancelled()) {
++      bridge_->NotifyItemStarted(item);
++      (this->*run)();
++      bridge_->NotifyItemEnded(item);
++    }
++  };
++  import(user_data_importer::HISTORY,
++         &StainlessChromiumImporter::ImportHistory);
++  import(user_data_importer::FAVORITES,
++         &StainlessChromiumImporter::ImportBookmarks);
++  import(user_data_importer::AUTOFILL_FORM_DATA,
++         &StainlessChromiumImporter::ImportFormEntries);
++  bridge_->NotifyEnded();
++}
++
++void StainlessChromiumImporter::ImportHistory() {
++  const base::FilePath file = Copy("History");
++  sql::Database db(kDatabaseTag);
++  if (file.empty() || !db.Open(file)) {
++    LOG(ERROR) << "Could not open the history to import";
++    return;
++  }
++  sql::Statement s(db.GetUniqueStatement(
++      "SELECT url, title, visit_count, typed_count, last_visit_time FROM urls "
++      "WHERE hidden = 0 AND last_visit_time > 0"));
++  std::vector<user_data_importer::ImporterURLRow> rows;
++  while (s.Step() && !cancelled()) {
++    const GURL url(s.ColumnStringView(0));
++    if (!CanImport(url)) {
++      continue;
++    }
++    user_data_importer::ImporterURLRow row(url);
++    row.title = s.ColumnString16(1);
++    row.visit_count = s.ColumnInt(2);
++    row.typed_count = s.ColumnInt(3);
++    row.last_visit = ToTime(s.ColumnInt64(4));
++    row.hidden = false;
++    rows.push_back(row);
++  }
++  if (!s.Succeeded()) {
++    LOG(ERROR) << "Could not read all of the history to import";
++  }
++  if (!rows.empty() && !cancelled()) {
++    bridge_->SetHistoryItems(
++        rows, user_data_importer::VISIT_SOURCE_STAINLESS_CHROMIUM_IMPORTED);
++  }
++}
++
++void StainlessChromiumImporter::ImportBookmarks() {
++  std::string json;
++  std::optional<base::DictValue> file;
++  if (base::ReadFileToStringWithMaxSize(source_path_.AppendASCII("Bookmarks"),
++                                        &json, kMaxBookmarksSize)) {
++    file = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  }
++  const base::DictValue* roots = file ? file->FindDict("roots") : nullptr;
++  if (!roots) {
++    LOG(ERROR) << "Could not read the bookmarks to import";
++    return;
++  }
++  std::vector<ImportedBookmarkEntry> bookmarks;
++  for (const char* key : {"bookmark_bar", "other", "synced"}) {
++    if (const base::DictValue* root = roots->FindDict(key)) {
++      const std::string* name = root->FindString("name");
++      std::vector<std::u16string> path = {
++          base::UTF8ToUTF16(name && !name->empty() ? *name : key)};
++      AddBookmarks(*root, key == std::string_view("bookmark_bar"), path,
++                   bookmarks);
++    }
++  }
++  if (!bookmarks.empty() && !cancelled()) {
++    bridge_->AddBookmarks(bookmarks,
++                          base::StrCat({u"Imported from ", source_name_}));
++  }
++}
++
++void StainlessChromiumImporter::ImportFormEntries() {
++  const base::FilePath file = Copy("Web Data");
++  sql::Database db(kDatabaseTag);
++  if (file.empty() || !db.Open(file)) {
++    LOG(ERROR) << "Could not open the form entries to import";
++    return;
++  }
++  sql::Statement s(db.GetUniqueStatement(
++      "SELECT name, value, count, date_created, date_last_used FROM autofill"));
++  std::vector<ImporterAutofillFormDataEntry> entries;
++  while (s.Step() && !cancelled()) {
++    ImporterAutofillFormDataEntry entry;
++    entry.name = s.ColumnString16(0);
++    entry.value = s.ColumnString16(1);
++    entry.times_used = s.ColumnInt(2);
++    entry.first_used = base::Time::FromTimeT(s.ColumnInt64(3));
++    entry.last_used = base::Time::FromTimeT(s.ColumnInt64(4));
++    entries.push_back(entry);
++  }
++  if (!s.Succeeded()) {
++    LOG(ERROR) << "Could not read all of the form entries to import";
++  }
++  if (!entries.empty() && !cancelled()) {
++    bridge_->SetAutofillFormData(entries);
++  }
++}
++
++base::FilePath StainlessChromiumImporter::Copy(std::string_view name) {
++  const base::FilePath copy = copies_.GetPath().AppendASCII(name);
++  if (!base::CopyFile(source_path_.AppendASCII(name), copy)) {
++    return {};
++  }
++  // With these, a change that is being written now is undone or complete.
++  for (const char* suffix : {"-journal", "-wal"}) {
++    const std::string extra = base::StrCat({name, suffix});
++    const base::FilePath source = source_path_.AppendASCII(extra);
++    if (base::PathExists(source) &&
++        !base::CopyFile(source, copies_.GetPath().AppendASCII(extra))) {
++      return {};
++    }
++  }
++  return copy;
++}
+diff --git a/chrome/utility/importer/stainless_chromium_importer.h b/chrome/utility/importer/stainless_chromium_importer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..29c9c43ce2c618ef84c4f7d46798ace1f5cff2d4
+--- /dev/null
++++ b/chrome/utility/importer/stainless_chromium_importer.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_UTILITY_IMPORTER_STAINLESS_CHROMIUM_IMPORTER_H_
++#define CHROME_UTILITY_IMPORTER_STAINLESS_CHROMIUM_IMPORTER_H_
++
++#include <stdint.h>
++
++#include <string_view>
++
++#include "base/files/file_path.h"
++#include "base/files/scoped_temp_dir.h"
++#include "chrome/utility/importer/importer.h"
++
++// Imports bookmarks, history and form entries from a profile of a browser based
++// on Chromium. It reads copies, as the other browser may be running. Passwords
++// and cookies are encrypted with a key that only that browser can use.
++class StainlessChromiumImporter : public Importer {
++ public:
++  StainlessChromiumImporter();
++
++  // Importer:
++  void StartImport(const user_data_importer::SourceProfile& source_profile,
++                   uint16_t items,
++                   ImporterBridge* bridge) override;
++
++ private:
++  ~StainlessChromiumImporter() override;
++
++  void ImportHistory();
++  void ImportBookmarks();
++  void ImportFormEntries();
++
++  // Copies a database with its journal. Empty if that failed.
++  base::FilePath Copy(std::string_view name);
++
++  base::FilePath source_path_;
++  std::u16string source_name_;
++  base::ScopedTempDir copies_;
++};
++
++#endif  // CHROME_UTILITY_IMPORTER_STAINLESS_CHROMIUM_IMPORTER_H_
+diff --git a/chrome/utility/importer/stainless_chromium_importer_unittest.cc b/chrome/utility/importer/stainless_chromium_importer_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b19622ba121b350ca618c4a9025dc95d5c7ba3fc
+--- /dev/null
++++ b/chrome/utility/importer/stainless_chromium_importer_unittest.cc
+@@ -0,0 +1,157 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/utility/importer/stainless_chromium_importer.h"
++
++#include <string>
++#include <vector>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/strings/cstring_view.h"
++#include "chrome/common/importer/importer_autofill_form_data_entry.h"
++#include "chrome/common/importer/mock_importer_bridge.h"
++#include "chrome/common/importer/stainless_chromium_profiles.h"
++#include "components/user_data_importer/common/imported_bookmark_entry.h"
++#include "components/user_data_importer/common/importer_data_types.h"
++#include "components/user_data_importer/common/importer_url_row.h"
++#include "sql/database.h"
++#include "sql/test/test_helpers.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace {
++
++using testing::_;
++using testing::SaveArg;
++
++class StainlessChromiumImporterTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    ASSERT_TRUE(folder_.CreateUniqueTempDir());
++    root_ = folder_.GetPath().AppendASCII("Google/Chrome");
++    profile_ = root_.AppendASCII("Profile 1");
++    ASSERT_TRUE(base::CreateDirectory(profile_));
++  }
++
++  void Execute(const char* file, std::vector<base::cstring_view> commands) {
++    sql::Database db(sql::test::kTestTag);
++    ASSERT_TRUE(db.Open(profile_.AppendASCII(file)));
++    for (base::cstring_view command : commands) {
++      ASSERT_TRUE(db.ExecuteScriptForTesting(command));
++    }
++  }
++
++  void Import(uint16_t items) {
++    user_data_importer::SourceProfile source;
++    source.importer_name = u"Google Chrome";
++    source.source_path = profile_;
++    EXPECT_CALL(*bridge_, NotifyStarted());
++    EXPECT_CALL(*bridge_, NotifyItemStarted(_)).Times(testing::AnyNumber());
++    EXPECT_CALL(*bridge_, NotifyItemEnded(_)).Times(testing::AnyNumber());
++    EXPECT_CALL(*bridge_, NotifyEnded());
++    base::MakeRefCounted<StainlessChromiumImporter>()->StartImport(
++        source, items, bridge_.get());
++  }
++
++  base::ScopedTempDir folder_;
++  base::FilePath root_;
++  base::FilePath profile_;
++  scoped_refptr<MockImporterBridge> bridge_ =
++      base::MakeRefCounted<MockImporterBridge>();
++};
++
++TEST_F(StainlessChromiumImporterTest, FindsProfiles) {
++  ASSERT_TRUE(base::WriteFile(profile_.AppendASCII("Bookmarks"), "{}"));
++  ASSERT_TRUE(base::WriteFile(folder_.GetPath().AppendASCII("Bookmarks"), ""));
++  ASSERT_TRUE(base::WriteFile(root_.AppendASCII("Local State"), R"({"profile":
++      {"info_cache": {"Profile 1": {"name": "Work"},
++                      "Profile 2": {"name": "Gone"},
++                      "../..": {"name": "Elsewhere"}}}})"));
++  const base::FilePath opera =
++      folder_.GetPath().AppendASCII("com.operasoftware.Opera");
++  ASSERT_TRUE(base::CreateDirectory(opera));
++  ASSERT_TRUE(base::WriteFile(opera.AppendASCII("History"), ""));
++
++  const auto found = FindChromiumProfiles(folder_.GetPath());
++  ASSERT_EQ(2u, found.size());
++  EXPECT_EQ(u"Google Chrome", found[0].importer_name);
++  EXPECT_EQ(u"Work", found[0].profile);
++  EXPECT_EQ(profile_, found[0].source_path);
++  EXPECT_EQ(user_data_importer::FAVORITES, found[0].services_supported);
++  EXPECT_EQ(opera, found[1].source_path);
++  EXPECT_EQ(user_data_importer::HISTORY, found[1].services_supported);
++}
++
++TEST_F(StainlessChromiumImporterTest, ImportsBookmarks) {
++  ASSERT_TRUE(base::WriteFile(profile_.AppendASCII("Bookmarks"), R"({"roots": {
++      "bookmark_bar": {"name": "Bar", "type": "folder", "children": [
++        {"type": "url", "name": "News", "url": "https://news.test/",
++         "date_added": "13300000000000000"},
++        {"type": "url", "name": "Flags", "url": "chrome://flags"},
++        {"type": "folder", "name": "Trips", "children": [
++          {"type": "url", "name": "Map", "url": "https://map.test/"}]},
++        {"type": "folder", "name": "Empty", "children": []},
++        7]},
++      "other": {"name": "Other", "type": "folder", "children": [
++        {"type": "url", "name": "Later", "url": "https://later.test/"}]}}})"));
++  std::vector<user_data_importer::ImportedBookmarkEntry> bookmarks;
++  EXPECT_CALL(*bridge_,
++              AddBookmarks(_, std::u16string(u"Imported from Google Chrome")))
++      .WillOnce(SaveArg<0>(&bookmarks));
++  EXPECT_CALL(*bridge_, SetHistoryItems(_, _)).Times(0);
++  Import(user_data_importer::FAVORITES);
++
++  ASSERT_EQ(4u, bookmarks.size());
++  EXPECT_EQ(GURL("https://news.test/"), bookmarks[0].url);
++  EXPECT_TRUE(bookmarks[0].in_toolbar);
++  EXPECT_FALSE(bookmarks[0].creation_time.is_null());
++  EXPECT_EQ((std::vector<std::u16string>{u"Bar", u"Trips"}), bookmarks[1].path);
++  EXPECT_TRUE(bookmarks[2].is_folder);
++  EXPECT_EQ(u"Later", bookmarks[3].title);
++  EXPECT_FALSE(bookmarks[3].in_toolbar);
++}
++
++TEST_F(StainlessChromiumImporterTest, ImportsHistoryAndFormEntries) {
++  Execute("History",
++          {"CREATE TABLE urls (url TEXT, title TEXT, visit_count INTEGER, "
++           "typed_count INTEGER, last_visit_time INTEGER, hidden INTEGER)",
++           "INSERT INTO urls VALUES ('https://a.test/', 'A', 3, 1, "
++           "13300000000000000, 0)",
++           "INSERT INTO urls VALUES ('https://frame.test/', '', 1, 0, "
++           "13300000000000000, 1)",
++           "INSERT INTO urls VALUES ('chrome://settings/', 'S', 1, 0, "
++           "13300000000000000, 0)"});
++  Execute("Web Data",
++          {"CREATE TABLE autofill (name TEXT, value TEXT, count INTEGER, "
++           "date_created INTEGER, date_last_used INTEGER)",
++           "INSERT INTO autofill VALUES ('city', 'Rome', 2, 1700000000, "
++           "1700000100)"});
++  std::vector<user_data_importer::ImporterURLRow> rows;
++  std::vector<ImporterAutofillFormDataEntry> entries;
++  EXPECT_CALL(*bridge_, SetHistoryItems(_, _)).WillOnce(SaveArg<0>(&rows));
++  EXPECT_CALL(*bridge_, SetAutofillFormData(_)).WillOnce(SaveArg<0>(&entries));
++  Import(user_data_importer::HISTORY | user_data_importer::AUTOFILL_FORM_DATA);
++
++  ASSERT_EQ(1u, rows.size());
++  EXPECT_EQ(GURL("https://a.test/"), rows[0].url);
++  EXPECT_EQ(3, rows[0].visit_count);
++  EXPECT_EQ(base::Time::FromDeltaSinceWindowsEpoch(
++                base::Microseconds(13300000000000000)),
++            rows[0].last_visit);
++  ASSERT_EQ(1u, entries.size());
++  EXPECT_EQ(u"Rome", entries[0].value);
++}
++
++TEST_F(StainlessChromiumImporterTest, SurvivesDamagedData) {
++  for (const char* file : {"Bookmarks", "History", "Web Data"}) {
++    ASSERT_TRUE(base::WriteFile(profile_.AppendASCII(file), "damaged"));
++  }
++  EXPECT_CALL(*bridge_, AddBookmarks(_, _)).Times(0);
++  EXPECT_CALL(*bridge_, SetHistoryItems(_, _)).Times(0);
++  EXPECT_CALL(*bridge_, SetAutofillFormData(_)).Times(0);
++  Import(user_data_importer::ALL);
++}
++
++}  // namespace
+diff --git a/components/user_data_importer/common/importer_data_types.h b/components/user_data_importer/common/importer_data_types.h
+index 3cac91f8d58380b688ad95177d0841cadeb5728c..d283e503c803a2ab53f3e9586925373005786c20 100644
+--- a/components/user_data_importer/common/importer_data_types.h
++++ b/components/user_data_importer/common/importer_data_types.h
+@@ -111,6 +111,7 @@ enum VisitSource {
+   VISIT_SOURCE_FIREFOX_IMPORTED = 1,
+   VISIT_SOURCE_IE_IMPORTED = 2,
+   VISIT_SOURCE_SAFARI_IMPORTED = 3,
++  VISIT_SOURCE_STAINLESS_CHROMIUM_IMPORTED = 4,
+ };
+ 
+ }  // namespace user_data_importer
+diff --git a/components/user_data_importer/common/importer_type.h b/components/user_data_importer/common/importer_type.h
+index d4f7de8d9a49a5d84f3bfdfcc431b8873f02bf66..6173247327b77073480aabd007339450682aae37 100644
+--- a/components/user_data_importer/common/importer_type.h
++++ b/components/user_data_importer/common/importer_type.h
+@@ -28,6 +28,8 @@ enum ImporterType {
+ #if BUILDFLAG(IS_WIN)
+   TYPE_EDGE = 6,
+ #endif
++  // A profile of Chrome, Edge, Brave or another browser based on Chromium.
++  TYPE_STAINLESS_CHROMIUM = 7,
+ };
+ 
+ }  // namespace user_data_importer
+diff --git a/tools/metrics/histograms/metadata/sql/histograms.xml b/tools/metrics/histograms/metadata/sql/histograms.xml
+index ea7c294f5fbb6ebe3bfaa4e9e923847f5c32d7e8..6ee03ae515c05e63a6f17cf842e4f8a1431555d2 100644
+--- a/tools/metrics/histograms/metadata/sql/histograms.xml
++++ b/tools/metrics/histograms/metadata/sql/histograms.xml
+@@ -97,6 +97,7 @@ chromium-metrics-reviews@google.com.
+   <variant name="SharedDictionary" summary="SharedDictionary"/>
+   <variant name="Shortcuts" summary="Shortcuts"/>
+   <variant name="SQLiteDiagnostics" summary="SQLiteDiagnostics"/>
++  <variant name="StainlessImporter" summary="StainlessImporter"/>
+   <variant name="StainlessSync" summary="StainlessSync"/>
+   <variant name="StainlessVault" summary="StainlessVault"/>
+   <variant name="TabStateStorage" summary="TabStateStorage"/>

@@ -22,7 +22,7 @@ appear for Incognito, managed Incognito, Guest, Safe Mode, web-app windows, `--h
 | Make Stainless the default web browser | Off | Asks macOS to make Stainless the default; macOS shows its own confirmation. |
 
 **Save and Review Import Options...** saves these choices, closes setup and opens the existing
-import dialog. Nothing is imported until you pick a browser there, review its data types and
+[import dialog](import.md). Nothing is imported until you pick a browser there, see a preview and
 confirm. Setup also notes that optional local translation, speech and image descriptions stay
 off until you turn them on in Settings.
 

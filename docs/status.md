@@ -205,6 +205,8 @@ Open for the current source:
   rest but open windows.
 - Moving a tab to Incognito and back from its menu. When it is offered has unit tests, and the native browser test for what goes along
   compiles.
+- Importing from a real browser, and from a bookmarks file. The smoke imports from a made-up Chrome profile. The page test for the
+  dialog was updated but not run, because it opens a window.
 - Hiding private details on the screen: in a real window, and with a real screen share. The rules, suggestions and window titles have
   unit tests, and the native browser test compiles.
 - Use per space in the resource overview, and tab sleep pausing a tab that was used, with a real page. The rules have unit tests and

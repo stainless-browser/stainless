@@ -1,5 +1,6 @@
 mod always_incognito;
 mod clean_search;
+mod import_preview;
 mod relay;
 mod site_separation;
 mod vpn;
@@ -338,6 +339,15 @@ impl Drop for Driver {
 
 impl Driver {
     fn start(workspace: &Workspace, log: &Path) -> Result<Self> {
+        Self::start_with(workspace, log, |_, _| {})
+    }
+
+    /// `prepare` gets the command and the empty home folder.
+    fn start_with(
+        workspace: &Workspace,
+        log: &Path,
+        prepare: impl FnOnce(&mut Command, &Path),
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         drop(listener);
@@ -347,7 +357,9 @@ impl Driver {
             .join("home");
         fs::create_dir(&home)?;
         let file = File::create(log)?;
-        let process = Command::new(workspace.output().join("chromedriver"))
+        let mut command = Command::new(workspace.output().join("chromedriver"));
+        prepare(&mut command, &home);
+        let process = command
             .env("HOME", home)
             .env_remove("GOOGLE_API_KEY")
             .env_remove("GOOGLE_DEFAULT_CLIENT_ID")
@@ -4685,6 +4697,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &temporary.path().join("site-separation"),
         &downloads,
     )?;
+    import_preview::check(workspace, app, &temporary.path().join("import-preview"))?;
     clean_search::check(
         &driver,
         app,
@@ -4784,6 +4797,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     record["public_root_not_reported_as_added"] = json!(true);
     record["clean_search_hides_by_rule_and_skips_tracking_links"] = json!(true);
     record["always_incognito_opens_every_page_in_incognito_and_keeps_nothing"] = json!(true);
+    record["import_shows_a_preview_first_and_reads_other_browsers"] = json!(true);
     record["third_parties_cannot_connect_visits_to_two_sites"] = json!(true);
     fs::write(report, serde_json::to_vec_pretty(&record)?)?;
     println!("Synthetic full-browser smoke record: {}", report.display());
