@@ -205,6 +205,7 @@ Open for the current source:
   rest but open windows.
 - Moving a tab to Incognito and back from its menu. When it is offered has unit tests, and the native browser test for what goes along
   compiles.
+- Running macros from the command palette. Reading and saving them is tested, and the native browser test compiles.
 - Vim keys with a real keyboard, other keyboard layouts, and how the labels look. The keys themselves run in the smoke test.
 - Tree tabs in a real window: the steps, folding, dragging and the menu. The tree itself has unit tests, and the native browser test
   compiles.

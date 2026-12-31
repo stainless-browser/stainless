@@ -1,6 +1,7 @@
 mod always_incognito;
 mod clean_search;
 mod import_preview;
+mod macros;
 mod page_keys;
 mod relay;
 mod site_separation;
@@ -4699,6 +4700,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &downloads,
     )?;
     import_preview::check(workspace, app, &temporary.path().join("import-preview"))?;
+    macros::check(&driver, app, &temporary.path().join("macros"), &downloads)?;
     page_keys::check(
         &driver,
         app,
