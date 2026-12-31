@@ -1,0 +1,395 @@
+diff --git a/chrome/browser/stainless_search/search_unittest.cc b/chrome/browser/stainless_search/search_unittest.cc
+index d162825bcd5ab2c8cf5bbb86c58a6af4c6800781..fe804d03872e9f175e4c653ff1060fa0a4eda46b 100644
+--- a/chrome/browser/stainless_search/search_unittest.cc
++++ b/chrome/browser/stainless_search/search_unittest.cc
+@@ -579,6 +579,7 @@ TEST(StainlessSearchTorTest, LeavesNoOtherWayOut) {
+   params->initial_proxy_config = net::ProxyConfigWithAnnotation::CreateDirect();
+   UseOnlyTor(net::HostPortPair("127.0.0.1", 9050), *params);
+   EXPECT_FALSE(params->proxy_config_client_receiver);
++  EXPECT_TRUE(params->stainless_uses_tor);
+   EXPECT_FALSE(params->http_cache_enabled);
+   ASSERT_TRUE(params->initial_proxy_config);
+   const auto& rules = params->initial_proxy_config->value().proxy_rules();
+diff --git a/chrome/browser/stainless_search/tor.cc b/chrome/browser/stainless_search/tor.cc
+index 235b93a0e13f225bad05e921f063751d0e0023b1..1e6aa6ad7112c8b3de84f5268594902983effa82 100644
+--- a/chrome/browser/stainless_search/tor.cc
++++ b/chrome/browser/stainless_search/tor.cc
+@@ -78,6 +78,7 @@ void UseOnlyTor(const net::HostPortPair& tor,
+   config.proxy_rules().bypass_rules.AddRulesToSubtractImplicit();
+   params.initial_proxy_config =
+       net::ProxyConfigWithAnnotation(config, kTrafficAnnotation);
++  params.stainless_uses_tor = true;
+   // Changes of the profile's own proxy must not replace it.
+   params.proxy_config_client_receiver.reset();
+   params.proxy_config_poller_client.reset();
+diff --git a/components/error_page/common/localized_error.cc b/components/error_page/common/localized_error.cc
+index 1eada576cecbfc655153c38e7007a59be1c94541..e406c55bd249403697ac189cd83a84a8e42af0cf 100644
+--- a/components/error_page/common/localized_error.cc
++++ b/components/error_page/common/localized_error.cc
+@@ -1049,6 +1049,14 @@ LocalizedError::PageState LocalizedError::GetPageState(
+       error_domain, error_code, is_secure_dns_network_error, is_post);
+   if (error_map)
+     options = *error_map;
++  // See NetworkContext::IsOnionWithoutTor().
++  if (error_domain == Error::kNetErrorDomain &&
++      error_code == net::ERR_BLOCKED_BY_CLIENT &&
++      failed_url.DomainIs("onion")) {
++    options.heading_resource_id = IDS_ERRORPAGES_HEADING_STAINLESS_ONION;
++    options.summary_resource_id = IDS_ERRORPAGES_SUMMARY_STAINLESS_ONION;
++    options.buttons = SHOW_NO_BUTTONS;
++  }
+ 
+   // If we got "access denied" but the url was a file URL, then we say it was a
+   // file instead of just using the "not available" default message. Just adding
+diff --git a/components/error_page_strings.grdp b/components/error_page_strings.grdp
+index ac1c880a2735401627a289dd693aa3010478ca4d..1aa6b112e355db2661e836a0d656a5450b535f20 100644
+--- a/components/error_page_strings.grdp
++++ b/components/error_page_strings.grdp
+@@ -186,6 +186,12 @@
+   <message name="IDS_ERRORPAGES_SUMMARY_STAINLESS_VPN" desc="Summary of the error page if the profile's own VPN is turned on but does not run." translateable="false">
+     This profile loads pages only through your VPN. The page tries again by itself. To see what is wrong or to turn the VPN off, open Settings &gt; System &gt; VPN for this profile.
+   </message>
++  <message name="IDS_ERRORPAGES_HEADING_STAINLESS_ONION" desc="Title of the error page for an address that ends in .onion, which only the Tor network knows." translateable="false">
++    This address works only through Tor
++  </message>
++  <message name="IDS_ERRORPAGES_SUMMARY_STAINLESS_ONION" desc="Summary of the error page for an address that ends in .onion, which only the Tor network knows." translateable="false">
++    Stainless did not look it up, because that would show others on the network which address you wanted. You can open it in Tor Browser.
++  </message>
+   <message name="IDS_ERRORPAGES_SUMMARY_TUNNEL_CONNECTION_FAILED" desc="Summary in the error page when establishing a tunnel connection through the proxy server failed.">
+     The proxy server couldn’t establish a secure connection.
+   </message>
+diff --git a/components/omnibox/browser/autocomplete_input.cc b/components/omnibox/browser/autocomplete_input.cc
+index e422186c384592441a8ebe9500b908104519c827..c371edb92af4411b15aea20ab9d605a470b16e3b 100644
+--- a/components/omnibox/browser/autocomplete_input.cc
++++ b/components/omnibox/browser/autocomplete_input.cc
+@@ -549,8 +549,9 @@ metrics::OmniboxInputType AutocompleteInput::Parse(
+   // .local is used for Multicast DNS in https://www.rfc-editor.org/rfc/rfc6762.
+   // .internal is reserved from delegation for private-use applications; see
+   // https://www.icann.org/en/board-activities-and-meetings/materials/approved-resolutions-special-meeting-of-the-icann-board-29-07-2024-en
++  // .onion is only known to Tor (RFC 7686). A search would send it away.
+   for (const std::string_view domain :
+-       {"example", "test", "local", "internal"}) {
++       {"example", "test", "local", "internal", "onion"}) {
+     // The +1 accounts for a possible trailing period.
+     if (canonicalized_url->DomainIs(domain) &&
+         (canonicalized_url->GetHost().length() > (domain.length() + 1))) {
+diff --git a/components/omnibox/browser/autocomplete_input_unittest.cc b/components/omnibox/browser/autocomplete_input_unittest.cc
+index f9b522e425b3f65a3f8c4f0585e1d14ddcfa29f8..4532498afa7c1b474f8f85738153f027ff96d156 100644
+--- a/components/omnibox/browser/autocomplete_input_unittest.cc
++++ b/components/omnibox/browser/autocomplete_input_unittest.cc
+@@ -229,6 +229,10 @@ TEST(AutocompleteInputTest, InputType) {
+       {u"foo internal", metrics::OmniboxInputType::QUERY},
+       {u"internal", metrics::OmniboxInputType::UNKNOWN},
+       {u".internal", metrics::OmniboxInputType::UNKNOWN},
++      {u"foo.onion", metrics::OmniboxInputType::URL},
++      {u"foo.onion/path", metrics::OmniboxInputType::URL},
++      {u"foo onion", metrics::OmniboxInputType::QUERY},
++      {u"onion", metrics::OmniboxInputType::UNKNOWN},
+   });
+ 
+   for (size_t i = 0; i < std::size(input_cases); ++i) {
+diff --git a/components/omnibox/browser/search_provider.cc b/components/omnibox/browser/search_provider.cc
+index 2e1cbc8c84d41f4776181d4b6192476363dc446e..051291fc6cc3d88d3dacfed0701236e159aa3744 100644
+--- a/components/omnibox/browser/search_provider.cc
++++ b/components/omnibox/browser/search_provider.cc
+@@ -848,6 +848,11 @@ bool SearchProvider::IsQueryPotentiallyPrivate() const {
+        (input_.type() == metrics::OmniboxInputType::URL)))
+     return true;
+ 
++  // The search engine has no use for addresses of onion services.
++  if (input_.canonicalized_url().DomainIs("onion")) {
++    return true;
++  }
++
+   // Don't send anything for https except the hostname.  Hostnames are OK
+   // because they are visible when the TCP connection is established, but the
+   // specific path may reveal private information.
+diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
+index d1c6c352985fea06867afb343e567e653d26822b..a638075a49d374cbd7e2c522137f04adcf60a376 100644
+--- a/net/dns/host_resolver_manager.cc
++++ b/net/dns/host_resolver_manager.cc
+@@ -121,6 +121,7 @@
+ #include "net/url_request/url_request_context.h"
+ #include "url/scheme_host_port.h"
+ #include "url/url_constants.h"
++#include "url/url_util.h"
+ 
+ #if BUILDFLAG(ENABLE_MDNS)
+ #include "net/dns/mdns_client_impl.h"
+@@ -946,6 +947,13 @@ HostCache::Entry HostResolverManager::ResolveLocally(
+     }
+   }
+ 
++  // Only Tor knows names of onion services. Asking DNS or the local network
++  // would tell others which one the user wanted (RFC 7686).
++  if (url::DomainIs(base::ToLowerASCII(job_key.host.GetHostname()), "onion")) {
++    return HostCache::Entry(ERR_NAME_NOT_RESOLVED,
++                            HostCache::Entry::SOURCE_UNKNOWN);
++  }
++
+   bool resolve_canonname = job_key.flags & HOST_RESOLVER_CANONNAME;
+   bool default_family_due_to_no_ipv6 =
+       job_key.flags & HOST_RESOLVER_DEFAULT_FAMILY_SET_DUE_TO_NO_IPV6;
+diff --git a/net/dns/host_resolver_manager_unittest.cc b/net/dns/host_resolver_manager_unittest.cc
+index 692738a6a4edac6e994024654a5d742d30a41e1e..3f3831b0565a16380dcb8bae7fadee5ec0260a73 100644
+--- a/net/dns/host_resolver_manager_unittest.cc
++++ b/net/dns/host_resolver_manager_unittest.cc
+@@ -1177,6 +1177,27 @@ TEST_F(HostResolverManagerTest, EmptyHost) {
+   response.ExpectNoResults();
+ }
+ 
++TEST_F(HostResolverManagerTest, OnionHostIsNotLookedUp) {
++  proc_->AddRuleForAllFamilies("onion.test", "192.0.2.1");
++  proc_->SignalMultiple(1u);
++  for (const char* host :
++       {"synthetic.onion", "www.synthetic.onion.", "SYNTHETIC.ONION"}) {
++    ResolveHostResponseHelper response(resolver_->CreateRequest(
++        HostPortPair(host, 80), NetworkAnonymizationKey(),
++        handles::kInvalidNetworkHandle, NetLogWithSource(), std::nullopt,
++        resolve_context_.get()));
++    EXPECT_THAT(response.result_error(), IsError(ERR_NAME_NOT_RESOLVED))
++        << host;
++  }
++  EXPECT_TRUE(proc_->GetCaptureList().empty());
++
++  ResolveHostResponseHelper other(resolver_->CreateRequest(
++      HostPortPair("onion.test", 80), NetworkAnonymizationKey(),
++      handles::kInvalidNetworkHandle, NetLogWithSource(), std::nullopt,
++      resolve_context_.get()));
++  EXPECT_THAT(other.result_error(), IsOk());
++}
++
+ TEST_F(HostResolverManagerTest, EmptyDotsHost) {
+   for (int i = 0; i < 16; ++i) {
+     ResolveHostResponseHelper response(resolver_->CreateRequest(
+diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
+index 5aa725003f468d4a2b52efeda5a02decd7b1504c..1065568c16ebb3a3439ae2813b9c333a9c38362d 100644
+--- a/services/network/BUILD.gn
++++ b/services/network/BUILD.gn
+@@ -471,6 +471,7 @@ if (is_linux || is_chromeos) {
+ source_set("stainless_unit_tests") {
+   testonly = true
+   sources = [
++    "network_context_stainless_onion_unittest.cc",
+     "network_context_stainless_vpn_unittest.cc",
+     "stainless_vpn_unittest.cc",
+   ]
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index 0c7b5a8d046deb157cfa57fba00533bf7c8ca820..8aa34b3159c6cdd3113cc1d650dcb09f6d73bc7d 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -2536,6 +2536,10 @@ const StainlessFirewall& NetworkContext::GetFirewall() const {
+   return network_delegate_ ? network_delegate_->firewall() : *no_rules;
+ }
+ 
++bool NetworkContext::IsOnionWithoutTor(const GURL& url) const {
++  return url.DomainIs("onion") && !(params_ && params_->stainless_uses_tor);
++}
++
+ void NetworkContext::SetStainlessVpn(mojom::StainlessVpnPtr vpn) {
+   if (!stainless_vpn_) {
+     // Only in tests with their own proxy resolution.
+@@ -2824,7 +2828,7 @@ void NetworkContext::CreateWebTransport(
+   }
+   // WebTransport does not report the address, so a rule that needs it blocks.
+   const auto blocked_for = [&](const std::string& site) {
+-    return !GetFirewall().Check(url, site).allowed ||
++    return IsOnionWithoutTor(url) || !GetFirewall().Check(url, site).allowed ||
+            GetFirewall().DependsOnAddress(url, site);
+   };
+   if (blocked_for(origin.host()) || blocked_for(GetFirewallSite(key))) {
+@@ -2883,6 +2887,7 @@ void NetworkContext::ResolveHost(
+            optional_parameters->network_restrictions_id.value(), *host,
+            network_anonymization_key));
+   const bool blocked_by_firewall =
++      IsOnionWithoutTor(url) ||
+       !GetFirewall()
+            .Check(url, GetFirewallSite(network_anonymization_key))
+            .allowed;
+@@ -3235,7 +3240,7 @@ void NetworkContext::PreconnectSockets(
+ 
+   // Only requests are checked in full, so with firewall rules nothing connects
+   // ahead of them.
+-  if (!GetFirewall().empty()) {
++  if (!GetFirewall().empty() || IsOnionWithoutTor(url)) {
+     return;
+   }
+ 
+diff --git a/services/network/network_context.h b/services/network/network_context.h
+index 0c24741fd05ed1a2a673b0781efe737c9e526e5b..5713866e71bd03e41c808b10b34b9b36e92533f6 100644
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -870,6 +870,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   // The user's own firewall rules.
+   const StainlessFirewall& GetFirewall() const;
+ 
++  // Whether `url` is of an onion service, and this context does not use Tor.
++  bool IsOnionWithoutTor(const GURL& url) const;
++
+   // The profile's own VPN.
+   bool IsVpnOn() const;
+   void AddVpnPassword();
+diff --git a/services/network/network_context_stainless_onion_unittest.cc b/services/network/network_context_stainless_onion_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..142cf4533dd0387810798f50300b5788f60a20f4
+--- /dev/null
++++ b/services/network/network_context_stainless_onion_unittest.cc
+@@ -0,0 +1,128 @@
++// Copyright 2026 Synctune Open
++
++#include <atomic>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "mojo/core/embedder/embedder.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "net/base/net_errors.h"
++#include "net/base/network_change_notifier.h"
++#include "net/http/http_status_code.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/test/embedded_test_server/embedded_test_server.h"
++#include "net/test/embedded_test_server/http_request.h"
++#include "net/test/embedded_test_server/http_response.h"
++#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
++#include "services/network/network_context.h"
++#include "services/network/network_service.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
++#include "services/network/test/fake_test_cert_verifier_params_factory.h"
++#include "services/network/test/test_utils.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace network {
++namespace {
++
++class StainlessOnionContextTest : public testing::Test {
++ protected:
++  static void SetUpTestSuite() { mojo::core::Init(); }
++
++  // A proxy that learns every name that is asked for.
++  void SetUp() override {
++    proxy_.RegisterRequestHandler(base::BindLambdaForTesting(
++        [&](const net::test_server::HttpRequest& request)
++            -> std::unique_ptr<net::test_server::HttpResponse> {
++          ++requests_;
++          auto response =
++              std::make_unique<net::test_server::BasicHttpResponse>();
++          if (request.relative_url == "/redirect") {
++            response->set_code(net::HTTP_FOUND);
++            response->AddCustomHeader("Location", "http://synthetic.onion/");
++          }
++          response->set_content("through the proxy");
++          return response;
++        }));
++    ASSERT_TRUE(proxy_.Start());
++  }
++
++  void Start(bool uses_tor) {
++    mojom::NetworkContextParamsPtr params =
++        CreateNetworkContextParamsForTesting();
++    params->cert_verifier_params =
++        FakeTestCertVerifierParamsFactory::GetCertVerifierParams();
++    net::ProxyConfig config;
++    config.proxy_rules().ParseFromString(proxy_.host_port_pair().ToString());
++    params->initial_proxy_config =
++        net::ProxyConfigWithAnnotation(config, TRAFFIC_ANNOTATION_FOR_TESTS);
++    params->stainless_uses_tor = uses_tor;
++    context_ = std::make_unique<NetworkContext>(
++        service_.get(), remote_.BindNewPipeAndPassReceiver(),
++        std::move(params));
++    auto factory_params = mojom::URLLoaderFactoryParams::New();
++    factory_params->process_id = OriginatingProcessId::browser();
++    factory_params->is_trusted = true;
++    context_->CreateURLLoaderFactory(factory_.BindNewPipeAndPassReceiver(),
++                                     std::move(factory_params));
++  }
++
++  int Load(const char* url) {
++    auto request = std::make_unique<ResourceRequest>();
++    request->url = GURL(url);
++    auto loader = SimpleURLLoader::Create(std::move(request),
++                                          TRAFFIC_ANNOTATION_FOR_TESTS);
++    base::test::TestFuture<std::optional<std::string>> body;
++    loader->DownloadToString(factory_.get(), body.GetCallback(), 1024);
++    EXPECT_TRUE(body.Wait());
++    return loader->NetError();
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::MainThreadType::IO};
++  std::unique_ptr<net::NetworkChangeNotifier> notifier_ =
++      net::NetworkChangeNotifier::CreateMockIfNeeded();
++  net::EmbeddedTestServer proxy_;
++  std::atomic<int> requests_ = 0;
++  std::unique_ptr<NetworkService> service_ = NetworkService::CreateForTesting();
++  mojo::Remote<mojom::NetworkContext> remote_;
++  std::unique_ptr<NetworkContext> context_;
++  mojo::Remote<mojom::URLLoaderFactory> factory_;
++};
++
++TEST_F(StainlessOnionContextTest, NoProxyLearnsTheName) {
++  Start(/*uses_tor=*/false);
++  for (const char* url :
++       {"http://synthetic.onion/", "http://www.SYNTHETIC.onion./path",
++        "https://synthetic.onion/", "http://synthetic.onion:8080/"}) {
++    EXPECT_EQ(Load(url), net::ERR_BLOCKED_BY_CLIENT) << url;
++  }
++  EXPECT_EQ(requests_, 0);
++  EXPECT_EQ(Load("http://onion.example/"), net::OK);
++  EXPECT_EQ(requests_, 1);
++}
++
++TEST_F(StainlessOnionContextTest, NoRedirectReachesOne) {
++  Start(/*uses_tor=*/false);
++  EXPECT_EQ(Load("http://site.example/redirect"), net::ERR_BLOCKED_BY_CLIENT);
++  EXPECT_EQ(requests_, 1);
++}
++
++TEST_F(StainlessOnionContextTest, OpensThroughTor) {
++  Start(/*uses_tor=*/true);
++  EXPECT_EQ(Load("http://synthetic.onion/"), net::OK);
++  EXPECT_EQ(Load("http://site.example/redirect"), net::OK);
++  EXPECT_EQ(requests_, 3);
++}
++
++}  // namespace
++}  // namespace network
+diff --git a/services/network/network_service_network_delegate.cc b/services/network/network_service_network_delegate.cc
+index 0812c650b8d8daf0c823c5238bc39180a23016c9..06b63679e11c3da933b759a214ce2b3b5ebfc22d 100644
+--- a/services/network/network_service_network_delegate.cc
++++ b/services/network/network_service_network_delegate.cc
+@@ -129,7 +129,8 @@ int NetworkServiceNetworkDelegate::OnBeforeURLRequest(
+     effective_url = &request->url();
+   }
+ 
+-  if (!firewall_.Check(*effective_url, GetFirewallSite(*request)).allowed) {
++  if (network_context_->IsOnionWithoutTor(*effective_url) ||
++      !firewall_.Check(*effective_url, GetFirewallSite(*request)).allowed) {
+     return net::ERR_BLOCKED_BY_CLIENT;
+   }
+ 
+diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
+index c7e10daee4508a02d90585263093b1ecc07c913a..35611927e4fe93aaf7fb035d679697409d5c185e 100644
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -393,6 +393,11 @@ struct NetworkContextParams {
+   // Null if the VPN is off.
+   StainlessVpn? stainless_vpn;
+ 
++  // Whether everything goes through Tor, the only network that knows .onion
++  // names. Without it, requests to them fail before any proxy or DNS server
++  // learns the name.
++  bool stainless_uses_tor = false;
++
+   // If true, requests initiated with referrers that don't match their referrer
+   // policy will fail.
+   bool validate_referrer_policy_on_initial_request = true;
