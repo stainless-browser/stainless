@@ -1,0 +1,2484 @@
+diff --git a/chrome/app/settings_strings.grdp b/chrome/app/settings_strings.grdp
+index 1d994703894654c12916c7da9595c3da3a0ce511..16d38739335a7339d942d45e53e144d3c0cbe168 100644
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -933,11 +933,11 @@
+     <message name="IDS_SETTINGS_STAINLESS_PAGE_THEME_BROWSER" desc="Menu entry: Stainless pages are dark or light like the rest of the browser." translateable="false">
+       Same as the browser
+     </message>
+-    <message name="IDS_SETTINGS_STAINLESS_DASHBOARD_LABEL" desc="Toggle that shows a dashboard on new tabs." translateable="false">
+-      Show a dashboard on new tabs
++    <message name="IDS_SETTINGS_STAINLESS_NEW_TAB_PAGE_LABEL" desc="Toggle that shows Stainless's own page on new tabs." translateable="false">
++      Use the Stainless page for new tabs
+     </message>
+-    <message name="IDS_SETTINGS_STAINLESS_DASHBOARD_SUB_LABEL" desc="Explains the new tab dashboard." translateable="false">
+-      New tabs show recently closed tabs, bookmarks, downloads and privacy settings instead of the search engine's page. It is made on this Mac and loads nothing from the internet.
++    <message name="IDS_SETTINGS_STAINLESS_NEW_TAB_PAGE_SUB_LABEL" desc="Explains the choice between Stainless's new tab page and that of the search engine." translateable="false">
++      It is made on this Mac and loads nothing from the internet. When this is off, new tabs open your search engine's page, and the search engine sees a request for each new tab.
+     </message>
+     <message name="IDS_SETTINGS_STAINLESS_LAZY_RESTORE_LABEL" desc="Toggle that loads restored background tabs only when they are selected." translateable="false">
+       Load restored tabs only when you select them
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index f7e2e8f033735fd68eae58dc647992aa19b3fdc7..79d6d256d78a2404e8e7b6e39e6bd5a12a2a22eb 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -359,7 +359,7 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+       settings_api::PrefType::kList;
+   (*s_allowlist)[::prefs::kStainlessLazyTabRestoration] =
+       settings_api::PrefType::kBoolean;
+-  (*s_allowlist)[::prefs::kStainlessNewTabDashboard] =
++  (*s_allowlist)[::prefs::kStainlessNewTabPage] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kStainlessPageTheme] =
+       settings_api::PrefType::kString;
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+index ff74fc16a9de6645464df2f6a9a325e9f9216469..e9335d06ba501874e93c03380283155179f3b6e0 100644
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -471,6 +471,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_blocker:custom_rules",
+       "//chrome/browser/stainless_local",
+       "//chrome/browser/stainless_search:core",
++      "//chrome/browser/stainless_new_tab",
+       "//chrome/browser/stainless_resources",
+       "//chrome/browser/stainless_site_compatibility",
+       "//chrome/browser/stainless_sync:settings",
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 14e19864b2911076542910ba5ffe18a69120078c..77ff99c53ca6b68a3ec9f7739af14ed3de70d43c 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -524,6 +524,7 @@
+ #include "chrome/browser/media/webrtc/system_media_capture_permissions_stats_mac.h"
+ #include "chrome/browser/stainless_blocker/custom_rules.h"
+ #include "chrome/browser/stainless_local/local_broker.h"
++#include "chrome/browser/stainless_new_tab/new_tab_prefs.h"
+ #include "chrome/browser/stainless_site_compatibility/site_compatibility.h"
+ #include "chrome/browser/stainless_resources/resource_controls.h"
+ #include "chrome/browser/stainless_search/search_prefs.h"
+@@ -2176,7 +2177,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   stainless::RegisterSiteCompatibilityProfilePrefs(registry);
+ #endif
+   registry->RegisterBooleanPref(prefs::kStainlessLazyTabRestoration, false);
+-  registry->RegisterBooleanPref(prefs::kStainlessNewTabDashboard, false);
++  stainless_new_tab::RegisterProfilePrefs(*registry);
+   registry->RegisterStringPref(prefs::kStainlessPageTheme, "dark");
+   stainless::RegisterResourceLimitProfilePrefs(registry);
+   // User prefs. Please keep this list alphabetized.
+@@ -2921,6 +2922,9 @@ void MigrateObsoleteProfilePrefs(PrefService* profile_prefs,
+   // active; obsolete per-account prefs are cleaned up internally within it.
+   SigninPrefs(*profile_prefs).MigrateObsoleteSigninPrefs();
+ 
++  // Added 01/2027.
++  stainless_new_tab::MigrateDashboardPref(*profile_prefs);
++
+   // Added 10/2025.
+   profile_prefs->ClearPref(kSessionRestoreTurnOffFromRestartInfoBarTimesShown);
+   profile_prefs->ClearPref(kSessionRestoreTurnOffFromSessionInfoBarTimesShown);
+diff --git a/chrome/browser/resources/new_tab_page_third_party/BUILD.gn b/chrome/browser/resources/new_tab_page_third_party/BUILD.gn
+index 04c9b82419f427373c855162b4650d765dff8b85..5b3b01a810e094eea3449ebeea81768b075aaec2 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/BUILD.gn
++++ b/chrome/browser/resources/new_tab_page_third_party/BUILD.gn
+@@ -9,8 +9,16 @@ assert(enable_webui_ntp)
+ 
+ build_webui("build") {
+   grd_prefix = "new_tab_page_third_party"
+-  static_files = [ "new_tab_page_third_party.html" ]
+-  ts_files = [ "new_tab_page_third_party.ts" ]
++  static_files = [
++    "new_tab_page_third_party.html",
++    "stainless_new_tab.css",
++    "stainless_new_tab.html",
++  ]
++  ts_files = [
++    "new_tab_page_third_party.ts",
++    "stainless_glass.ts",
++    "stainless_new_tab.ts",
++  ]
+ 
+   mojo_files_deps = [ "//chrome/browser/ui/webui/new_tab_page_third_party:mojo_bindings_ts__generator" ]
+   mojo_files = [ "$root_gen_dir/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom-webui.ts" ]
+diff --git a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
+index 4532d69fffe3fe416e40a33c243aa65416ef1122..1044c32c43b49e04f30668cd3de0f022a5d013f5 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
++++ b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
+@@ -46,103 +46,11 @@
+       html[has-custom-background] cr-most-visited {
+         --most-visited-text-shadow: 0 0 16px rgba(0, 0, 0, .3);
+       }
+-
+-      body.with-dashboard {
+-        box-sizing: border-box;
+-        flex-direction: column;
+-        gap: 32px;
+-        height: auto;
+-        justify-content: flex-start;
+-        min-height: 100vh;
+-        padding: 48px 24px;
+-      }
+-
+-      #dashboard {
+-        color: var(--ntp-theme-text-color);
+-        display: grid;
+-        gap: 24px;
+-        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+-        max-width: 960px;
+-        width: 100%;
+-      }
+-
+-      #dashboard[hidden],
+-      #dashboard section[hidden] {
+-        display: none;
+-      }
+-
+-      #dashboard h2 {
+-        font-size: 14px;
+-        font-weight: 500;
+-        margin: 0 0 8px;
+-      }
+-
+-      #dashboard ul {
+-        list-style: none;
+-        margin: 0;
+-        padding: 0;
+-      }
+-
+-      #dashboard li {
+-        line-height: 24px;
+-        overflow: hidden;
+-        text-overflow: ellipsis;
+-        white-space: nowrap;
+-      }
+-
+-      #dashboard a {
+-        color: inherit;
+-      }
+-
+-      #dashboard footer {
+-        display: flex;
+-        gap: 12px;
+-        grid-column: 1 / -1;
+-      }
+-
+-      #dashboard button {
+-        background: none;
+-        border: 1px solid currentColor;
+-        border-radius: 16px;
+-        color: inherit;
+-        font: inherit;
+-        padding: 6px 14px;
+-      }
+     </style>
+   </head>
+   <body>
+     <script type="module" src="strings.m.js"></script>
+     <cr-most-visited></cr-most-visited>
+-    <main id="dashboard" aria-label="Dashboard" hidden>
+-      <section id="closed-tabs" aria-labelledby="closed-tabs-title">
+-        <h2 id="closed-tabs-title">Recently closed</h2>
+-        <ul></ul>
+-      </section>
+-      <section id="bookmarks" aria-labelledby="bookmarks-title">
+-        <h2 id="bookmarks-title">Bookmarks</h2>
+-        <ul></ul>
+-      </section>
+-      <section id="downloads" aria-labelledby="downloads-title">
+-        <h2 id="downloads-title">
+-          <a href="chrome://downloads/">Downloads</a>
+-        </h2>
+-        <ul></ul>
+-      </section>
+-      <section id="privacy" aria-labelledby="privacy-title">
+-        <h2 id="privacy-title">
+-          <a href="chrome://settings/privacy">Privacy</a>
+-        </h2>
+-        <ul></ul>
+-      </section>
+-      <section id="tabs" aria-labelledby="tabs-title">
+-        <h2 id="tabs-title">This window</h2>
+-        <ul></ul>
+-      </section>
+-      <footer>
+-        <button id="open-resources" type="button">Resource overview</button>
+-        <button id="turn-off" type="button">Turn off dashboard</button>
+-      </footer>
+-    </main>
+     <script type="module" src="new_tab_page_third_party.js"></script>
+     <link rel="stylesheet" href="chrome://resources/css/text_defaults_md.css">
+   </body>
+diff --git a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
+index 896055480e0ba58faae15591fc2aa7303b97be19..8cfc7a0c15783a51ce4fcc9fc34895a2b6baebff 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
++++ b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
+@@ -7,8 +7,7 @@ import 'chrome://resources/cr_components/most_visited/most_visited.js';
+ import {assert} from 'chrome://resources/js/assert.js';
+ import {skColorToRgba} from 'chrome://resources/js/color_utils.js';
+ 
+-import type {Dashboard, DashboardLink} from './new_tab_page_third_party.mojom-webui.js';
+-import {browserProxyFactory, DashboardDownloadState, DashboardSecureDns} from './new_tab_page_third_party.mojom-webui.js';
++import {browserProxyFactory} from './new_tab_page_third_party.mojom-webui.js';
+ 
+ 
+ const {callbackRouter, handler} = browserProxyFactory.getInstance();
+@@ -31,85 +30,3 @@ callbackRouter.setTheme.addListener(theme => {
+   mostVisitedElement.theme = theme.mostVisited;
+ });
+ handler.updateTheme();
+-
+-const DOWNLOAD_STATES: Record<DashboardDownloadState, string> = {
+-  [DashboardDownloadState.kInProgress]: 'downloading',
+-  [DashboardDownloadState.kPaused]: 'paused',
+-  [DashboardDownloadState.kDone]: 'done',
+-  [DashboardDownloadState.kDeleted]: 'deleted',
+-  [DashboardDownloadState.kCancelled]: 'cancelled',
+-  [DashboardDownloadState.kFailed]: 'failed',
+-  [DashboardDownloadState.kNeedsReview]: 'needs your review',
+-};
+-
+-const SECURE_DNS: Record<DashboardSecureDns, string> = {
+-  [DashboardSecureDns.kOff]: 'off',
+-  [DashboardSecureDns.kAutomatic]: 'when available',
+-  [DashboardSecureDns.kSecure]: 'on',
+-};
+-
+-function element<T extends HTMLElement>(selector: string): T {
+-  const found = document.querySelector<T>(selector);
+-  assert(found);
+-  return found;
+-}
+-
+-// Fills a section, or hides it if it has nothing to show.
+-function fill(section: string, items: Array<string|HTMLElement>) {
+-  element(`#${section}`).hidden = items.length === 0;
+-  element(`#${section} ul`).replaceChildren(...items.map(item => {
+-    const row = document.createElement('li');
+-    row.append(item);
+-    row.title = row.textContent;
+-    return row;
+-  }));
+-}
+-
+-function link({title, url}: DashboardLink): HTMLElement {
+-  const anchor = document.createElement('a');
+-  anchor.textContent = title;
+-  anchor.href = url;
+-  return anchor;
+-}
+-
+-function show(dashboard: Dashboard|null) {
+-  element('#dashboard').hidden = !dashboard;
+-  document.body.classList.toggle('with-dashboard', !!dashboard);
+-  if (!dashboard) {
+-    return;
+-  }
+-  const {privacy} = dashboard;
+-  const onOff = (on: boolean) => on ? 'on' : 'off';
+-  fill('closed-tabs', dashboard.closedTabs.map(link));
+-  fill('bookmarks', dashboard.bookmarks.map(link));
+-  fill(
+-      'downloads',
+-      dashboard.downloads.map(
+-          ({fileName, state}) => `${fileName}: ${DOWNLOAD_STATES[state]}`));
+-  fill('privacy', [
+-    `Ad and tracker blocking: ${onOff(privacy.blocksAds)}`,
+-    `Dangerous site warnings: ${onOff(privacy.warnsAboutDangerousSites)}`,
+-    `Unencrypted site warnings: ${onOff(privacy.warnsAboutUnencryptedSites)}`,
+-    `Secure DNS: ${SECURE_DNS[privacy.secureDns]}`,
+-  ]);
+-  fill('tabs', [
+-    `Open tabs: ${dashboard.openTabs}`,
+-    `Sleeping tabs: ${dashboard.sleepingTabs}`,
+-  ]);
+-}
+-
+-async function updateDashboard() {
+-  show((await handler.getDashboard()).dashboard);
+-}
+-
+-callbackRouter.dashboardChanged.addListener(updateDashboard);
+-document.addEventListener('visibilitychange', () => {
+-  if (document.visibilityState === 'visible') {
+-    updateDashboard();
+-  }
+-});
+-element('#open-resources')
+-    .addEventListener('click', () => handler.openResourceOverview());
+-element('#turn-off')
+-    .addEventListener('click', () => handler.turnOffDashboard());
+-updateDashboard();
+diff --git a/chrome/browser/resources/new_tab_page_third_party/stainless_glass.ts b/chrome/browser/resources/new_tab_page_third_party/stainless_glass.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd109ce1b6ef5255eeb5ae6cfa6ef048ae605aca
+--- /dev/null
++++ b/chrome/browser/resources/new_tab_page_third_party/stainless_glass.ts
+@@ -0,0 +1,70 @@
++// Copyright 2026 Synctune Open
++
++const SVG = 'http://www.w3.org/2000/svg';
++// How far from the edge the glass bends, in CSS pixels, and how strongly.
++const EDGE = 24;
++const STRENGTH = 70;
++
++function filterElement(name: string, attributes: Record<string, string>) {
++  const element = document.createElementNS(SVG, name);
++  for (const [key, value] of Object.entries(attributes)) {
++    element.setAttribute(key, value);
++  }
++  return element;
++}
++
++// An image that says for each pixel of a pill-shaped lens how far, and where
++// to, the picture behind it moves.
++function displacementMap(width: number, height: number): string {
++  const canvas = document.createElement('canvas');
++  canvas.width = width;
++  canvas.height = height;
++  const context = canvas.getContext('2d')!;
++  const image = context.createImageData(width, height);
++  const radius = height / 2;
++  for (let y = 0; y < height; y++) {
++    for (let x = 0; x < width; x++) {
++      const center = Math.min(Math.max(x, radius), width - radius);
++      const dx = x - center;
++      const dy = y - radius;
++      const distance = Math.hypot(dx, dy) || 1;
++      const bend = Math.max(0, 1 - (radius - distance) / EDGE) ** 2 * 127;
++      image.data.set(
++          [128 - dx / distance * bend, 128 - dy / distance * bend, 128, 255],
++          (y * width + x) * 4);
++    }
++  }
++  context.putImageData(image, 0, 0);
++  return canvas.toDataURL();
++}
++
++// Makes the edge of `element` bend what is behind it, like thick glass.
++export function bendEdge(element: HTMLElement, filters: SVGElement) {
++  const width = element.offsetWidth;
++  const height = element.offsetHeight;
++  if (!width || !height) {
++    return;
++  }
++  const area = {x: '0', y: '0', width: `${width}`, height: `${height}`};
++  const filter = filterElement('filter', {
++    ...area,
++    'id': 'lens',
++    'filterUnits': 'userSpaceOnUse',
++    'color-interpolation-filters': 'sRGB',
++  });
++  filter.append(
++      filterElement('feImage', {
++        ...area,
++        href: displacementMap(width, height),
++        result: 'map',
++      }),
++      filterElement('feDisplacementMap', {
++        in : 'SourceGraphic',
++        in2: 'map',
++        scale: `${STRENGTH}`,
++        xChannelSelector: 'R',
++        yChannelSelector: 'G',
++      }));
++  filters.replaceChildren(filter);
++  element.style.setProperty('--lens', 'url(#lens)');
++}
+diff --git a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..fad9c24e08d3dbd155c8b73763439e70cd6f58fd
+--- /dev/null
++++ b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css
+@@ -0,0 +1,501 @@
++/* Copyright 2026 Synctune Open */
++
++:root {
++  color-scheme: dark;
++  --ink: light-dark(#10151a, #f3f6f8);
++  --muted: light-dark(#3a444e, #c3ccd5);
++  /* For text on the wallpaper itself. */
++  --bare: light-dark(#2b343c, #dfe6eb);
++  --glass: light-dark(rgb(255 255 255 / 46%), rgb(28 33 39 / 42%));
++  --glass-strong: light-dark(rgb(250 252 253 / 82%), rgb(20 24 29 / 74%));
++  --solid: light-dark(#fff, #171b20);
++  --field: light-dark(rgb(255 255 255 / 40%), rgb(255 255 255 / 7%));
++  --hover: light-dark(rgb(255 255 255 / 55%), rgb(255 255 255 / 11%));
++  --rim: light-dark(rgb(255 255 255 / 95%), rgb(255 255 255 / 34%));
++  --rim-low: light-dark(rgb(255 255 255 / 45%), rgb(255 255 255 / 9%));
++  --rule: light-dark(rgb(16 21 26 / 14%), rgb(255 255 255 / 13%));
++  --thumb: light-dark(rgb(255 255 255 / 78%), rgb(255 255 255 / 17%));
++  --shade: 0 18px 48px light-dark(rgb(35 60 75 / 20%), rgb(0 0 0 / 42%)),
++      0 2px 8px light-dark(rgb(35 60 75 / 12%), rgb(0 0 0 / 30%));
++  --accent: light-dark(#0b6870, #5fd4dc);
++  --accent-ink: light-dark(#fff, #06191b);
++  --focus: light-dark(#0b6870, #8beaf0);
++  --wall: light-dark(#dfe6eb, #0a0d10);
++  --teal-dark: light-dark(#bfe3e6, #14343a);
++  --teal-light: light-dark(#7fd3d9, #2fa9b3);
++  --steel-light: light-dark(#fff, #7f8b96);
++  --steel-dark: light-dark(#c4ced7, #1a2129);
++  background: var(--wall);
++  font: 15px/1.5 system-ui, sans-serif;
++}
++
++:root[data-theme=light] {
++  color-scheme: light;
++}
++
++:root[data-theme=browser] {
++  color-scheme: light dark;
++}
++
++* {
++  box-sizing: border-box;
++}
++
++[hidden] {
++  display: none !important;
++}
++
++body {
++  color: var(--ink);
++  margin: 0;
++  min-height: 100vh;
++}
++
++button,
++input {
++  color: inherit;
++  font: inherit;
++}
++
++:focus-visible {
++  outline: 3px solid var(--focus);
++  outline-offset: 2px;
++}
++
++h2 {
++  font-size: .95rem;
++  font-weight: 650;
++  margin: 0 0 .4rem;
++}
++
++ul {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++}
++
++/* The logo's steel and teal ribbons, behind the glass. */
++#wall {
++  height: 100%;
++  inset: 0;
++  position: fixed;
++  width: 100%;
++  z-index: -1;
++}
++
++.teal-light {
++  stop-color: var(--teal-light);
++}
++
++.teal-dark {
++  stop-color: var(--teal-dark);
++}
++
++.steel-light {
++  stop-color: var(--steel-light);
++}
++
++.steel-dark {
++  stop-color: var(--steel-dark);
++}
++
++.glow {
++  opacity: .7;
++}
++
++.glass {
++  backdrop-filter: blur(14px) saturate(1.7);
++  background: var(--glass);
++  border: 0;
++  border-radius: 26px;
++  box-shadow: var(--shade);
++  position: relative;
++}
++
++/* Light on the rim. */
++.glass::before {
++  background: linear-gradient(145deg, var(--rim), var(--rim-low) 32%,
++      transparent 52%, var(--rim-low) 72%, var(--rim));
++  border-radius: inherit;
++  content: '';
++  inset: 0;
++  mask: linear-gradient(#000 0 0) content-box exclude,
++      linear-gradient(#000 0 0);
++  padding: 1.2px;
++  pointer-events: none;
++  position: absolute;
++}
++
++main {
++  margin: 0 auto;
++  max-width: 49rem;
++  padding: clamp(2rem, 19vh, 11rem) 1.25rem 6rem;
++}
++
++#notice button,
++#panel button {
++  background: var(--field);
++  border: 1px solid var(--rule);
++  border-radius: 99px;
++  cursor: pointer;
++  font-weight: 600;
++  padding: .45rem 1.05rem;
++}
++
++#notice button:hover,
++#panel button:hover {
++  background: var(--hover);
++}
++
++#notice {
++  align-items: center;
++  background: var(--glass-strong);
++  display: flex;
++  flex-wrap: wrap;
++  gap: .7rem .6rem;
++  margin: 1.25rem auto 0;
++  max-width: 46.5rem;
++  padding: 1rem 1.25rem;
++  width: calc(100% - 2.5rem);
++}
++
++#notice p {
++  flex: 1 1 100%;
++  margin: 0;
++}
++
++#kinds {
++  border-radius: 99px;
++  display: flex;
++  flex-wrap: wrap;
++  justify-content: center;
++  margin: 0 auto 1rem;
++  max-width: 100%;
++  padding: 5px;
++  width: fit-content;
++}
++
++#kinds label {
++  border-radius: 99px;
++  color: var(--muted);
++  cursor: pointer;
++  font-weight: 560;
++  padding: .42rem 1rem;
++  position: relative;
++  transition: color .2s;
++}
++
++#kinds label:hover,
++#kinds label:has(:checked) {
++  color: var(--ink);
++}
++
++#kinds label:has(:focus-visible) {
++  outline: 3px solid var(--focus);
++  outline-offset: -1px;
++}
++
++#kinds input {
++  cursor: pointer;
++  inset: 0;
++  margin: 0;
++  opacity: 0;
++  position: absolute;
++}
++
++/* Slides to the chosen search. */
++#thumb {
++  background: var(--thumb);
++  border-radius: 99px;
++  box-shadow: inset 0 1px 0 var(--rim), inset 0 -1px 0 var(--rim-low),
++      0 3px 10px rgb(0 0 0 / 22%);
++  position: absolute;
++  transition: left .42s cubic-bezier(.3, 1.35, .5, 1), top .3s,
++      width .42s cubic-bezier(.3, 1.35, .5, 1);
++}
++
++#bar {
++  align-items: center;
++  /* --lens bends what is behind the edge; see stainless_glass.ts. */
++  backdrop-filter: var(--lens,) blur(3px) saturate(1.6);
++  border-radius: 99px;
++  display: flex;
++  padding: 7px;
++  transition: box-shadow .25s;
++}
++
++#bar:has(input:focus-visible) {
++  box-shadow: var(--shade), 0 0 0 2.5px var(--focus),
++      0 0 44px color-mix(in srgb, var(--focus) 26%, transparent);
++}
++
++#query {
++  background: none;
++  border: 0;
++  flex: 1;
++  font-size: 1.3rem;
++  letter-spacing: -.01em;
++  min-width: 0;
++  outline: 0;
++  padding-block: .85rem;
++  padding-inline: 1.5rem .6rem;
++}
++
++#query::placeholder {
++  color: var(--muted);
++  opacity: 1;
++}
++
++#bar button {
++  background: var(--accent);
++  border: 0;
++  border-radius: 50%;
++  box-shadow: inset 0 1px 0 rgb(255 255 255 / 55%),
++      inset 0 -6px 12px rgb(0 0 0 / 10%);
++  color: var(--accent-ink);
++  cursor: pointer;
++  display: grid;
++  height: 3.2rem;
++  place-items: center;
++  transition: transform .2s;
++  width: 3.2rem;
++}
++
++#bar button:hover {
++  transform: scale(1.06);
++}
++
++#bar button:active {
++  transform: scale(.95);
++}
++
++#where {
++  color: var(--bare);
++  margin: .8rem 0 0;
++  text-align: center;
++}
++
++#where b {
++  color: var(--ink);
++  font-weight: 650;
++}
++
++#shortcuts {
++  --most-visited-focus-shadow: 0 0 0 3px var(--focus);
++  --most-visited-icon-size: 54px;
++  --most-visited-text-color: var(--ink);
++  --most-visited-text-shadow: none;
++  --tile-background-color: var(--glass);
++  --tile-hover-color: transparent;
++  display: flex;
++  justify-content: center;
++  margin-top: 2rem;
++}
++
++#sections {
++  align-items: start;
++  display: grid;
++  gap: 1rem;
++  grid-template-columns: 1fr 1fr;
++  margin-top: 2.25rem;
++}
++
++#sections section {
++  min-width: 0;
++  padding: 1.1rem 1.3rem .8rem;
++}
++
++#sections li {
++  align-items: baseline;
++  border-top: 1px solid var(--rule);
++  display: flex;
++  gap: 1rem;
++  justify-content: space-between;
++  padding: .42rem 0;
++}
++
++#sections li > :first-child {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++#sections a {
++  color: var(--ink);
++  text-decoration: none;
++}
++
++#sections a:hover {
++  text-decoration: underline;
++}
++
++#sections small {
++  color: var(--muted);
++  white-space: nowrap;
++}
++
++#sections button {
++  background: none;
++  border: 0;
++  color: var(--accent);
++  cursor: pointer;
++  padding: .42rem 0;
++  text-decoration: underline;
++}
++
++#customize {
++  border-radius: 99px;
++  bottom: 1.25rem;
++  cursor: pointer;
++  font-weight: 600;
++  inset-inline-end: 1.25rem;
++  padding: .6rem 1.2rem;
++  position: fixed;
++}
++
++#panel {
++  backdrop-filter: blur(30px) saturate(1.8);
++  background: var(--glass-strong);
++  border-radius: 30px;
++  color: var(--ink);
++  height: auto;
++  inset: 1rem;
++  inset-inline-start: auto;
++  margin: 0;
++  max-height: none;
++  overflow: auto;
++  padding: 1.2rem 1.4rem 1.5rem;
++  position: fixed;
++  width: min(25rem, calc(100% - 2rem));
++}
++
++#panel[open] {
++  animation: panel-in .38s cubic-bezier(.25, 1.2, .5, 1);
++}
++
++@keyframes panel-in {
++  from {
++    opacity: 0;
++    transform: translateX(30px) scale(.97);
++  }
++}
++
++#panel header {
++  align-items: center;
++  display: flex;
++  justify-content: space-between;
++}
++
++#panel h1 {
++  font-size: 1.3rem;
++  letter-spacing: -.015em;
++  margin: 0;
++}
++
++#panel h2 {
++  margin-top: 1.6rem;
++}
++
++#panel li {
++  align-items: center;
++  border-top: 1px solid var(--rule);
++  display: flex;
++  gap: .4rem;
++  padding: .45rem 0;
++}
++
++#panel label {
++  align-items: center;
++  display: flex;
++  flex: 1;
++  gap: .6rem;
++}
++
++#panel input {
++  accent-color: var(--accent);
++  height: 1.1rem;
++  margin: 0;
++  width: 1.1rem;
++}
++
++#panel button.move {
++  border: 0;
++  height: 28px;
++  padding: 0;
++  width: 28px;
++}
++
++#panel button:disabled {
++  cursor: default;
++  opacity: .35;
++}
++
++#panel footer {
++  border-top: 1px solid var(--rule);
++  margin-top: 1.8rem;
++  padding-top: 1rem;
++}
++
++#panel footer p {
++  color: var(--muted);
++  font-size: 13px;
++  margin: .6rem 0 0;
++}
++
++#panel a {
++  color: var(--accent);
++}
++
++#status {
++  background: var(--glass-strong);
++  bottom: 1.25rem;
++  inset-inline-start: 50%;
++  margin: 0;
++  max-width: 92vw;
++  padding: .7rem 1.2rem;
++  position: fixed;
++  transform: translateX(-50%);
++}
++
++:root[dir=rtl] #status {
++  transform: translateX(50%);
++}
++
++@media (max-width: 640px) {
++  main {
++    padding-top: 2.5rem;
++  }
++
++  #sections {
++    grid-template-columns: 1fr;
++  }
++
++  #kinds {
++    border-radius: 26px;
++  }
++
++  #query {
++    font-size: 1.1rem;
++    padding-inline-start: 1.1rem;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  * {
++    animation: none !important;
++    transition: none !important;
++  }
++}
++
++@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
++  :root {
++    --glass: var(--solid);
++    --glass-strong: var(--solid);
++  }
++
++  .glass,
++  #bar,
++  #panel {
++    backdrop-filter: none;
++  }
++}
+diff --git a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.html b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6cca062081dc9a0ca1dae49591f7a3598aae428
+--- /dev/null
++++ b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.html
+@@ -0,0 +1,97 @@
++<!doctype html>
++<html dir="$i18n{textdirection}" lang="$i18n{language}"
++    data-theme="$i18n{stainlessTheme}">
++  <head>
++    <meta charset="utf-8">
++    <meta name="viewport" content="width=device-width">
++    <title>$i18n{title}</title>
++    <link rel="stylesheet" href="stainless_new_tab.css">
++  </head>
++  <body>
++    <script type="module" src="strings.m.js"></script>
++    <svg id="wall" aria-hidden="true" preserveAspectRatio="xMidYMid slice"
++        viewBox="0 0 1200 800">
++      <defs>
++        <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1">
++          <stop class="teal-light" offset="0"/>
++          <stop class="teal-dark" offset="1"/>
++        </linearGradient>
++        <linearGradient id="steel" x1="0" y1="0" x2="1" y2="0">
++          <stop class="steel-dark" offset="0"/>
++          <stop class="steel-light" offset=".45"/>
++          <stop class="steel-dark" offset="1"/>
++        </linearGradient>
++        <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
++          <feGaussianBlur stdDeviation="26"/>
++        </filter>
++        <filter id="sharp" x="-20%" y="-20%" width="140%" height="140%">
++          <feGaussianBlur stdDeviation="3"/>
++        </filter>
++      </defs>
++      <g filter="url(#soft)">
++        <path class="glow" d="M-100 860 520-60h330L230 860z" fill="url(#teal)"/>
++        <path d="M700 900 1330-40v520L1010 900z" fill="url(#teal)"
++            opacity=".5"/>
++      </g>
++      <g filter="url(#sharp)" fill="url(#steel)">
++        <path d="M330 860 940-60h46L376 860z" opacity=".55"/>
++        <path d="M60 860 670-60h16L76 860z" opacity=".5"/>
++        <path d="M430 860 1040-60h9L439 860z" opacity=".6"/>
++      </g>
++    </svg>
++    <svg width="0" height="0" aria-hidden="true">
++      <defs id="lenses"></defs>
++    </svg>
++
++    <section id="notice" class="glass" aria-labelledby="notice-text" hidden>
++      <p id="notice-text">This is the new Stainless tab page. It loads nothing
++        from the internet. Before, your search engine supplied this page.</p>
++      <button class="use-engine" type="button">Use my search engine's page
++        instead</button>
++      <button id="keep" type="button">Keep it</button>
++    </section>
++
++    <main>
++      <form id="search" role="search">
++        <div id="kinds" class="glass" role="radiogroup" aria-label="Search in">
++          <span id="thumb"></span>
++        </div>
++        <div id="bar" class="glass">
++          <input id="query" type="text" autocomplete="off" spellcheck="false"
++              aria-describedby="where" autofocus>
++          <button aria-label="Search">
++            <svg width="22" height="22" viewBox="0 0 22 22" fill="none"
++                stroke="currentColor" stroke-width="2.4" stroke-linecap="round"
++                aria-hidden="true">
++              <circle cx="9.5" cy="9.5" r="6"/>
++              <path d="m14.2 14.2 4.3 4.3"/>
++            </svg>
++          </button>
++        </div>
++        <p id="where">Press Enter to search <b id="site"></b></p>
++      </form>
++      <cr-most-visited id="shortcuts" hidden></cr-most-visited>
++      <div id="sections"></div>
++    </main>
++
++    <button id="customize" class="glass" type="button"
++        aria-haspopup="dialog">Customize</button>
++    <dialog id="panel" class="glass" aria-labelledby="panel-title">
++      <header>
++        <h1 id="panel-title">Customize</h1>
++        <button id="done" type="button">Done</button>
++      </header>
++      <h2>On the page</h2>
++      <ul id="section-list"></ul>
++      <footer>
++        <button class="use-engine" type="button">Use my search engine's page
++          instead</button>
++        <p>Your search engine then sees a request for every new tab. You can
++          come back in <a href="chrome://settings/appearance">Settings, under
++          Appearance</a>.</p>
++      </footer>
++    </dialog>
++    <p id="status" class="glass" role="status" hidden></p>
++    <script type="module" src="stainless_new_tab.js"></script>
++  </body>
++</html>
+diff --git a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1fbf9e1e22b9cfcff51d1c6f890cb69f3c973cf
+--- /dev/null
++++ b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
+@@ -0,0 +1,364 @@
++// Copyright 2026 Synctune Open
++
++import 'chrome://resources/cr_components/most_visited/most_visited.js';
++
++import {assert} from 'chrome://resources/js/assert.js';
++
++import type {Dashboard, DashboardLink, NewTabState} from './new_tab_page_third_party.mojom-webui.js';
++import {browserProxyFactory, DashboardDownloadState, DashboardSecureDns, NewTabSection, QuickSearchKind} from './new_tab_page_third_party.mojom-webui.js';
++import {bendEdge} from './stainless_glass.js';
++
++const {callbackRouter, handler} = browserProxyFactory.getInstance();
++
++const KINDS: Record<QuickSearchKind, {name: string, hint: string}> = {
++  [QuickSearchKind.kWeb]: {name: 'Web', hint: 'Search the web'},
++  [QuickSearchKind.kShopping]: {name: 'Shopping', hint: 'Search for a product'},
++  [QuickSearchKind.kWikipedia]: {name: 'Wikipedia', hint: 'Look something up'},
++  [QuickSearchKind.kYouTube]: {name: 'YouTube', hint: 'Search for a video'},
++  [QuickSearchKind.kImages]: {name: 'Images', hint: 'Search for a picture'},
++  [QuickSearchKind.kMaps]: {name: 'Maps', hint: 'Search for a place'},
++  [QuickSearchKind.kNews]: {name: 'News', hint: 'Search the news'},
++};
++
++const SECTIONS: Record<NewTabSection, string> = {
++  [NewTabSection.kShortcuts]: 'Shortcuts',
++  [NewTabSection.kClosedTabs]: 'Recently closed',
++  [NewTabSection.kBookmarks]: 'Bookmarks',
++  [NewTabSection.kDownloads]: 'Downloads',
++  [NewTabSection.kPrivacy]: 'Privacy',
++  [NewTabSection.kThisWindow]: 'This window',
++};
++
++const DOWNLOAD_STATES: Record<DashboardDownloadState, string> = {
++  [DashboardDownloadState.kInProgress]: 'Downloading',
++  [DashboardDownloadState.kPaused]: 'Paused',
++  [DashboardDownloadState.kDone]: 'Done',
++  [DashboardDownloadState.kDeleted]: 'Deleted',
++  [DashboardDownloadState.kCancelled]: 'Cancelled',
++  [DashboardDownloadState.kFailed]: 'Failed',
++  [DashboardDownloadState.kNeedsReview]: 'Needs your review',
++};
++
++const SECURE_DNS: Record<DashboardSecureDns, string> = {
++  [DashboardSecureDns.kOff]: 'Off',
++  [DashboardSecureDns.kAutomatic]: 'When available',
++  [DashboardSecureDns.kSecure]: 'On',
++};
++
++function find<T extends Element>(selector: string): T {
++  const found = document.querySelector<T>(selector);
++  assert(found);
++  return found;
++}
++
++function create<K extends keyof HTMLElementTagNameMap>(
++    name: K, properties: Partial<HTMLElementTagNameMap[K]> = {},
++    ...children: Array<string|Node>): HTMLElementTagNameMap[K] {
++  const element = Object.assign(document.createElement(name), properties);
++  element.append(...children);
++  return element;
++}
++
++const query = find<HTMLInputElement>('#query');
++const kinds = find<HTMLElement>('#kinds');
++const thumb = find<HTMLElement>('#thumb');
++const panel = find<HTMLDialogElement>('#panel');
++const bar = find<HTMLElement>('#bar');
++
++// Every new tab starts with the web.
++let chosen = QuickSearchKind.kWeb;
++let state: NewTabState = {searches: [], sections: [], showNotice: false};
++
++function moveThumb() {
++  const label = kinds.querySelector<HTMLElement>('label:has(:checked)');
++  if (label) {
++    thumb.style.left = `${label.offsetLeft}px`;
++    thumb.style.top = `${label.offsetTop}px`;
++    thumb.style.width = `${label.offsetWidth}px`;
++    thumb.style.height = `${label.offsetHeight}px`;
++  }
++}
++
++function choose(kind: QuickSearchKind) {
++  chosen = kind;
++  const search = state.searches.find(search => search.kind === kind);
++  query.placeholder = KINDS[kind].hint;
++  query.setAttribute('aria-label', KINDS[kind].hint);
++  find('#site').textContent = search?.site ?? '';
++  moveThumb();
++}
++
++function renderKinds() {
++  kinds.replaceChildren(thumb, ...state.searches.map(({kind}) => {
++    const input = create('input', {
++      type: 'radio',
++      name: 'kind',
++      value: `${kind}`,
++      checked: kind === chosen,
++      onchange: () => choose(kind),
++      // A click goes on to the words; arrow keys stay here.
++      onclick: event => {
++        if (event.detail) {
++          query.focus();
++        }
++      },
++    });
++    return create('label', {}, input, KINDS[kind].name);
++  }));
++  choose(chosen);
++}
++
++function card(
++    section: NewTabSection, address: string|null,
++    rows: Array<[string | HTMLElement, string]>): HTMLElement {
++  const title = SECTIONS[section];
++  const id = `section-${section}`;
++  return create(
++      'section', {className: 'glass', ariaLabel: title, id},
++      create('h2', {}, address ? create('a', {href: address}, title) : title),
++      create('ul', {}, ...rows.map(([name, note]) => {
++        const text = typeof name === 'string' ? create('span', {}, name) : name;
++        text.title = text.textContent;
++        return create('li', {}, text, create('small', {}, note));
++      })));
++}
++
++function links(items: DashboardLink[]): Array<[HTMLElement, string]> {
++  return items.map(({title, url}) => [create('a', {href: url}, title), '']);
++}
++
++function sectionCard(section: NewTabSection, dashboard: Dashboard): HTMLElement|
++    null {
++  const {privacy} = dashboard;
++  const onOff = (on: boolean) => on ? 'On' : 'Off';
++  switch (section) {
++    case NewTabSection.kClosedTabs:
++      return dashboard.closedTabs.length ?
++          card(section, null, links(dashboard.closedTabs)) :
++          null;
++    case NewTabSection.kBookmarks:
++      return dashboard.bookmarks.length ?
++          card(section, 'chrome://bookmarks/', links(dashboard.bookmarks)) :
++          null;
++    case NewTabSection.kDownloads:
++      return dashboard.downloads.length ?
++          card(
++              section, 'chrome://downloads/',
++              dashboard.downloads.map(
++                  ({fileName, state}) => [fileName, DOWNLOAD_STATES[state]])) :
++          null;
++    case NewTabSection.kPrivacy:
++      return card(section, 'chrome://settings/privacy', [
++        ['Ad and tracker blocking', onOff(privacy.blocksAds)],
++        ['Dangerous site warnings', onOff(privacy.warnsAboutDangerousSites)],
++        [
++          'Unencrypted site warnings',
++          onOff(privacy.warnsAboutUnencryptedSites),
++        ],
++        ['Secure DNS', SECURE_DNS[privacy.secureDns]],
++      ]);
++    case NewTabSection.kThisWindow: {
++      const shown = card(section, null, [
++        ['Open tabs', `${dashboard.openTabs}`],
++        ['Sleeping tabs', `${dashboard.sleepingTabs}`],
++      ]);
++      shown.append(create(
++          'button', {
++            type: 'button',
++            id: 'open-resources',
++            onclick: () => handler.openResourceOverview(),
++          },
++          'Resource overview'));
++      return shown;
++    }
++    default:
++      return null;
++  }
++}
++
++async function renderSections() {
++  const asked = state.sections;
++  find<HTMLElement>('#shortcuts').hidden =
++      !state.sections.includes(NewTabSection.kShortcuts);
++  const shown =
++      state.sections.filter(section => section !== NewTabSection.kShortcuts);
++  // Nothing is collected that the page does not show.
++  const cards = shown.length ?
++      await handler.getDashboard().then(
++          ({dashboard}) =>
++              shown.map(section => sectionCard(section, dashboard))) :
++      [];
++  // The user may have changed the sections in the meantime.
++  if (state.sections === asked) {
++    find('#sections').replaceChildren(...cards.filter(card => !!card));
++  }
++}
++
++// The shown sections in their order, then the hidden ones.
++function renderSectionList() {
++  const all = Object.keys(SECTIONS).map(Number) as NewTabSection[];
++  const hidden = all.filter(section => !state.sections.includes(section));
++  find('#section-list')
++      .replaceChildren(...[...state.sections, ...hidden].map(section => {
++        const name = SECTIONS[section];
++        const index = state.sections.indexOf(section);
++        const checkbox = create('input', {
++          type: 'checkbox',
++          checked: index >= 0,
++          onchange: () => save(
++              checkbox.checked ?
++                  [...state.sections, section] :
++                  state.sections.filter(other => other !== section),
++              section, 'input'),
++        });
++        const row = create('li', {}, create('label', {}, checkbox, name));
++        // Shortcuts are always first on the page.
++        if (index >= 0 && section !== NewTabSection.kShortcuts) {
++          row.append(...([[-1, 'up', '\u2191'], [1, 'down', '\u2193']] as const)
++                         .map(([step, word, arrow]) => {
++                           const next = state.sections[index + step];
++                           return create(
++                               'button', {
++                                 type: 'button',
++                                 className: `move ${word}`,
++                                 ariaLabel: `Move ${name} ${word}`,
++                                 disabled: next === undefined ||
++                                     next === NewTabSection.kShortcuts,
++                                 onclick: () => {
++                                   const moved = [...state.sections];
++                                   moved[index] = next!;
++                                   moved[index + step] = section;
++                                   save(moved, section, `.${word}`);
++                                 },
++                               },
++                               arrow);
++                         }));
++        }
++        row.dataset['section'] = `${section}`;
++        return row;
++      }));
++}
++
++function save(
++    sections: NewTabSection[], changed: NewTabSection, control: string) {
++  // Shortcuts have their own place, so they stay out of the order.
++  sections.sort(
++      (a, b) => Number(b === NewTabSection.kShortcuts) -
++          Number(a === NewTabSection.kShortcuts));
++  state = {...state, sections};
++  handler.setSections(sections);
++  render();
++  const row = find(`[data-section="${changed}"]`);
++  const same = row.querySelector<HTMLButtonElement>(control);
++  // At the end of the list the used button is off, so the other one gets it.
++  (same && !same.disabled ?
++       same :
++       row.querySelector<HTMLElement>('button:not(:disabled)') ??
++           row.querySelector<HTMLElement>('input'))
++      ?.focus();
++}
++
++function render() {
++  find<HTMLElement>('#notice').hidden = !state.showNotice;
++  renderKinds();
++  renderSectionList();
++  renderSections();
++}
++
++async function update() {
++  const {state: current} = await handler.getNewTabState();
++  // Drawing again would take the focus from the control that made the change.
++  if (JSON.stringify(current) !== JSON.stringify(state)) {
++    state = current;
++    render();
++  }
++}
++
++function search(event: MouseEvent|KeyboardEvent, middleButton: boolean) {
++  event.preventDefault();
++  if (!query.value.trim()) {
++    query.focus();
++    return;
++  }
++  handler.search(chosen, query.value, {
++    middleButton,
++    altKey: event.altKey,
++    ctrlKey: event.ctrlKey,
++    metaKey: event.metaKey,
++    shiftKey: event.shiftKey,
++  });
++}
++
++query.addEventListener('keydown', event => {
++  // Enter also ends the choice of a word in an input method.
++  if (event.key === 'Enter' && !event.isComposing) {
++    search(event, false);
++  }
++});
++const searchButton = find<HTMLButtonElement>('#bar button');
++searchButton.addEventListener('click', event => search(event, false));
++searchButton.addEventListener('auxclick', event => {
++  if (event.button === 1) {
++    search(event, true);
++  }
++});
++find('#search').addEventListener('submit', event => event.preventDefault());
++
++find('#customize').addEventListener('click', () => panel.showModal());
++find('#done').addEventListener('click', () => panel.close());
++// A click beside the panel closes it.
++panel.addEventListener('click', event => {
++  const {left, right, top, bottom} = panel.getBoundingClientRect();
++  // A click made with the keyboard has no place.
++  if (event.detail &&
++      (event.clientX < left || event.clientX > right || event.clientY < top ||
++       event.clientY > bottom)) {
++    panel.close();
++  }
++});
++function hideNotice() {
++  state = {...state, showNotice: false};
++  find<HTMLElement>('#notice').hidden = true;
++}
++
++find('#keep').addEventListener('click', () => {
++  handler.dismissNotice();
++  hideNotice();
++  query.focus();
++});
++for (const button of document.querySelectorAll('.use-engine')) {
++  button.addEventListener('click', () => {
++    handler.useSearchEnginePage();
++    panel.close();
++    hideNotice();
++    const status = find<HTMLElement>('#status');
++    status.hidden = false;
++    status.textContent = 'New tabs open your search engine\'s page from now ' +
++        'on. You can come back in Settings, under Appearance.';
++  });
++}
++
++const tiles = new CSSStyleSheet();
++tiles.replaceSync(`
++  .tile-icon { border-radius: 17px;
++    box-shadow: inset 0 1px 0 var(--rim), inset 0 0 0 1px var(--rim-low),
++        var(--shade);
++    transition: transform .25s cubic-bezier(.3, 1.5, .5, 1); }
++  .tile:hover .tile-icon { transform: translateY(-3px) scale(1.05); }
++  @media (prefers-reduced-motion: reduce) {
++    .tile-icon { transition: none; }
++  }`);
++find('#shortcuts').shadowRoot?.adoptedStyleSheets.push(tiles);
++
++new ResizeObserver(() => {
++  bendEdge(bar, find('#lenses'));
++  moveThumb();
++}).observe(bar);
++callbackRouter.newTabStateChanged.addListener(update);
++callbackRouter.dashboardChanged.addListener(renderSections);
++document.addEventListener('visibilitychange', () => {
++  if (document.visibilityState === 'visible') {
++    renderSections();
++  }
++});
++update();
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+index 12989b9b0191362d23aa6ac47a4242854c1d8aeb..b8815e9c5488c03af7fce1761f0e5ff2614eba1e 100644
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -91,10 +91,10 @@ export function getHtml(this: SettingsAppearancePageElement) {
+           .menuOptions="${this.stainlessPageThemeOptions_}">
+       </settings-dropdown-menu>
+     </div>
+-    <settings-toggle-button id="stainlessNewTabDashboard" class="hr"
+-        pref-key="stainless.new_tab_dashboard"
+-        label="$i18n{stainlessDashboard}"
+-        sub-label="$i18n{stainlessDashboardSubLabel}">
++    <settings-toggle-button id="stainlessNewTabPage" class="hr"
++        pref-key="stainless.new_tab.own_page"
++        label="$i18n{stainlessNewTabPage}"
++        sub-label="$i18n{stainlessNewTabPageSubLabel}">
+     </settings-toggle-button>
+     <settings-toggle-button elide-label class="hr"
+         ?hidden="${!this.pageVisibility_.homeButton}"
+diff --git a/chrome/browser/search/search.cc b/chrome/browser/search/search.cc
+index 38e00abc5e25aec3cb735b1e3013159ede25d119..c802c498e2c3ba005eef22a7b89eee936c7b99db 100644
+--- a/chrome/browser/search/search.cc
++++ b/chrome/browser/search/search.cc
+@@ -176,9 +176,8 @@ struct NewTabURLDetails {
+       return NewTabURLDetails(GURL(), NEW_TAB_URL_INCOGNITO);
+     }
+ 
+-    // The dashboard is on the browser's own page, whichever search engine is
+-    // used.
+-    if (profile->GetPrefs()->GetBoolean(prefs::kStainlessNewTabDashboard)) {
++    // Whichever search engine is used.
++    if (profile->GetPrefs()->GetBoolean(prefs::kStainlessNewTabPage)) {
+       return NewTabURLDetails(GURL(chrome::kChromeUINewTabPageThirdPartyURL),
+                               NEW_TAB_URL_VALID);
+     }
+diff --git a/chrome/browser/stainless_dashboard/BUILD.gn b/chrome/browser/stainless_dashboard/BUILD.gn
+index 6ad916cf136a3c96d41c5f67e8640fb642337148..775e79aa276cda3e94d2df2ec202fcb7c78e60a8 100644
+--- a/chrome/browser/stainless_dashboard/BUILD.gn
++++ b/chrome/browser/stainless_dashboard/BUILD.gn
+@@ -29,7 +29,6 @@ source_set("unit_tests") {
+     ":stainless_dashboard",
+     "//base",
+     "//chrome/browser/profiles:profile",
+-    "//chrome/browser/search",
+     "//chrome/browser/stainless_threats:prefs",
+     "//chrome/common:constants",
+     "//chrome/test:test_support",
+diff --git a/chrome/browser/stainless_dashboard/dashboard_unittest.cc b/chrome/browser/stainless_dashboard/dashboard_unittest.cc
+index bc02fdb2772f5b794f7756d34fc43897bb5dcce3..afd1acae6b331276a08ae88992aa5496226010a0 100644
+--- a/chrome/browser/stainless_dashboard/dashboard_unittest.cc
++++ b/chrome/browser/stainless_dashboard/dashboard_unittest.cc
+@@ -10,11 +10,9 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+-#include "chrome/browser/search/search.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/stainless_pref_names.h"
+-#include "chrome/common/webui_url_constants.h"
+ #include "chrome/test/base/testing_profile.h"
+ #include "components/bookmarks/browser/bookmark_model.h"
+ #include "components/bookmarks/test/test_bookmark_client.h"
+@@ -150,16 +148,5 @@ TEST_F(StainlessDashboardProfileTest, PrivacyFollowsTheSettings) {
+   EXPECT_EQ(privacy->secure_dns, DashboardSecureDns::kOff);
+ }
+ 
+-TEST_F(StainlessDashboardProfileTest, NewTabsOpenTheBrowsersOwnPage) {
+-  EXPECT_FALSE(
+-      profile_.GetPrefs()->GetBoolean(prefs::kStainlessNewTabDashboard));
+-  profile_.GetPrefs()->SetBoolean(prefs::kStainlessNewTabDashboard, true);
+-  EXPECT_EQ(search::GetNewTabPageURL(&profile_),
+-            GURL(chrome::kChromeUINewTabPageThirdPartyURL));
+-  EXPECT_NE(search::GetNewTabPageURL(
+-                profile_.GetPrimaryOTRProfile(/*create_if_needed=*/true)),
+-            GURL(chrome::kChromeUINewTabPageThirdPartyURL));
+-}
+-
+ }  // namespace
+ }  // namespace stainless_dashboard
+diff --git a/chrome/browser/stainless_new_tab/BUILD.gn b/chrome/browser/stainless_new_tab/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..7acbf8ad742c49e67f4e78eb4179a885d68edfe9
+--- /dev/null
++++ b/chrome/browser/stainless_new_tab/BUILD.gn
+@@ -0,0 +1,44 @@
++# Copyright 2026 Synctune Open
++
++source_set("stainless_new_tab") {
++  sources = [
++    "new_tab_prefs.cc",
++    "new_tab_prefs.h",
++    "quick_search.cc",
++    "quick_search.h",
++  ]
++  public_deps = [
++    "//chrome/browser/ui/webui/new_tab_page_third_party:mojo_bindings",
++    "//components/search_engines",
++  ]
++  deps = [
++    "//base",
++    "//chrome/common:constants",
++    "//components/prefs",
++    "//url",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [
++    "new_tab_prefs_unittest.cc",
++    "quick_search_unittest.cc",
++  ]
++  deps = [
++    ":stainless_new_tab",
++    "//base",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/search",
++    "//chrome/browser/search_engines",
++    "//chrome/common:constants",
++    "//chrome/test:test_support",
++    "//components/prefs",
++    "//components/search_engines",
++    "//components/sync_preferences:test_support",
++    "//content/test:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+diff --git a/chrome/browser/stainless_new_tab/new_tab_prefs.cc b/chrome/browser/stainless_new_tab/new_tab_prefs.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa40cecc467291dcb596fbe1df307c733215ff69
+--- /dev/null
++++ b/chrome/browser/stainless_new_tab/new_tab_prefs.cc
+@@ -0,0 +1,71 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_new_tab/new_tab_prefs.h"
++
++#include <algorithm>
++#include <string_view>
++#include <utility>
++
++#include "base/values.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++
++namespace stainless_new_tab {
++namespace {
++
++constexpr std::pair<Section, std::string_view> kNames[] = {
++    {Section::kShortcuts, "shortcuts"}, {Section::kClosedTabs, "closed_tabs"},
++    {Section::kBookmarks, "bookmarks"}, {Section::kDownloads, "downloads"},
++    {Section::kPrivacy, "privacy"},     {Section::kThisWindow, "this_window"},
++};
++
++}  // namespace
++
++void RegisterProfilePrefs(PrefRegistrySimple& registry) {
++  registry.RegisterBooleanPref(prefs::kStainlessNewTabPage, true);
++  registry.RegisterBooleanPref(prefs::kStainlessNewTabNoticeSeen, false);
++  registry.RegisterListPref(prefs::kStainlessNewTabSections,
++                            base::ListValue().Append("shortcuts"));
++  registry.RegisterBooleanPref(prefs::kStainlessNewTabDashboard, false);
++}
++
++void MigrateDashboardPref(PrefService& prefs) {
++  if (prefs.GetBoolean(prefs::kStainlessNewTabDashboard)) {
++    std::vector<Section> all;
++    for (const auto& [section, name] : kNames) {
++      all.push_back(section);
++    }
++    SetSections(prefs, all);
++  }
++  prefs.ClearPref(prefs::kStainlessNewTabDashboard);
++}
++
++std::vector<Section> Sections(const PrefService& prefs) {
++  std::vector<Section> sections;
++  for (const base::Value& value :
++       prefs.GetList(prefs::kStainlessNewTabSections)) {
++    const auto* found =
++        value.is_string()
++            ? std::ranges::find(kNames, value.GetString(),
++                                &std::pair<Section, std::string_view>::second)
++            : std::end(kNames);
++    if (found != std::end(kNames) &&
++        !std::ranges::contains(sections, found->first)) {
++      sections.push_back(found->first);
++    }
++  }
++  return sections;
++}
++
++void SetSections(PrefService& prefs, const std::vector<Section>& sections) {
++  base::ListValue list;
++  for (Section section : sections) {
++    list.Append(std::ranges::find(kNames, section,
++                                  &std::pair<Section, std::string_view>::first)
++                    ->second);
++  }
++  prefs.SetList(prefs::kStainlessNewTabSections, std::move(list));
++}
++
++}  // namespace stainless_new_tab
+diff --git a/chrome/browser/stainless_new_tab/new_tab_prefs.h b/chrome/browser/stainless_new_tab/new_tab_prefs.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b9ccc9697691d947a6239d9d1b9ae90d923ef67
+--- /dev/null
++++ b/chrome/browser/stainless_new_tab/new_tab_prefs.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_NEW_TAB_NEW_TAB_PREFS_H_
++#define CHROME_BROWSER_STAINLESS_NEW_TAB_NEW_TAB_PREFS_H_
++
++#include <vector>
++
++#include "chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom.h"
++
++class PrefRegistrySimple;
++class PrefService;
++
++namespace stainless_new_tab {
++
++using Section = new_tab_page_third_party::mojom::NewTabSection;
++
++void RegisterProfilePrefs(PrefRegistrySimple& registry);
++
++// Before the page had sections there was one switch for all of them. Someone
++// who had it on keeps them.
++void MigrateDashboardPref(PrefService& prefs);
++
++// The sections to show, in the order of the user.
++std::vector<Section> Sections(const PrefService& prefs);
++void SetSections(PrefService& prefs, const std::vector<Section>& sections);
++
++}  // namespace stainless_new_tab
++
++#endif  // CHROME_BROWSER_STAINLESS_NEW_TAB_NEW_TAB_PREFS_H_
+diff --git a/chrome/browser/stainless_new_tab/new_tab_prefs_unittest.cc b/chrome/browser/stainless_new_tab/new_tab_prefs_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a53cf388e973102d248c475110f411d5b20e7b08
+--- /dev/null
++++ b/chrome/browser/stainless_new_tab/new_tab_prefs_unittest.cc
+@@ -0,0 +1,90 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_new_tab/new_tab_prefs.h"
++
++#include <memory>
++
++#include "base/values.h"
++#include "chrome/browser/search/search.h"
++#include "chrome/browser/search_engines/template_url_service_factory_test_util.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "chrome/common/webui_url_constants.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/prefs/pref_service.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_data.h"
++#include "components/search_engines/template_url_service.h"
++#include "content/public/test/browser_task_environment.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_new_tab {
++namespace {
++
++using ::testing::ElementsAre;
++
++class StainlessNewTabPrefsTest : public testing::Test {
++ protected:
++  PrefService& prefs() { return *profile_.GetPrefs(); }
++
++  content::BrowserTaskEnvironment environment_;
++  TestingProfile profile_;
++};
++
++TEST_F(StainlessNewTabPrefsTest, ANewProfileShowsOnlyShortcuts) {
++  MigrateDashboardPref(prefs());
++  EXPECT_THAT(Sections(prefs()), ElementsAre(Section::kShortcuts));
++}
++
++TEST_F(StainlessNewTabPrefsTest, TheOldDashboardKeepsItsSections) {
++  prefs().SetBoolean(prefs::kStainlessNewTabDashboard, true);
++  MigrateDashboardPref(prefs());
++  EXPECT_THAT(Sections(prefs()),
++              ElementsAre(Section::kShortcuts, Section::kClosedTabs,
++                          Section::kBookmarks, Section::kDownloads,
++                          Section::kPrivacy, Section::kThisWindow));
++
++  // The next start must not bring back what the user hides now.
++  SetSections(prefs(), {});
++  MigrateDashboardPref(prefs());
++  EXPECT_THAT(Sections(prefs()), ElementsAre());
++}
++
++TEST_F(StainlessNewTabPrefsTest, KeepsTheOrderAndSkipsWhatItDoesNotKnow) {
++  SetSections(prefs(), {Section::kPrivacy, Section::kShortcuts});
++  EXPECT_THAT(Sections(prefs()),
++              ElementsAre(Section::kPrivacy, Section::kShortcuts));
++  prefs().SetList(prefs::kStainlessNewTabSections, base::ListValue()
++                                                       .Append("bookmarks")
++                                                       .Append("horoscope")
++                                                       .Append(7)
++                                                       .Append("bookmarks"));
++  EXPECT_THAT(Sections(prefs()), ElementsAre(Section::kBookmarks));
++}
++
++TEST_F(StainlessNewTabPrefsTest, TheUserCanGoBackToTheSearchEnginesPage) {
++  TemplateURLServiceFactoryTestUtil util(&profile_);
++  util.VerifyLoad();
++  TemplateURLData data;
++  data.SetShortName(u"Example");
++  data.SetKeyword(u"example");
++  data.SetURL("https://search.example/?q={searchTerms}");
++  data.new_tab_url = "https://search.example/newtab";
++  util.model()->SetUserSelectedDefaultSearchProvider(
++      util.model()->Add(std::make_unique<TemplateURL>(data)));
++
++  const GURL own(chrome::kChromeUINewTabPageThirdPartyURL);
++  EXPECT_EQ(search::GetNewTabPageURL(&profile_), own);
++  EXPECT_NE(search::GetNewTabPageURL(
++                profile_.GetPrimaryOTRProfile(/*create_if_needed=*/true)),
++            own);
++  prefs().SetBoolean(prefs::kStainlessNewTabPage, false);
++  EXPECT_EQ(search::GetNewTabPageURL(&profile_),
++            GURL("https://search.example/newtab"));
++  prefs().SetBoolean(prefs::kStainlessNewTabPage, true);
++  EXPECT_EQ(search::GetNewTabPageURL(&profile_), own);
++}
++
++}  // namespace
++}  // namespace stainless_new_tab
+diff --git a/chrome/browser/stainless_new_tab/quick_search.cc b/chrome/browser/stainless_new_tab/quick_search.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc1b999723382ad9ebcf9d371efc6c0672902c56
+--- /dev/null
++++ b/chrome/browser/stainless_new_tab/quick_search.cc
+@@ -0,0 +1,140 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_new_tab/quick_search.h"
++
++#include <algorithm>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "components/search_engines/search_engine_type.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_service.h"
++
++namespace stainless_new_tab {
++namespace {
++
++struct EngineResults {
++  SearchEngineType engine;
++  std::string_view name;
++  // Empty where the engine has no such results.
++  std::string_view shopping;
++  std::string_view images;
++  std::string_view news;
++};
++
++// The first one stands in for engines that are not here.
++constexpr EngineResults kEngines[] = {
++    {SEARCH_ENGINE_DUCKDUCKGO, "DuckDuckGo",
++     "https://duckduckgo.com/"
++     "?q={searchTerms}&iar=shopping&iax=shopping&ia=shopping",
++     "https://duckduckgo.com/?q={searchTerms}&iar=images&iax=images&ia=images",
++     "https://duckduckgo.com/?q={searchTerms}&iar=news&ia=news"},
++    {SEARCH_ENGINE_GOOGLE, "Google",
++     "https://www.google.com/search?q={searchTerms}&udm=28",
++     "https://www.google.com/search?q={searchTerms}&udm=2",
++     "https://www.google.com/search?q={searchTerms}&tbm=nws"},
++    {SEARCH_ENGINE_BING, "Bing", "https://www.bing.com/shop?q={searchTerms}",
++     "https://www.bing.com/images/search?q={searchTerms}",
++     "https://www.bing.com/news/search?q={searchTerms}"},
++    {SEARCH_ENGINE_BRAVE, "Brave Search", "",
++     "https://search.brave.com/images?q={searchTerms}",
++     "https://search.brave.com/news?q={searchTerms}"},
++    {SEARCH_ENGINE_ECOSIA, "Ecosia", "",
++     "https://www.ecosia.org/images?q={searchTerms}",
++     "https://www.ecosia.org/news?q={searchTerms}"},
++    {SEARCH_ENGINE_QWANT, "Qwant", "",
++     "https://www.qwant.com/?q={searchTerms}&t=images",
++     "https://www.qwant.com/?q={searchTerms}&t=news"},
++    {SEARCH_ENGINE_STARTPAGE, "Startpage", "",
++     "https://www.startpage.com/sp/search?q={searchTerms}&cat=images",
++     "https://www.startpage.com/sp/search?q={searchTerms}&cat=news"},
++};
++
++// Languages that Chromium or macOS can use and that have a Wikipedia.
++constexpr std::string_view kWikipedias[] = {
++    "af", "am", "ar", "bg", "bn", "ca", "cs", "cy", "da", "de", "el",
++    "en", "es", "et", "eu", "fa", "fi", "fr", "ga", "gl", "gu", "he",
++    "hi", "hr", "hu", "hy", "id", "is", "it", "ja", "ka", "kk", "kn",
++    "ko", "lt", "lv", "ml", "mr", "ms", "nl", "no", "pa", "pl", "pt",
++    "ro", "ru", "sk", "sl", "sq", "sr", "sv", "sw", "ta", "te", "th",
++    "tl", "tr", "uk", "ur", "vi", "zh"};
++
++std::string WikipediaLanguage(std::string_view language) {
++  const std::string base =
++      base::ToLowerASCII(language.substr(0, language.find_first_of("-_")));
++  if (base == "nb") {
++    return "no";
++  }
++  if (base == "fil") {
++    return "tl";
++  }
++  if (base == "iw") {
++    return "he";
++  }
++  return std::ranges::contains(kWikipedias, base) ? base : "en";
++}
++
++SearchSite EngineSite(const TemplateURLService& engines,
++                      std::string_view EngineResults::* results,
++                      std::string_view what) {
++  const TemplateURL* engine = engines.GetDefaultSearchProvider();
++  const auto* found =
++      engine ? std::ranges::find(
++                   kEngines, engine->GetEngineType(engines.search_terms_data()),
++                   &EngineResults::engine)
++             : std::end(kEngines);
++  if (found == std::end(kEngines) || (found->*results).empty()) {
++    found = std::begin(kEngines);
++  }
++  return {base::StrCat({found->name, what}), std::string(found->*results)};
++}
++
++}  // namespace
++
++SearchSite DefaultSite(QuickSearchKind kind,
++                       const TemplateURLService& engines,
++                       std::string_view language) {
++  switch (kind) {
++    case QuickSearchKind::kWeb: {
++      const TemplateURL* engine = engines.GetDefaultSearchProvider();
++      return engine ? SearchSite{base::UTF16ToUTF8(engine->short_name()), ""}
++                    : SearchSite{"DuckDuckGo",
++                                 "https://duckduckgo.com/?q={searchTerms}"};
++    }
++    case QuickSearchKind::kShopping:
++      return EngineSite(engines, &EngineResults::shopping, " Shopping");
++    case QuickSearchKind::kWikipedia: {
++      const std::string code = WikipediaLanguage(language);
++      return {
++          base::StrCat({"Wikipedia (", code, ")"}),
++          base::StrCat({"https://", code,
++                        ".wikipedia.org/w/index.php?search={searchTerms}"})};
++    }
++    case QuickSearchKind::kYouTube:
++      return {"YouTube",
++              "https://www.youtube.com/results?search_query={searchTerms}"};
++    case QuickSearchKind::kImages:
++      return EngineSite(engines, &EngineResults::images, " Images");
++    case QuickSearchKind::kMaps:
++      return {"Google Maps",
++              "https://www.google.com/maps/search/?api=1&query={searchTerms}"};
++    case QuickSearchKind::kNews:
++      return EngineSite(engines, &EngineResults::news, " News");
++  }
++}
++
++GURL SearchAddress(const SearchSite& site,
++                   const TemplateURLService& engines,
++                   std::string_view query) {
++  const std::u16string terms = base::CollapseWhitespace(
++      base::UTF8ToUTF16(query), /*trim_sequences_with_line_breaks=*/true);
++  if (terms.empty()) {
++    return GURL();
++  }
++  return site.address.empty()
++             ? engines.GenerateSearchURLForDefaultSearchProvider(terms)
++             : engines.ExpandUrlTemplate(site.address, terms);
++}
++
++}  // namespace stainless_new_tab
+diff --git a/chrome/browser/stainless_new_tab/quick_search.h b/chrome/browser/stainless_new_tab/quick_search.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7bd00e594453847383394af81b99ec33a022ced
+--- /dev/null
++++ b/chrome/browser/stainless_new_tab/quick_search.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_NEW_TAB_QUICK_SEARCH_H_
++#define CHROME_BROWSER_STAINLESS_NEW_TAB_QUICK_SEARCH_H_
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom.h"
++#include "url/gurl.h"
++
++class TemplateURLService;
++
++namespace stainless_new_tab {
++
++using QuickSearchKind = new_tab_page_third_party::mojom::QuickSearchKind;
++
++// A site that a quick search goes to.
++struct SearchSite {
++  std::string name;
++  // With {searchTerms} for the query. Empty means the profile's search engine,
++  // which may need more than an address.
++  std::string address;
++};
++
++// The site for `kind` in a profile that uses `engines`. `language` is that of
++// the browser, such as "pt-BR". No address earns anything for anyone.
++SearchSite DefaultSite(QuickSearchKind kind,
++                       const TemplateURLService& engines,
++                       std::string_view language);
++
++// Where a search for `query` goes, or an invalid address if there is nothing to
++// search for.
++GURL SearchAddress(const SearchSite& site,
++                   const TemplateURLService& engines,
++                   std::string_view query);
++
++}  // namespace stainless_new_tab
++
++#endif  // CHROME_BROWSER_STAINLESS_NEW_TAB_QUICK_SEARCH_H_
+diff --git a/chrome/browser/stainless_new_tab/quick_search_unittest.cc b/chrome/browser/stainless_new_tab/quick_search_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..442bde2e6d19a935072f78eae3e294c2147c5c87
+--- /dev/null
++++ b/chrome/browser/stainless_new_tab/quick_search_unittest.cc
+@@ -0,0 +1,101 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_new_tab/quick_search.h"
++
++#include <memory>
++#include <string>
++
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/search_engines/template_url_service_factory_test_util.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_data.h"
++#include "components/search_engines/template_url_service.h"
++#include "content/public/test/browser_task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_new_tab {
++namespace {
++
++class StainlessQuickSearchTest : public testing::Test {
++ protected:
++  StainlessQuickSearchTest() : util_(&profile_) { util_.VerifyLoad(); }
++
++  TemplateURLService& engines() { return *util_.model(); }
++
++  void UseEngine(const std::u16string& name, const std::string& address) {
++    TemplateURLData data;
++    data.SetShortName(name);
++    data.SetKeyword(name);
++    data.SetURL(address);
++    engines().SetUserSelectedDefaultSearchProvider(
++        engines().Add(std::make_unique<TemplateURL>(data)));
++  }
++
++  std::string Search(QuickSearchKind kind,
++                     std::string_view query,
++                     std::string_view language = "en-US") {
++    return SearchAddress(DefaultSite(kind, engines(), language), engines(),
++                         query)
++        .spec();
++  }
++
++  content::BrowserTaskEnvironment environment_;
++  TestingProfile profile_;
++  TemplateURLServiceFactoryTestUtil util_;
++};
++
++TEST_F(StainlessQuickSearchTest, UsesTheResultsOfTheSearchEngine) {
++  UseEngine(u"Example Brave",
++            "https://search.brave.com/search?q={searchTerms}");
++  EXPECT_EQ(DefaultSite(QuickSearchKind::kWeb, engines(), "en").name,
++            "Example Brave");
++  EXPECT_EQ(Search(QuickSearchKind::kWeb, "desk lamp"),
++            "https://search.brave.com/search?q=desk+lamp");
++  EXPECT_EQ(Search(QuickSearchKind::kImages, "desk lamp"),
++            "https://search.brave.com/images?q=desk+lamp");
++  EXPECT_EQ(Search(QuickSearchKind::kNews, "desk lamp"),
++            "https://search.brave.com/news?q=desk+lamp");
++  // Brave has no shopping results.
++  EXPECT_EQ(DefaultSite(QuickSearchKind::kShopping, engines(), "en").name,
++            "DuckDuckGo Shopping");
++}
++
++TEST_F(StainlessQuickSearchTest, AnUnknownEngineFallsBackToDuckDuckGo) {
++  UseEngine(u"Example", "https://search.example/find?q={searchTerms}");
++  EXPECT_EQ(Search(QuickSearchKind::kWeb, "a"),
++            "https://search.example/find?q=a");
++  EXPECT_EQ(Search(QuickSearchKind::kImages, "a"),
++            "https://duckduckgo.com/?q=a&iar=images&iax=images&ia=images");
++  EXPECT_EQ(Search(QuickSearchKind::kNews, "a"),
++            "https://duckduckgo.com/?q=a&iar=news&ia=news");
++}
++
++TEST_F(StainlessQuickSearchTest, SearchesTheWikipediaOfTheBrowsersLanguage) {
++  EXPECT_EQ(Search(QuickSearchKind::kWikipedia, "a", "it"),
++            "https://it.wikipedia.org/w/index.php?search=a");
++  EXPECT_EQ(Search(QuickSearchKind::kWikipedia, "a", "pt-BR"),
++            "https://pt.wikipedia.org/w/index.php?search=a");
++  EXPECT_EQ(Search(QuickSearchKind::kWikipedia, "a", "nb"),
++            "https://no.wikipedia.org/w/index.php?search=a");
++  EXPECT_EQ(Search(QuickSearchKind::kWikipedia, "a", "xx"),
++            "https://en.wikipedia.org/w/index.php?search=a");
++  EXPECT_EQ(Search(QuickSearchKind::kWikipedia, "a", ""),
++            "https://en.wikipedia.org/w/index.php?search=a");
++}
++
++TEST_F(StainlessQuickSearchTest, EncodesTheQuery) {
++  EXPECT_EQ(Search(QuickSearchKind::kMaps, "  caf\u00e9 & bar #1 50%+  "),
++            "https://www.google.com/maps/search/"
++            "?api=1&query=caf%C3%A9+%26+bar+%231+50%25%2B");
++  EXPECT_EQ(Search(QuickSearchKind::kYouTube, "{searchTerms}"),
++            "https://www.youtube.com/results?search_query=%7BsearchTerms%7D");
++}
++
++TEST_F(StainlessQuickSearchTest, SendsNothingWithoutAQuery) {
++  EXPECT_EQ(Search(QuickSearchKind::kWeb, ""), "");
++  EXPECT_EQ(Search(QuickSearchKind::kMaps, " \n "), "");
++}
++
++}  // namespace
++}  // namespace stainless_new_tab
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+index 7ae16e6299856bdcd089d1f8f55c0123ba514062..90ebcc758c23d3ec7417ed32bf4d55f4c4b5761c 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+@@ -12,6 +12,7 @@ mojom("mojo_bindings") {
+   webui_module_path = "/"
+   public_deps = [
+     "//skia/public/mojom",
++    "//ui/base/mojom",
+     "//ui/webui/resources/cr_components/most_visited:mojom",
+     "//url/mojom:url_mojom_gurl",
+   ]
+@@ -25,9 +26,11 @@ source_set("new_tab_page_third_party") {
+   ]
+   public_deps = [
+     ":mojo_bindings",
++    "//chrome/browser/stainless_new_tab",
+     "//chrome/browser/themes",
+     "//chrome/common",
+     "//components/prefs",
++    "//components/search_engines",
+     "//components/sessions",
+     "//content/public/browser",
+     "//ui/webui",
+@@ -53,7 +56,9 @@ source_set("impl") {
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/resources/new_tab_page_third_party:resources",
+     "//chrome/browser/sessions",
++    "//chrome/browser/search_engines",
+     "//chrome/browser/stainless_dashboard",
++    "//chrome/browser/stainless_new_tab",
+     "//chrome/browser/themes",
+     "//chrome/browser/ui:browser_commands",
+     "//chrome/browser/ui/browser_window",
+@@ -69,6 +74,7 @@ source_set("impl") {
+     "//components/prefs",
+     "//components/search",
+     "//content/public/browser",
++    "//ui/base",
+     "//ui/color",
+     "//ui/gfx:color_utils",
+     "//ui/native_theme",
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
+index abf3ce2ab58f7cb8e0e931d93ac0118801328fe2..578874991bb81bacae067bb0dbba8bf3f5d7da4c 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
+@@ -5,6 +5,7 @@
+ module new_tab_page_third_party.mojom;
+ 
+ import "skia/public/mojom/skcolor.mojom";
++import "ui/base/mojom/window_open_disposition.mojom";
+ import "ui/webui/resources/cr_components/most_visited/most_visited.mojom";
+ import "url/mojom/url.mojom";
+ 
+@@ -28,7 +29,41 @@ struct Theme {
+   most_visited.mojom.MostVisitedTheme most_visited;
+ };
+ 
+-// A page that the Stainless dashboard links to. Always http or https.
++// What the Stainless new tab page can show below its search box.
++enum NewTabSection {
++  kShortcuts,
++  kClosedTabs,
++  kBookmarks,
++  kDownloads,
++  kPrivacy,
++  kThisWindow,
++};
++
++enum QuickSearchKind {
++  kWeb,
++  kShopping,
++  kWikipedia,
++  kYouTube,
++  kImages,
++  kMaps,
++  kNews,
++};
++
++struct QuickSearch {
++  QuickSearchKind kind;
++  // The name of the site that the search goes to.
++  string site;
++};
++
++struct NewTabState {
++  array<QuickSearch> searches;
++  // The shown sections in their order.
++  array<NewTabSection> sections;
++  // The page tells once that it is new.
++  bool show_notice;
++};
++
++// A page that the new tab page links to. Always http or https.
+ struct DashboardLink {
+   string title;
+   url.mojom.Url url;
+@@ -87,11 +122,22 @@ interface PageHandler {
+   // Called to update the theme.
+   UpdateTheme();
+ 
+-  // Null while the dashboard is turned off.
+-  GetDashboard() => (Dashboard? dashboard);
++  GetNewTabState() => (NewTabState state);
++
++  // Opens the results for `query`. This is the only thing on the page that
++  // sends it anywhere.
++  Search(QuickSearchKind kind,
++         string query,
++         ui.mojom.ClickModifiers click_modifiers);
++
++  SetSections(array<NewTabSection> sections);
+ 
+-  // Turns the dashboard off. New tabs then open as they did before.
+-  TurnOffDashboard();
++  DismissNotice();
++
++  // New tabs open the search engine's page from now on.
++  UseSearchEnginePage();
++
++  GetDashboard() => (Dashboard dashboard);
+ 
+   OpenResourceOverview();
+ };
+@@ -101,6 +147,9 @@ interface Page {
+   // Sets the current theme.
+   SetTheme(Theme theme);
+ 
+-  // The recently closed tabs changed, or the dashboard was turned on or off.
++  // The recently closed tabs changed.
+   DashboardChanged();
++
++  // The search engine or the sections changed, also from another tab.
++  NewTabStateChanged();
+ };
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+index 296024fafca1e4a1049a6871a43e09b98022bd60..63d42c32ea5bf4d45c51723bef1c8d3617fda1ce 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+@@ -11,8 +11,11 @@
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/sessions/tab_restore_service_factory.h"
+ #include "chrome/browser/stainless_dashboard/dashboard.h"
++#include "chrome/browser/stainless_new_tab/new_tab_prefs.h"
++#include "chrome/browser/stainless_new_tab/quick_search.h"
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
+@@ -28,7 +31,12 @@
+ #include "components/search/ntp_features.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/download_manager.h"
++#include "content/public/browser/page_navigator.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/common/referrer.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/base/window_open_disposition_utils.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/native_theme/native_theme.h"
+@@ -50,9 +58,11 @@ NewTabPageThirdPartyHandler::NewTabPageThirdPartyHandler(
+       receiver_{this, std::move(pending_page_handler)} {
+   pref_registrar_.Init(profile_->GetPrefs());
+   pref_registrar_.Add(
+-      prefs::kStainlessNewTabDashboard,
+-      base::BindRepeating(&NewTabPageThirdPartyHandler::OnDashboardChanged,
++      prefs::kStainlessNewTabSections,
++      base::BindRepeating(&NewTabPageThirdPartyHandler::OnNewTabStateChanged,
+                           base::Unretained(this)));
++  engines_observation_.Observe(
++      TemplateURLServiceFactory::GetForProfile(profile_));
+   // Listen for theme installation.
+   ThemeServiceFactory::GetForProfile(profile_)->AddObserver(this);
+ #if BUILDFLAG(IS_ANDROID)
+@@ -69,15 +79,71 @@ void NewTabPageThirdPartyHandler::UpdateTheme() {
+   NotifyAboutTheme();
+ }
+ 
+-bool NewTabPageThirdPartyHandler::DashboardOn() const {
+-  return profile_->GetPrefs()->GetBoolean(prefs::kStainlessNewTabDashboard);
++void NewTabPageThirdPartyHandler::GetNewTabState(
++    GetNewTabStateCallback callback) {
++  using new_tab_page_third_party::mojom::QuickSearchKind;
++  PrefService& prefs = *profile_->GetPrefs();
++  auto state = new_tab_page_third_party::mojom::NewTabState::New();
++  for (auto kind : {QuickSearchKind::kWeb, QuickSearchKind::kShopping,
++                    QuickSearchKind::kWikipedia, QuickSearchKind::kYouTube,
++                    QuickSearchKind::kImages, QuickSearchKind::kMaps,
++                    QuickSearchKind::kNews}) {
++    state->searches.push_back(new_tab_page_third_party::mojom::QuickSearch::New(
++        kind, QuickSearchSite(kind).name));
++  }
++  state->sections = stainless_new_tab::Sections(prefs);
++  // Who starts with this page has nothing to go back to.
++  if (profile_->IsNewProfile()) {
++    prefs.SetBoolean(prefs::kStainlessNewTabNoticeSeen, true);
++  }
++  state->show_notice = !prefs.GetBoolean(prefs::kStainlessNewTabNoticeSeen);
++  std::move(callback).Run(std::move(state));
+ }
+ 
+-void NewTabPageThirdPartyHandler::GetDashboard(GetDashboardCallback callback) {
+-  if (!DashboardOn()) {
+-    std::move(callback).Run(nullptr);
++stainless_new_tab::SearchSite NewTabPageThirdPartyHandler::QuickSearchSite(
++    new_tab_page_third_party::mojom::QuickSearchKind kind) const {
++  return stainless_new_tab::DefaultSite(
++      kind, *TemplateURLServiceFactory::GetForProfile(profile_),
++      g_browser_process->GetApplicationLocale());
++}
++
++void NewTabPageThirdPartyHandler::Search(
++    new_tab_page_third_party::mojom::QuickSearchKind kind,
++    const std::string& query,
++    ui::mojom::ClickModifiersPtr click_modifiers) {
++  const GURL address = stainless_new_tab::SearchAddress(
++      QuickSearchSite(kind),
++      *TemplateURLServiceFactory::GetForProfile(profile_), query);
++  if (!address.is_valid()) {
+     return;
+   }
++  web_contents_->OpenURL(
++      content::OpenURLParams(
++          address, content::Referrer(),
++          ui::DispositionFromClick(
++              click_modifiers->middle_button, click_modifiers->alt_key,
++              click_modifiers->ctrl_key, click_modifiers->meta_key,
++              click_modifiers->shift_key),
++          ui::PAGE_TRANSITION_GENERATED, /*is_renderer_initiated=*/false),
++      /*navigation_handle_callback=*/{});
++}
++
++void NewTabPageThirdPartyHandler::SetSections(
++    const std::vector<new_tab_page_third_party::mojom::NewTabSection>&
++        sections) {
++  stainless_new_tab::SetSections(*profile_->GetPrefs(), sections);
++}
++
++void NewTabPageThirdPartyHandler::DismissNotice() {
++  profile_->GetPrefs()->SetBoolean(prefs::kStainlessNewTabNoticeSeen, true);
++}
++
++void NewTabPageThirdPartyHandler::UseSearchEnginePage() {
++  DismissNotice();
++  profile_->GetPrefs()->SetBoolean(prefs::kStainlessNewTabPage, false);
++}
++
++void NewTabPageThirdPartyHandler::GetDashboard(GetDashboardCallback callback) {
+   auto dashboard = new_tab_page_third_party::mojom::Dashboard::New();
+   if (auto* closed = TabRestoreServiceFactory::GetForProfile(profile_)) {
+     if (!closed_tabs_observation_.IsObserving()) {
+@@ -109,10 +175,6 @@ void NewTabPageThirdPartyHandler::GetDashboard(GetDashboardCallback callback) {
+   std::move(callback).Run(std::move(dashboard));
+ }
+ 
+-void NewTabPageThirdPartyHandler::TurnOffDashboard() {
+-  profile_->GetPrefs()->SetBoolean(prefs::kStainlessNewTabDashboard, false);
+-}
+-
+ void NewTabPageThirdPartyHandler::OpenResourceOverview() {
+   if (auto* browser = webui::GetBrowserWindowInterface(web_contents_)) {
+     chrome::ExecuteCommand(browser, IDC_SHOW_RESOURCE_OVERVIEW);
+@@ -121,12 +183,12 @@ void NewTabPageThirdPartyHandler::OpenResourceOverview() {
+ 
+ void NewTabPageThirdPartyHandler::TabRestoreServiceChanged(
+     sessions::TabRestoreService* service) {
+-  OnDashboardChanged();
++  page_->DashboardChanged();
+ }
+ 
+ void NewTabPageThirdPartyHandler::TabRestoreServiceLoaded(
+     sessions::TabRestoreService* service) {
+-  OnDashboardChanged();
++  page_->DashboardChanged();
+ }
+ 
+ void NewTabPageThirdPartyHandler::TabRestoreServiceDestroyed(
+@@ -134,8 +196,16 @@ void NewTabPageThirdPartyHandler::TabRestoreServiceDestroyed(
+   closed_tabs_observation_.Reset();
+ }
+ 
+-void NewTabPageThirdPartyHandler::OnDashboardChanged() {
+-  page_->DashboardChanged();
++void NewTabPageThirdPartyHandler::OnTemplateURLServiceChanged() {
++  OnNewTabStateChanged();
++}
++
++void NewTabPageThirdPartyHandler::OnTemplateURLServiceShuttingDown() {
++  engines_observation_.Reset();
++}
++
++void NewTabPageThirdPartyHandler::OnNewTabStateChanged() {
++  page_->NewTabStateChanged();
+ }
+ 
+ void NewTabPageThirdPartyHandler::OnThemeChanged() {
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
+index 9bbdae91fdf4a2b66083590d45f0afe17978239b..aa44411e9c6dcc95ba73234431871cd1200a23e5 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
+@@ -5,12 +5,18 @@
+ #ifndef CHROME_BROWSER_UI_WEBUI_NEW_TAB_PAGE_THIRD_PARTY_NEW_TAB_PAGE_THIRD_PARTY_HANDLER_H_
+ #define CHROME_BROWSER_UI_WEBUI_NEW_TAB_PAGE_THIRD_PARTY_NEW_TAB_PAGE_THIRD_PARTY_HANDLER_H_
+ 
++#include <string>
++#include <vector>
++
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
+ #include "build/build_config.h"
++#include "chrome/browser/stainless_new_tab/quick_search.h"
+ #include "chrome/browser/themes/theme_service_observer.h"
+ #include "chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom.h"
+ #include "components/prefs/pref_change_registrar.h"
++#include "components/search_engines/template_url_service.h"
++#include "components/search_engines/template_url_service_observer.h"
+ #include "components/sessions/core/tab_restore_service.h"
+ #include "components/sessions/core/tab_restore_service_observer.h"
+ #include "content/public/browser/web_contents.h"
+@@ -18,6 +24,7 @@
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+ #include "mojo/public/cpp/bindings/remote.h"
++#include "ui/base/mojom/window_open_disposition.mojom.h"
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/native_theme/native_theme_observer.h"
+ 
+@@ -35,6 +42,7 @@ class NewTabPageThirdPartyHandler
+     : public new_tab_page_third_party::mojom::PageHandler,
+       public ThemeServiceObserver,
+       public sessions::TabRestoreServiceObserver,
++      public TemplateURLServiceObserver,
+ #if BUILDFLAG(IS_ANDROID)
+       public content::WebContentsObserver,
+ #endif
+@@ -55,8 +63,16 @@ class NewTabPageThirdPartyHandler
+ 
+   // new_tab_page_third_party::mojom::PageHandler:
+   void UpdateTheme() override;
++  void GetNewTabState(GetNewTabStateCallback callback) override;
++  void Search(new_tab_page_third_party::mojom::QuickSearchKind kind,
++              const std::string& query,
++              ui::mojom::ClickModifiersPtr click_modifiers) override;
++  void SetSections(
++      const std::vector<new_tab_page_third_party::mojom::NewTabSection>&
++          sections) override;
++  void DismissNotice() override;
++  void UseSearchEnginePage() override;
+   void GetDashboard(GetDashboardCallback callback) override;
+-  void TurnOffDashboard() override;
+   void OpenResourceOverview() override;
+ 
+  private:
+@@ -69,8 +85,13 @@ class NewTabPageThirdPartyHandler
+   void TabRestoreServiceDestroyed(
+       sessions::TabRestoreService* service) override;
+ 
+-  bool DashboardOn() const;
+-  void OnDashboardChanged();
++  // TemplateURLServiceObserver:
++  void OnTemplateURLServiceChanged() override;
++  void OnTemplateURLServiceShuttingDown() override;
++
++  stainless_new_tab::SearchSite QuickSearchSite(
++      new_tab_page_third_party::mojom::QuickSearchKind kind) const;
++  void OnNewTabStateChanged();
+ 
+   // ui::NativeThemeObserver:
+   void OnNativeThemeUpdated(ui::NativeTheme* observed_theme) override;
+@@ -90,6 +111,8 @@ class NewTabPageThirdPartyHandler
+   base::ScopedObservation<sessions::TabRestoreService,
+                           sessions::TabRestoreServiceObserver>
+       closed_tabs_observation_{this};
++  base::ScopedObservation<TemplateURLService, TemplateURLServiceObserver>
++      engines_observation_{this};
+ 
+ #if BUILDFLAG(IS_ANDROID)
+   // TODO(crbug.com/571788628): On Android a light/dark switch is an Activity
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
+index f9f702fda8b4378bd9338178bd38c9a07252d9ae..9d256f0c7ea8b5b74fea13e7a865c92e090bd849 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/ui/webui/page_not_available_for_guest/page_not_available_for_guest_ui.h"
+ #include "chrome/browser/ui/webui/theme_source.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/stainless_pref_names.h"
+ #include "chrome/common/url_constants.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -151,12 +152,9 @@ void CreateAndAddNewTabPageThirdPartyUiHtmlSource(Profile* profile,
+   source->AddInteger(
+       "prefetchStartTimeThreshold",
+       features::kNewTabPagePrefetchStartDelayOnMouseHoverByMilliSeconds.Get());
+-  source->AddBoolean(
+-      "prefetchTriggerEnabled",
+-      base::FeatureList::IsEnabled(features::kNewTabPageTriggerForPrefetch));
+-  source->AddBoolean(
+-      "prerenderOnPressEnabled",
+-      base::FeatureList::IsEnabled(features::kNewTabPageTriggerForPrerender2));
++  // The page contacts a site only when the user opens it.
++  source->AddBoolean("prefetchTriggerEnabled", false);
++  source->AddBoolean("prerenderOnPressEnabled", false);
+   source->AddBoolean("mostVisitedHighDpiFaviconsEnabled",
+                      base::FeatureList::IsEnabled(
+                          ntp_features::kNtpMostVisitedHighDpiFavicons));
+@@ -178,9 +176,16 @@ void CreateAndAddNewTabPageThirdPartyUiHtmlSource(Profile* profile,
+   source->AddString("shortcutAlreadyExists", "");
+   source->AddString("urlField", "");
+ 
++  source->AddString("stainlessTheme",
++                    profile->GetPrefs()->GetString(prefs::kStainlessPageTheme));
++
++  // Without Stainless's own page this one stands in for search engines that
++  // have none.
+   webui::SetupWebUIDataSource(
+       source, kNewTabPageThirdPartyResources,
+-      IDR_NEW_TAB_PAGE_THIRD_PARTY_NEW_TAB_PAGE_THIRD_PARTY_HTML);
++      profile->GetPrefs()->GetBoolean(prefs::kStainlessNewTabPage)
++          ? IDR_NEW_TAB_PAGE_THIRD_PARTY_STAINLESS_NEW_TAB_HTML
++          : IDR_NEW_TAB_PAGE_THIRD_PARTY_NEW_TAB_PAGE_THIRD_PARTY_HTML);
+ }
+ }  // namespace
+ 
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index bec4c36f35db51657706a6cef4d217d690bf137b..55c451f3b3ada5ea771659e2cf3b54d5f05a7fe2 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -633,9 +633,9 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+       {"showHomeButton", IDS_SETTINGS_SHOW_HOME_BUTTON},
+       {"stainlessPageTheme", IDS_SETTINGS_STAINLESS_PAGE_THEME_LABEL},
+       {"stainlessPageThemeBrowser", IDS_SETTINGS_STAINLESS_PAGE_THEME_BROWSER},
+-      {"stainlessDashboard", IDS_SETTINGS_STAINLESS_DASHBOARD_LABEL},
+-      {"stainlessDashboardSubLabel",
+-       IDS_SETTINGS_STAINLESS_DASHBOARD_SUB_LABEL},
++      {"stainlessNewTabPage", IDS_SETTINGS_STAINLESS_NEW_TAB_PAGE_LABEL},
++      {"stainlessNewTabPageSubLabel",
++       IDS_SETTINGS_STAINLESS_NEW_TAB_PAGE_SUB_LABEL},
+       {"showBookmarksBar", IDS_SETTINGS_SHOW_BOOKMARKS_BAR},
+       {"bookmarksBar", IDS_SETTINGS_BOOKMARKS_BAR},
+       {"bookmarksBarAlwaysShow", IDS_SETTINGS_BOOKMARKS_BAR_ALWAYS_SHOW},
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index 6145b58690de45cf28b84559bcda246a7cf927e9..a1432947cdee599e3e4f4424b064d043f1b4350c 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -25,8 +25,19 @@ inline constexpr char kStainlessBackgroundTabMemoryLimit[] =
+ inline constexpr char kStainlessTabSleepMinutes[] =
+     "stainless.resources.tab_sleep_minutes";
+ 
+-// Profile, unsynced. When true, new tabs open the browser's own page with a
+-// dashboard instead of the search engine's page.
++// Profile, unsynced. When true, new tabs open Stainless's own page instead of
++// the search engine's.
++inline constexpr char kStainlessNewTabPage[] = "stainless.new_tab.own_page";
++
++// Profile, unsynced. What that page shows below its search box, in order. See
++// chrome/browser/stainless_new_tab/new_tab_prefs.cc.
++inline constexpr char kStainlessNewTabSections[] = "stainless.new_tab.sections";
++
++// Profile, unsynced. Whether the page still has to say that it is new.
++inline constexpr char kStainlessNewTabNoticeSeen[] =
++    "stainless.new_tab.notice_seen";
++
++// Obsolete since 01/2027: it became kStainlessNewTabSections.
+ inline constexpr char kStainlessNewTabDashboard[] =
+     "stainless.new_tab_dashboard";
+ 
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index a3e5d2416ff36c7572ed4dfde557dd9e235e0c30..6e7c8b7519ed090cd81d18048f5e50af1a1c1543 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1452,6 +1452,7 @@ if (!is_android) {
+         ":test_support_unit",
+         "//chrome:packed_resources",
+         "//chrome/browser/stainless_dashboard:unit_tests",
++        "//chrome/browser/stainless_new_tab:unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
+         "//chrome/browser/download:target_determiner_unit_tests",
+         "//chrome/browser/stainless_vault:autofill_unit_tests",

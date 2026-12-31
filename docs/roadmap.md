@@ -252,8 +252,8 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    loads restored background tabs only when selected, and
    [settings transfer](settings-transfer.md) exports and imports an allowlist of settings with
    a per-setting preview, without addresses, secrets or keys.
-   An optional, local [new tab dashboard](new-tab-dashboard.md) shows closed tabs, bookmarks,
-   downloads and privacy settings.
+   A local [new tab page](new-tab-dashboard.md) has quick searches and optional sections with closed
+   tabs, bookmarks, downloads and privacy settings.
    Chromium 159 already supplies optional vertical tabs, tab groups and split view.
    Arbitrary Chromium/platform commands, settings beyond that allowlist, macros, Vim navigation,
    tree tabs, browser data migration beyond Chromium's importer and

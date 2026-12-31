@@ -27,7 +27,7 @@ from which preview a newer feature is available.
 | [Profiles, modes and recovery](profile-isolation.md) | Managed Standard/Incognito profiles, memory-only Guest, per-root Safe Storage keys, manual and automatic startup Safe Mode, backups, encrypted backup files and update recovery |
 | [Spaces](spaces.md) | Named windows of a profile that you can switch between and reopen |
 | [Session restore](session-restore.md) | Loading restored tabs only when selected, and reviewing the previous session in Safe Mode |
-| [New tab dashboard](new-tab-dashboard.md) | Optional local page with recently closed tabs, bookmarks, downloads and privacy settings |
+| [New tab page](new-tab-dashboard.md) | Local page with quick searches, shortcuts and optional sections |
 | [First-run setup](first-run-setup.md) | Optional, account-free setup for search, privacy, default browser and import |
 | [Site compatibility](site-compatibility.md) | The Stainless user agent and expiring per-site Google Chrome identity overrides |
 | [Saved-history privacy](history-privacy.md) | How saved history stays local |

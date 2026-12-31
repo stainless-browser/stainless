@@ -38,7 +38,7 @@ truth for published versions; the linked docs hold the detailed evidence.
   - An [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after the
     update bar is closed.
   - Estimated battery use and site storage in the [resource overview](resource-overview.md#metrics-and-attribution).
-  - An optional, local [dashboard](new-tab-dashboard.md) on new tabs.
+  - A local [new tab page](new-tab-dashboard.md) with quick searches.
   - [Stricter connection rules](connection-details.md#stricter-rules-in-private-modes) in managed Incognito and Guest.
   - One [list of what you allowed sites to do](permission-list.md).
   - Downloaded [programs, installers and scripts](risky-downloads.md) wait until you keep them, and the
@@ -198,7 +198,7 @@ Open for the current source:
   pages, requests of pages and whether a call finds addresses.
 - On screen: the **Activity** menu and its dialogs, the certificate **Connection** tab and warnings, the
   own rules and regional lists in Settings, the list of blocked sites in the address bar, the update
-  import dialog, the update notice, the battery and site storage columns, the new tab dashboard,
+  import dialog, the update notice, the battery and site storage columns, the new tab page,
   the glass look of Stainless pages in a window, the
   question before an unencrypted site in private modes, the list of allowed permissions with a real device
   in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
