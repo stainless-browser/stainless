@@ -1,0 +1,415 @@
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index c46f321505377ecf9a8526a890158af5256705e8..3e9feb8c24208597980d3f643b9c0a5705c1b3bd 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -2105,7 +2105,13 @@ std::optional<int> ChromeMainDelegate::PreBrowserMain() {
+     // ChromeBrowserMainParts::PreEarlyInitialization().
+     // Don't do this if the locale is already set, which is done by integration
+     // tests to ensure tests always run with the same locale.
+-    l10n_util::OverrideLocaleWithCocoaLocale();
++    if (command_line.GetSwitchValueASCII("stainless-managed-mode") ==
++        "relay") {
++      // Pages see the language of the browser.
++      l10n_util::OverrideLocaleWithUSEnglish();
++    } else {
++      l10n_util::OverrideLocaleWithCocoaLocale();
++    }
+   }
+ #endif
+ 
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index a93e432de0b0a1e6a6169d6e2051f1e060746ddf..738ca36e5b291c0d9575e10edab24cfc2c9e6113 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -426,6 +426,7 @@
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "net/base/data_url.h"
+ #include "net/base/features.h"
++#include "net/base/stainless_relay.h"
+ #include "net/base/url_util.h"
+ #include "net/cookies/cookie_setting_override.h"
+ #include "net/cookies/site_for_cookies.h"
+@@ -4221,6 +4222,9 @@ blink::mojom::PreferredContrast GetPreferredContrast(const PrefService& prefs) {
+                                       {NC::kMore, BC::kMore},
+                                       {NC::kLess, BC::kLess},
+                                       {NC::kCustom, BC::kCustom}});
++  if (net::IsStainlessRelay()) {
++    return BC::kNoPreference;
++  }
+   const NC preferred_contrast =
+       PageColorsController::GetEffectivePageColors(prefs).preferred_contrast;
+   return kContrastMap.at(preferred_contrast);
+@@ -4344,6 +4348,11 @@ GetPreferredColorScheme(const WebPreferences& web_prefs,
+               : blink::mojom::PreferredColorScheme::kLight;
+     }
+   }
++  if (net::IsStainlessRelay() && !security_principal.IsWebUI()) {
++    // The same for every user of a Relay profile.
++    preferred_color_scheme = blink::mojom::PreferredColorScheme::kLight;
++    preferred_root_scrollbar_color_scheme = preferred_color_scheme;
++  }
+   return {preferred_color_scheme, preferred_root_scrollbar_color_scheme};
+ }
+ 
+@@ -5235,6 +5244,13 @@ void ChromeContentBrowserClient::OverrideWebPreferences(
+   std::optional<ui::CaptionStyle> style =
+       captions::GetCaptionStyleFromUserSettings(prefs,
+                                                 true /* record_metrics */);
++  if (net::IsStainlessRelay()) {
++    // Pages can measure captions and ask for the settings of macOS.
++    style.reset();
++    web_prefs->prefers_reduced_motion = false;
++    web_prefs->prefers_reduced_transparency = false;
++    web_prefs->inverted_colors = false;
++  }
+   if (style) {
+     web_prefs->text_track_background_color = style->background_color;
+     web_prefs->text_track_text_color = style->text_color;
+diff --git a/chrome/browser/policy/chrome_browser_policy_connector.cc b/chrome/browser/policy/chrome_browser_policy_connector.cc
+index 20a6014aa7b842689c1ab1a6afd6950c6b47676a..e1812fe6e419fd636475720d22b20a02825489c5 100644
+--- a/chrome/browser/policy/chrome_browser_policy_connector.cc
++++ b/chrome/browser/policy/chrome_browser_policy_connector.cc
+@@ -160,6 +160,17 @@ class StainlessPolicyProvider final : public ConfigurationPolicyProvider {
+       set("AuthSchemes", base::Value("basic,digest"));
+       set("ComponentUpdatesEnabled", base::Value(false));
+       set("WebRtcIPHandling", base::Value("disable_non_proxied_udp"));
++      // What a site could learn about this Mac. Nothing asks.
++      set("Disable3DAPIs", base::Value(true));
++      set("AudioCaptureAllowed", base::Value(false));
++      set("VideoCaptureAllowed", base::Value(false));
++      set("ScreenCaptureAllowed", base::Value(false));
++      for (const char* name :
++           {"DefaultClipboardSetting", "DefaultIdleDetectionSetting",
++            "DefaultLocalFontsSetting", "DefaultNotificationsSetting",
++            "DefaultSensorsSetting", "DefaultWindowManagementSetting"}) {
++        set(name, base::Value(2));
++      }
+     }
+     if (managed_mode == "guest" || relay) {
+       // Guest's root lives on a RAM disk. Block the paths that write files
+diff --git a/chrome/browser/stainless_relay/relay_connection.cc b/chrome/browser/stainless_relay/relay_connection.cc
+index 2e560a60cc540d8f74510f3b4cff1cc30a15d3f2..0ea9335c2c5f8bc07647916216dab767cbd2d24b 100644
+--- a/chrome/browser/stainless_relay/relay_connection.cc
++++ b/chrome/browser/stainless_relay/relay_connection.cc
+@@ -12,6 +12,7 @@
+ #include "base/base_switches.h"
+ #include "base/check.h"
+ #include "base/command_line.h"
++#include "base/environment.h"
+ #include "base/functional/bind.h"
+ #include "base/json/json_writer.h"
+ #include "base/logging.h"
+@@ -57,8 +58,17 @@ bool IsTorAddress(std::string_view address) {
+ void PrepareCommandLine(base::CommandLine& command_line) {
+   AddToSwitch(command_line, switches::kEnableFeatures,
+               net::features::kPartitionConnectionsByNetworkIsolationKey.name);
++  // What cannot use Tor, and what tells about this Mac.
+   AddToSwitch(command_line, switches::kDisableBlinkFeatures,
+-              "StainlessOutsideRelay");
++              "StainlessOutsideRelay,ComputePressure,Presentation,"
++              "RemotePlayback,ScriptedSpeechSynthesis,Serial,WebBluetooth,"
++              "WebHID,WebNFC,WebUSB,WebXR");
++  command_line.AppendSwitch(switches::kDisableReadingFromCanvas);
++  // Child processes get it too.
++  if (!base::Environment::Create()->SetVar("TZ", "UTC")) {
++    // Pages would see the time zone of the user.
++    LOG(FATAL) << "Cannot set the time zone of a Relay profile";
++  }
+ }
+ 
+ base::FilePath RelayHelperPath() {
+diff --git a/chrome/browser/stainless_relay/relay_connection_unittest.cc b/chrome/browser/stainless_relay/relay_connection_unittest.cc
+index 62b460988c1b420ca0924d51e46b179f96d56dc9..b112e0fa738aa1151b6ad5d3b3ad5c0207b668dc 100644
+--- a/chrome/browser/stainless_relay/relay_connection_unittest.cc
++++ b/chrome/browser/stainless_relay/relay_connection_unittest.cc
+@@ -78,8 +78,8 @@ TEST_F(StainlessRelayConnectionTest, KeepsOtherFeaturesOfTheCommandLine) {
+   PrepareCommandLine(command_line);
+   EXPECT_EQ(command_line.GetSwitchValueASCII(switches::kEnableFeatures),
+             "Synthetic,PartitionConnectionsByNetworkIsolationKey");
+-  EXPECT_EQ(command_line.GetSwitchValueASCII(switches::kDisableBlinkFeatures),
+-            "StainlessOutsideRelay");
++  EXPECT_TRUE(command_line.GetSwitchValueASCII(switches::kDisableBlinkFeatures)
++                  .starts_with("StainlessOutsideRelay,"));
+ }
+ 
+ TEST_F(StainlessRelayConnectionTest, HasARouteOnlyWhileTheProgramRuns) {
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index 8a4a3dd79c5af9c5305e516c5f33207e36d1cb38..0b67eac8da328a11569c37829e516159e5745fea 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -26,6 +26,7 @@
+ #include "build/build_config.h"
+ #include "components/embedder_support/switches.h"
+ #include "components/version_info/version_info.h"
++#include "net/base/stainless_relay.h"
+ #include "net/http/http_util.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+@@ -496,8 +497,14 @@ std::optional<std::string> GetUserAgentFromCommandLine() {
+   return std::nullopt;
+ }
+ 
++UserAgentIdentity GetDefaultUserAgentIdentity() {
++  // In a Relay profile, the largest group to be one of are users of Chrome.
++  return net::IsStainlessRelay() ? UserAgentIdentity::kChrome
++                                 : UserAgentIdentity::kStainless;
++}
++
+ std::string GetUserAgent() {
+-  return GetUserAgent(UserAgentIdentity::kStainless);
++  return GetUserAgent(GetDefaultUserAgentIdentity());
+ }
+ 
+ std::string GetUserAgent(UserAgentIdentity identity) {
+@@ -651,7 +658,7 @@ std::string GetPlatformForUAMetadata() {
+ }
+ 
+ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+-  return GetUserAgentMetadata(UserAgentIdentity::kStainless,
++  return GetUserAgentMetadata(GetDefaultUserAgentIdentity(),
+                               only_low_entropy_ch);
+ }
+ 
+@@ -692,6 +699,11 @@ blink::UserAgentMetadata GetUserAgentMetadata(UserAgentIdentity identity,
+   metadata.bitness = GetCpuBitness();
+   metadata.wow64 = IsWoW64();
+   metadata.platform_version = GetPlatformVersion();
++  if (net::IsStainlessRelay()) {
++    // The same for every user of a Relay profile.
++    metadata.architecture = "arm";
++    metadata.platform_version = "15.0.0";
++  }
+   return metadata;
+ }
+ 
+diff --git a/components/embedder_support/user_agent_utils.h b/components/embedder_support/user_agent_utils.h
+index c67185ca09831aacc8509505c741fe0c8d2d2db1..cade47f4e4eec157aec56be3921d3f0ec3841679 100644
+--- a/components/embedder_support/user_agent_utils.h
++++ b/components/embedder_support/user_agent_utils.h
+@@ -32,6 +32,9 @@ enum class UserAgentIdentity {
+   kChrome,
+ };
+ 
++// What sites get unless a compatibility override applies.
++UserAgentIdentity GetDefaultUserAgentIdentity();
++
+ // Returns the "Stainless/<major>.0.0.0" token that kStainless appends. It
+ // carries only the Chromium major version, like the reduced Chrome token.
+ std::string GetStainlessProductToken();
+diff --git a/content/browser/client_hints/client_hints.cc b/content/browser/client_hints/client_hints.cc
+index ce04834fe1c089d44fd0ab2f17acaa3206f47421..01e3437d8d75aeecc10e0dc98116789ddb4c41f6 100644
+--- a/content/browser/client_hints/client_hints.cc
++++ b/content/browser/client_hints/client_hints.cc
+@@ -36,6 +36,7 @@
+ #include "content/public/common/content_client.h"
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
++#include "net/base/stainless_relay.h"
+ #include "net/base/url_util.h"
+ #include "net/http/http_request_headers.h"
+ #include "net/http/http_response_headers.h"
+@@ -84,6 +85,10 @@ uint8_t RandomizationSalt() {
+ }
+ 
+ double GetRandomMultiplier(const std::string& host) {
++  if (net::IsStainlessRelay()) {
++    // The values are fixed already, and noise would differ by user.
++    return 1;
++  }
+   // The random number should be a function of the hostname to reduce
+   // cross-origin fingerprinting. The random number should also be a function
+   // of randomized salt which is known only to the device. This prevents
+@@ -190,6 +195,10 @@ std::string DoubleToSpecCompliantString(double value) {
+ // If no override value has been set, a null value is returned.
+ std::optional<net::EffectiveConnectionType>
+ GetWebHoldbackEffectiveConnectionType() {
++  if (net::IsStainlessRelay()) {
++    // The same for every user of a Relay profile.
++    return net::EFFECTIVE_CONNECTION_TYPE_4G;
++  }
+   if (!base::FeatureList::IsEnabled(
+           features::kNetworkQualityEstimatorWebHoldback)) {
+     return std::nullopt;
+@@ -241,7 +250,9 @@ void AddDeviceMemoryHeader(net::HttpRequestHeaders* headers,
+   CHECK(headers, base::NotFatalUntil::M160);
+   blink::ApproximatedDeviceMemory::Initialize();
+   const float device_memory =
+-      blink::ApproximatedDeviceMemory::GetApproximatedDeviceMemory();
++      net::IsStainlessRelay()
++          ? 8
++          : blink::ApproximatedDeviceMemory::GetApproximatedDeviceMemory();
+   CHECK_LT(0.0, device_memory, base::NotFatalUntil::M160);
+   SetHeaderToDouble(headers,
+                     use_deprecated_version
+diff --git a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+index f5c0db2d1b58de1fb54aa6545de8ac0fb177319e..f3d05ac98c3d5677bb377fe050f2142f703ef5ea 100644
+--- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
++++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+@@ -5,10 +5,15 @@
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ 
+ #include "base/system/sys_info.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ 
+ namespace blink {
+ 
+ unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    // The same for every user of a Relay profile.
++    return 8;
++  }
+   return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/navigator_device_memory.cc b/third_party/blink/renderer/core/frame/navigator_device_memory.cc
+index 05fa33e4568e8eea926a0d97c1d83a4000fa6b3f..13e742251a51077cd7b69e253eb262606d6d0668 100644
+--- a/third_party/blink/renderer/core/frame/navigator_device_memory.cc
++++ b/third_party/blink/renderer/core/frame/navigator_device_memory.cc
+@@ -8,10 +8,15 @@
+ #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-shared.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ 
+ namespace blink {
+ 
+ float NavigatorDeviceMemory::deviceMemory() const {
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    // The same for every user of a Relay profile.
++    return 8;
++  }
+   return ApproximatedDeviceMemory::GetApproximatedDeviceMemory();
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/battery/navigator_battery.idl b/third_party/blink/renderer/modules/battery/navigator_battery.idl
+index 4e4922a64ec9184cf86138de9e1359cd1e68e161..b89de5244f14e52bf63d5894fab9f1c7acf04bed 100644
+--- a/third_party/blink/renderer/modules/battery/navigator_battery.idl
++++ b/third_party/blink/renderer/modules/battery/navigator_battery.idl
+@@ -3,7 +3,7 @@
+ // found in the LICENSE file.
+ 
+ // https://w3c.github.io/battery/#the-navigator-interface
+-[SecureContext, ImplementedAs=BatteryManager]
++[SecureContext, ImplementedAs=BatteryManager, RuntimeEnabled=StainlessOutsideRelay]
+ partial interface Navigator {
+     [CallWith=ScriptState, MeasureAs=BatteryStatusGetBattery] Promise<BatteryManager> getBattery();
+ };
+diff --git a/third_party/blink/renderer/modules/gamepad/navigator_gamepad.idl b/third_party/blink/renderer/modules/gamepad/navigator_gamepad.idl
+index c49ad66972ef79a930514365121cebc63d5c4cd2..cbc6e0a59f489e2a7bc41db296c93a28be98ded5 100644
+--- a/third_party/blink/renderer/modules/gamepad/navigator_gamepad.idl
++++ b/third_party/blink/renderer/modules/gamepad/navigator_gamepad.idl
+@@ -20,7 +20,8 @@
+ // https://w3c.github.io/gamepad/#extensions-to-the-navigator-interface
+ 
+ [
+-    ImplementedAs=NavigatorGamepad
++    ImplementedAs=NavigatorGamepad,
++    RuntimeEnabled=StainlessOutsideRelay
+ ] partial interface Navigator {
+     [MeasureAs=GetGamepads, RaisesException] sequence<Gamepad?> getGamepads();
+ };
+diff --git a/third_party/blink/renderer/modules/keyboard/navigator_keyboard.idl b/third_party/blink/renderer/modules/keyboard/navigator_keyboard.idl
+index eb17bebfeedce6ebd34f69ba11091624cc34c9f7..2ad973cad9d002cf42f609f1a49e6e12c3b380e6 100644
+--- a/third_party/blink/renderer/modules/keyboard/navigator_keyboard.idl
++++ b/third_party/blink/renderer/modules/keyboard/navigator_keyboard.idl
+@@ -3,7 +3,8 @@
+ // found in the LICENSE file.
+ 
+ [
+-    ImplementedAs=NavigatorKeyboard
++    ImplementedAs=NavigatorKeyboard,
++    RuntimeEnabled=StainlessOutsideRelay
+ ] partial interface Navigator {
+     [SameObject, SecureContext] readonly attribute Keyboard keyboard;
+ };
+diff --git a/third_party/blink/renderer/modules/mediastream/media_devices.cc b/third_party/blink/renderer/modules/mediastream/media_devices.cc
+index 47cca1be3456f6baa102e5eb98d33d20c9c92dec..bf9af70d633cb6997247e8ef2058744feb09fc68 100644
+--- a/third_party/blink/renderer/modules/mediastream/media_devices.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_devices.cc
+@@ -522,6 +522,11 @@ ScriptPromise<IDLSequence<MediaDeviceInfo>> MediaDevices::enumerateDevices(
+                                       "Current frame is detached.");
+     return ScriptPromise<IDLSequence<MediaDeviceInfo>>();
+   }
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    // Even the kinds without names tell Macs with a camera from others.
++    return ToResolvedPromise<IDLSequence<MediaDeviceInfo>>(
++        script_state, HeapVector<Member<MediaDeviceInfo>>());
++  }
+ 
+   auto tracer = std::make_unique<ScopedMediaStreamTracer>(
+       "MediaDevices.EnumerateDevices");
+@@ -1348,7 +1353,8 @@ void MediaDevices::DispatchScheduledEvents() {
+ void MediaDevices::StartObserving() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   if (receiver_.is_bound() || !is_execution_context_active_ ||
+-      starting_observation_) {
++      starting_observation_ ||
++      !RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
+     return;
+   }
+ 
+diff --git a/third_party/blink/renderer/modules/netinfo/navigator_network_information.idl b/third_party/blink/renderer/modules/netinfo/navigator_network_information.idl
+index 15224cae5caba3fbec384933332df510c9d42c7b..f8579f2b86a3435cab343eda62b1e6d018be527b 100644
+--- a/third_party/blink/renderer/modules/netinfo/navigator_network_information.idl
++++ b/third_party/blink/renderer/modules/netinfo/navigator_network_information.idl
+@@ -7,7 +7,7 @@
+ [
+     ImplementedAs=NetworkInformation
+ ] interface mixin NavigatorNetworkInformation {
+-    [SameObject, MeasureAs=NetInfo] readonly attribute NetworkInformation connection;
++    [SameObject, MeasureAs=NetInfo, RuntimeEnabled=StainlessOutsideRelay] readonly attribute NetworkInformation connection;
+ };
+ 
+ Navigator includes NavigatorNetworkInformation;
+diff --git a/third_party/blink/renderer/modules/webgpu/navigator_gpu.idl b/third_party/blink/renderer/modules/webgpu/navigator_gpu.idl
+index c499444676bd74753813f0c71d135f44bf98f8cd..3aadfb8499d52042b7c76607b49c61eb15c44038 100644
+--- a/third_party/blink/renderer/modules/webgpu/navigator_gpu.idl
++++ b/third_party/blink/renderer/modules/webgpu/navigator_gpu.idl
+@@ -7,7 +7,7 @@
+ [
+     ImplementedAs=GPU
+ ] interface mixin NavigatorGPU {
+-    [SameObject, SecureContext] readonly attribute GPU gpu;
++    [SameObject, SecureContext, RuntimeEnabled=StainlessOutsideRelay] readonly attribute GPU gpu;
+ };
+ Navigator includes NavigatorGPU;
+ WorkerNavigator includes NavigatorGPU;
+diff --git a/third_party/blink/renderer/modules/webmidi/navigator_web_midi.idl b/third_party/blink/renderer/modules/webmidi/navigator_web_midi.idl
+index 04c8a34865afb71e6e13e30eeae02e34103b427e..67ba89b2d204fcee05b820fa4e7f6166e2068fe8 100644
+--- a/third_party/blink/renderer/modules/webmidi/navigator_web_midi.idl
++++ b/third_party/blink/renderer/modules/webmidi/navigator_web_midi.idl
+@@ -32,6 +32,7 @@
+ 
+ [
+   ImplementedAs=NavigatorWebMIDI,
++  RuntimeEnabled=StainlessOutsideRelay,
+   SecureContext
+ ] partial interface Navigator {
+   [CallWith=ScriptState, RaisesException, MeasureAs=RequestMIDIAccess_ObscuredByFootprinting] Promise<MIDIAccess> requestMIDIAccess(optional MIDIOptions options = {});
+diff --git a/ui/base/l10n/l10n_util_mac.h b/ui/base/l10n/l10n_util_mac.h
+index 6b9021c5b638a9ec77d6fbf6a17c60aabdf0430d..cd320510db3e1a3cd4ecf14d096742932c253b57 100644
+--- a/ui/base/l10n/l10n_util_mac.h
++++ b/ui/base/l10n/l10n_util_mac.h
+@@ -104,6 +104,7 @@ NSString* GetPluralNSStringFWithFixup(int message_id, int number);
+ 
+ // Support the override of the locale with the value from Cocoa.
+ COMPONENT_EXPORT(UI_BASE) void OverrideLocaleWithCocoaLocale();
++COMPONENT_EXPORT(UI_BASE) void OverrideLocaleWithUSEnglish();
+ COMPONENT_EXPORT(UI_BASE) const std::string& GetLocaleOverride();
+ 
+ }  // namespace l10n_util
+diff --git a/ui/base/l10n/l10n_util_mac.mm b/ui/base/l10n/l10n_util_mac.mm
+index 0066e50c2c16fa89150ca0bd1fbfd25199750d9e..6e489c72f194e1c3d72813318b148a5c5ef57bcd 100644
+--- a/ui/base/l10n/l10n_util_mac.mm
++++ b/ui/base/l10n/l10n_util_mac.mm
+@@ -38,6 +38,10 @@ const std::string& GetLocaleOverride() {
+   return g_overridden_locale.Get();
+ }
+ 
++void OverrideLocaleWithUSEnglish() {
++  g_overridden_locale.Get() = "en-US";
++}
++
+ void OverrideLocaleWithCocoaLocale() {
+   // NSBundle really should only be called on the main thread.
+   CHECK(NSThread.isMainThread, base::NotFatalUntil::M163);

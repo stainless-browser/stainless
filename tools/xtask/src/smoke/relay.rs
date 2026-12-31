@@ -337,6 +337,8 @@ pub(super) fn check(
         json!([format!("https://{SLOW_SITE}/")]),
     )?;
 
+    check_values(&page)?;
+
     // No app has this kind of link, so nothing opens if this goes wrong.
     page.run(
         "location.href = 'stainless-synthetic:link'; setTimeout(arguments[0], 1000);",
@@ -411,6 +413,81 @@ pub(super) fn check(
             "Something looked up a name before Tor: {asked:?}"
         );
     }
+    Ok(())
+}
+
+/// What a page can read about this Mac is the same for every user.
+fn check_values(page: &Page) -> Result<()> {
+    let values = page.run(
+        r#"
+        const done = arguments[0];
+        (async () => {
+            const state = async name => {
+                try { return (await navigator.permissions.query({name})).state; }
+                catch (error) { return error.name; }
+            };
+            const canvas = document.createElement('canvas');
+            canvas.getContext('2d').fillRect(0, 0, 9, 9);
+            const fails = read => { try { read(); return 'read'; } catch (error) { return error.name; } };
+            const hints = await navigator.userAgentData.getHighEntropyValues(
+                ['architecture', 'bitness', 'model', 'platformVersion']);
+            const media = query => matchMedia(query).matches;
+            return {
+                agent: navigator.userAgent.replace(/(Headless)?Chrome\/\d+/, 'Chrome/N'),
+                brands: navigator.userAgentData.brands.map(({brand}) => brand)
+                    .filter(brand => !/not/i.test(brand)).sort(),
+                system: [hints.platform, hints.platformVersion, hints.architecture, hints.bitness, hints.model],
+                languages: navigator.languages,
+                locale: Intl.DateTimeFormat().resolvedOptions().locale,
+                zone: [Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(2026, 6, 1).getTimezoneOffset()],
+                hardware: [navigator.hardwareConcurrency, navigator.deviceMemory],
+                present: ['getBattery', 'getGamepads', 'connection', 'keyboard', 'requestMIDIAccess', 'gpu', 'usb',
+                    'hid', 'serial', 'bluetooth', 'xr', 'presentation'].filter(name => name in navigator)
+                    .concat(['speechSynthesis', 'PressureObserver'].filter(name => name in window)),
+                webgl: ['webgl', 'webgl2'].filter(kind => document.createElement('canvas').getContext(kind)),
+                drawing: [() => canvas.toDataURL(), () => canvas.getContext('2d').getImageData(0, 0, 9, 9),
+                    () => new OffscreenCanvas(9, 9).getContext('2d').getImageData(0, 0, 9, 9)].map(fails),
+                devices: (await navigator.mediaDevices.enumerateDevices()).length,
+                light: media('(prefers-color-scheme: light)'),
+                calm: ['(prefers-reduced-motion)', '(prefers-reduced-transparency)', '(prefers-contrast)',
+                    '(inverted-colors)', '(forced-colors: active)'].filter(media),
+                granted: Object.entries(Object.fromEntries(await Promise.all(
+                    ['geolocation', 'notifications', 'camera', 'microphone', 'clipboard-read', 'local-fonts',
+                        'accelerometer', 'gyroscope', 'magnetometer', 'idle-detection', 'window-management']
+                    .map(async name => [name, await state(name)])))).filter(([, value]) => value !== 'denied'),
+            };
+        })().then(done, error => done({error: String(error)}));
+        "#,
+        json!([]),
+    )?;
+    let expected = json!({
+        "agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/N.0.0.0 Safari/537.36",
+        "brands": ["Chromium", "Google Chrome"],
+        "system": ["macOS", "15.0.0", "arm", "64", ""],
+        "languages": ["en-US", "en"],
+        "locale": "en-US",
+        "zone": ["UTC", 0],
+        "hardware": [8, 8],
+        "present": [],
+        "webgl": [],
+        "drawing": ["SecurityError", "SecurityError", "SecurityError"],
+        "devices": 0,
+        "light": true,
+        "calm": [],
+        "granted": [],
+    });
+    let different: Vec<_> = expected
+        .as_object()
+        .context("No values")?
+        .iter()
+        .filter(|(name, value)| values[*name] != **value)
+        .map(|(name, value)| format!("{name}: {} instead of {value}", values[name]))
+        .collect();
+    ensure!(
+        different.is_empty(),
+        "A page can tell users apart by {different:#?} {}",
+        values["error"]
+    );
     Ok(())
 }
 

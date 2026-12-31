@@ -65,12 +65,17 @@ alone, because every difference makes you easier to find.
 | Window and screen | The page area is rounded down to steps of 200 by 100 pixels, with an empty margin. The screen is reported as that size |
 | Fonts | One fixed list that every supported macOS has. Fonts that you installed do not exist |
 | Processor, memory, graphics card, battery, network type | Fixed values, or not available |
-| Drawing and sound that is read back (canvas, audio) | Empty, as the result differs by Mac |
+| Drawing that is read back (canvas) | Refused, with the error for pictures of other sites, as the result differs by Mac |
+| Sound that is read back (audio) | Empty, for the same reason |
 | WebGL and WebGPU | Off |
 | Cameras, microphones, voices, sensors, game controllers, USB, Bluetooth | None |
 | Clocks | Rounded, so that timing says less about the Mac |
 | Dark mode, reduced motion, contrast, text size | Fixed values. Page zoom works, because people need it to read. A site can notice it, and the browser says so |
 | Location, notifications and other permissions | Refused without asking |
+
+Fixed values: 8 processor cores, 8 GB of memory, an Apple processor, macOS 15.0, a 4G connection. A page can always
+measure more, for example how fast the Mac is. The language and the time zone are those of the whole
+browser, so its own menus and times are in English and UTC too.
 
 ### Nothing that links visits
 
@@ -261,7 +266,7 @@ Each step is a change of its own and useful or harmless alone.
 2. **Helper** (done) with your own Tor, circuit labels and the stand-in for tests: [`components/tor`](../components/tor).
 3. **Closed profile** (done): its own process, with every row of [no way around it](#no-way-around-it) closed. Not reachable from
    the app. The RAM disk comes with step 6, where the app starts it.
-4. **The same for everyone**: every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
+4. **The same for everyone** (fixed values and devices done; open: window and screen, fonts, sound, clocks): every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
 5. **Tor in the app**: pin, signature check, sandbox, SBOM, state.
 6. **Opening it**: the menu entry, the sign, the notice, new circuit, new identity. **Only from here can anyone use it**, marked as
    experimental.
