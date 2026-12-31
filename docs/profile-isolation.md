@@ -266,7 +266,20 @@ username/password credentials. No live tab, referrer, form state, cookies, crede
 or artifacts are read or copied. Repeating the operation creates a fresh private session.
 URLs can themselves contain sensitive query/fragment values; review them before transferring.
 A Standard destination still uses **its own** existing identity; close it first if already
-owned. No in-place tab conversion is provided.
+owned. A tab never changes its mode in place.
+
+### Moving a tab to or from Incognito
+
+The menu of a tab has **Move to Incognito**, and **Move to Normal Window** in Incognito. The address opens there in a new tab,
+and the old tab closes. With several tabs selected, all of them move.
+
+- **Only the address goes along**, without a user name or password in it. Cookies, sign-ins, form contents, the page it came
+  from, and Back and Forward stay behind. An address can itself contain something private.
+- If the page asks "Leave site?" and you stay, you have both tabs.
+- What the normal window already saved, such as the visit in the history, stays saved. A tab that moved to Incognito is
+  not in the list of closed tabs.
+- Only websites can move. The command is missing if only one of the two modes is allowed, as with
+  [Always use Incognito](#always-use-incognito), managed Incognito, Guest and Relay.
 
 ### Third parties on websites
 

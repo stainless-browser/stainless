@@ -1,0 +1,501 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 04af51c8a84bede33a81cac960d02c38fd1fc62c..47faa6d1616bda2120aeea3b9b857a798747bc73 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4113,6 +4113,12 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_SPACES_BUTTON_TOOLTIP" desc="Spaces: named windows of a profile." translateable="false">
+         Space <ph name="NAME">$1<ex>Work</ex></ph>. Switch space
+       </message>
++      <message name="IDS_STAINLESS_TAB_TO_INCOGNITO" desc="Menu of a tab: opens its address in Incognito and closes it." translateable="false">
++        Move to Incognito
++      </message>
++      <message name="IDS_STAINLESS_TAB_LEAVE_INCOGNITO" desc="Menu of an Incognito tab: opens its address in a normal window and closes it." translateable="false">
++        Move to Normal Window
++      </message>
+       <message name="IDS_STAINLESS_VAULT_MENU" desc="Opens the page of the encrypted vault." translateable="false">
+         Vault
+       </message>
+diff --git a/chrome/browser/stainless_incognito/BUILD.gn b/chrome/browser/stainless_incognito/BUILD.gn
+index 693b300e0261eddf0ea12e627d407e606d8b4927..d12bbb276f9db948c4060673b148caaa4eee7793 100644
+--- a/chrome/browser/stainless_incognito/BUILD.gn
++++ b/chrome/browser/stainless_incognito/BUILD.gn
+@@ -19,13 +19,17 @@ source_set("stainless_incognito") {
+   sources = [
+     "always_incognito_throttle.cc",
+     "always_incognito_throttle.h",
++    "change_mode.cc",
++    "change_mode.h",
+   ]
+   public_deps = [ "//content/public/browser" ]
+   deps = [
+     ":prefs",
+     "//base",
++    "//chrome/browser/prefs",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/ui/navigator",
++    "//components/policy/core/common:common_constants",
+     "//components/tabs:public",
+     "//ui/base",
+     "//ui/base:types",
+@@ -38,6 +42,7 @@ source_set("unit_tests") {
+   sources = [
+     "always_incognito_throttle_unittest.cc",
+     "always_incognito_unittest.cc",
++    "change_mode_unittest.cc",
+   ]
+   deps = [
+     ":prefs",
+diff --git a/chrome/browser/stainless_incognito/always_incognito_throttle.cc b/chrome/browser/stainless_incognito/always_incognito_throttle.cc
+index 8d5590488002688bf383e1fb217d627472e9dd7d..252840057dd141bdd55fda71a48867bb88433c24 100644
+--- a/chrome/browser/stainless_incognito/always_incognito_throttle.cc
++++ b/chrome/browser/stainless_incognito/always_incognito_throttle.cc
+@@ -22,14 +22,17 @@
+ 
+ namespace stainless_incognito {
+ 
+-void OpenInIncognito(Profile& profile, const GURL& url) {
+-  NavigateParams params(profile.GetPrimaryOTRProfile(/*create_if_needed=*/true),
+-                        url, ui::PAGE_TRANSITION_LINK);
++void OpenAddress(Profile& profile, const GURL& url) {
++  NavigateParams params(&profile, url, ui::PAGE_TRANSITION_LINK);
+   params.disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
+   params.window_action = NavigateParams::WindowAction::kShowWindow;
+   Navigate(&params);
+ }
+ 
++void OpenInIncognito(Profile& profile, const GURL& url) {
++  OpenAddress(*profile.GetPrimaryOTRProfile(/*create_if_needed=*/true), url);
++}
++
+ // static
+ void AlwaysIncognitoThrottle::MaybeCreateAndAdd(
+     content::NavigationThrottleRegistry& registry) {
+diff --git a/chrome/browser/stainless_incognito/always_incognito_throttle.h b/chrome/browser/stainless_incognito/always_incognito_throttle.h
+index 225d38bb542ccc5d090c698a5e42725d91eb2e5e..9dd0d65da868c82c114927daaa982d6656da3ca1 100644
+--- a/chrome/browser/stainless_incognito/always_incognito_throttle.h
++++ b/chrome/browser/stainless_incognito/always_incognito_throttle.h
+@@ -14,8 +14,11 @@ class NavigationThrottleRegistry;
+ 
+ namespace stainless_incognito {
+ 
+-// Opens `url` in a new Incognito tab of `profile`. Nothing else of the request
+-// is passed on, such as the page it comes from.
++// Opens `url` in a new tab of `profile`. Nothing else of the request is passed
++// on, such as the page it comes from.
++void OpenAddress(Profile& profile, const GURL& url);
++
++// The same in Incognito.
+ void OpenInIncognito(Profile& profile, const GURL& url);
+ 
+ // With "Always use Incognito", moves every page that belongs there out of tabs
+diff --git a/chrome/browser/stainless_incognito/change_mode.cc b/chrome/browser/stainless_incognito/change_mode.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..19f144e7ca68d383e40320ae9b9280b64f3d4d33
+--- /dev/null
++++ b/chrome/browser/stainless_incognito/change_mode.cc
+@@ -0,0 +1,37 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_incognito/change_mode.h"
++
++#include "chrome/browser/prefs/incognito_mode_prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_incognito/always_incognito_throttle.h"
++#include "components/policy/core/common/policy_pref_names.h"
++#include "url/gurl.h"
++
++namespace stainless_incognito {
++
++bool CanChangeMode(const Profile& profile, const GURL& url) {
++  // Other addresses belong to this profile, such as a blob. Not every private
++  // profile is Incognito.
++  return url.SchemeIsHTTPOrHTTPS() &&
++         (profile.IsRegularProfile() || profile.IsIncognitoProfile()) &&
++         IncognitoModePrefs::GetAvailability(&profile) ==
++             policy::IncognitoModeAvailability::kEnabled;
++}
++
++bool OpenInOtherMode(Profile& profile, const GURL& url) {
++  if (!CanChangeMode(profile, url)) {
++    return false;
++  }
++  Profile* const other =
++      profile.IsOffTheRecord()
++          ? profile.GetOriginalProfile()
++          : profile.GetPrimaryOTRProfile(/*create_if_needed=*/true);
++  GURL::Replacements without_credentials;
++  without_credentials.ClearUsername();
++  without_credentials.ClearPassword();
++  OpenAddress(*other, url.ReplaceComponents(without_credentials));
++  return true;
++}
++
++}  // namespace stainless_incognito
+diff --git a/chrome/browser/stainless_incognito/change_mode.h b/chrome/browser/stainless_incognito/change_mode.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e772b028ee26f000ee9273010ea66571a99a637
+--- /dev/null
++++ b/chrome/browser/stainless_incognito/change_mode.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_INCOGNITO_CHANGE_MODE_H_
++#define CHROME_BROWSER_STAINLESS_INCOGNITO_CHANGE_MODE_H_
++
++class GURL;
++class Profile;
++
++namespace stainless_incognito {
++
++// Whether a tab of `profile` at `url` can move from a normal window to
++// Incognito or back. It has to stay if only one of the two is allowed.
++bool CanChangeMode(const Profile& profile, const GURL& url);
++
++// Opens `url` there in a new tab. Only the address goes along, without a user
++// name and password in it. Returns whether it did.
++bool OpenInOtherMode(Profile& profile, const GURL& url);
++
++}  // namespace stainless_incognito
++
++#endif  // CHROME_BROWSER_STAINLESS_INCOGNITO_CHANGE_MODE_H_
+diff --git a/chrome/browser/stainless_incognito/change_mode_unittest.cc b/chrome/browser/stainless_incognito/change_mode_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cbe5d0e91c08f0fff6df17d8caa1b13ac64708a
+--- /dev/null
++++ b/chrome/browser/stainless_incognito/change_mode_unittest.cc
+@@ -0,0 +1,61 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_incognito/change_mode.h"
++
++#include "chrome/browser/prefs/incognito_mode_prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/policy/core/common/policy_pref_names.h"
++#include "content/public/test/browser_task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_incognito {
++namespace {
++
++class StainlessChangeModeTest : public testing::Test {
++ protected:
++  content::BrowserTaskEnvironment task_environment_;
++  TestingProfile profile_;
++  const GURL url_{"https://a.test/page?q=1#part"};
++};
++
++TEST_F(StainlessChangeModeTest, GoesToIncognitoAndBack) {
++  EXPECT_TRUE(CanChangeMode(profile_, url_));
++  // Asking opens nothing.
++  EXPECT_FALSE(profile_.HasPrimaryOTRProfile());
++  EXPECT_TRUE(CanChangeMode(
++      *profile_.GetPrimaryOTRProfile(/*create_if_needed=*/true), url_));
++}
++
++TEST_F(StainlessChangeModeTest, OnlyWebsitesCanGo) {
++  for (const char* url :
++       {"", "about:blank", "chrome://settings", "file:///tmp/page.html",
++        "data:text/html,page", "blob:https://a.test/1",
++        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/a.html"}) {
++    EXPECT_FALSE(CanChangeMode(profile_, GURL(url))) << url;
++  }
++  EXPECT_TRUE(CanChangeMode(profile_, GURL("http://a.test/")));
++}
++
++TEST_F(StainlessChangeModeTest, StaysIfOnlyOneModeIsAllowed) {
++  Profile* const incognito =
++      profile_.GetPrimaryOTRProfile(/*create_if_needed=*/true);
++  for (auto availability : {policy::IncognitoModeAvailability::kDisabled,
++                            policy::IncognitoModeAvailability::kForced}) {
++    IncognitoModePrefs::SetAvailability(profile_.GetPrefs(), availability);
++    EXPECT_FALSE(CanChangeMode(profile_, url_));
++    EXPECT_FALSE(CanChangeMode(*incognito, url_));
++    EXPECT_FALSE(OpenInOtherMode(*incognito, url_));
++  }
++}
++
++TEST_F(StainlessChangeModeTest, OtherPrivateProfilesStay) {
++  Profile* const other = profile_.GetOffTheRecordProfile(
++      Profile::OTRProfileID::CreateUniqueForTesting(),
++      /*create_if_needed=*/true);
++  EXPECT_FALSE(CanChangeMode(*other, url_));
++}
++
++}  // namespace
++}  // namespace stainless_incognito
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 4e4d8c717ab018019f45cb4b4771f6b14006acf2..574aa8e2fdfa4356594b50bf15d9a5243898cfa2 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -1597,6 +1597,7 @@ if (!is_android) {
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/reading_list",
+       "//chrome/browser/sessions",
++      "//chrome/browser/stainless_incognito",
+       "//chrome/browser/tab_group_sync:factories",
+       "//chrome/browser/ui/browser_web_contents_delegate",
+       "//chrome/browser/ui/browser_window",
+diff --git a/chrome/browser/ui/browser_tab_strip_model_delegate.cc b/chrome/browser/ui/browser_tab_strip_model_delegate.cc
+index e1eda5773b6a249191105da6eabc17ee2f60cb8d..251f02b9f9b52352a52f763c877b1ba3012f2a17 100644
+--- a/chrome/browser/ui/browser_tab_strip_model_delegate.cc
++++ b/chrome/browser/ui/browser_tab_strip_model_delegate.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/reading_list/reading_list_model_factory.h"
+ #include "chrome/browser/sessions/tab_restore_service_factory.h"
++#include "chrome/browser/stainless_incognito/change_mode.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_live_tab_context.h"
+@@ -371,6 +372,21 @@ void BrowserTabStripModelDelegate::CopyURL(content::WebContents* web_contents) {
+   chrome::CopyURL(browser_, web_contents);
+ }
+ 
++bool BrowserTabStripModelDelegate::CanChangeMode(
++    content::WebContents* web_contents) {
++  return IsNormalWindow() &&
++         stainless_incognito::CanChangeMode(
++             *browser_->GetProfile(), web_contents->GetLastCommittedURL());
++}
++
++void BrowserTabStripModelDelegate::ChangeMode(
++    content::WebContents* web_contents) {
++  if (stainless_incognito::OpenInOtherMode(
++          *browser_->GetProfile(), web_contents->GetLastCommittedURL())) {
++    chrome::CloseWebContents(browser_, web_contents, /*add_to_history=*/false);
++  }
++}
++
+ void BrowserTabStripModelDelegate::GoBack(content::WebContents* web_contents) {
+   chrome::GoBack(web_contents);
+ }
+diff --git a/chrome/browser/ui/browser_tab_strip_model_delegate.h b/chrome/browser/ui/browser_tab_strip_model_delegate.h
+index e304d2d65d6ae67254d830d90632b75140743187..d9449356fbfc31f3e0d278437447faf641a6c83b 100644
+--- a/chrome/browser/ui/browser_tab_strip_model_delegate.h
++++ b/chrome/browser/ui/browser_tab_strip_model_delegate.h
+@@ -81,6 +81,8 @@ class BrowserTabStripModelDelegate : public TabStripModelDelegate {
+   bool SupportsReadLater() override;
+   bool IsForWebApp() override;
+   void CopyURL(content::WebContents* web_contents) override;
++  bool CanChangeMode(content::WebContents* web_contents) override;
++  void ChangeMode(content::WebContents* web_contents) override;
+   void GoBack(content::WebContents* web_contents) override;
+   bool CanGoBack(content::WebContents* web_contents) override;
+   bool IsNormalWindow() override;
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+index a311cd1ab4b384bbbea59eba557aee4f3b367d69..ccac03b6f8f99a91344f3b3e091ed30a8264c64b 100644
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -178,6 +178,7 @@ if (!is_android) {
+       ":tab_model",
+       ":tab_strip",
+       ":tabs",
++      "//chrome/app:branded_strings",
+       "//chrome/app/vector_icons",
+       "//chrome/browser/commerce",
+       "//chrome/browser/contextual_tasks",
+diff --git a/chrome/browser/ui/tabs/tab_menu_model.cc b/chrome/browser/ui/tabs/tab_menu_model.cc
+index 7dcdbcfdbf5f09b13c1060cbf78e78e2a1f5a82d..4ecdd6fa3eabc0198ad81f8781b4623c8ff82f2b 100644
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -49,6 +49,7 @@
+ #include "chrome/browser/user_education/user_education_service.h"
+ #include "chrome/common/chrome_features.h"
+ #include "chrome/common/webui_url_constants.h"
++#include "chrome/grit/branded_strings.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/commerce/core/commerce_constants.h"
+ #include "components/commerce/core/commerce_feature_list.h"
+@@ -517,6 +518,14 @@ void TabMenuModel::Build(tabs::TabHandle context_tab) {
+                       IDS_TAB_CXMENU_DUPLICATE);
+   SetElementIdentifierAt(GetItemCount() - 1, kDuplicateMenuItem);
+ 
++  if (tab_strip_->IsContextMenuCommandEnabled(
++          context_tab, TabStripModel::CommandStainlessChangeMode)) {
++    AddItemWithStringId(TabStripModel::CommandStainlessChangeMode,
++                        tab_strip_->profile()->IsOffTheRecord()
++                            ? IDS_STAINLESS_TAB_LEAVE_INCOGNITO
++                            : IDS_STAINLESS_TAB_TO_INCOGNITO);
++  }
++
+   bool will_pin = tab_strip_->WillContextMenuPin(context_tab);
+   AddItemWithStringId(
+       TabStripModel::CommandTogglePinned,
+diff --git a/chrome/browser/ui/tabs/tab_strip_model.cc b/chrome/browser/ui/tabs/tab_strip_model.cc
+index c8c2b057b154e7c31cb04b627750198084647c0c..a56ae7d5ee265bd593e37e9a6e4e5a8887a38f34 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -262,6 +262,7 @@ bool ShouldActivateWindowForContextMenuCommand(
+     case TabStripModel::CommandMoveToExistingWindow:
+     case TabStripModel::CommandMoveTabsToNewWindow:
+     case TabStripModel::CommandCopyURL:
++    case TabStripModel::CommandStainlessChangeMode:
+     case TabStripModel::CommandGoBack:
+     case TabStripModel::CommandToggleVertical:
+     case TabStripModel::CommandGlicShare:
+@@ -3402,6 +3403,12 @@ bool TabStripModel::IsContextMenuCommandEnabled(
+       CHECK(delegate()->IsForWebApp(), base::NotFatalUntil::M162);
+       return true;
+ 
++    case CommandStainlessChangeMode:
++      return std::ranges::any_of(
++          GetTabsForCommand(context_tab), [this](tabs::TabHandle tab) {
++            return tab.Get() && delegate()->CanChangeMode(tab.Get()->GetContents());
++          });
++
+     case CommandGoBack:
+       CHECK(delegate()->IsForWebApp(), base::NotFatalUntil::M162);
+       return delegate()->CanGoBack(context_tab_ptr->GetContents());
+@@ -3872,6 +3879,15 @@ void TabStripModel::ExecuteContextMenuCommand(tabs::TabHandle context_tab,
+       break;
+     }
+ 
++    case CommandStainlessChangeMode: {
++      for (tabs::TabHandle tab : GetTabsForCommand(context_tab)) {
++        if (tab.Get() && delegate()->CanChangeMode(tab.Get()->GetContents())) {
++          delegate()->ChangeMode(tab.Get()->GetContents());
++        }
++      }
++      break;
++    }
++
+     case CommandGoBack: {
+       base::UmaHistogramCounts1000("Tab.ContextMenu.GoBack.SelectedTabsCount",
+                                    selection_model_.size());
+diff --git a/chrome/browser/ui/tabs/tab_strip_model_delegate.cc b/chrome/browser/ui/tabs/tab_strip_model_delegate.cc
+index a701ffcfdab1ee9406607a7c458238200dee8d48..53609d86d561d9af7d071ef76433f8173ce13657 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model_delegate.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model_delegate.cc
+@@ -14,3 +14,7 @@ TabStripModelDelegate::NewStripContents::NewStripContents(NewStripContents&&) =
+ 
+ void TabStripModelDelegate::GlicUnpinTabsFromAllConversations(
+     base::span<const tabs::TabHandle> tab_handles) {}
++
++bool TabStripModelDelegate::CanChangeMode(content::WebContents* web_contents) {
++  return false;
++}
+diff --git a/chrome/browser/ui/tabs/tab_strip_model_delegate.h b/chrome/browser/ui/tabs/tab_strip_model_delegate.h
+index 13191e05299f400d8c4b76608b4a22b31176c03a..b11ba5e0ca8db069f0aa6853bc9417e2419ab591 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model_delegate.h
++++ b/chrome/browser/ui/tabs/tab_strip_model_delegate.h
+@@ -203,6 +203,12 @@ class TabStripModelDelegate {
+   // Copies the URL of the given WebContents.
+   virtual void CopyURL(content::WebContents* web_contents) = 0;
+ 
++  // Whether the page can move between a normal window and Incognito.
++  virtual bool CanChangeMode(content::WebContents* web_contents);
++
++  // Opens the address there and closes the tab, if the page agrees.
++  virtual void ChangeMode(content::WebContents* web_contents) {}
++
+   // Navigates the web_contents back to the previous page.
+   virtual void GoBack(content::WebContents* web_contents) = 0;
+ 
+diff --git a/chrome/browser/ui/views/stainless_change_mode_browsertest.cc b/chrome/browser/ui/views/stainless_change_mode_browsertest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ab529523d0849ce22f328acd787cc477cad82b5
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_change_mode_browsertest.cc
+@@ -0,0 +1,76 @@
++// Copyright 2026 Synctune Open
++
++#include "base/test/run_until.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/test/base/in_process_browser_test.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "net/dns/mock_host_resolver.h"
++#include "net/test/embedded_test_server/embedded_test_server.h"
++#include "url/gurl.h"
++
++namespace {
++
++class StainlessChangeModeBrowserTest : public InProcessBrowserTest {
++ protected:
++  void SetUpOnMainThread() override {
++    host_resolver()->AddRule("*", "127.0.0.1");
++    ASSERT_TRUE(embedded_test_server()->Start());
++  }
++
++  // Moves the active tab of `browser` and returns the page where it went.
++  content::WebContents* Move(BrowserWindowInterface* browser) {
++    TabStripModel* strip = browser->GetTabStripModel();
++    const GURL url = strip->GetActiveWebContents()->GetLastCommittedURL();
++    ui_test_utils::AllBrowserTabAddedWaiter waiter;
++    strip->ExecuteContextMenuCommand(strip->active_index(),
++                                     TabStripModel::CommandStainlessChangeMode);
++    content::WebContents* moved = waiter.Wait();
++    EXPECT_TRUE(content::WaitForLoadStop(moved));
++    EXPECT_EQ(url, moved->GetLastCommittedURL());
++    return moved;
++  }
++};
++
++IN_PROC_BROWSER_TEST_F(StainlessChangeModeBrowserTest, OnlyTheAddressMoves) {
++  const GURL url = embedded_test_server()->GetURL("a.test", "/title2.html?q=1");
++  ASSERT_TRUE(AddTabAtIndex(0, url, ui::PAGE_TRANSITION_LINK));
++  TabStripModel* strip = browser()->GetTabStripModel();
++  ASSERT_EQ(2, strip->count());
++  ASSERT_TRUE(content::ExecJs(strip->GetActiveWebContents(),
++                              "document.cookie = 'outside=1';"
++                              "localStorage.outside = 1;"
++                              "history.replaceState({outside: 1}, '');"));
++
++  content::WebContents* incognito = Move(browser());
++  EXPECT_TRUE(incognito->GetBrowserContext()->IsOffTheRecord());
++  EXPECT_EQ("|||null|1",
++            content::EvalJs(incognito,
++                            "[document.cookie, document.referrer,"
++                            " localStorage.outside ?? '',"
++                            " JSON.stringify(history.state), history.length]"
++                            ".join('|')"));
++  EXPECT_TRUE(base::test::RunUntil([&] { return strip->count() == 1; }));
++
++  ASSERT_TRUE(content::ExecJs(incognito, "document.cookie = 'inside=1';"));
++  content::WebContents* outside =
++      Move(tabs::TabInterface::GetFromContents(incognito)
++               ->GetBrowserWindowInterface());
++  EXPECT_EQ(browser()->GetProfile(), outside->GetBrowserContext());
++  EXPECT_EQ("outside=1", content::EvalJs(outside, "document.cookie"));
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessChangeModeBrowserTest, BrowserPagesStay) {
++  ASSERT_TRUE(
++      ui_test_utils::NavigateToURL(browser(), GURL("chrome://version")));
++  TabStripModel* strip = browser()->GetTabStripModel();
++  EXPECT_FALSE(strip->IsContextMenuCommandEnabled(
++      0, TabStripModel::CommandStainlessChangeMode));
++}
++
++}  // namespace
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 9127975610e23c564c6ba8d9ad6433388940321f..7cc665b1c42fae181d03437a5b21f0942c9bf494 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1282,6 +1282,7 @@ if (!is_android) {
+         "../browser/ui/views/stainless_translation_browsertest.cc",
+         "../browser/ui/views/stainless_updates_browsertest.cc",
+         "../browser/ui/views/stainless_caption_browsertest.cc",
++        "../browser/ui/views/stainless_change_mode_browsertest.cc",
+         "../browser/ui/views/stainless_ocr_browsertest.cc",
+         "../browser/ui/views/stainless_image_descriptions_browsertest.cc",
+         "../browser/ui/views/stainless_summary_browsertest.cc",
+diff --git a/components/tabs/public/tab_context_menu_command.h b/components/tabs/public/tab_context_menu_command.h
+index 4a998a355e06426a0a89a49997346134aba8f065..b50c2435ef12d7a74dbf295b6d5dbd10519e1def 100644
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -43,6 +43,7 @@ enum TabContextMenuCommand {
+   CommandAiModeUnshare,
+   CommandToggleFocusGroup,
+   CommandCopyLinks,
++  CommandStainlessChangeMode,
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/tab/histograms.xml:TabContextMenuCommand)
+ 
