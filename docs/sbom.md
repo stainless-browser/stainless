@@ -19,6 +19,7 @@ Every package carries two SBOMs with the same content, both listed in `SHA256SUM
 | Rust crates | Crate version | SHA-256 of the `.crate` | The packaged `Cargo.lock` |
 | Local-service sources and vendored headers | Version and revision | SHA-256 of the archive or file | `chromium/services-inputs.json` |
 | Ad and tracker lists | List version | SHA-256 of the unmodified list | `stainless-build.json` (`filter_lists`) |
+| Tor's program and the sources of what it contains | Version | SHA-256 of the archive | `stainless-build.json` (`tor`) |
 
 Inputs that only build the browser are marked: `BUILD_TOOL_OF` in SPDX, `"scope": "excluded"`
 in CycloneDX. Licenses are recorded where the inputs state one. Rust crate licenses are not

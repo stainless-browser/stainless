@@ -25,6 +25,7 @@ enum Kind {
     Crate,
     LocalService,
     FilterList,
+    Tor,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -192,6 +193,35 @@ fn filter_lists(build: &Value) -> Result<Vec<Component>> {
         .collect()
 }
 
+/// The Tor Project's archive and the sources of what is in it. Packages without Tor record none.
+fn tor(build: &Value) -> Result<Vec<Component>> {
+    let Some(bundle) = build.get("tor") else {
+        return Ok(Vec::new());
+    };
+    let component = |name: &str, source: &Value, license: Option<&str>| -> Result<_> {
+        Ok(Component {
+            kind: Kind::Tor,
+            name: name.into(),
+            version: text(&source["version"], name)?.into(),
+            location: Some(text(&source["url"], name)?.into()),
+            sha256: Some(digest(&source["sha256"], name)?.into()),
+            license: license.map(str::to_owned),
+            purl: None,
+            shipped: true,
+        })
+    };
+    let mut components = vec![component("tor-expert-bundle", bundle, None)?];
+    for source in bundle["sources"]
+        .as_array()
+        .context("SBOM input lists no sources of Tor")?
+    {
+        let name = text(&source["name"], "a source of Tor")?;
+        let license = text(&source["license"], name)?;
+        components.push(component(name, source, Some(license))?);
+    }
+    Ok(components)
+}
+
 /// Reads the `[[package]]` tables of a version 4 `Cargo.lock`. Workspace members have no
 /// `source`; every other package must come from crates.io with a checksum.
 fn crates(lock: &str) -> Result<Vec<Component>> {
@@ -282,6 +312,7 @@ fn components(inputs: &Inputs) -> Result<Vec<Component>> {
     all.extend(crates(inputs.cargo_lock)?);
     all.extend(local_services(inputs.services)?);
     all.extend(filter_lists(inputs.build)?);
+    all.extend(tor(inputs.build)?);
     let mut seen = BTreeSet::new();
     for component in &all {
         ensure!(
@@ -595,6 +626,13 @@ mod tests {
                     "url": "https://lists.invalid/fixture.txt", "sha256": "7".repeat(64),
                 },
             ],
+            "tor": {
+                "version": "8.0", "url": "https://tor.invalid/bundle.tar.gz", "sha256": "8".repeat(64),
+                "sources": [{
+                    "name": "tor", "version": "0.0.8", "license": "GPL-3.0-only",
+                    "url": "https://tor.invalid/tor-0.0.8.tar.gz", "sha256": "9".repeat(64),
+                }],
+            },
             "resolved_dependencies": format!(
                 "src: https://chromium.invalid/src.git@{}\n\
                  src/third_party/fixture: https://deps.invalid/fixture.git@{}\n\
@@ -688,6 +726,13 @@ mod tests {
                 Some("7".repeat(64)),
                 true,
             ),
+            (
+                "tor-expert-bundle",
+                "8.0".into(),
+                Some("8".repeat(64)),
+                true,
+            ),
+            ("tor", "0.0.8".into(), Some("9".repeat(64)), true),
         ];
         let packages = spdx["packages"].as_array().unwrap();
         let listed = cyclonedx["components"].as_array().unwrap();
