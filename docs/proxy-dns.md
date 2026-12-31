@@ -51,6 +51,20 @@ itself. It applies to all profiles:
 
 Lookups that a proxy does are not affected.
 
+## Onion addresses
+
+Names that end in `.onion` exist only in the Tor network. Anyone else who is asked for one learns which address you
+wanted. So Stainless opens none of them:
+
+- No DNS server, proxy or VPN is asked for the name, also not for a link that a page wants to prepare. A page says that
+  the address works only through Tor.
+- In the address bar, `name.onion` counts as an address, not as words to search for. Search suggestions never include it.
+
+This also holds if your own proxy is a Tor on this Mac. Until preview.19 that worked. Use Tor Browser
+for such pages. [Stainless Search](search-aggregator.md#search-through-tor) can still reach a SearXNG instance at an onion
+address through your own Tor. A profile that uses Tor for all pages is
+[planned](https://github.com/stainless-browser/stainless/issues/14).
+
 ## Not there yet
 
 Chains of proxies, a test of the proxy before you save it, DNS over TLS and oblivious

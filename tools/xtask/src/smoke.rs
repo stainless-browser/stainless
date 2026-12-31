@@ -2185,6 +2185,49 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture, tls_port: u16
             ],
         "Tor was asked for something else: {asked:?}"
     );
+    check_onion_page(driver, session, fixture)
+}
+
+/// Pages have no Tor. Whether the names were looked up is checked in the network log at the end.
+fn check_onion_page(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()> {
+    for scheme in ["http", "https"] {
+        // ChromeDriver does not report this error, so look at the page.
+        let opened = driver.post(
+            session,
+            "/url",
+            json!({"url": format!("{scheme}://page.{ONION_HOST}/")}),
+        );
+        let page = driver.post(
+            session,
+            "/execute/sync",
+            json!({"script": "return document.body.innerText;", "args": []}),
+        )?;
+        ensure!(
+            page.as_str()
+                .is_some_and(|page| page.contains("works only through Tor")
+                    && page.contains("ERR_BLOCKED_BY_CLIENT")),
+            "The page of an onion address over {scheme} does not explain itself: {opened:?}, {page}"
+        );
+    }
+    driver.post(session, "/url", json!({"url": fixture.url("/")}))?;
+    let reached = driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+                const [host, done] = arguments;
+                for (const rel of ['preconnect', 'dns-prefetch']) {
+                    document.head.append(Object.assign(document.createElement('link'), {rel, href: `http://${rel}.${host}/`}));
+                }
+                fetch(`http://fetch.${host}/`, {mode: 'no-cors'}).then(() => done(true), () => done(false));
+            "#,
+            "args": [ONION_HOST]
+        }),
+    )?;
+    ensure!(
+        reached == false,
+        "A page reached an onion address: {reached}"
+    );
     Ok(())
 }
 

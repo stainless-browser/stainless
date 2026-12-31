@@ -167,6 +167,8 @@ New since that preview:
 - The [new tab page](new-tab-dashboard.md) with your choice of sites and background.
 - [Always use Incognito](profile-isolation.md#always-use-incognito) for a profile.
 - [Clean search results](clean-search.md) on Google, DuckDuckGo, Bing and Ecosia.
+- [Onion addresses](proxy-dns.md#onion-addresses) are refused before any DNS server, proxy or search engine learns the name.
+
 
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
