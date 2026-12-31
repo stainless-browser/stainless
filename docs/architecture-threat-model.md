@@ -231,7 +231,7 @@ These actors have no runtime surface in current source. Nothing below is a mitig
 | Cloud AI providers and AI context sharing | Not implemented; gated by #23 and #24. Only the consented local models above exist. |
 | Extension capability runtime and package verification | Not implemented; gated by #16, with MV3 review in #15. |
 | Credential vault and scoped secret handles | Started in #11: a [vault](vault.md) for notes with its own sandboxed worker process, following the reviewed [design](vault-design.md). No passwords, filling or agent access yet. |
-| Tor Proxy and Hardened Onion | Not implemented; gated by #14. |
+| Relay profile through Tor | Not implemented. Reviewed [design](tor-design.md); gated by #14. |
 
 ## Out of scope
 

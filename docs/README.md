@@ -57,7 +57,7 @@ from which preview a newer feature is available.
 | [Architecture and threat model](architecture-threat-model.md) | Versioned map of processes, IPC, keys and data stores; threats with mitigations, tests and residual risks |
 | [Vault checklist](vault-checklist.md) | What a person checks in real windows, about 20 minutes |
 | [Sync design](sync-design.md) | Reviewed design of encrypted sync between your own devices through a server you run. In the app as an experiment |
-| [Tor design](tor-design.md) | Proposed design for a profile that browses through Tor. Nothing is built |
+| [Tor design](tor-design.md) | Reviewed design of a profile that browses through Tor and hides who you are. Nothing is built |
 | [VPN design](vpn-design.md) | Design for connecting a profile to your own VPN |
 | [Sync protocol](sync-protocol.md) | The bytes of members, keys, batches and snapshots, for other clients and servers |
 | [Sync server](sync-server.md) | Run your own server with Docker Compose. Experimental |

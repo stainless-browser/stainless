@@ -301,7 +301,7 @@ and addresses, and sign in with its passkeys.
 
 ## Where it is not available
 
-Managed Incognito, Guest and Hardened Onion have no vault. Passwords you saved before are still in Chromium's password
+Managed Incognito, Guest and the Relay profile have no vault. Passwords you saved before are still in Chromium's password
 manager. The vault reads them only when you open the import.
 
 ## Backups and other Macs

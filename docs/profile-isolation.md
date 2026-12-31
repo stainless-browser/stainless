@@ -224,7 +224,7 @@ launcher, not a settings mock or a replacement shell. Mode selection is immutabl
 | Privacy Container | Unavailable: verified storage/network partitioning and privacy enforcement are missing | Unavailable | Unavailable |
 | Developer | Unavailable: workspace trust and scoped developer capabilities are missing | Unavailable | Unavailable |
 | Agent Sandbox | Unavailable: disposable isolation, approvals and resource ceilings are missing | Unavailable | Unavailable |
-| Tor Proxy / Hardened Onion | Unavailable: verified routing, leak prevention and failure isolation are missing | Unavailable | Unavailable |
+| [Relay profile](tor-design.md) through Tor | Unavailable: verified routing, leak prevention and failure isolation are missing | Unavailable | Unavailable |
 
 `StainlessModePolicyMatrixBrowserTest` launches the browser with each available mode's
 production switches and checks every row against the browser: off-the-record windows and
