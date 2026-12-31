@@ -12,20 +12,18 @@ pub enum Mode {
     PrivacyContainer,
     Developer,
     AgentSandbox,
-    TorProxy,
-    HardenedOnion,
+    Relay,
 }
 
 impl Mode {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Standard,
         Self::Incognito,
         Self::Guest,
         Self::PrivacyContainer,
         Self::Developer,
         Self::AgentSandbox,
-        Self::TorProxy,
-        Self::HardenedOnion,
+        Self::Relay,
     ];
 
     pub fn name(self) -> &'static str {
@@ -36,8 +34,7 @@ impl Mode {
             Self::PrivacyContainer => "privacy-container",
             Self::Developer => "developer",
             Self::AgentSandbox => "agent-sandbox",
-            Self::TorProxy => "tor-proxy",
-            Self::HardenedOnion => "hardened-onion",
+            Self::Relay => "relay",
         }
     }
 
@@ -53,9 +50,9 @@ impl Mode {
             Self::AgentSandbox => Some(
                 "Disposable agent isolation, approvals and resource ceilings are not implemented",
             ),
-            Self::TorProxy | Self::HardenedOnion => Some(
-                "Verified Tor routing, leak prevention and failure isolation are not implemented",
-            ),
+            Self::Relay => {
+                Some("Tor in the app and the same values for every user are not implemented")
+            }
         };
         ModePolicy {
             mode: self,

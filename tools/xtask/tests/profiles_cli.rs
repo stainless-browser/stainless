@@ -95,7 +95,7 @@ fn mode_cli_reports_availability_and_rejects_unsafe_launches_before_creating_sta
     let temporary = tempfile::tempdir().unwrap();
     let home = temporary.path().join("not-created");
     let modes = success(invoke(&home, &["modes"], None));
-    assert_eq!(modes.as_array().unwrap().len(), 8);
+    assert_eq!(modes.as_array().unwrap().len(), 7);
     for mode in modes.as_array().unwrap() {
         let name = mode["mode"].as_str().unwrap();
         if matches!(name, "standard" | "incognito" | "guest") {

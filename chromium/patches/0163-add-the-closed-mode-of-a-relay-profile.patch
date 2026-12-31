@@ -1,0 +1,864 @@
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+index fcaaba9edc88616184458b02f3b625c5587de251..cb67f4519e1a1fe4338e673dc202e6c5d8c24b43 100644
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -1301,6 +1301,7 @@ if (is_win) {
+       "//chrome/browser:startup_data",
+       "//chrome/browser/lifetime",
+       "//chrome/browser/mac",
++      "//chrome/browser/stainless_relay",
+       "//chrome/common:buildflags",
+       "//chrome/common:version_header",
+       "//chrome/common/profiler",
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index 40b28207f11620093cd3aa80027c1db7be5b2da3..c46f321505377ecf9a8526a890158af5256705e8 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -126,6 +126,7 @@
+ #include "chrome/app/chrome_main_mac.h"
+ #include "chrome/browser/mac/code_sign_clone_manager.h"
+ #include "chrome/browser/mac/relauncher.h"
++#include "chrome/browser/stainless_relay/relay_connection.h"
+ #include "components/crash/core/common/objc_zombie.h"
+ #include "ui/base/l10n/l10n_util_mac.h"
+ #endif  // BUILDFLAG(IS_MAC)
+@@ -1262,11 +1263,24 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+       stainless_command->GetSwitchValueASCII("stainless-managed-mode");
+   if ((stainless_command->HasSwitch("stainless-managed-mode") &&
+        managed_mode != "standard" && managed_mode != "incognito" &&
+-       managed_mode != "guest") ||
++       managed_mode != "guest" && managed_mode != "relay") ||
+       stainless_command->HasSwitch("guest")) {
+     LOG(ERROR) << "Requested Stainless browsing mode is unavailable";
+     return 1;
+   }
++#if BUILDFLAG(IS_MAC)
++  if (managed_mode == "relay" &&
++      !stainless_command->HasSwitch(switches::kProcessType)) {
++    // Not offered anywhere yet. See docs/tor-design.md of the Stainless
++    // repository.
++    if (!stainless_relay::IsTorAddress(stainless_command->GetSwitchValueASCII(
++            stainless_relay::kTorAddressSwitch))) {
++      LOG(ERROR) << "Requested Stainless browsing mode is unavailable";
++      return 1;
++    }
++    stainless_relay::PrepareCommandLine(*stainless_command);
++  }
++#endif
+   if (stainless::IsStartupSafeMode()) {
+     if (managed_mode != "standard" ||
+         !stainless_command->GetSwitchValuePath("user-data-dir").IsAbsolute() ||
+diff --git a/chrome/browser/enterprise/platform_auth/platform_auth_provider_manager.cc b/chrome/browser/enterprise/platform_auth/platform_auth_provider_manager.cc
+index 3638099652e106f734fe3018d5b52b5e7bacd903..1bec0b19b72a38fb717acd341e5f476aed3a3c43 100644
+--- a/chrome/browser/enterprise/platform_auth/platform_auth_provider_manager.cc
++++ b/chrome/browser/enterprise/platform_auth/platform_auth_provider_manager.cc
+@@ -32,6 +32,7 @@
+ #include "chrome/common/pref_names.h"
+ #include "components/policy/core/common/policy_logger.h"
+ #include "components/prefs/pref_service.h"
++#include "net/base/stainless_relay.h"
+ #include "net/http/http_request_headers.h"
+ #include "url/gurl.h"
+ #include "url/url_canon.h"
+@@ -144,6 +145,11 @@ void PlatformAuthProviderManager::SetEnabled(bool enabled,
+   VLOG_POLICY(1, POLICY_AUTH)
+       << "PlatformAuthProviderManager " << (enabled ? "enabled" : "disabled");
+ 
++  if (net::IsStainlessRelay()) {
++    // macOS would send requests by itself, which go around Tor.
++    enabled = false;
++  }
++
+   // Drop any pending fetch; its callback will never be run.
+   weak_factory_.InvalidateWeakPtrs();
+   on_enable_complete_.Reset();
+diff --git a/chrome/browser/external_protocol/external_protocol_handler.cc b/chrome/browser/external_protocol/external_protocol_handler.cc
+index d3e6ffda6cbbb1d5d1a7babe4258485fcc06ee7c..75f860c9d9179a99c13316c0f0f803092b689fae 100644
+--- a/chrome/browser/external_protocol/external_protocol_handler.cc
++++ b/chrome/browser/external_protocol/external_protocol_handler.cc
+@@ -42,6 +42,7 @@
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/weak_document_ptr.h"
+ #include "content/public/browser/web_contents.h"
++#include "net/base/stainless_relay.h"
+ #include "services/network/public/cpp/is_potentially_trustworthy.h"
+ #include "third_party/blink/public/mojom/devtools/console_message.mojom.h"
+ #include "ui/base/page_transition_types.h"
+@@ -438,6 +439,11 @@ ExternalProtocolHandler::BlockState ExternalProtocolHandler::GetBlockState(
+   if (!g_accept_requests)
+     return BLOCK;
+ 
++  if (net::IsStainlessRelay()) {
++    // Another app does not use Tor.
++    return BLOCK;
++  }
++
+   if (scheme.length() == 1) {
+     // We have a URL that looks something like:
+     //   C:/WINDOWS/system32/notepad.exe
+diff --git a/chrome/browser/lifetime/browser_shutdown.cc b/chrome/browser/lifetime/browser_shutdown.cc
+index 2101fc4efe572b65a8910dd5f2f3b7bb25e281b5..6278ad79f727c6ee3cfd24271b3b6118f888380b 100644
+--- a/chrome/browser/lifetime/browser_shutdown.cc
++++ b/chrome/browser/lifetime/browser_shutdown.cc
+@@ -428,12 +428,15 @@ void ShutdownPostThreadsStop(RestartMode restart_mode) {
+   }
+ #endif
+ 
+-  // A relaunched Guest would outlive its supervisor, which ejects the RAM disk
+-  // holding --user-data-dir. Restarting closes Guest instead.
+-  if (restart_mode != RestartMode::kNoRestart &&
++  // A relaunched Guest or Relay profile would outlive its supervisor, which
++  // ejects the RAM disk holding --user-data-dir. Restarting closes it instead.
++  const std::string managed_mode =
+       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+-          "stainless-managed-mode") == "guest") {
+-    LOG(WARNING) << "Restart closes memory-only Guest instead of relaunching";
++          "stainless-managed-mode");
++  if (restart_mode != RestartMode::kNoRestart &&
++      (managed_mode == "guest" || managed_mode == "relay")) {
++    LOG(WARNING) << "Restart closes a memory-only profile instead of "
++                    "relaunching it";
+     restart_mode = RestartMode::kNoRestart;
+   }
+   if (restart_mode != RestartMode::kNoRestart) {
+diff --git a/chrome/browser/local_discovery/BUILD.gn b/chrome/browser/local_discovery/BUILD.gn
+index 1907f0e1d464be012a221bfc21782328ff9b2394..48086f64c6279b2df1913f4fbb87ed52ca61cf1f 100644
+--- a/chrome/browser/local_discovery/BUILD.gn
++++ b/chrome/browser/local_discovery/BUILD.gn
+@@ -56,6 +56,7 @@ source_set("impl") {
+       "service_discovery_client_mac_util.mm",
+     ]
+ 
++    deps += [ "//net" ]
+     frameworks = [ "Network.framework" ]
+   }
+ 
+diff --git a/chrome/browser/local_discovery/service_discovery_client_mac.mm b/chrome/browser/local_discovery/service_discovery_client_mac.mm
+index cca039a55437954413078537a3db820c91e336e6..5afd9eab0bf84251cabf3ee9aa06ff8ed51ce0e1 100644
+--- a/chrome/browser/local_discovery/service_discovery_client_mac.mm
++++ b/chrome/browser/local_discovery/service_discovery_client_mac.mm
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/local_discovery/service_discovery_client_mac_util.h"
+ #include "net/base/ip_address.h"
+ #include "net/base/ip_endpoint.h"
++#include "net/base/stainless_relay.h"
+ 
+ using local_discovery::ServiceWatcher;
+ using local_discovery::ServiceResolver;
+@@ -180,6 +181,10 @@ void StartServiceBrowser(
+     nw_browser_t browser,
+     scoped_refptr<base::SingleThreadTaskRunner> task_runner) {
+   CHECK(task_runner->RunsTasksInCurrentSequence(), base::NotFatalUntil::M161);
++  if (net::IsStainlessRelay()) {
++    // macOS would ask the local network, which goes around Tor.
++    return;
++  }
+   nw_browser_start(browser);
+ }
+ void StopServiceBrowser(
+@@ -191,6 +196,10 @@ void StopServiceBrowser(
+ 
+ // DEPRECATED.
+ void StartNetServiceBrowser(NetServiceBrowser* browser) {
++  if (net::IsStainlessRelay()) {
++    // macOS would ask the local network, which goes around Tor.
++    return;
++  }
+   [browser discoverServices];
+ }
+ 
+@@ -200,6 +209,10 @@ void StopNetServiceBrowser(NetServiceBrowser* browser) {
+ }
+ 
+ void StartServiceResolver(NetServiceResolver* resolver) {
++  if (net::IsStainlessRelay()) {
++    // macOS would ask the local network, which goes around Tor.
++    return;
++  }
+   [resolver resolveService];
+ }
+ 
+diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
+index 382015d893cdecc91c2920733fe9feb890c8bbbc..57e78302f7bedb523e26396da93f37d6156d39d8 100644
+--- a/chrome/browser/net/BUILD.gn
++++ b/chrome/browser/net/BUILD.gn
+@@ -289,6 +289,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_vault:client_certs",
+       "//chrome/browser/stainless_vault:core",
+       "//chrome/browser/stainless_vault:factory",
++      "//chrome/browser/stainless_relay",
+       "//chrome/browser/stainless_vpn",
+     ]
+   }
+diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/browser/net/system_network_context_manager.cc
+index 51958a94dac1c416bb0857942f0474f385d01cea..1cab2c86adbf3c018159ced1640c18a575c799c6 100644
+--- a/chrome/browser/net/system_network_context_manager.cc
++++ b/chrome/browser/net/system_network_context_manager.cc
+@@ -57,6 +57,7 @@
+ #include "components/policy/policy_constants.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/pref_service.h"
++#include "components/proxy_config/proxy_config_pref_names.h"
+ #include "components/variations/net/variations_http_headers.h"
+ #include "components/variations/variations_associated_data.h"
+ #include "components/variations/variations_ids_provider.h"
+@@ -76,6 +77,7 @@
+ #include "mojo/public/cpp/bindings/receiver_set.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "net/base/features.h"
++#include "net/base/stainless_relay.h"
+ #include "net/cookies/cookie_util.h"
+ #include "net/net_buildflags.h"
+ #include "net/third_party/uri_template/uri_template.h"
+@@ -107,6 +109,8 @@
+ #include "chrome/browser/net/chrome_mojo_proxy_resolver_win.h"
+ #elif BUILDFLAG(IS_MAC)
+ #include "chrome/browser/net/chrome_mojo_proxy_resolver_mac.h"
++#include "chrome/browser/stainless_relay/relay_connection.h"
++#include "chrome/browser/stainless_vpn/vpn_helper.h"
+ #elif BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+ #include "base/nix/xdg_util.h"
+ #include "chrome/browser/net/chrome_mojo_proxy_resolver_linux.h"
+@@ -841,6 +845,12 @@ void SystemNetworkContextManager::OnNetworkServiceCreated(
+   }
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void SystemNetworkContextManager::UpdateStainlessRelay() {
++  content::GetNetworkService()->SetStainlessRelay(stainless_relay_->GetRoute());
++}
++#endif
++
+ void SystemNetworkContextManager::OnNetworkServiceCreatedInternal(
+     network::mojom::NetworkService* network_service) {
+   // On network service restart, it's possible for |url_loader_factory_| to not
+@@ -909,6 +919,27 @@ void SystemNetworkContextManager::OnNetworkServiceCreatedInternal(
+       local_state_->GetBoolean(
+           prefs::kAllowSocketPoolSizeRandomizationForProxies));
+ 
++#if BUILDFLAG(IS_MAC)
++  if (net::IsStainlessRelay()) {
++    if (local_state_->FindPreference(proxy_config::prefs::kProxy)
++            ->IsManaged()) {
++      LOG(ERROR) << "A policy sets a proxy, so this Relay profile stays "
++                    "without a network";
++    } else if (!stainless_relay_) {
++      stainless_relay_ = std::make_unique<stainless_relay::RelayConnection>(
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++              stainless_relay::kTorAddressSwitch),
++          base::BindRepeating(&stainless_vpn::StartVpnHelper,
++                              stainless_relay::RelayHelperPath()),
++          base::BindRepeating(
++              &SystemNetworkContextManager::UpdateStainlessRelay,
++              base::Unretained(this)));
++    } else {
++      network_service->SetStainlessRelay(stainless_relay_->GetRoute());
++    }
++  }
++#endif
++
+   network_service_network_context_.reset();
+   content::CreateNetworkContextInNetworkService(
+       network_service_network_context_.BindNewPipeAndPassReceiver(),
+diff --git a/chrome/browser/net/system_network_context_manager.h b/chrome/browser/net/system_network_context_manager.h
+index 4aff73a3a616352c100498596a7b88e39b7d7c86..53f77179c2c88b2ebf4369ffb02409d6ddf45226 100644
+--- a/chrome/browser/net/system_network_context_manager.h
++++ b/chrome/browser/net/system_network_context_manager.h
+@@ -53,6 +53,10 @@ class NetExportFileWriter;
+ class NetLogProxySource;
+ }
+ 
++namespace stainless_relay {
++class RelayConnection;
++}
++
+ namespace features {
+ BASE_DECLARE_FEATURE(kPersistFailedLaunchState);
+ #if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+@@ -325,6 +329,13 @@ class SystemNetworkContextManager {
+   // and re-created on Network Service crash.
+   std::unique_ptr<net_log::NetLogProxySource> net_log_proxy_source_;
+ 
++#if BUILDFLAG(IS_MAC)
++  void UpdateStainlessRelay();
++
++  // Only in a Relay profile, for all its network contexts.
++  std::unique_ptr<stainless_relay::RelayConnection> stainless_relay_;
++#endif
++
+   // Initialized on first access.
+   std::unique_ptr<net_log::NetExportFileWriter> net_export_file_writer_;
+ 
+diff --git a/chrome/browser/policy/chrome_browser_policy_connector.cc b/chrome/browser/policy/chrome_browser_policy_connector.cc
+index 8531d97721e93d85a0788c46ab86cd710b4a124e..20a6014aa7b842689c1ab1a6afd6950c6b47676a 100644
+--- a/chrome/browser/policy/chrome_browser_policy_connector.cc
++++ b/chrome/browser/policy/chrome_browser_policy_connector.cc
+@@ -138,7 +138,8 @@ class StainlessPolicyProvider final : public ConfigurationPolicyProvider {
+     const std::string managed_mode =
+         base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+             "stainless-managed-mode");
+-    if (managed_mode == "incognito" || managed_mode == "guest") {
++    const bool relay = managed_mode == "relay";
++    if (managed_mode == "incognito" || managed_mode == "guest" || relay) {
+       set("IncognitoModeAvailability", base::Value(2));
+       set("BrowserAddPersonEnabled", base::Value(false));
+       set("PasswordManagerEnabled", base::Value(false));
+@@ -153,10 +154,18 @@ class StainlessPolicyProvider final : public ConfigurationPolicyProvider {
+       set("SSLErrorOverrideAllowed", base::Value(false));
+       set("DefaultInsecureContentSetting", base::Value(2));
+     }
+-    if (managed_mode == "guest") {
++    if (relay) {
++      // Signing in through macOS or at a proxy says who the user is, and
++      // Negotiate makes macOS look for a server by itself.
++      set("AuthSchemes", base::Value("basic,digest"));
++      set("ComponentUpdatesEnabled", base::Value(false));
++      set("WebRtcIPHandling", base::Value("disable_non_proxied_udp"));
++    }
++    if (managed_mode == "guest" || relay) {
+       // Guest's root lives on a RAM disk. Block the paths that write files
+       // elsewhere: downloads and Save Page As, Save as PDF and File System
+-      // Access writes.
++      // Access writes. A Relay profile will ask instead, once it can warn that
++      // opening the file can go around Tor.
+       set("DownloadRestrictions", base::Value(3));
+       base::ListValue denied_printers;
+       denied_printers.Append("pdf");
+diff --git a/chrome/browser/stainless_relay/BUILD.gn b/chrome/browser/stainless_relay/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..34f24eacff1cae771698a868f58c14d95cc28783
+--- /dev/null
++++ b/chrome/browser/stainless_relay/BUILD.gn
+@@ -0,0 +1,33 @@
++# Copyright 2026 Synctune Open
++
++assert(is_mac)
++
++source_set("stainless_relay") {
++  sources = [
++    "relay_connection.cc",
++    "relay_connection.h",
++  ]
++  public_deps = [
++    "//base",
++    "//chrome/browser/stainless_vpn:core",
++    "//services/network/public/mojom",
++  ]
++  deps = [
++    "//content/public/common",
++    "//crypto",
++    "//net",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "relay_connection_unittest.cc" ]
++  deps = [
++    ":stainless_relay",
++    "//base",
++    "//base/test:test_support",
++    "//content/public/common",
++    "//net",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/stainless_relay/relay_connection.cc b/chrome/browser/stainless_relay/relay_connection.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e560a60cc540d8f74510f3b4cff1cc30a15d3f2
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_connection.cc
+@@ -0,0 +1,138 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/relay_connection.h"
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/apple/bundle_locations.h"
++#include "base/base_switches.h"
++#include "base/check.h"
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/json/json_writer.h"
++#include "base/logging.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/time/time.h"
++#include "content/public/common/content_switches.h"
++#include "crypto/random.h"
++#include "net/base/features.h"
++
++namespace stainless_relay {
++
++namespace {
++
++constexpr base::TimeDelta kFirstRetry = base::Seconds(1);
++constexpr base::TimeDelta kLastRetry = base::Minutes(1);
++constexpr size_t kPasswordBytes = 32;
++
++// Adds `value` to a switch that is a list.
++void AddToSwitch(base::CommandLine& command_line,
++                 const char* name,
++                 std::string_view value) {
++  std::string list = command_line.GetSwitchValueASCII(name);
++  if (!list.empty()) {
++    list += ",";
++  }
++  command_line.AppendSwitchASCII(name, base::StrCat({list, value}));
++}
++
++}  // namespace
++
++bool IsTorAddress(std::string_view address) {
++  // Exactly one way to write it, because the helper reads it too.
++  const std::optional<std::string_view> port =
++      base::RemovePrefix(address, "127.0.0.1:");
++  unsigned number = 0;
++  return port && base::StringToUint(*port, &number) && number > 0 &&
++         number <= 65535 && base::NumberToString(number) == *port;
++}
++
++void PrepareCommandLine(base::CommandLine& command_line) {
++  AddToSwitch(command_line, switches::kEnableFeatures,
++              net::features::kPartitionConnectionsByNetworkIsolationKey.name);
++  AddToSwitch(command_line, switches::kDisableBlinkFeatures,
++              "StainlessOutsideRelay");
++}
++
++base::FilePath RelayHelperPath() {
++  return base::apple::OuterBundlePath().Append(
++      "Contents/Helpers/stainless-tor");
++}
++
++RelayConnection::RelayConnection(std::string tor_address,
++                                 StartHelper start_helper,
++                                 base::RepeatingClosure on_route)
++    : tor_address_(std::move(tor_address)),
++      start_helper_(std::move(start_helper)),
++      on_route_(std::move(on_route)),
++      retry_delay_(kFirstRetry) {
++  CHECK(IsTorAddress(tor_address_));
++  Start();
++}
++
++RelayConnection::~RelayConnection() = default;
++
++network::mojom::StainlessVpnPtr RelayConnection::GetRoute() const {
++  return port_ ? network::mojom::StainlessVpn::New(port_, password_) : nullptr;
++}
++
++void RelayConnection::Start() {
++  password_ = base::HexEncode(crypto::RandBytesAsVector(kPasswordBytes));
++  helper_ = start_helper_.Run(
++      base::WriteJson(base::DictValue()
++                          .Set("socks", tor_address_)
++                          .Set("password", password_))
++              .value() +
++          "\n",
++      base::BindRepeating(&RelayConnection::OnEvent,
++                          weak_factory_.GetWeakPtr()),
++      base::BindOnce(&RelayConnection::OnEnd, weak_factory_.GetWeakPtr()));
++}
++
++void RelayConnection::SetPort(uint16_t port) {
++  if (port != port_) {
++    port_ = port;
++    on_route_.Run();
++  }
++}
++
++void RelayConnection::OnEvent(base::DictValue event) {
++  const std::string* const name = event.FindString("event");
++  if (!name) {
++    return;
++  }
++  if (*name == "listening") {
++    const std::optional<int> port = event.FindInt("port");
++    if (port && base::IsValueInRangeForNumericType<uint16_t>(*port)) {
++      SetPort(static_cast<uint16_t>(*port));
++    }
++  } else if (*name == "state") {
++    const std::string* const state = event.FindString("state");
++    if (state && *state == "on") {
++      retry_delay_ = kFirstRetry;
++    } else if (state && *state != "checking") {
++      LOG(ERROR) << "The Tor at " << tor_address_
++                 << " is not usable: " << *state;
++    }
++  }
++}
++
++void RelayConnection::OnEnd() {
++  weak_factory_.InvalidateWeakPtrs();
++  // Another program could take the port as soon as this one is gone.
++  SetPort(0);
++  helper_.reset();
++  LOG(ERROR) << "The program that connects to Tor ended";
++  retry_.Start(FROM_HERE, retry_delay_,
++               base::BindOnce(&RelayConnection::Start, base::Unretained(this)));
++  retry_delay_ = std::min(retry_delay_ * 2, kLastRetry);
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/relay_connection.h b/chrome/browser/stainless_relay/relay_connection.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bd4c0b3f484a0dab36f54c307cc537224e242bf
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_connection.h
+@@ -0,0 +1,83 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_RELAY_CONNECTION_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_RELAY_CONNECTION_H_
++
++#include <stdint.h>
++
++#include <memory>
++#include <string>
++#include <string_view>
++
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_vpn/vpn_helper.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++
++namespace base {
++class CommandLine;
++}  // namespace base
++
++namespace stainless_relay {
++
++// Where the user's own Tor takes connections on this computer, as
++// "127.0.0.1:port". Until the app brings a Tor, a Relay profile needs it.
++inline constexpr char kTorAddressSwitch[] = "stainless-relay-tor";
++
++bool IsTorAddress(std::string_view address);
++
++// Before the features are set up. Websites must not share connections, or Tor
++// could not use other circuits for each. Calls and WebTransport cannot use Tor.
++void PrepareCommandLine(base::CommandLine& command_line);
++
++// In this app.
++base::FilePath RelayHelperPath();
++
++// Keeps the program running that connects this browser to Tor: components/tor
++// of the Stainless repository. One for the whole browser, because a Relay
++// profile has a browser of its own.
++class RelayConnection {
++ public:
++  using StartHelper =
++      base::RepeatingCallback<std::unique_ptr<stainless_vpn::VpnHelper>(
++          std::string request,
++          stainless_vpn::VpnEventCallback on_event,
++          base::OnceClosure on_end)>;
++
++  // `on_route` runs whenever the route changes, and not before this returns.
++  RelayConnection(std::string tor_address,
++                  StartHelper start_helper,
++                  base::RepeatingClosure on_route);
++  RelayConnection(const RelayConnection&) = delete;
++  RelayConnection& operator=(const RelayConnection&) = delete;
++  ~RelayConnection();
++
++  // Leads nowhere while the program does not run.
++  network::mojom::StainlessVpnPtr GetRoute() const;
++
++ private:
++  void Start();
++  void SetPort(uint16_t port);
++  void OnEvent(base::DictValue event);
++  void OnEnd();
++
++  const std::string tor_address_;
++  const StartHelper start_helper_;
++  const base::RepeatingClosure on_route_;
++
++  std::unique_ptr<stainless_vpn::VpnHelper> helper_;
++  // Made new for each start.
++  std::string password_;
++  uint16_t port_ = 0;
++  base::TimeDelta retry_delay_;
++  base::OneShotTimer retry_;
++
++  base::WeakPtrFactory<RelayConnection> weak_factory_{this};
++};
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_RELAY_CONNECTION_H_
+diff --git a/chrome/browser/stainless_relay/relay_connection_unittest.cc b/chrome/browser/stainless_relay/relay_connection_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..62b460988c1b420ca0924d51e46b179f96d56dc9
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_connection_unittest.cc
+@@ -0,0 +1,143 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/relay_connection.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/base_switches.h"
++#include "base/command_line.h"
++#include "base/functional/callback.h"
++#include "base/json/json_reader.h"
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "content/public/common/content_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_relay {
++namespace {
++
++constexpr char kTor[] = "127.0.0.1:9050";
++
++class StainlessRelayConnectionTest : public testing::Test {
++ protected:
++  std::unique_ptr<RelayConnection> Connect() {
++    return std::make_unique<RelayConnection>(
++        kTor,
++        base::BindLambdaForTesting([&](std::string request,
++                                       stainless_vpn::VpnEventCallback on_event,
++                                       base::OnceClosure on_end) {
++          ++starts_;
++          request_ = std::move(request);
++          on_event_ = std::move(on_event);
++          on_end_ = std::move(on_end);
++          return std::make_unique<stainless_vpn::VpnHelper>();
++        }),
++        base::BindLambdaForTesting([&] { ++routes_; }));
++  }
++
++  void Listen(int port) {
++    on_event_.Run(
++        base::DictValue().Set("event", "listening").Set("port", port));
++  }
++
++  std::string PasswordOfRequest() {
++    std::optional<base::DictValue> request =
++        base::JSONReader::ReadDict(request_, base::JSON_PARSE_RFC);
++    EXPECT_EQ(request_.back(), '\n');
++    EXPECT_EQ(*request->FindString("socks"), kTor);
++    return *request->FindString("password");
++  }
++
++  base::test::TaskEnvironment environment_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  int starts_ = 0;
++  int routes_ = 0;
++  std::string request_;
++  stainless_vpn::VpnEventCallback on_event_;
++  base::OnceClosure on_end_;
++};
++
++TEST_F(StainlessRelayConnectionTest, TakesOnlyATorOnThisComputer) {
++  EXPECT_TRUE(IsTorAddress(kTor));
++  for (const char* address :
++       {"", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.2:9050",
++        "0.0.0.0:9050", "192.0.2.1:9050", "localhost:9050", "[::1]:9050",
++        "127.0.0.1:9050 "}) {
++    EXPECT_FALSE(IsTorAddress(address)) << address;
++  }
++}
++
++TEST_F(StainlessRelayConnectionTest, KeepsOtherFeaturesOfTheCommandLine) {
++  base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
++  command_line.AppendSwitchASCII(switches::kEnableFeatures, "Synthetic");
++  PrepareCommandLine(command_line);
++  EXPECT_EQ(command_line.GetSwitchValueASCII(switches::kEnableFeatures),
++            "Synthetic,PartitionConnectionsByNetworkIsolationKey");
++  EXPECT_EQ(command_line.GetSwitchValueASCII(switches::kDisableBlinkFeatures),
++            "StainlessOutsideRelay");
++}
++
++TEST_F(StainlessRelayConnectionTest, HasARouteOnlyWhileTheProgramRuns) {
++  const auto connection = Connect();
++  EXPECT_FALSE(connection->GetRoute());
++  EXPECT_EQ(routes_, 0);
++  const std::string password = PasswordOfRequest();
++  EXPECT_EQ(password.size(), 64u);
++
++  Listen(4321);
++  EXPECT_EQ(routes_, 1);
++  EXPECT_EQ(connection->GetRoute()->port, 4321);
++  EXPECT_EQ(connection->GetRoute()->password, password);
++
++  std::move(on_end_).Run();
++  EXPECT_EQ(routes_, 2);
++  EXPECT_FALSE(connection->GetRoute());
++
++  environment_.FastForwardBy(base::Seconds(1));
++  EXPECT_EQ(starts_, 2);
++  EXPECT_NE(PasswordOfRequest(), password);
++  EXPECT_FALSE(connection->GetRoute());
++  Listen(4322);
++  EXPECT_EQ(connection->GetRoute()->port, 4322);
++}
++
++TEST_F(StainlessRelayConnectionTest, IgnoresAnswersOfAnEndedProgram) {
++  const auto connection = Connect();
++  const stainless_vpn::VpnEventCallback old_event = on_event_;
++  std::move(on_end_).Run();
++  old_event.Run(base::DictValue().Set("event", "listening").Set("port", 4321));
++  EXPECT_FALSE(connection->GetRoute());
++}
++
++TEST_F(StainlessRelayConnectionTest, IgnoresWhatIsNoPort) {
++  const auto connection = Connect();
++  Listen(-1);
++  Listen(65536);
++  on_event_.Run(base::DictValue().Set("port", 4321));
++  EXPECT_FALSE(connection->GetRoute());
++}
++
++TEST_F(StainlessRelayConnectionTest, WaitsLongerAfterEachFailure) {
++  const auto connection = Connect();
++  std::move(on_end_).Run();
++  environment_.FastForwardBy(base::Seconds(1));
++  EXPECT_EQ(starts_, 2);
++  std::move(on_end_).Run();
++  environment_.FastForwardBy(base::Seconds(1));
++  EXPECT_EQ(starts_, 2);
++  environment_.FastForwardBy(base::Seconds(1));
++  EXPECT_EQ(starts_, 3);
++  // Tor answered in between.
++  on_event_.Run(base::DictValue().Set("event", "state").Set("state", "on"));
++  std::move(on_end_).Run();
++  environment_.FastForwardBy(base::Seconds(1));
++  EXPECT_EQ(starts_, 4);
++}
++
++}  // namespace
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_startup/safe_storage_key.cc b/chrome/browser/stainless_startup/safe_storage_key.cc
+index 7b13540d3d75b99493dbbcbf2f423879e91d0b61..0e6dc74a51afb28aea09152622633a1524a9fae4 100644
+--- a/chrome/browser/stainless_startup/safe_storage_key.cc
++++ b/chrome/browser/stainless_startup/safe_storage_key.cc
+@@ -137,7 +137,7 @@ bool SelectSafeStorageKey(const base::FilePath& user_data_dir,
+   const std::string managed_mode =
+       command_line.GetSwitchValueASCII("stainless-managed-mode");
+   if (user_data_dir.empty() || managed_mode == "incognito" ||
+-      managed_mode == "guest") {
++      managed_mode == "guest" || managed_mode == "relay") {
+     // Fresh temporary roots keep no saved passwords or persistent cookies.
+     return true;
+   }
+diff --git a/chrome/browser/stainless_vpn/vpn_helper.cc b/chrome/browser/stainless_vpn/vpn_helper.cc
+index 1e638663e1556e7a02dfdfe2860bab60ae7c1810..81065526392d81cebec10a3b7885faeeaf9569ae 100644
+--- a/chrome/browser/stainless_vpn/vpn_helper.cc
++++ b/chrome/browser/stainless_vpn/vpn_helper.cc
+@@ -42,7 +42,7 @@ class Program {
+           base::OnceClosure on_end)
+       : on_event_(std::move(on_event)), on_end_(std::move(on_end)) {
+     if (!Start(path, request)) {
+-      LOG(ERROR) << "The VPN program did not start";
++      LOG(ERROR) << path.BaseName() << " did not start";
+       End();
+     }
+   }
+diff --git a/chrome/browser/stainless_vpn/vpn_helper.h b/chrome/browser/stainless_vpn/vpn_helper.h
+index 9b82a2f56d1d08d5baff553a16967d66069f616e..3edcfecadae8df7bf1f7f6db0b3fd34745dc409e 100644
+--- a/chrome/browser/stainless_vpn/vpn_helper.h
++++ b/chrome/browser/stainless_vpn/vpn_helper.h
+@@ -13,7 +13,8 @@
+ namespace stainless_vpn {
+ 
+ // The program that connects one profile to its VPN: components/vpn of the
+-// Stainless repository. It ends together with this object.
++// Stainless repository. Also the one of a Relay profile, components/tor. It
++// ends together with this object.
+ class VpnHelper {
+  public:
+   virtual ~VpnHelper() = default;
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 87a7b0214e9a1dbe5e08d5dfc4be62b5f1c48383..80ae204d62551863751030e70a8e434aa0b7ee11 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1493,6 +1493,7 @@ if (!is_android) {
+         "//base/test:run_all_unittests",
+         "//chrome/browser/stainless_audit:unit_tests",
+         "//chrome/browser/stainless_blocker:unit_tests",
++        "//chrome/browser/stainless_relay:unit_tests",
+         "//chrome/browser/stainless_resources:unit_tests",
+         "//chrome/browser/stainless_search:unit_tests",
+         "//chrome/browser/stainless_spaces:unit_tests",
+diff --git a/components/update_client/crx_downloader_factory.cc b/components/update_client/crx_downloader_factory.cc
+index 4534806bf4418e98bf2a2d4fc0aaeca9281b2205..0ae57845a866e499f2d6b07d14a0552eea536cc5 100644
+--- a/components/update_client/crx_downloader_factory.cc
++++ b/components/update_client/crx_downloader_factory.cc
+@@ -17,6 +17,7 @@
+ #include "components/update_client/network.h"
+ #include "components/update_client/task_traits.h"
+ #include "components/update_client/url_fetcher_downloader.h"
++#include "net/base/stainless_relay.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "components/update_client/background_downloader_win.h"
+@@ -67,7 +68,8 @@ scoped_refptr<CrxDownloader> CrxDownloaderFactoryChromium::MakeCrxDownloader(
+   scoped_refptr<CrxDownloader> url_fetcher_downloader =
+       base::MakeRefCounted<UrlFetcherDownloader>(
+           nullptr, network_fetcher_factory_, prod_id);
+-  if (background_download_enabled) {
++  // macOS would download in the background, which goes around Tor.
++  if (background_download_enabled && !net::IsStainlessRelay()) {
+ #if BUILDFLAG(IS_MAC)
+     return base::MakeRefCounted<BackgroundDownloader>(
+         url_fetcher_downloader, background_downloader_shared_session_,
+diff --git a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.idl b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.idl
+index b959951b52ee304f17f5a9cc2df85f44bace9bef..93282ac9e1ecf143b1ece6575e2f51874926137f 100644
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.idl
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.idl
+@@ -64,7 +64,9 @@ enum RTCPeerConnectionState {
+     ActiveScriptWrappable,
+     Exposed=Window,
+     LegacyWindowAlias=webkitRTCPeerConnection,
+-    LegacyWindowAlias_Measure
++    LegacyWindowAlias_Measure,
++    LegacyWindowAlias_RuntimeEnabled=StainlessOutsideRelay,
++    RuntimeEnabled=StainlessOutsideRelay
+ ] interface RTCPeerConnection : EventTarget {
+     [CallWith=ExecutionContext, RaisesException] constructor(optional RTCConfiguration configuration = {});
+     [CallWith=ScriptState, RaisesException] Promise<RTCSessionDescriptionInit> createOffer(optional RTCOfferOptions options = {});
+diff --git a/third_party/blink/renderer/modules/webtransport/web_transport.idl b/third_party/blink/renderer/modules/webtransport/web_transport.idl
+index b3e2fb45d9d7e9126ad939809dcc975c5823ab82..ca07f0cce818fb1cf4a86cbef0e4e8d049df83d0 100644
+--- a/third_party/blink/renderer/modules/webtransport/web_transport.idl
++++ b/third_party/blink/renderer/modules/webtransport/web_transport.idl
+@@ -6,6 +6,7 @@
+ [
+     ActiveScriptWrappable,
+     Exposed=(Window,Worker),
++    RuntimeEnabled=StainlessOutsideRelay,
+     SecureContext
+ ] interface WebTransport {
+   [CallWith=ScriptState, RaisesException, MeasureAs=WebTransport] constructor(USVString url, optional WebTransportOptions options = {});
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 20d0c938bd3c1380cb732072ddf0f378825dd7d1..95373b9755715bd2b49c1b6cd8cf4d3c73f71b01 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -6964,6 +6964,11 @@
+       name: "StackingContextIsNotStacked",
+       status: "stable",
+     },
++    {
++      // Turned off in a Relay profile, for what cannot use Tor.
++      name: "StainlessOutsideRelay",
++      status: "stable",
++    },
+     {
+       // Kill switch for sending ImageChanged() to newly added
+       // observers while a stale cached image is revalidating.
