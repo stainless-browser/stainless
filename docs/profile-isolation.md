@@ -313,6 +313,36 @@ it can share that root's preferences, bookmarks and explicitly allowed extension
 facilities. It is not the fresh-root managed launch described here. Neither path is an
 OS-enforced boundary against a malicious same-user process.
 
+### Always use Incognito
+
+**Settings > Privacy and security > Always use Incognito** makes a profile open websites only in Incognito, so nobody
+browses in a normal window by mistake. It is off by default and each profile has its own choice.
+
+While it is on, every way to open a page leads to an Incognito window: starting the app, the Dock, new windows and tabs,
+links from other apps, files, bookmarks, web apps, the command palette, shortcuts, the command line and the restart after an
+update. Settings, history, extensions, the vault, sync and the VPN page can't be shown in Incognito. They open in a normal window
+that shows only such pages. A website that is opened there moves to Incognito.
+
+| Forgotten when the last Incognito window closes | Kept |
+| --- | --- |
+| History, cookies, sign-ins, site data, open tabs | Bookmarks and settings |
+| Permissions given to sites | Downloaded files |
+| What was typed into forms | Vault items. The vault fills in Incognito only [if you turned that on](vault.md#in-incognito), and never saves there |
+
+- All Incognito windows of a profile share their cookies and sign-ins, so these last until the **last** of them closes.
+- Open tabs do not come back after quitting, a crash or an update. The update notice says so before a restart.
+- Turning it on asks before it closes normal windows with websites. It then offers to delete what the profile already
+  has. Nothing is deleted without a choice.
+- Extensions work only if you allowed them in Incognito.
+- It is turned off in the same place, without a restart.
+- Websites, the network and the internet provider still see your address. This is not anonymity, and it is not a lock: anyone who
+  uses this Mac account can turn it off.
+- If the settings of the profile are lost, Stainless still opens Incognito and says why.
+
+It uses the preference behind Chromium's `IncognitoModeAvailability` policy. If an administrator sets that policy, the policy
+decides and the setting is locked. Managed Incognito, Guest and other profiles are unchanged. It is separate from
+managed Incognito, which starts empty each time and has none of your bookmarks or settings.
+
 The current [keyboard shortcut editor](build-macos.md#profile-keyboard-shortcuts) uses an
 unsynced Chromium **profile preference**, not this outer managed-identity registry.
 Normal-profile changes persist locally. Inherited Incognito initially reads the same
