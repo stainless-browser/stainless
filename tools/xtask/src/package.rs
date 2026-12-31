@@ -15,6 +15,8 @@ use std::time::Duration;
 const PRODUCT_COPYRIGHT: &str = "Copyright Synctune Open. All rights reserved.";
 const STATUS_ICON: &str = "stainless-status.png";
 pub(super) const VPN_HELPER: &str = "Contents/Helpers/stainless-vpn";
+/// Programs that the browser starts.
+pub(super) const BROWSER_HELPERS: [&str; 2] = ["stainless-tor", "stainless-vpn"];
 const DETACH_ATTEMPTS: u32 = 5;
 const DETACH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
@@ -276,7 +278,14 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
                 .join("Stainless.app/Contents/MacOS/Stainless"),
         ),
         ("updater_executable_sha256", workspace.updater_binary()),
-        ("vpn_executable_sha256", workspace.vpn_binary()),
+        (
+            "vpn_executable_sha256",
+            workspace.helper_binary("stainless-vpn"),
+        ),
+        (
+            "tor_executable_sha256",
+            workspace.helper_binary("stainless-tor"),
+        ),
         (
             "updater_ui_sha256",
             workspace.root.join("target/native/Stainless Updater"),
@@ -407,7 +416,7 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
         helper.join("Contents/Resources/stainless-update"),
     )
     .context("Compile the release updater before packaging")?;
-    stage_vpn_helper(workspace, &app)?;
+    stage_browser_helpers(workspace, &app)?;
     let info = serde_json::json!({
         "CFBundleIdentifier": "dev.stainless.browser.updater",
         "CFBundleExecutable": "Stainless Updater",
@@ -912,8 +921,9 @@ fn macos_helper_dependencies(metadata: &serde_json::Value) -> Result<BTreeSet<St
         .iter()
         .map(|node| Ok((node["id"].as_str().context("Missing Cargo node ID")?, node)))
         .collect::<Result<_>>()?;
-    let mut pending = ["stainless-updater", "stainless-vpn"]
+    let mut pending = ["stainless-updater"]
         .iter()
+        .chain(&BROWSER_HELPERS)
         .map(|name| {
             packages
                 .iter()
@@ -1098,11 +1108,14 @@ fn validate_macho_dependencies(commands: &str) -> Result<()> {
     Ok(())
 }
 
-/// The browser starts it from there, also in an app that is not packaged.
-pub(super) fn stage_vpn_helper(workspace: &Workspace, app: &Path) -> Result<()> {
-    let helper = app.join(VPN_HELPER);
-    fs::create_dir_all(helper.parent().context("The VPN helper has no folder")?)?;
-    fs::copy(workspace.vpn_binary(), &helper).context("Compile the VPN helper before packaging")?;
+/// The browser starts them from there, also in an app that is not packaged.
+pub(super) fn stage_browser_helpers(workspace: &Workspace, app: &Path) -> Result<()> {
+    let folder = app.join("Contents/Helpers");
+    fs::create_dir_all(&folder)?;
+    for name in BROWSER_HELPERS {
+        fs::copy(workspace.helper_binary(name), folder.join(name))
+            .with_context(|| format!("Compile {name} before packaging"))?;
+    }
     Ok(())
 }
 
@@ -1774,6 +1787,7 @@ mod tests {
             "packages": [
                 {"id":"root","name":"stainless-updater","version":"0.1.0","source":null},
                 {"id":"vpn","name":"stainless-vpn","version":"0.1.0","source":null},
+                {"id":"tor","name":"stainless-tor","version":"0.1.0","source":null},
                 {"id":"tunnel","name":"synthetic-tunnel","version":"1.0.0","source":"registry+https://example.invalid"},
                 {"id":"runtime","name":"synthetic-runtime","version":"1.0.0","source":"registry+https://example.invalid"},
                 {"id":"build","name":"synthetic-build","version":"1.0.0","source":"registry+https://example.invalid"},
@@ -1790,6 +1804,7 @@ mod tests {
                     {"pkg":"runtime","dep_kinds":[{"kind":null}]},
                     {"pkg":"tunnel","dep_kinds":[{"kind":null}]}
                 ]},
+                {"id":"tor","deps":[]},
                 {"id":"tunnel","deps":[]},
                 {"id":"runtime","deps":[]},{"id":"build","deps":[]},
                 {"id":"dev","deps":[]},{"id":"other-target","deps":[]}

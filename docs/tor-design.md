@@ -170,7 +170,11 @@ behaving. In such a process:
 - without a separation of connections by website, the profile stays without a network,
 - the helper gets a random label for each website. The label does not say which one, and it changes at each start.
 
-What macOS connects on behalf of the browser does not pass there. Step 3 turns those features off one by one.
+What macOS connects on behalf of the browser does not pass there. Such features are off in a Relay profile: the search for
+devices in the local network, signing in through macOS or Kerberos, and background downloads of components.
+
+Until the mode opens for users, downloads and links to other apps are blocked instead of asked for. A proxy from a policy
+leaves the profile without a network.
 
 **What still connects directly:** updates of Stainless and the lists of dangerous sites. They belong to no profile and
 carry nothing about it. They show that this address uses Stainless, not what a Relay profile does.
@@ -183,7 +187,7 @@ carry nothing about it. They show that this address uses Stainless, not what a R
 | Extensions | Not available. Each one can make you recognizable and is one more way out |
 | Sync | Off. The sync server would link both sides |
 | Default search | DuckDuckGo's onion address, for everyone. No other address is tried if it fails |
-| Local AI | Works, because it stays on this Mac. Cloud AI does not exist in Stainless. If it comes, it is off here |
+| Local AI | What runs inside Stainless works. Another AI program on this Mac cannot be reached, because no other program can. Cloud AI does not exist in Stainless. If it comes, it is off here |
 | Agents and developer interception | Refused |
 | [Firewall](firewall.md) | No own rules, because a site can notice them |
 | Settings | Only the level, bridges and an own Tor. They are the same each time it opens |
@@ -254,10 +258,9 @@ Comparing packets on a separate Mac comes before the "experimental" mark can go.
 Each step is a change of its own and useful or harmless alone.
 
 1. **`.onion` outside Tor** is refused before any lookup.
-2. **Helper** (done) with your own Tor, circuit labels and the stand-in for tests: [`components/tor`](../components/tor). Not
-   in the app yet.
-3. **Closed profile** (network layer done): its own process in memory, with every row of [no way around it](#no-way-around-it) tested. Not reachable from
-   the app.
+2. **Helper** (done) with your own Tor, circuit labels and the stand-in for tests: [`components/tor`](../components/tor).
+3. **Closed profile** (done): its own process, with every row of [no way around it](#no-way-around-it) closed. Not reachable from
+   the app. The RAM disk comes with step 6, where the app starts it.
 4. **The same for everyone**: every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
 5. **Tor in the app**: pin, signature check, sandbox, SBOM, state.
 6. **Opening it**: the menu entry, the sign, the notice, new circuit, new identity. **Only from here can anyone use it**, marked as

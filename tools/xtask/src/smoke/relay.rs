@@ -1,0 +1,495 @@
+//! A Relay profile with a stand-in for Tor. Nothing but the helper may leave the browser.
+
+use super::{
+    BrowserMode, Driver, Fixture, check_builtin_policies, descendants, looked_up_names,
+    read_network_log, validate_builtin_policy,
+};
+use crate::output;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use stainless_tor_test_server::{Asked, Kind, Server};
+use std::collections::BTreeSet;
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const SITE: &str = "site.example";
+const OTHER_SITE: &str = "other.example";
+/// Takes connections and never answers, so that the watcher has time to see one.
+const SLOW_SITE: &str = "slow.example";
+const TEXT: &str = "synthetic Stainless HTTPS fixture";
+
+/// Looks at every connection of the browser's processes until it is dropped.
+struct Watcher {
+    stopping: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<Seen>>>,
+}
+
+#[derive(Default)]
+struct Seen {
+    looks: usize,
+    helper_used_tor: bool,
+    /// Where the helpers listened, one after the other.
+    helper_ports: BTreeSet<u16>,
+    wrong: BTreeSet<String>,
+}
+
+struct Socket {
+    process: u32,
+    udp: bool,
+    name: String,
+}
+
+fn sockets(processes: &[u32]) -> Result<Vec<Socket>> {
+    let list = processes
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    // Fails if there is nothing to list.
+    let listing = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-i", "-F", "pPn", "-p", &list])
+        .output()?;
+    let (mut found, mut process, mut udp) = (Vec::new(), 0, false);
+    for line in String::from_utf8_lossy(&listing.stdout).lines() {
+        match line.split_at_checked(1) {
+            Some(("p", id)) => process = id.parse()?,
+            Some(("P", protocol)) => udp = protocol == "UDP",
+            Some(("n", name)) => found.push(Socket {
+                process,
+                udp,
+                name: name.to_owned(),
+            }),
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+fn helpers(browser: u32) -> Result<Vec<u32>> {
+    let mut found = Vec::new();
+    for process in descendants(browser) {
+        let name = Command::new("/bin/ps")
+            .args(["-o", "comm=", "-p", &process.to_string()])
+            .output()?;
+        if String::from_utf8_lossy(&name.stdout)
+            .trim()
+            .ends_with("/stainless-tor")
+        {
+            found.push(process);
+        }
+    }
+    Ok(found)
+}
+
+/// The port at the end of an address on this Mac.
+fn local_port(address: &str) -> Option<u16> {
+    address.strip_prefix("127.0.0.1:")?.parse().ok()
+}
+
+fn listening(sockets: &[Socket], processes: Option<&[u32]>) -> BTreeSet<u16> {
+    sockets
+        .iter()
+        .filter(|socket| processes.is_none_or(|processes| processes.contains(&socket.process)))
+        .filter(|socket| !socket.udp && !socket.name.contains("->"))
+        .filter_map(|socket| local_port(&socket.name))
+        .collect()
+}
+
+fn is_to_tor(socket: &Socket, helpers: &[u32], tor: SocketAddr) -> bool {
+    helpers.contains(&socket.process)
+        && socket
+            .name
+            .split_once("->")
+            .is_some_and(|(_, to)| to == tor.to_string())
+}
+
+/// What `sockets` show that must not be there. `ports` are those where the browser or the helper
+/// ever listened, because a connection can outlive that.
+fn wrong_connections(
+    sockets: &[Socket],
+    helpers: &[u32],
+    tor: SocketAddr,
+    ports: &mut BTreeSet<u16>,
+) -> Vec<String> {
+    ports.extend(listening(sockets, None));
+    sockets
+        .iter()
+        .filter(|socket| {
+            let Some((from, to)) = socket.name.split_once("->") else {
+                return socket.udp || local_port(&socket.name).is_none();
+            };
+            let to_tor = is_to_tor(socket, helpers, tor);
+            let known = |address| local_port(address).is_some_and(|port| ports.contains(&port));
+            socket.udp || !(to_tor || known(from) || known(to))
+        })
+        .map(|socket| format!("{} {}", socket.process, socket.name))
+        .collect()
+}
+
+impl Watcher {
+    fn start(browser: u32, tor: SocketAddr) -> Self {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        let thread = std::thread::spawn(move || {
+            let mut seen = Seen::default();
+            let mut ports = BTreeSet::new();
+            while !stop.load(Ordering::Acquire) {
+                let helpers = helpers(browser)?;
+                let sockets = sockets(&descendants(browser))?;
+                seen.looks += usize::from(!sockets.is_empty());
+                seen.helper_used_tor |= sockets
+                    .iter()
+                    .any(|socket| is_to_tor(socket, &helpers, tor));
+                seen.helper_ports
+                    .extend(listening(&sockets, Some(&helpers)));
+                seen.wrong
+                    .extend(wrong_connections(&sockets, &helpers, tor, &mut ports));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(seen)
+        });
+        Self {
+            stopping,
+            thread: Some(thread),
+        }
+    }
+
+    /// The ports of the helpers.
+    fn finish(mut self) -> Result<BTreeSet<u16>> {
+        self.stopping.store(true, Ordering::Release);
+        let Ok(result) = self.thread.take().context("The watcher has ended")?.join() else {
+            bail!("The watcher of connections failed");
+        };
+        let seen = result?;
+        ensure!(
+            seen.looks > 5 && seen.helper_used_tor,
+            "The watcher missed the connection to Tor in {} looks",
+            seen.looks
+        );
+        ensure!(
+            seen.wrong.is_empty(),
+            "Connections went around Tor: {:?}",
+            seen.wrong
+        );
+        Ok(seen.helper_ports)
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            // The run has failed already.
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Page<'a> {
+    driver: &'a Driver,
+    session: &'a str,
+}
+
+impl Page<'_> {
+    fn run(&self, script: &str, args: Value) -> Result<Value> {
+        self.driver.post(
+            self.session,
+            "/execute/async",
+            json!({"script": script, "args": args}),
+        )
+    }
+
+    /// The text of the page at an address, which may fail to load.
+    fn open(&self, url: &str) -> Result<String> {
+        // The error itself is on the page.
+        let _ = self.driver.post(self.session, "/url", json!({"url": url}));
+        let text = self.run("arguments[0](document.body?.innerText ?? '');", json!([]))?;
+        Ok(text.as_str().context("The page has no text")?.to_owned())
+    }
+
+    /// Pages try again by themselves, except in an automated browser.
+    fn wait_for(&self, url: &str) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let text = self.open(url)?;
+            if text.contains(TEXT) {
+                return Ok(());
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "The page did not come through Tor: {text}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// The circuits that carried connections to a host.
+fn circuits<'a>(asked: &'a [Asked], host: &str) -> BTreeSet<&'a Option<(String, String)>> {
+    let to = format!("{host}:443");
+    asked
+        .iter()
+        .filter(|asked| asked.to == to)
+        .map(|asked| &asked.login)
+        .collect()
+}
+
+pub(super) fn check(
+    driver: &Driver,
+    app: &Path,
+    profile: &Path,
+    fixture: &Fixture,
+    tls_port: u16,
+) -> Result<()> {
+    let tls = SocketAddr::from(([127, 0, 0, 1], tls_port));
+    let (site, other) = (format!("{SITE}:443"), format!("{OTHER_SITE}:443"));
+    let slow = TcpListener::bind("127.0.0.1:0")?;
+    let slow_site = format!("{SLOW_SITE}:443");
+    let sites = [
+        (site.as_str(), tls),
+        (other.as_str(), tls),
+        (slow_site.as_str(), slow.local_addr()?),
+    ];
+    let tor = Server::start(Kind::Tor, &sites)?;
+    let downloads = profile.with_extension("downloads");
+    std::fs::create_dir_all(&downloads)?;
+    let session =
+        driver.start_session(app, profile, &downloads, BrowserMode::Relay(tor.address))?;
+    let watcher = Watcher::start(session.browser_pid, tor.address);
+    let page = Page {
+        driver,
+        session: &session,
+    };
+    let (site, other) = (format!("https://{SITE}/"), format!("https://{OTHER_SITE}/"));
+
+    let policies = check_builtin_policies(driver, &session)?;
+    for (name, value) in [
+        ("IncognitoModeAvailability", json!(2)),
+        ("ExtensionInstallBlocklist", json!(["*"])),
+        ("PasswordManagerEnabled", json!(false)),
+        ("AuthSchemes", json!("basic,digest")),
+        ("ComponentUpdatesEnabled", json!(false)),
+        ("DownloadRestrictions", json!(3)),
+    ] {
+        validate_builtin_policy(name, &policies[name], &value)?;
+    }
+
+    // Each website has a circuit of its own, also for what it loads from the other.
+    page.wait_for(&site)?;
+    page.run(
+        "fetch(arguments[0], {mode: 'no-cors'}).then(() => arguments[1](true), () => arguments[1](false));",
+        json!([format!("{other}from-site")]),
+    )?;
+    let asked = tor.asked();
+    ensure!(
+        circuits(&asked, SITE).len() == 1 && circuits(&asked, OTHER_SITE) == circuits(&asked, SITE),
+        "One website uses several circuits: {asked:?}"
+    );
+    page.wait_for(&other)?;
+    let asked = tor.asked();
+    ensure!(
+        circuits(&asked, OTHER_SITE).len() == 2 && !asked.iter().any(|asked| asked.login.is_none()),
+        "Two websites share a circuit: {asked:?}"
+    );
+
+    // This Mac is not reachable, whatever its name.
+    for host in ["127.0.0.1", "localhost", "a.localhost", "[::1]"] {
+        let text = page.open(&format!("http://{host}:{}/normal", fixture.address.port()))?;
+        ensure!(
+            !text.contains("synthetic browsing fixture"),
+            "A Relay profile reached {host}"
+        );
+    }
+
+    page.wait_for(&site)?;
+    let interfaces = page.run(
+        r#"
+        const [site, done] = arguments;
+        for (const rel of ['dns-prefetch', 'preconnect']) {
+            const link = document.createElement('link');
+            link.rel = rel;
+            link.href = `https://${rel}.${site}`;
+            document.head.append(link);
+        }
+        const found = ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport'].filter(name => name in window);
+        const socket = new WebSocket(`wss://websocket.${site}/`);
+        socket.onerror = () => setTimeout(done, 1000, found);
+        "#,
+        json!([SITE]),
+    )?;
+    ensure!(
+        interfaces == json!([]),
+        "Pages see what cannot use Tor: {interfaces}"
+    );
+    let asked = tor.asked();
+    ensure!(
+        circuits(&asked, &format!("websocket.{SITE}")) == circuits(&asked, SITE),
+        "A WebSocket did not use the circuit of its website: {asked:?}"
+    );
+
+    page.run(
+        "fetch(arguments[0]).catch(() => {}); setTimeout(arguments[1], 2000);",
+        json!([format!("https://{SLOW_SITE}/")]),
+    )?;
+
+    // No app has this kind of link, so nothing opens if this goes wrong.
+    page.run(
+        "location.href = 'stainless-synthetic:link'; setTimeout(arguments[0], 1000);",
+        json!([]),
+    )?;
+    let console = driver.post(&session, "/se/log", json!({"type": "browser"}))?;
+    ensure!(
+        console
+            .to_string()
+            .contains("Not allowed to launch 'stainless-synthetic:'"),
+        "A page can open another app: {console}"
+    );
+    page.run(
+        r#"
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob(['synthetic']));
+        link.download = 'synthetic.txt';
+        link.click();
+        setTimeout(arguments[0], 2000);
+        "#,
+        json!([]),
+    )?;
+    ensure!(
+        std::fs::read_dir(&downloads)?.next().is_none(),
+        "A Relay profile saved a download"
+    );
+
+    // Tor stops and comes back.
+    tor.stop()?;
+    let text = page.open(&site)?;
+    ensure!(!text.contains(TEXT), "A page loaded without Tor");
+    let back = Server::start_at(
+        &tor.address.to_string(),
+        Kind::Tor,
+        &[(&format!("{SITE}:443"), tls)],
+    )?;
+    page.wait_for(&site)?;
+
+    // The helper is started again after it ended.
+    let running = helpers(session.browser_pid)?;
+    ensure!(running.len() == 1, "Expected one helper: {running:?}");
+    output(Command::new("/bin/kill").args(["-KILL", &running[0].to_string()]))?;
+    let text = page.open(&format!("{site}without-helper"))?;
+    ensure!(!text.contains(TEXT), "A page loaded without the helper");
+    page.wait_for(&site)?;
+    let started = helpers(session.browser_pid)?;
+    ensure!(
+        started.len() == 1 && started != running,
+        "The helper did not start again: {started:?}"
+    );
+    let circuits_after = back.asked();
+    ensure!(
+        circuits(&circuits_after, SITE).len() == 2,
+        "A new helper used an old circuit: {circuits_after:?}"
+    );
+
+    let helper_ports = watcher.finish()?;
+    session.close()?;
+    ensure!(
+        Command::new("/bin/ps")
+            .args(["-p", &started[0].to_string()])
+            .output()
+            .is_ok_and(|listing| !listing.status.success()),
+        "The helper outlives the browser"
+    );
+    check_log(profile, &helper_ports)?;
+    // What the browser itself wants from the internet also goes to Tor, by name.
+    for asked in tor.asked().iter().chain(&circuits_after) {
+        let host = asked.to.rsplit_once(':').context("No port")?.0;
+        ensure!(
+            host.parse::<std::net::IpAddr>().is_err(),
+            "Something looked up a name before Tor: {asked:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The browser did not even try to go another way.
+fn check_log(profile: &Path, helper_ports: &BTreeSet<u16>) -> Result<()> {
+    let log = read_network_log(profile)?;
+    let names = looked_up_names(&log)?;
+    ensure!(names.is_empty(), "Names were looked up: {names:?}");
+    let types = &log["constants"]["logEventTypes"];
+    let (attempt, udp) = (&types["TCP_CONNECT_ATTEMPT"], &types["UDP_CONNECT"]);
+    ensure!(
+        attempt.is_number() && udp.is_number(),
+        "NetLog does not know connections"
+    );
+    let (mut tcp, mut wrong) = (0, BTreeSet::new());
+    for event in log["events"]
+        .as_array()
+        .context("NetLog has no event array")?
+    {
+        let address = event["params"]["address"].as_str().unwrap_or_default();
+        if event["type"] == *udp {
+            wrong.insert(format!("UDP {address}"));
+        } else if event["type"] == *attempt && !address.is_empty() {
+            tcp += 1;
+            if !local_port(address).is_some_and(|port| helper_ports.contains(&port)) {
+                wrong.insert(address.to_owned());
+            }
+        }
+    }
+    ensure!(
+        tcp > 0 && wrong.is_empty(),
+        "{tcp} connections, and these went around Tor: {wrong:?}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn socket(process: u32, udp: bool, name: &str) -> Socket {
+        Socket {
+            process,
+            udp,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn knows_connections_that_go_around_tor() {
+        let tor = SocketAddr::from(([127, 0, 0, 1], 9050));
+        let (browser, helper) = (1, 2);
+        let mut ports = BTreeSet::new();
+        let right = [
+            socket(helper, false, "127.0.0.1:4000"),
+            socket(helper, false, "127.0.0.1:4000->127.0.0.1:50001"),
+            socket(helper, false, "127.0.0.1:50002->127.0.0.1:9050"),
+            socket(browser, false, "127.0.0.1:50001->127.0.0.1:4000"),
+            socket(browser, false, "127.0.0.1:3000"),
+            socket(browser, false, "127.0.0.1:3000->127.0.0.1:50003"),
+        ];
+        assert!(wrong_connections(&right, &[helper], tor, &mut ports).is_empty());
+        for (process, udp, name) in [
+            // Tor itself is only for the helper.
+            (browser, false, "127.0.0.1:50001->127.0.0.1:9050"),
+            (browser, false, "127.0.0.1:50001->127.0.0.1:8080"),
+            (browser, false, "192.0.2.5:50001->192.0.2.1:443"),
+            (browser, false, "[::1]:50001->[::1]:4000"),
+            (browser, false, "*:4000"),
+            (browser, true, "*:5353"),
+            (helper, true, "127.0.0.1:50001->127.0.0.1:9050"),
+            (helper, false, "192.0.2.5:50001->192.0.2.1:443"),
+        ] {
+            let wrong = [socket(process, udp, name)];
+            assert_eq!(
+                wrong_connections(&wrong, &[helper], tor, &mut ports).len(),
+                1,
+                "{name}"
+            );
+        }
+    }
+}

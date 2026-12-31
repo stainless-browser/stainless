@@ -206,10 +206,6 @@ impl Workspace {
         self.helper_binary("stainless-update")
     }
 
-    fn vpn_binary(&self) -> PathBuf {
-        self.helper_binary("stainless-vpn")
-    }
-
     fn lock_cache(&self) -> Result<std::fs::File> {
         fs::create_dir_all(&self.cache)?;
         ensure!(
@@ -640,16 +636,19 @@ impl Workspace {
                 "aarch64-apple-darwin",
                 "--package",
                 "stainless-updater",
-                "--package",
-                "stainless-vpn",
-            ]))?;
+            ])
+            .args(
+                package::BROWSER_HELPERS
+                    .iter()
+                    .flat_map(|name| ["--package", name]),
+            ))?;
         run(self
             .command("/bin/bash")
             .arg(self.root.join("tools/xtask/macos/strip_rust.sh"))
             .arg(self.updater_binary())
-            .arg(self.vpn_binary()))?;
+            .args(package::BROWSER_HELPERS.map(|name| self.helper_binary(name))))?;
         let app = self.output().join("Stainless.app");
-        package::stage_vpn_helper(self, &app)?;
+        package::stage_browser_helpers(self, &app)?;
         package::sign_inside_out(&app)?;
         package::build_ui(self, &self.updater_binary())?;
         self.write_build_manifest(native_tests)?;
@@ -703,7 +702,8 @@ impl Workspace {
                 None
             },
             "updater_executable_sha256": sha256(&self.updater_binary())?,
-            "vpn_executable_sha256": sha256(&self.vpn_binary())?,
+            "vpn_executable_sha256": sha256(&self.helper_binary("stainless-vpn"))?,
+            "tor_executable_sha256": sha256(&self.helper_binary("stainless-tor"))?,
             "rust_target": "aarch64-apple-darwin",
             "macos_deployment_target": self.manifest.platform.minimum_macos,
             "updater_ui_sha256": sha256(&self.root.join("target/native/Stainless Updater"))?,

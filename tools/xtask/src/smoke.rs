@@ -1,5 +1,6 @@
 mod always_incognito;
 mod clean_search;
+mod relay;
 mod vpn;
 
 use crate::{Workspace, output, run};
@@ -17,7 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::thread::JoinHandle;
@@ -242,90 +243,9 @@ impl Drop for Fixture {
 }
 
 /// A SOCKS server like the one of Tor. It knows one onion address, which is the fixture.
-struct FakeTor {
-    address: std::net::SocketAddr,
-    stopping: Arc<AtomicBool>,
-    asked: Arc<Mutex<Vec<String>>>,
-}
-
 const ONION_HOST: &str = "synthetic.onion";
 /// Does not exist. Asked for without Tor, so that the log has a lookup of a name to find.
 const DIRECT_HOST: &str = "synthetic-search.invalid";
-
-impl FakeTor {
-    /// `onion` and `tls` stand for ports 80 and 443 of the onion service.
-    fn start(onion: std::net::SocketAddr, tls: std::net::SocketAddr) -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let tor = Self {
-            address: listener.local_addr()?,
-            stopping: Arc::default(),
-            asked: Arc::default(),
-        };
-        let (stopping, asked) = (tor.stopping.clone(), tor.asked.clone());
-        std::thread::spawn(move || {
-            for connection in listener.incoming() {
-                if stopping.load(Ordering::Acquire) {
-                    break;
-                }
-                let asked = asked.clone();
-                std::thread::spawn(move || {
-                    if let Err(error) =
-                        connection.and_then(|client| Self::serve(client, onion, tls, &asked))
-                    {
-                        eprintln!("The synthetic Tor ended a connection: {error}");
-                    }
-                });
-            }
-        });
-        Ok(tor)
-    }
-
-    fn serve(
-        mut client: TcpStream,
-        onion: std::net::SocketAddr,
-        tls: std::net::SocketAddr,
-        asked: &Mutex<Vec<String>>,
-    ) -> std::io::Result<()> {
-        client.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let mut methods = [0; 2];
-        client.read_exact(&mut methods)?;
-        client.read_exact(&mut vec![0; methods[1].into()])?;
-        client.write_all(&[5, 0])?;
-        let mut request = [0; 5];
-        client.read_exact(&mut request)?;
-        // Only names: an address would mean that something else looked it up.
-        if request[..4] != [5, 1, 0, 3] {
-            asked.lock().unwrap().push(format!("{request:?}"));
-            return client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
-        }
-        let mut name = vec![0; usize::from(request[4]) + 2];
-        client.read_exact(&mut name)?;
-        let port = u16::from_be_bytes([name[name.len() - 2], name[name.len() - 1]]);
-        let host = String::from_utf8_lossy(&name[..name.len() - 2]).into_owned();
-        asked.lock().unwrap().push(format!("{host}:{port}"));
-        if host != ONION_HOST {
-            return client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
-        }
-        client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-        let mut server = TcpStream::connect(if port == 443 { tls } else { onion })?;
-        let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
-        std::thread::spawn(move || std::io::copy(&mut from, &mut to));
-        std::io::copy(&mut server, &mut client)?;
-        client.shutdown(std::net::Shutdown::Both)
-    }
-
-    /// Returns once nothing listens at the address any more.
-    fn stop(&self) -> Result<()> {
-        self.stopping.store(true, Ordering::Release);
-        for _ in 0..100 {
-            if TcpStream::connect_timeout(&self.address, Duration::from_secs(1)).is_err() {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        anyhow::bail!("The synthetic Tor did not stop")
-    }
-}
 
 struct Driver {
     client: Client,
@@ -340,6 +260,8 @@ enum BrowserMode {
     InheritedIncognito,
     ManagedIncognito,
     ManagedGuest,
+    /// With the address of the Tor.
+    Relay(std::net::SocketAddr),
     ManagedStandard,
     ManagedSafeMode,
 }
@@ -526,25 +448,29 @@ impl Driver {
             BrowserMode::InheritedIncognito
                 | BrowserMode::ManagedIncognito
                 | BrowserMode::ManagedGuest
+                | BrowserMode::Relay(_)
         ) {
             args.push("--incognito".into());
         }
         if matches!(
             mode,
-            BrowserMode::ManagedIncognito | BrowserMode::ManagedGuest
+            BrowserMode::ManagedIncognito | BrowserMode::ManagedGuest | BrowserMode::Relay(_)
         ) {
             args.extend([
                 format!(
                     "--stainless-managed-mode={}",
-                    if mode == BrowserMode::ManagedGuest {
-                        "guest"
-                    } else {
-                        "incognito"
+                    match mode {
+                        BrowserMode::ManagedGuest => "guest",
+                        BrowserMode::Relay(_) => "relay",
+                        _ => "incognito",
                     }
                 ),
                 "--disable-extensions".into(),
                 "--no-first-run".into(),
             ]);
+        }
+        if let BrowserMode::Relay(tor) = mode {
+            args.push(format!("--stainless-relay-tor={tor}"));
         }
         if matches!(
             mode,
@@ -574,7 +500,8 @@ impl Driver {
                 json!({
                     "capabilities": { "alwaysMatch": {
                         "browserName": "chrome",
-                        "acceptInsecureCerts": false,
+                        // Tor gets names, and no certificate is for them.
+                        "acceptInsecureCerts": matches!(mode, BrowserMode::Relay(_)),
                         "goog:loggingPrefs": { "browser": "WARNING" },
                         "goog:chromeOptions": {
                             "binary": app.join("Contents/MacOS/Stainless"),
@@ -2095,7 +2022,16 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture, tls_port: u16
         "The SearXNG instance is not a search engine once: {engines}"
     );
 
-    let tor = FakeTor::start(fixture.address, ([127, 0, 0, 1], tls_port).into())?;
+    let tor = stainless_tor_test_server::Server::start(
+        stainless_tor_test_server::Kind::WithoutPasswords,
+        &[
+            (&format!("{ONION_HOST}:80"), fixture.address),
+            (
+                &format!("{ONION_HOST}:443"),
+                ([127, 0, 0, 1], tls_port).into(),
+            ),
+        ],
+    )?;
     driver.post(session, "/url", json!({"url": "stainless://search/"}))?;
     let page = run(&format!(
         r#"
@@ -2173,7 +2109,7 @@ fn check_search(driver: &Driver, session: &str, fixture: &Fixture, tls_port: u16
             && page["sources"] == json!({"wikipedia": "tor_failed", "searxng": "tor_failed"}),
         "A search without a running Tor did not fail: {page}"
     );
-    let mut asked = tor.asked.lock().unwrap().clone();
+    let mut asked: Vec<_> = tor.asked().into_iter().map(|asked| asked.to).collect();
     asked.sort();
     asked.dedup();
     ensure!(
@@ -4711,6 +4647,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &driver,
         app,
         &temporary.path().join("managed-guest"),
+        &fixture,
+        tls_port,
+    )?;
+    relay::check(
+        &driver,
+        app,
+        &temporary.path().join("relay"),
         &fixture,
         tls_port,
     )?;
