@@ -1,6 +1,6 @@
 # Spaces
 
-*From preview.17.*
+*From preview.17. The button, icons and moving tabs to a space are in source, not in a preview yet.*
 
 A space is a window with a name, such as Work or Travel. It keeps the tabs of one thing together, so you
 can switch between them instead of searching through windows.
@@ -10,6 +10,17 @@ can switch between them instead of searching through windows.
 | **New Space...** | Asks for a name and opens a window for it. If a space with that name exists, it switches there |
 | **Switch Space...** | Lists the other spaces and brings the one you choose to the front |
 | **Next Space** | Goes to the next open space, in the order they were opened |
+
+Once a profile has a space, each of its windows has a button in the toolbar that says which space it is. Its menu
+lists all spaces, also closed ones, and can:
+
+- open a new space;
+- move the selected tabs to a space, new or not. **Move Tab to Another Window** in the menu of a tab also lists the open
+  spaces;
+- change the name and icon of the window. Without a name, it is an ordinary window again.
+
+An icon is an emoji in front of the name, chosen from a list or typed. It makes no other space: `Work` with and without an icon is
+the same one.
 
 The commands are in the **Window** menu, the app menu (except Next Space) and the
 [command palette](build-macos.md#browser-command-palette). They have no shortcut until you
@@ -39,5 +50,4 @@ which are gone once closed. Guest has none.
 
 ## Not there yet
 
-Icons and colors, a switcher that is always visible, moving a tab to another space from its menu, and
-keeping closed spaces for as long as you want.
+Colors, and keeping closed spaces for as long as you want.
