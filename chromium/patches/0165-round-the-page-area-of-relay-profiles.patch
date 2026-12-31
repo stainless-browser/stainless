@@ -1,0 +1,484 @@
+diff --git a/chrome/browser/stainless_relay/BUILD.gn b/chrome/browser/stainless_relay/BUILD.gn
+index 34f24eacff1cae771698a868f58c14d95cc28783..2e6fdb7800cb51c2453cb87192a9fa776f80a38f 100644
+--- a/chrome/browser/stainless_relay/BUILD.gn
++++ b/chrome/browser/stainless_relay/BUILD.gn
+@@ -2,6 +2,17 @@
+ 
+ assert(is_mac)
+ 
++source_set("page_area") {
++  sources = [
++    "page_area.cc",
++    "page_area.h",
++  ]
++  public_deps = [
++    "//base",
++    "//ui/gfx/geometry",
++  ]
++}
++
+ source_set("stainless_relay") {
+   sources = [
+     "relay_connection.cc",
+@@ -21,8 +32,12 @@ source_set("stainless_relay") {
+ 
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "relay_connection_unittest.cc" ]
++  sources = [
++    "page_area_unittest.cc",
++    "relay_connection_unittest.cc",
++  ]
+   deps = [
++    ":page_area",
+     ":stainless_relay",
+     "//base",
+     "//base/test:test_support",
+diff --git a/chrome/browser/stainless_relay/page_area.cc b/chrome/browser/stainless_relay/page_area.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cf847d9e896f0ea8ed3ed137a03b02d036414fb
+--- /dev/null
++++ b/chrome/browser/stainless_relay/page_area.cc
+@@ -0,0 +1,27 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/page_area.h"
++
++namespace stainless_relay {
++
++namespace {
++
++constexpr int kWidthStep = 200;
++constexpr int kHeightStep = 100;
++
++// A window that is smaller than one step keeps its size. Nothing smaller would
++// be usable.
++int RoundDown(int size, int step) {
++  return size < step ? size : size - size % step;
++}
++
++}  // namespace
++
++gfx::Rect RoundPageArea(const gfx::Rect& available) {
++  const int width = RoundDown(available.width(), kWidthStep);
++  return gfx::Rect(available.x() + (available.width() - width) / 2,
++                   available.y(), width,
++                   RoundDown(available.height(), kHeightStep));
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/page_area.h b/chrome/browser/stainless_relay/page_area.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6183a03676d129c3df66e642577c942a32b2a39b
+--- /dev/null
++++ b/chrome/browser/stainless_relay/page_area.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_PAGE_AREA_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_PAGE_AREA_H_
++
++#include "ui/gfx/geometry/rect.h"
++
++namespace stainless_relay {
++
++// The largest area inside `available` in steps of 200 by 100, so that many
++// windows have pages of the same size. In the middle, at the top.
++gfx::Rect RoundPageArea(const gfx::Rect& available);
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_PAGE_AREA_H_
+diff --git a/chrome/browser/stainless_relay/page_area_unittest.cc b/chrome/browser/stainless_relay/page_area_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..eef20e7cba59c0223798977828b9411c8c749fca
+--- /dev/null
++++ b/chrome/browser/stainless_relay/page_area_unittest.cc
+@@ -0,0 +1,23 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/page_area.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_relay {
++
++TEST(StainlessRelayPageAreaTest, RoundsDownInSteps) {
++  EXPECT_EQ(RoundPageArea(gfx::Rect(0, 0, 1400, 900)),
++            gfx::Rect(0, 0, 1400, 900));
++  EXPECT_EQ(RoundPageArea(gfx::Rect(0, 0, 1399, 899)),
++            gfx::Rect(99, 0, 1200, 800));
++  EXPECT_EQ(RoundPageArea(gfx::Rect(5, 7, 1510, 950)),
++            gfx::Rect(60, 7, 1400, 900));
++}
++
++TEST(StainlessRelayPageAreaTest, KeepsWhatIsSmallerThanOneStep) {
++  EXPECT_EQ(RoundPageArea(gfx::Rect(0, 0, 150, 60)), gfx::Rect(0, 0, 150, 60));
++  EXPECT_EQ(RoundPageArea(gfx::Rect()), gfx::Rect());
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
+index 9cf2577266d67c4ae649bdf98a4abb2c2dc7bc3e..8f9213b0324478ca92b4a19eb1713e7e036aec6a 100644
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -1402,12 +1402,14 @@ source_set("contents_web_view") {
+   deps = [
+     ":safe_invoke",
+     ":web_contents_close_handler",
++    "//chrome/browser/stainless_relay:page_area",
+     "//chrome/browser/ui/color:color_headers",
+     "//chrome/browser/ui/views:status_bubble",
+     "//chrome/browser/ui/views/animations",
+     "//components/tabs:public",
+     "//components/web_modal",
+     "//content/public/browser",
++    "//net",
+     "//skia:skia_core_public_headers",
+     "//third_party/blink/public/common:headers",
+     "//ui/color:color_headers",
+diff --git a/chrome/browser/ui/views/frame/contents_web_view.cc b/chrome/browser/ui/views/frame/contents_web_view.cc
+index 184614e93db97174631601f8b34dd1f9ecec550b..15e6fc1999f75ae61c4c6af64b5b557692081807 100644
+--- a/chrome/browser/ui/views/frame/contents_web_view.cc
++++ b/chrome/browser/ui/views/frame/contents_web_view.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/debug/dump_without_crashing.h"
+ #include "build/build_config.h"
++#include "chrome/browser/stainless_relay/page_area.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/animations/common_animation_values.h"
+ #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
+@@ -15,6 +16,7 @@
+ #include "components/web_modal/web_contents_modal_dialog_manager.h"
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
++#include "net/base/stainless_relay.h"
+ #include "third_party/blink/public/common/input/web_input_event.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -156,6 +158,16 @@ void ContentsWebView::OnLetterboxingChanged() {
+   }
+ }
+ 
++gfx::Rect ContentsWebView::GetHolderBounds() const {
++  gfx::Rect bounds = views::WebView::GetHolderBounds();
++  // Inspected pages lie inside the view of the developer tools, which is
++  // rounded in the same way.
++  if (net::IsStainlessRelay()) {
++    bounds = stainless_relay::RoundPageArea(bounds);
++  }
++  return bounds;
++}
++
+ void ContentsWebView::SetWebContents(content::WebContents* web_contents) {
+   views::WebView::SetWebContents(web_contents);
+   if (web_contents == nullptr) {
+diff --git a/chrome/browser/ui/views/frame/contents_web_view.h b/chrome/browser/ui/views/frame/contents_web_view.h
+index af18353b9d2c61c1b7e229ed277ddaff52d30fcc..e738420e50e6ac06d5aeca5ffa4e44db2666c183 100644
+--- a/chrome/browser/ui/views/frame/contents_web_view.h
++++ b/chrome/browser/ui/views/frame/contents_web_view.h
+@@ -56,6 +56,7 @@ class ContentsWebView : public views::WebView,
+   void OnThemeChanged() override;
+   void RenderViewReady() override;
+   void OnLetterboxingChanged() override;
++  gfx::Rect GetHolderBounds() const override;
+   void SetWebContents(content::WebContents* web_contents) override;
+ 
+   // content::WebContentsObserver overrides:
+diff --git a/content/browser/client_hints/client_hints.cc b/content/browser/client_hints/client_hints.cc
+index 01e3437d8d75aeecc10e0dc98116789ddb4c41f6..25bebc9c1aa045cce020d94c2a475afa07a474d7 100644
+--- a/content/browser/client_hints/client_hints.cc
++++ b/content/browser/client_hints/client_hints.cc
+@@ -146,6 +146,10 @@ double RoundKbpsToMbps(const std::string& host,
+ }
+ 
+ double GetDeviceScaleFactor() {
++  if (net::IsStainlessRelay()) {
++    // What pages get from devicePixelRatio.
++    return 2;
++  }
+   double device_scale_factor = 1.0;
+   if (display::Screen::Get()) {
+     device_scale_factor =
+diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/browser/renderer_host/render_widget_host_impl.cc
+index dffc9294d8ee7fb61eebb1023e3faf9c1c557126..7d38fcf633e1106a275a016f8edab74a3c463882 100644
+--- a/content/browser/renderer_host/render_widget_host_impl.cc
++++ b/content/browser/renderer_host/render_widget_host_impl.cc
+@@ -133,6 +133,7 @@
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/system/platform_handle.h"
+ #include "net/base/filename_util.h"
++#include "net/base/stainless_relay.h"
+ #include "services/network/public/mojom/referrer_policy.mojom-shared.h"
+ #include "skia/ext/image_operations.h"
+ #include "skia/ext/platform_canvas.h"
+@@ -419,6 +420,27 @@ gfx::Rect ClampPopupBounds(const gfx::Rect& bounds) {
+   return clamped;
+ }
+ 
++// Makes the page area the whole screen, with the same properties for every user
++// of a Relay profile. The position stays, because popups need it. Pages get 0.
++void ReportViewAsScreen(const gfx::Rect& view, display::ScreenInfos& infos) {
++  display::ScreenInfo screen = infos.current();
++  screen.rect = screen.available_rect = view;
++  screen.depth = 24;
++  screen.depth_per_component = 8;
++  screen.is_monochrome = false;
++  screen.is_extended = false;
++  screen.is_primary = true;
++  screen.is_internal = false;
++  screen.label.clear();
++  screen.display_frequency = 60;
++  screen.display_color_spaces =
++      gfx::DisplayColorSpaces(gfx::ColorSpace::CreateSRGB());
++  screen.orientation_type =
++      display::mojom::ScreenOrientation::kLandscapePrimary;
++  screen.orientation_angle = 0;
++  infos.screen_infos = {screen};
++}
++
+ }  // namespace
+ 
+ ///////////////////////////////////////////////////////////////////////////////
+@@ -735,6 +757,10 @@ void RenderWidgetHostImpl::SendScreenRects() {
+     return;
+   }
+ 
++  if (net::IsStainlessRelay()) {
++    // The reported screen moves with the view.
++    SynchronizeVisualProperties();
++  }
+   last_view_screen_rect_ = view_->GetViewBoundsWithoutTransform();
+   last_window_screen_rect_ = view_->GetBoundsInScreenWithoutTransform();
+   blink_widget_->UpdateScreenRects(
+@@ -1143,6 +1169,12 @@ blink::VisualProperties RenderWidgetHostImpl::GetVisualProperties() {
+   visual_properties.screen_infos = GetScreenInfos();
+   auto& current_screen_info = visual_properties.screen_infos.mutable_current();
+ 
++  if (net::IsStainlessRelay() && is_frame_widget &&
++      !view_->IsRenderWidgetHostViewChildFrame()) {
++    // Frames inside get this from their parent.
++    ReportViewAsScreen(view_->GetViewBounds(), visual_properties.screen_infos);
++  }
++
+   // If hardware acceleration is disabled then do not report the display as
+   // HDR or high bit depth because it is too resource intensive to run on the
+   // CPU.
+diff --git a/content/browser/theme_helper_mac.mm b/content/browser/theme_helper_mac.mm
+index 71ad02fc01e6e4124691b082ed8f682394ddf348..8d2166abcecfe5200f406a3384fa40eaff932a8b 100644
+--- a/content/browser/theme_helper_mac.mm
++++ b/content/browser/theme_helper_mac.mm
+@@ -20,6 +20,7 @@
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/content_switches.h"
++#include "net/base/stainless_relay.h"
+ #include "ui/gfx/scoped_ns_graphics_context_save_gstate_mac.h"
+ 
+ using content::RenderProcessHost;
+@@ -289,6 +290,20 @@ ThemeHelperMac::~ThemeHelperMac() = default;
+ 
+ void ThemeHelperMac::LoadSystemColorsForCurrentAppearance(
+     base::span<SkColor> values) {
++  if (net::IsStainlessRelay()) {
++    // The colors of a new Mac, in place of those that the user chose.
++    constexpr SkColor kBlue = SkColorSetRGB(0x00, 0x7A, 0xFF);
++    using ID = blink::MacSystemColorID;
++    auto set = [&values](ID id, SkColor color) {
++      values[static_cast<size_t>(id)] = color;
++    };
++    set(ID::kControlAccentBlueColor, kBlue);
++    set(ID::kControlAccentColor, kBlue);
++    set(ID::kKeyboardFocusIndicator, SkColorSetARGB(0x7F, 0x00, 0x67, 0xF4));
++    set(ID::kSecondarySelectedControl, SkColorSetRGB(0xDC, 0xDC, 0xDC));
++    set(ID::kSelectedTextBackground, SkColorSetRGB(0xB3, 0xD7, 0xFF));
++    return;
++  }
+   for (size_t i = 0; i < blink::kMacSystemColorIDCount; ++i) {
+     blink::MacSystemColorID color_id = static_cast<blink::MacSystemColorID>(i);
+     switch (color_id) {
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index 2765c3426cd2440907a9cbdd973b1b05a405ec3f..ae345e3532cf76483eaae4fd7566871eb0d7873f 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -188,6 +188,7 @@
+ #include "content/public/common/widget_type.h"
+ #include "ipc/constants.mojom.h"
+ #include "media/base/media_switches.h"
++#include "net/base/stainless_relay.h"
+ #include "net/base/url_util.h"
+ #include "net/http/http_util.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+@@ -1497,7 +1498,7 @@ WebContentsImpl::WebContentsImpl(BrowserContext* browser_context)
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+   renderer_preferences_.use_overlay_scrollbar =
+-      native_theme->use_overlay_scrollbar();
++      net::IsStainlessRelay() || native_theme->use_overlay_scrollbar();
+ #endif
+   if (GetContentClient()
+           ->browser()
+@@ -13138,7 +13139,9 @@ void WebContentsImpl::OnNativeThemeUpdated(ui::NativeTheme* observed_theme) {
+   const auto caret_blink_interval = observed_theme->caret_blink_interval();
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+-  const auto use_overlay_scrollbar = observed_theme->use_overlay_scrollbar();
++  // Pages see whether a mouse is connected by the width of scroll bars.
++  const auto use_overlay_scrollbar =
++      net::IsStainlessRelay() || observed_theme->use_overlay_scrollbar();
+ #endif
+   bool renderer_preference_changed = false;
+   if (renderer_preferences_.caret_blink_interval != caret_blink_interval) {
+diff --git a/third_party/blink/renderer/core/events/mouse_event.cc b/third_party/blink/renderer/core/events/mouse_event.cc
+index 7f9b51bb4d34ef6a16f5ee77954057e4d958d269..b083a73e0ca1e2c6d61ccc7202da7f249a5e0060 100644
+--- a/third_party/blink/renderer/core/events/mouse_event.cc
++++ b/third_party/blink/renderer/core/events/mouse_event.cc
+@@ -47,6 +47,7 @@
+ #include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
+ #include "third_party/blink/renderer/platform/bindings/script_state.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/math_extras.h"
+ 
+ namespace blink {
+@@ -219,6 +220,10 @@ void MouseEvent::SetCoordinatesFromWebPointerProperties(
+     client_point = gfx::ScalePoint(frame_point, inverse_zoom_factor);
+   }
+ 
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    // Where the window is on the screen tells users apart.
++    screen_point = client_point;
++  }
+   initializer->setScreenX(screen_point.x());
+   initializer->setScreenY(screen_point.y());
+   initializer->setClientX(client_point.x());
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+index ae1e6f8c4eb76fa5963fb5e81208ace677e23dfc..f235520a2e473547f0045842808a17cd55fdd27e 100644
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -1704,6 +1704,9 @@ int LocalDOMWindow::outerHeight() const {
+   }
+ 
+   ChromeClient& chrome_client = page->GetChromeClient();
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return chrome_client.GetScreenInfo(*frame).rect.height();
++  }
+   if (page->GetSettings().GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     return static_cast<int>(
+         lroundf(chrome_client.RootWindowRect(*frame).height() *
+@@ -1736,6 +1739,9 @@ int LocalDOMWindow::outerWidth() const {
+   }
+ 
+   ChromeClient& chrome_client = page->GetChromeClient();
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return chrome_client.GetScreenInfo(*frame).rect.width();
++  }
+   if (page->GetSettings().GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     return static_cast<int>(
+         lroundf(chrome_client.RootWindowRect(*frame).width() *
+@@ -1812,6 +1818,9 @@ int LocalDOMWindow::screenX() const {
+   }
+ 
+   ChromeClient& chrome_client = page->GetChromeClient();
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return 0;
++  }
+   if (page->GetSettings().GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     return static_cast<int>(
+         lroundf(chrome_client.RootWindowRect(*frame).x() *
+@@ -1837,6 +1846,9 @@ int LocalDOMWindow::screenY() const {
+   }
+ 
+   ChromeClient& chrome_client = page->GetChromeClient();
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return 0;
++  }
+   if (page->GetSettings().GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     return static_cast<int>(
+         lroundf(chrome_client.RootWindowRect(*frame).y() *
+diff --git a/third_party/blink/renderer/core/frame/local_frame.cc b/third_party/blink/renderer/core/frame/local_frame.cc
+index 4238b369e26cbcd9284fc8f9a24efdfd9e87bf74..31958a5333dd75bf047b8b98c8b4092d10456858 100644
+--- a/third_party/blink/renderer/core/frame/local_frame.cc
++++ b/third_party/blink/renderer/core/frame/local_frame.cc
+@@ -1953,6 +1953,11 @@ double LocalFrame::DevicePixelRatio() const {
+ 
+   double ratio = page_->InspectorDeviceScaleFactorOverride();
+   ratio *= LayoutZoomFactor();
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    // The same for every user of a Relay profile, except for zoom.
++    ratio *= 2 / page_->GetChromeClient().GetScreenInfo(LocalFrameRoot())
++                     .device_scale_factor;
++  }
+   return ratio;
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/screen.cc b/third_party/blink/renderer/core/frame/screen.cc
+index 8bc2c67f4b6e216e58e3333ef534c92c3f3647aa..da8cd8dbd6f4a71b829293e1079c9a3f862d4553 100644
+--- a/third_party/blink/renderer/core/frame/screen.cc
++++ b/third_party/blink/renderer/core/frame/screen.cc
+@@ -37,6 +37,7 @@
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/page/chrome_client.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "ui/display/screen_info.h"
+ #include "ui/display/screen_infos.h"
+ 
+@@ -122,12 +123,18 @@ unsigned Screen::pixelDepth() const {
+ int Screen::availLeft() const {
+   if (!DomWindow())
+     return 0;
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return 0;
++  }
+   return GetRect(/*available=*/true).x();
+ }
+ 
+ int Screen::availTop() const {
+   if (!DomWindow())
+     return 0;
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return 0;
++  }
+   return GetRect(/*available=*/true).y();
+ }
+ 
+diff --git a/ui/views/controls/webview/webview.cc b/ui/views/controls/webview/webview.cc
+index 285126beba8f2a28b3d9be0b31605ae92ef7ce8e..930727dd486f50f466cf6468243d8f0e78a23608 100644
+--- a/ui/views/controls/webview/webview.cc
++++ b/ui/views/controls/webview/webview.cc
+@@ -291,6 +291,10 @@ base::CallbackListSubscription WebView::AddWebContentsFocusedCallback(
+ ////////////////////////////////////////////////////////////////////////////////
+ // WebView, View overrides:
+ 
++gfx::Rect WebView::GetHolderBounds() const {
++  return GetContentsBounds();
++}
++
+ void WebView::OnBoundsChanged(const gfx::Rect& previous_bounds) {
+   View* overlay = crashed_overlay_view_.view();
+   if (overlay) {
+@@ -300,7 +304,7 @@ void WebView::OnBoundsChanged(const gfx::Rect& previous_bounds) {
+   // In most cases, the holder is simply sized to fill this WebView's bounds.
+   // Only WebContentses that are in fullscreen mode and being screen-captured
+   // will engage the special layout/sizing behavior.
+-  gfx::Rect holder_bounds = GetContentsBounds();
++  gfx::Rect holder_bounds = GetHolderBounds();
+   if (!web_contents() || !web_contents()->IsBeingCaptured() ||
+       web_contents()->GetPreferredSize().IsEmpty() ||
+       !(web_contents()->GetDelegate() &&
+diff --git a/ui/views/controls/webview/webview.h b/ui/views/controls/webview/webview.h
+index 05a4ceed1d34d4f836675fd901d8b74655ce9f23..eb7413f3f6f40d34ecb581efc23a5c03f7969932 100644
+--- a/ui/views/controls/webview/webview.h
++++ b/ui/views/controls/webview/webview.h
+@@ -253,6 +253,9 @@ class WEBVIEW_EXPORT WebView : public View,
+   FocusBehavior GetFocusBehavior() const override;
+ 
+  protected:
++  // Where the web contents go inside this view, unless they are letterboxed.
++  virtual gfx::Rect GetHolderBounds() const;
++
+   // Called when letterboxing (scaling the native view to preserve aspect
+   // ratio) is enabled or disabled.
+   virtual void OnLetterboxingChanged() {}

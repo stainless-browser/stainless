@@ -77,6 +77,11 @@ Fixed values: 8 processor cores, 8 GB of memory, an Apple processor, macOS 15.0,
 measure more, for example how fast the Mac is. The language and the time zone are those of the whole
 browser, so its own menus and times are in English and UTC too.
 
+The screen also has fixed values: position 0, two pixels per point, 24 bits of color, sRGB, 60 Hz. Pages see the
+standard accent color and scroll bars that take no space, whatever the settings and the mouse of the Mac are. Two
+things stay visible. A window smaller than one step keeps its size. And on a display with one pixel per point, thin
+lines are still drawn for that display, so a page that measures them can tell it from the fixed value.
+
 ### Nothing that links visits
 
 - Cookies, storage, cache, connections and circuits are separate for each site in the address bar. Cookies of other sites are
@@ -266,7 +271,7 @@ Each step is a change of its own and useful or harmless alone.
 2. **Helper** (done) with your own Tor, circuit labels and the stand-in for tests: [`components/tor`](../components/tor).
 3. **Closed profile** (done): its own process, with every row of [no way around it](#no-way-around-it) closed. Not reachable from
    the app. The RAM disk comes with step 6, where the app starts it.
-4. **The same for everyone** (fixed values and devices done; open: window and screen, fonts, sound, clocks): every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
+4. **The same for everyone** (fixed values, devices, window and screen done; open: fonts, sound, clocks): every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
 5. **Tor in the app**: pin, signature check, sandbox, SBOM, state.
 6. **Opening it**: the menu entry, the sign, the notice, new circuit, new identity. **Only from here can anyone use it**, marked as
    experimental.
