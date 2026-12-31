@@ -34,8 +34,11 @@ do. Then no single place or person can open it, and you can lose a part.
 
 ## Use it
 
-- The list shows titles and user names. Opening a note or showing a saved password asks for Touch ID or your
-  password every time.
+- The list shows titles and user names. **Search** finds items by title, user name, website and kind. It never looks
+  into passwords, notes or other secrets.
+- You can show a password while you type it for a new item. **A saved password is never shown**, also not while you edit
+  it: copy it, or let Stainless fill it.
+- Opening a note asks for Touch ID or your password every time.
 - **Copy** puts a password or token on the clipboard, after Touch ID or your password. It leaves the clipboard after a
   minute, or when you quit Stainless, unless you copied something else since. Universal Clipboard does not send it
   to your other devices, and clipboard managers are asked to skip it. Until then, any program can read it.

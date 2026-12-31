@@ -1,0 +1,186 @@
+diff --git a/chrome/browser/stainless_vault/vault_page.cc b/chrome/browser/stainless_vault/vault_page.cc
+index b8c8e53a39aede4d3ceed0e1e72eac4deb03af05..a0670791a10adeba4ff0e076672e90d3454adea2 100644
+--- a/chrome/browser/stainless_vault/vault_page.cc
++++ b/chrome/browser/stainless_vault/vault_page.cc
+@@ -147,6 +147,10 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <button id="new-ssh-key" type="button">SSH key</button>
+   </div>
+   <p id="empty">The vault is empty.</p>
++  <input id="search" type="search" placeholder="Search" autocomplete="off"
++      spellcheck="false" aria-label="Search the vault" aria-controls="items"
++      hidden>
++  <p id="search-status" role="status"></p>
+   <ul id="items" aria-label="Items"></ul>
+   <details id="versions" hidden>
+     <summary id="versions-summary"></summary>
+@@ -183,7 +187,7 @@ constexpr char kDocument[] = R"HTML(<!doctype html>
+     <label id="remove-codes-row" hidden><input id="remove-codes" type="checkbox">
+       Remove the saved key for one-time codes</label>
+     <button>Save</button>
+-    <button id="show-password" type="button">Show password</button>
++    <button id="show-password" type="button" hidden>Show password</button>
+     <button id="close-password" type="button">Close</button>
+   </form>
+   <form id="token-editor" hidden>
+@@ -473,6 +477,8 @@ header h1, header button { margin: 0; }
+   margin-bottom: 1.1rem; }
+ #add button { margin: 0; padding: .4rem .95rem; }
+ #add-label { margin-inline-end: .3rem; color: var(--muted); }
++#search { margin: 0 0 1.1rem; }
++#search-status:empty { display: none; }
+ #items { margin: 0; padding: .3rem 1.1rem; background: var(--panel);
+   border: 1px solid var(--line); border-radius: 22px; }
+ #items:empty { display: none; }
+@@ -576,7 +582,7 @@ function closeEditor() {
+     $(id).value = '';
+   }
+   $('remove-codes').checked = false;
+-  $('password').type = 'password';
++  showNewPassword(false);
+   $('token').type = 'password';
+   $('password-editor').hidden = true;
+   $('token-editor').hidden = true;
+@@ -589,6 +595,11 @@ function closeEditor() {
+   $('item-note').hidden = true;
+ }
+ 
++function showNewPassword(shown) {
++  $('password').type = shown ? 'text' : 'password';
++  $('show-password').textContent = shown ? 'Hide password' : 'Show password';
++}
++
+ function openPassword(item) {
+   closeEditor();
+   editing = item ? item.id : '';
+@@ -596,6 +607,8 @@ function openPassword(item) {
+   $('sites').value = item ? item.sites.join('\n') : '';
+   $('username').value = item ? item.username : '';
+   $('password-kept').hidden = !item || !item.secret;
++  // Only a password that is typed for a new item can be shown.
++  $('show-password').hidden = Boolean(item);
+   $('remove-codes-row').hidden = !item || !item.codes;
+   $('password-editor').hidden = false;
+   $('sites').focus();
+@@ -885,6 +898,41 @@ function row(id, title, note, ...buttons) {
+   return item;
+ }
+ 
++const kindNames = {
++  password: 'password login',
++  token: 'API token',
++  note: 'note',
++  card: 'card',
++  address: 'address',
++  passkey: 'passkey',
++  'ssh-key': 'SSH key',
++  certificate: 'client certificate',
++};
++
++// Lower case and without accents.
++function plain(text) {
++  return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
++}
++
++// Hides the items that don't have every word of the search.
++function filterItems() {
++  const words = plain($('search').value).split(/\s+/).filter(Boolean);
++  const texts = new Map(items.map(item => [item.id, plain(
++      [item.title, item.username, item.hint, item.passkeySite,
++       kindNames[item.kind], ...(item.sites || [])]
++          .filter(Boolean).join(' '))]));
++  let found = 0;
++  for (const line of $('items').children) {
++    const text = texts.get(line.dataset.id) || '';
++    line.hidden = !words.every(word => text.includes(word));
++    found += line.hidden ? 0 : 1;
++  }
++  $('items').hidden = found === 0;
++  $('search').hidden = items.length === 0;
++  $('search-status').textContent = !words.length || !items.length ? '' :
++      found === 0 ? 'Nothing found.' : `${found} of ${items.length}`;
++}
++
+ function renderItem(item) {
+   const line = row(
+       item.id, item.title,
+@@ -1087,6 +1135,7 @@ function render(state) {
+       ...state.items.sort((a, b) => a.title.localeCompare(b.title))
+           .map(renderItem));
+   $('empty').hidden = state.items.length !== 0;
++  filterItems();
+   // The titles are secret like those of the items.
+   if (state.state !== 'unlocked') {
+     renderHistory({conflicts: [], deleted: []});
+@@ -1328,7 +1377,9 @@ $('delete-imported-now').addEventListener('click', async () => {
+ });
+ $('new-password').addEventListener('click', () => openPassword(null));
+ $('close-password').addEventListener('click', closeEditor);
+-$('show-password').addEventListener('click', () => show('password'));
++$('show-password').addEventListener(
++    'click', () => showNewPassword($('password').type === 'password'));
++$('search').addEventListener('input', filterItems);
+ $('new-card').addEventListener('click', () => openCard(null));
+ $('close-card').addEventListener('click', closeEditor);
+ $('show-card-number').addEventListener('click', () => show('card-number'));
+diff --git a/chrome/browser/stainless_vault/vault_service.cc b/chrome/browser/stainless_vault/vault_service.cc
+index 289535a6f6d56d21488b3c119c24ff63acc60371..07a822efa203889026fb3aa63bff04111719da8f 100644
+--- a/chrome/browser/stainless_vault/vault_service.cc
++++ b/chrome/browser/stainless_vault/vault_service.cc
+@@ -1049,6 +1049,10 @@ void VaultService::OnWritten(ResultCallback callback, bool written) {
+ void VaultService::Reveal(const ItemId& id,
+                           mojom::Field field,
+                           RevealCallback callback) {
++  if (field == mojom::Field::kPassword) {
++    std::move(callback).Run(VaultResult::kFailed, std::string());
++    return;
++  }
+   Read(id, field, mojom::Action::kReveal, u"show an item of your vault",
+        std::move(callback));
+ }
+diff --git a/chrome/browser/stainless_vault/vault_service.h b/chrome/browser/stainless_vault/vault_service.h
+index 4de7b07d6618ca7abf10012ce454e12de86aea4c..769a68ad95ba016b8ce924fccd55d72b7f0aaef2 100644
+--- a/chrome/browser/stainless_vault/vault_service.h
++++ b/chrome/browser/stainless_vault/vault_service.h
+@@ -399,7 +399,8 @@ class VaultService : public KeyedService, public base::PowerSuspendObserver {
+                            const std::vector<uint8_t>& data,
+                            CertificateSignCallback callback);
+ 
+-  // These ask for the user every time.
++  // These ask for the user every time. A saved password is never shown, only
++  // copied or filled.
+   using RevealCallback =
+       base::OnceCallback<void(VaultResult, const std::string& value)>;
+   void Reveal(const ItemId& id, mojom::Field field, RevealCallback callback);
+diff --git a/chrome/browser/stainless_vault/vault_service_unittest.cc b/chrome/browser/stainless_vault/vault_service_unittest.cc
+index 0d1e6c0964874a5abcf2dbb423385a52194f5cba..114292969574a309ff68199c5d36541bddec4b83 100644
+--- a/chrome/browser/stainless_vault/vault_service_unittest.cc
++++ b/chrome/browser/stainless_vault/vault_service_unittest.cc
+@@ -148,6 +148,28 @@ TEST_F(StainlessVaultServiceTest, RevealAsksEveryTime) {
+   EXPECT_EQ(service_->state(), VaultState::kUnlocked);
+ }
+ 
++TEST_F(StainlessVaultServiceTest, NeverShowsASavedPassword) {
++  MakeVault();
++  auto item = mojom::ItemContent::New();
++  item->kind = mojom::ItemKind::kPassword;
++  item->title = "Synthetic";
++  item->fields[mojom::Field::kPassword] = kSecret;
++  base::test::TestFuture<VaultResult> saved;
++  service_->Put(std::nullopt, std::move(item), saved.GetCallback());
++  ASSERT_EQ(saved.Get(), VaultResult::kOk);
++  const ItemId id = List()[0]->id;
++
++  base::test::TestFuture<VaultResult, const std::string&> revealed;
++  service_->Reveal(id, mojom::Field::kPassword,
++                   revealed.GetCallback<VaultResult, const std::string&>());
++  EXPECT_EQ(revealed.Get<0>(), VaultResult::kFailed);
++  EXPECT_EQ(revealed.Get<1>(), "");
++  EXPECT_EQ(platform_->prompts, 0);
++
++  EXPECT_EQ(Copy(id, mojom::Field::kPassword), VaultResult::kOk);
++  EXPECT_EQ(platform_->copied, kSecret);
++}
++
+ TEST_F(StainlessVaultServiceTest, CopiesAToken) {
+   MakeVault();
+   auto token = mojom::ItemContent::New();
