@@ -141,8 +141,8 @@ struct EncryptedBackupSummary: Decodable, Equatable, Sendable {
             "\(files) files, \(size)\(hasVault ? ", with a vault" : "")",
             "Browser: \(browser.summary)",
             missingKeychainKeys == 0
-                ? "Cookies, saved passwords, bookmarks and tabs work on another Mac too."
-                : "Without \(missingKeychainKeys) of its Keychain keys. Some cookies, saved passwords, bookmarks and tabs work only on the Mac and account that saved them.",
+                ? "Cookies, saved passwords, bookmarks, tabs and history work on another Mac too."
+                : "Without \(missingKeychainKeys) of its Keychain keys. Some cookies, saved passwords, bookmarks, tabs and history work only on the Mac and account that saved them.",
         ].joined(separator: "\n")
     }
 }
@@ -1478,7 +1478,7 @@ struct EncryptedBackupPrompts {
         let passphrase = field(NSSecureTextField(), "Passphrase, at least \(minimumPassphrase) characters")
         let repeated = field(NSSecureTextField(), "The same passphrase again")
         let keys = NSButton(
-            checkboxWithTitle: "Include the keys of cookies, saved passwords, bookmarks and tabs", target: nil, action: nil)
+            checkboxWithTitle: "Include the keys of cookies, saved passwords, bookmarks, tabs and history", target: nil, action: nil)
         keys.state = .on
         var text = "One file with the whole profile. Keep the passphrase safe: without it nobody can open the file. With the keys everything works on another Mac too, and macOS asks before each one is read."
         while true {

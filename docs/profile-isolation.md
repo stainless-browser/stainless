@@ -223,7 +223,35 @@ text. Stainless writes only the encrypted files.
   `.unreadable`.
 - `EncryptedBookmarks2` and `Sessions_Encrypted` in the Chromium profile's folder have the data. Copies of
   the folder, such as Time Machine backups, need the key from the Keychain too.
-- History, site icons, top sites and settings are still plain.
+
+### History
+
+*From preview.20* (`0181-encrypt-history.patch`). The history, the icons of sites, the most visited sites and the
+address bar's shortcuts are encrypted. Chromium keeps them in plain text.
+
+- **Files:** `Encrypted History`, `Encrypted Favicons`, `Encrypted Top Sites` and `Encrypted Shortcuts` in the
+  Chromium profile's folder. Each has a random 256-bit key of its own in a file that ends in `-key`, encrypted with the
+  profile's Keychain key. A new Keychain key only rewrites the small key files.
+- **Method:** the database is encrypted with AES-256-XTS in sectors of 512 bytes, like a disk. SQLite's rollback journal
+  uses AES-256-CTR with a new random nonce each time. SQLite keeps other temporary data in memory: the file layer
+  refuses to open any other file. The copy that SQLite makes to repair a damaged database is encrypted too.
+- **The first start** encrypts what is there, reads it back, compares it and then deletes the plain file. If that
+  fails, the plain file stays, the profile runs without a saved history until the next start, and the log says why.
+- **An older browser** starts a new plain history. The next start of a newer one keeps it, encrypted, as
+  `Encrypted History.older`, and goes on with its own.
+- **Without the key,** the history can't be read or saved, and nothing is deleted. If the key is lost for good, the files
+  stay with names that end in `.unreadable` and a new history starts.
+- **Clearing the history** for all time also deletes the files that end in `.older` and `.unreadable`. It works without
+  the key too. Clearing a shorter time leaves them.
+
+What this does not do:
+
+- Someone who can change the files can damage them or put an older copy back unnoticed. The size of the files and which
+  parts change are visible too.
+- A program of the same user may still get the key from the Keychain or ask the running browser.
+- A deleted plain file can stay on an SSD, in a Time Machine backup or in an APFS snapshot. FileVault covers those.
+- Settings, form entries, the addresses of site permissions, network prediction data, site data such as local storage,
+  and the browser's cache are still plain. They can show which sites were visited.
 
 ## Managed browsing modes
 
@@ -633,8 +661,8 @@ is still outstanding. This explicit Chromium 158 experiment does not resolve the
 | Vault worker | Exists for the [vault](vault.md), one process per open vault. It must own per-profile key generation/unlock/rotation, minimize/zeroize key bytes and exclude them from dumps. Only session-bound, profile-scoped, purpose-limited, revocable handles may cross its authenticated IPC boundary; never raw keys. |
 | Future shell/coordinator | Must run with metadata-only authority and no decrypted-store/vault API or shared extension/storage process state. Separate sandboxed workers and versioned Mojo are required before claiming that enforcement. The local tool is not that service. |
 
-No encryption for a profile in use or encrypted database format is selected here.
-[Encrypted backup files](#encrypted-backup-files) protect only the copy. The future migration must explicitly identify plaintext legacy data,
+[Bookmarks and tabs](#bookmarks-and-tabs) and the [history](#history) of a profile in use are encrypted, the other stores are not.
+Their future migration must explicitly identify plaintext legacy data,
 create/verify encrypted stores and backups, define key-loss/rotation behavior, and test that
 the coordinator and other profiles cannot read plaintext. Existing OS administrators/kernel
 compromise are out of scope; malicious sites/extensions/tools/models and compromised same-user
@@ -733,11 +761,11 @@ check the files; `import` does. `import` always makes a new profile and never ch
 
 - **The passphrase** needs at least 12 characters and is only asked for in the dialog or terminal, never
   taken from arguments or the environment. Nobody can open the file without it, and there is no reset.
-- **Keychain keys:** cookies, passwords and cards saved in Chromium's own manager, bookmarks, tabs and Web Push state are
+- **Keychain keys:** cookies, passwords and cards saved in Chromium's own manager, bookmarks, tabs, history and Web Push state are
   encrypted with keys in the [login Keychain](#per-root-safe-storage-keys). The file includes those keys, so
   that everything works on another Mac too. macOS asks before the tool may read each key: answer **Allow**.
   Add `without-keys` to leave them out. Then those values stay readable only on this Mac and user, **including
-  the bookmarks and tabs**; history and settings move in any case. To keep bookmarks apart from the keys, export them
+  the bookmarks, tabs and history**; settings move in any case. To keep bookmarks apart from the keys, export them
   in the bookmark manager. The output says how many keys are in the file
   and how many are missing.
 - **Restoring keys:** a key that is already in the Keychain is not replaced. The key that older profiles share

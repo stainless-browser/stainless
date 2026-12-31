@@ -16,7 +16,7 @@ import inspect_browser_sandbox as inspector  # noqa: E402
 
 RENDERER = "renderer"
 NETWORK = "network.mojom.NetworkService"
-STORES = ("Local State", "Default/Preferences", "Default/History", "Default/Network/Cookies")
+STORES = ("Local State", "Default/Preferences", "Default/Encrypted History", "Default/Network/Cookies")
 
 
 class LiveStorageDenialTest(unittest.TestCase):
@@ -68,11 +68,11 @@ class LiveStorageDenialTest(unittest.TestCase):
         self.assertEqual(result["denied_accesses"], 7 * 3 * 2)
 
     def test_one_exposed_store_fails_for_each_operation(self):
-        store = self.other / "Default/History"
+        store = self.other / "Default/Encrypted History"
         for operation in inspector.FILE_OPERATIONS:
             with self.subTest(operation):
                 renderer = self.start(f'(allow {operation} (literal "{store}"))')
-                with self.assertRaisesRegex(RuntimeError, f"{operation} .*Default/History"):
+                with self.assertRaisesRegex(RuntimeError, f"{operation} .*Default/Encrypted History"):
                     self.check(renderer, self.network())
 
     def test_network_service_reaching_the_other_root_fails(self):
@@ -106,8 +106,8 @@ class LiveStorageDenialTest(unittest.TestCase):
 
     def test_incomplete_or_nested_roots_are_refused(self):
         network = self.network()
-        (self.other / "Default/History").unlink()
-        with self.assertRaisesRegex(RuntimeError, r"missing \['History'\]"):
+        (self.other / "Default/Encrypted History").unlink()
+        with self.assertRaisesRegex(RuntimeError, r"missing \['Encrypted History'\]"):
             self.check(self.start(), network)
         nested = self.root(self.own / "nested")
         with self.assertRaisesRegex(RuntimeError, "must be separate"):

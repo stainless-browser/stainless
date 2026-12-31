@@ -4,6 +4,7 @@ mod import_preview;
 mod macros;
 mod page_keys;
 mod relay;
+mod saved_history;
 mod secret_fields;
 mod site_separation;
 mod spaces;
@@ -818,26 +819,16 @@ fn synthetic_bookmarks(
         .with_context(|| format!("Unexpected bookmark search result: {result}"))
 }
 
-/// The bookmarks that a profile has on disk, which are only there encrypted.
-fn saved_bookmarks(profile: &Path) -> Result<Option<Value>> {
+/// Opens what the browser encrypted with the key in its mock Keychain.
+fn decrypt_saved(saved: &[u8]) -> Result<Vec<u8>> {
     // Chromium derives this from the password of its mock Keychain.
     const MOCK_KEY: &str = "af0f762aaf6d7d11581b7aa8ce7218de";
     const SPACES: &str = "20202020202020202020202020202020";
-    let folder = profile.join("Default");
-    ensure!(
-        !folder.join("Bookmarks").exists(),
-        "The profile has its bookmarks in plain text"
-    );
-    let path = folder.join("EncryptedBookmarks2");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let saved = fs::read(path)?;
     // The name of the key: `v10`, or `s`, eight digits and a dot after a rotation.
-    let tag = match saved.as_slice() {
+    let tag = match saved {
         [b'v', b'1', b'0', ..] => 3,
         [b's', id @ .., _] if id.get(8) == Some(&b'.') => 10,
-        _ => bail!("The saved bookmarks are not encrypted"),
+        _ => bail!("This is not encrypted"),
     };
     let mut openssl = Command::new("/usr/bin/openssl")
         .args(["enc", "-d", "-aes-128-cbc", "-K", MOCK_KEY, "-iv", SPACES])
@@ -850,11 +841,23 @@ fn saved_bookmarks(profile: &Path) -> Result<Option<Value>> {
         .context("No input")?
         .write_all(&saved[tag..])?;
     let decrypted = openssl.wait_with_output()?;
+    ensure!(decrypted.status.success(), "The key does not open this");
+    Ok(decrypted.stdout)
+}
+
+/// The bookmarks that a profile has on disk, which are only there encrypted.
+fn saved_bookmarks(profile: &Path) -> Result<Option<Value>> {
+    let folder = profile.join("Default");
     ensure!(
-        decrypted.status.success(),
-        "Cannot decrypt the saved bookmarks"
+        !folder.join("Bookmarks").exists(),
+        "The profile has its bookmarks in plain text"
     );
-    Ok(Some(serde_json::from_slice(&decrypted.stdout)?))
+    let path = folder.join("EncryptedBookmarks2");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bookmarks = decrypt_saved(&fs::read(path)?).context("Cannot read the saved bookmarks")?;
+    Ok(Some(serde_json::from_slice(&bookmarks)?))
 }
 
 /// The addresses saved under `title` on the bookmarks bar.
@@ -4362,7 +4365,7 @@ fn wait_for_live_stores(root: &Path) -> Result<()> {
         if cookies
             && root.join("Local State").is_file()
             && profile.join("Preferences").is_file()
-            && profile.join("History").is_file()
+            && profile.join("Encrypted History").is_file()
         {
             return Ok(());
         }
@@ -4679,23 +4682,18 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     session.close()?;
     check_network_log(&profile)?;
 
-    let history = profile.join("Default/History");
-    let private = output(
-        Command::new("/usr/bin/sqlite3")
-            .arg(&history)
-            .arg("SELECT count(*) FROM urls WHERE url LIKE '%/private';"),
-    )?;
+    let visits = |page: &str| {
+        saved_history::history_rows(
+            &profile.join("Default"),
+            &format!("SELECT count(*) FROM urls WHERE url LIKE '%/{page}';"),
+        )
+    };
     ensure!(
-        private.trim() == "0",
+        visits("private")? == "0",
         "Incognito URL leaked into normal profile history"
     );
-    let normal = output(
-        Command::new("/usr/bin/sqlite3")
-            .arg(&history)
-            .arg("SELECT count(*) FROM urls WHERE url LIKE '%/normal';"),
-    )?;
     ensure!(
-        normal.trim() == "1",
+        visits("normal")? == "1",
         "Normal history did not persist across browser restarts"
     );
 

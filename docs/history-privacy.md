@@ -45,7 +45,7 @@ and make its own records. Denying saved-history APIs is not a promise that
 arbitrary extension code cannot observe future browsing. Likewise, a website
 can record your visits to it. Review extension/site permissions.
 
-This is not a network air gap, encrypted history, secure deletion, anonymity or
+This is not a network air gap, secure deletion, anonymity or
 same-user OS isolation. It cannot stop a user from copying/uploading a file or
 screenshot, a trusted native host from reading plaintext profile files, another
 same-user process or modified browser from reading them, or OS-level diagnostics

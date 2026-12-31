@@ -188,8 +188,8 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    key cannot decrypt them. Older roots [move to their own key](profile-isolation.md#moving-to-a-new-key),
    and any root can rotate its key. The smoke checks that sandboxed child processes are
    [denied another live root](profile-isolation.md#live-storage-denial-between-roots); the
-   unsandboxed browser processes are not. Encryption at rest, retiring old keys and the
-   coordinator remain open in #4.
+   unsandboxed browser processes are not. Bookmarks, tabs and [history](profile-isolation.md#history) are
+   encrypted at rest. The other plain stores, retiring old keys and the coordinator remain open in #4.
 2. Add profile/space primitives and the policy matrix in #7. Ship Standard, Incognito, and Guest
    first. Keep future Privacy Container, Developer, Agent Sandbox, and Tor modes unavailable
    until their capability owners implement and verify them.
