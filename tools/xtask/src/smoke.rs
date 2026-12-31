@@ -1526,28 +1526,29 @@ fn check_component_delivery(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+/// Changes a setting on the Appearance page, or only reads it when `value` is null.
+fn change_appearance(driver: &Driver, session: &str, key: &str, value: Value) -> Result<Value> {
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "chrome://settings/appearance"}),
+    )?;
+    driver.post(
+        session,
+        "/execute/async",
+        json!({"script": r#"
+            const [key, value, done] = arguments;
+            chrome.settingsPrivate.getPref(key).then(async before => {
+                const saved = value === null || await chrome.settingsPrivate.setPref(key, value);
+                done({before: before.value, saved});
+            }, error => done({error: String(error)}));
+        "#, "args": [key, value]}),
+    )
+}
+
 /// Turns the new tab dashboard on in Settings, opens a new tab, and turns it off there.
 fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
-    let change_setting = r#"
-        const [on, done] = arguments;
-        const key = 'stainless.new_tab_dashboard';
-        chrome.settingsPrivate.getPref(key).then(async before => {
-            const saved = on === null || await chrome.settingsPrivate.setPref(key, on);
-            done({before: before.value, saved});
-        }, error => done({error: String(error)}));
-    "#;
-    let setting = |on: Value| -> Result<Value> {
-        driver.post(
-            session,
-            "/url",
-            json!({"url": "chrome://settings/appearance"}),
-        )?;
-        driver.post(
-            session,
-            "/execute/async",
-            json!({"script": change_setting, "args": [on]}),
-        )
-    };
+    let setting = |on: Value| change_appearance(driver, session, "stainless.new_tab_dashboard", on);
     let enabled = setting(json!(true))?;
     ensure!(
         enabled == json!({"before": false, "saved": true}),
@@ -1617,8 +1618,8 @@ fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
                 return {
                     sheets: Array.from(document.styleSheets).map(sheet =>
                         [new URL(sheet.href).pathname.slice(1), sheet.cssRules.length > 0]),
-                    accent: style.getPropertyValue('--accent').trim(),
-                    band: getComputedStyle(document.body, '::before').height,
+                    scheme: style.colorScheme,
+                    glass: getComputedStyle(document.querySelector('main')).backdropFilter !== 'none',
                     experimental: !!document.querySelector('.experimental'),
                 };
             "#, "args": []}),
@@ -1626,12 +1627,26 @@ fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
         ensure!(
             page == json!({
                 "sheets": [["stainless.css", true], [own, true]],
-                "accent": "#38b8c0",
-                "band": "10px",
+                "scheme": "dark",
+                "glass": true,
                 "experimental": experimental,
             }),
             "{address} does not have the look of Stainless: {page}"
         );
+    }
+    for theme in ["light", "dark"] {
+        let saved = change_appearance(driver, session, "stainless.page_theme", json!(theme))?;
+        ensure!(
+            saved["saved"] == true,
+            "The look of Stainless pages cannot be changed: {saved}"
+        );
+        driver.post(session, "/url", json!({"url": "stainless://whats-new/"}))?;
+        let shown = driver.post(
+            session,
+            "/execute/sync",
+            json!({"script": "return getComputedStyle(document.documentElement).colorScheme;", "args": []}),
+        )?;
+        ensure!(shown == theme, "Stainless pages are not {theme}: {shown}");
     }
     Ok(())
 }
