@@ -1,0 +1,278 @@
+# Browsing through Tor: design
+
+*Design from 31 December 2026, [reviewed](#decisions-from-the-review) the same day. Nothing here is built.* It covers
+[#14](https://github.com/stainless-browser/stainless/issues/14): a mode that sends everything through the Tor network
+and also hides who you are, as far as a browser can.
+
+## Design in short
+
+| Topic | Choice |
+| --- | --- |
+| Mode | One: the **Relay profile**, which "uses the Tor network". It hides your address and who you are |
+| Who you are | Every Relay profile [looks the same](#hiding-who-you-are) to websites, and nothing is kept when it closes |
+| Fixed for life | It is always on Tor. No switch turns Tor or the protections off in it |
+| Tor itself | The Tor Project's own program, pinned and checked, inside the app. Or a Tor that you already run |
+| How pages use it | A helper on this Mac is the only proxy of the profile, as with [your own VPN](vpn-design.md) |
+| Circuits | Each website gets its own, so two sites cannot link you by a shared exit |
+| If Tor stops | Pages fail until it is back. Nothing falls back to a direct connection |
+| `.onion` | Opens only in a Relay profile. Other profiles refuse it before any name lookup |
+| Default | Off. Tor starts only when a Relay profile opens |
+
+## What it can and cannot promise
+
+| Who | What they learn |
+| --- | --- |
+| Your internet provider or Wi-Fi | That you use Tor, not which sites. Bridges make the first harder to see |
+| A website | A Tor exit instead of your address, and that this is a Relay profile. Not which one, and not that you came back, unless you tell it |
+| Two websites that compare notes | Not that both visitors were you: each has its own circuit, cookies and storage |
+| The exit relay | The site's name, and everything on pages without HTTPS |
+| Someone with your unlocked Mac, later | That Tor was used, and files you saved. Not which sites |
+| Someone who watches both ends | Can match the traffic. Tor does not protect against this |
+
+**The weak point is the number of users.** Looking the same hides you among the people who use this mode, and at first
+they are few. Tor Browser has far more. The Tor Project
+[advises against](https://support.torproject.org/tor-browser/security/using-tor-with-other-browsers/) using Tor with any other
+browser, because of leaks, recognizable settings and kept cookies. This design answers each of them, but cannot
+bring the crowd.
+
+**Some things no browser can hide**: signing in, your name in a form, what you write and how, and a file with your name in it.
+
+The app says before the first use: **"Hides your address, and makes you look like everyone else who uses this mode. That is
+still a small group. If your safety depends on it, use Tor Browser."** The word "anonymous" is not used.
+
+## Why a separate profile
+
+| Option | For | Against |
+| --- | --- | --- |
+| **A profile that is always on Tor** (chosen) | No cookie or sign-in from direct browsing ever travels through Tor, or the other way. No switch to forget | One more profile |
+| A switch in any profile, like the VPN | Familiar | Old cookies identify you at once. A switch can be off when it matters |
+| A private window with Tor | Quick to open | Shares a process and settings with direct windows, which has caused leaks in other browsers |
+
+It runs as its own browser process, on the RAM disk that [Guest](profile-isolation.md#memory-only-guest) uses.
+
+## Hiding who you are
+
+Two ways exist: give everyone the same values, or give everyone random ones. **This mode gives the same values**, because
+random values that no real computer has are a mark of their own. All parts are on from the start. None can be turned off
+alone, because every difference makes you easier to find.
+
+### The same for everyone
+
+| What a page can read | What it gets |
+| --- | --- |
+| Browser and system | Chrome's user agent and client hints of this version, on a Mac. No "Stainless" |
+| Language and time zone | US English and UTC, also in what the browser sends |
+| Window and screen | The page area is rounded down to steps of 200 by 100 pixels, with an empty margin. The screen is reported as that size |
+| Fonts | One fixed list that every supported macOS has. Fonts that you installed do not exist |
+| Processor, memory, graphics card, battery, network type | Fixed values, or not available |
+| Drawing and sound that is read back (canvas, audio) | Empty, as the result differs by Mac |
+| WebGL and WebGPU | Off |
+| Cameras, microphones, voices, sensors, game controllers, USB, Bluetooth | None |
+| Clocks | Rounded, so that timing says less about the Mac |
+| Dark mode, reduced motion, contrast, text size | Fixed values. Page zoom works, because people need it to read. A site can notice it, and the browser says so |
+| Location, notifications and other permissions | Refused without asking |
+
+### Nothing that links visits
+
+- Cookies, storage, cache, connections and circuits are separate for each site in the address bar. Cookies of other sites are
+  blocked.
+- Links to another site send no address of the page before.
+- Everything lives in memory: history, cookies, cache, open tabs. Closing the last window ends it.
+- **Tor's choice of its first relay is kept on disk**, with nothing about sites. Choosing a new one each time would make it more
+  likely to meet a bad one.
+- Bookmarks and passwords from other profiles do not exist here.
+- [Blocking](ad-tracker-blocking.md) is on with the standard lists. Own rules and per-site exceptions are not available, because they show.
+
+### Levels
+
+One choice for the whole profile, which starts it anew: **Standard**; **Safer**, without scripts on pages without HTTPS, without
+the fast script compiler and with media only on a click; **Safest**, without scripts at all. A level can be seen by sites, so
+the page says that Standard has the largest group. Exceptions for single sites come later, if at all.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Mac["This Mac"]
+    Pages["Pages of the Relay profile"] --> Net["Network service: firewall, then proxy"]
+    Net -->|"loopback, one-time password, circuit label"| Helper["Tor helper"]
+    Browser["Browser process"] -->|"settings"| Helper
+    Helper -->|"private socket"| Tor["Tor program"]
+    Helper -->|"state"| Browser
+  end
+  Tor --> Relays["Bridge or guard, then relays"] --> Sites
+```
+
+1. Opening a Relay profile starts the helper. The helper starts Tor with a folder of its own for this profile.
+2. The helper is an HTTP proxy with a new password for each start. Chromium has no password for SOCKS5, and Tor needs a label
+   for each site, so the browser cannot talk to Tor directly.
+3. The browser adds a random label for the website in the address bar to each connection. The label is never the
+   name. The helper hands it to Tor, which keeps labels on
+   [separate circuits](https://spec.torproject.org/socks-extensions.html).
+4. Tor looks up every name. This Mac looks up none.
+5. The helper follows Tor's start through its control socket and reports it. Tor ends when the helper ends.
+
+**Two sites must never share a connection**, or the label means nothing. Chromium can keep connections apart by site
+(`PartitionConnectionsByNetworkIsolationKey`), but does not by default. The Relay profile depends on it, so it refuses to load pages without it. Requests
+that belong to no site each get a label of their own.
+
+### Which Tor
+
+| Option | For | Against |
+| --- | --- | --- |
+| **The Tor Project's program** (chosen) | What Tor Browser uses. Has bridges against blocking | Written in C. About 18 MB for each kind of Mac, compressed |
+| [Arti](https://gitlab.torproject.org/tpo/core/arti), Tor in Rust | Fits our helpers. Could live inside one | Tor Browser does not use it yet. [Lacks](https://gitlab.torproject.org/tpo/core/arti/-/raw/main/doc/Compatibility.md) padding that hides some traffic patterns |
+| Only a Tor that you run | Nothing to ship | Most people have none. Stainless cannot tell what it does |
+
+The helper hides the choice from the browser, so a later move to Arti changes one program. Checked on 31 December 2026:
+Tor 0.4.9.18 (BSD-3-Clause) in the Tor Expert Bundle 16.0.4, and Arti 2.9.0 (MIT or Apache-2.0).
+
+- The build pins version and SHA-256, and a maintainer checks the Tor Project's signature when the pin changes.
+- Our signature then covers the program. It goes into the [SBOM](sbom.md) and the license notices.
+- **A security update of Tor needs a Stainless release within days.** This is a lasting duty. If a Tor version is
+  known to be unsafe, the profile says so.
+- Tor runs in a sandbox: its own folder, outgoing TCP, and nothing else of yours.
+
+With your own Tor, you enter its SOCKS address, on this Mac only. A Tor elsewhere would see your traffic unprotected on the
+way there. The state then shows less, because Stainless does not control that Tor.
+
+## No way around it
+
+Each row needs a test before the mode can be used by anyone.
+
+| Way out | What closes it |
+| --- | --- |
+| Tor starting, stopped or crashed | The profile's only proxy refuses everything. The setting is part of the profile, not of the running helper |
+| Someone else on the helper's port | The port is new for each start, and the profile is pointed at a dead address once the helper ends, as with the VPN |
+| Name lookups | None for this profile: no system DNS, no encrypted DNS, no lookup ahead of a click, no lookup of aliases by the ad blocker |
+| WebRTC | Turned off, not only limited to the proxy |
+| HTTP/3 and WebTransport | Turned off. Tor carries TCP only |
+| Local network and this Mac | Refused, also `localhost`: a page could otherwise learn about you there |
+| Certificate checks | Any fetch for a certificate goes through Tor or does not happen |
+| Site icons, spelling, translation, push messages, casting, web app updates | Through Tor, or turned off |
+| Extensions | None |
+| Links to other apps (`mailto:`, `zoommtg:`) | Asked each time, with a warning that the other app does not use Tor |
+| Downloads | Asked each time, and through Tor. The question says that the file stays on this Mac and that opening it can contact the internet directly. Nothing opens by itself |
+| A policy or an extension sets another proxy | The profile does not load pages and says why |
+| VPN and own proxy | Not available in a Relay profile |
+
+**What still connects directly:** updates of Stainless and the lists of dangerous sites. They belong to no profile and
+carry nothing about it. They show that this address uses Stainless, not what a Relay profile does.
+
+## With other features
+
+| Feature | In a Relay profile |
+| --- | --- |
+| Vault | Not available. Filling a password says who you are |
+| Extensions | Not available. Each one can make you recognizable and is one more way out |
+| Sync | Off. The sync server would link both sides |
+| Default search | DuckDuckGo's onion address, for everyone. No other address is tried if it fails |
+| Local AI | Works, because it stays on this Mac. Cloud AI does not exist in Stainless. If it comes, it is off here |
+| Agents and developer interception | Refused |
+| [Firewall](firewall.md) | No own rules, because a site can notice them |
+| Settings | Only the level, bridges and an own Tor. They are the same each time it opens |
+| Audit log | Records that the mode was started, stopped or failed. Never a site, a bridge or a circuit |
+
+## What you see
+
+- **A color and a sign** in every window of the profile, which other profiles cannot have.
+- **The state**: starting with percent, connected, no connection, or Tor out of date. A page that fails says that Tor is the
+  reason, with **Try again**. It never offers to open the page without Tor.
+- **New circuit for this site**, which reloads the page.
+- **New identity**, which closes everything, starts a new empty profile and uses new circuits.
+- **A warning before you sign in**, once each time the mode is open: the site then knows who you are.
+- `.onion` in another profile: a page that offers to open it in a Relay profile. Today
+  Stainless has no special treatment of `.onion`, so such a name can reach the DNS server. **This fix is useful alone.**
+
+**The name.** The Tor Project's [trademark rules](https://www.torproject.org/about/trademark/) do not allow "Tor" in the name of a
+product without permission, but allow a true description. Its onion logo needs permission too. So the mode is
+called "Relay profile", described as "uses the Tor network", with a notice that the project has no part in Stainless.
+
+## Bridges
+
+Where Tor is blocked, a bridge is a way in that is not public. Three steps:
+
+1. Paste a bridge that you were given.
+2. Pick a kind that comes with Tor: obfs4, Snowflake or WebTunnel.
+3. Ask the Tor Project's service for a bridge that works in your country. It has no published rules for other apps, so
+   we ask first.
+
+Whoever runs a bridge sees your address and that you use Tor, not the sites. The page says this before one is used. Bridges are secrets:
+encrypted on disk, never in logs, exports or sync.
+
+## Compared with the issue
+
+The issue asks for two modes: a convenient one, and a hardened one that hides identity. The review chose one mode that does both.
+What the hardened one was meant to have is in this design, and so are its limits. Exceptions per site,
+several search engines with onion addresses, removing hidden data from downloads, and opening from a workspace stay open.
+
+**The mark "experimental" stays until**
+
+1. it has been in previews for some months without a leak, and
+2. someone from outside with experience in this field has reviewed it. Nobody is named yet.
+
+## How it will be tested
+
+Everything runs headless with a test network on this Mac: a stand-in for Tor that records what it is asked, and a watcher
+that records every other connection and name lookup of the browser and its helpers.
+
+| Test | Passes if |
+| --- | --- |
+| Each row of [the table above](#no-way-around-it) | The watcher sees nothing |
+| Tor stopped, killed or frozen while a page loads | The page fails, and the watcher sees nothing |
+| Helper killed, and another program takes its port | It gets no request |
+| Restart after a crash, and lost settings | The profile comes back with Tor or not at all |
+| Two sites, a frame of one in the other, a redirect | Labels differ for each site in the address bar |
+| New identity | No cookie, cache entry or label from before |
+| Two Macs with different screens, fonts, languages, time zones and macOS versions | A test page that collects every value in [the table](#the-same-for-everyone) gets the same from both |
+| The same profile opened twice | The test page cannot tell that it is the same |
+| Closed or killed | No file with a visited name is left. After a kill, the next start removes the RAM disk |
+| `.onion` in an ordinary profile | No lookup |
+| Files | No visited name in logs, the audit log, crash reports or other profiles |
+
+One more check needs the real Tor network and a person: start, open a site and an onion site, change the circuit, use a bridge.
+Comparing packets on a separate Mac comes before the "experimental" mark can go.
+
+## Order of work
+
+Each step is a change of its own and useful or harmless alone.
+
+1. **`.onion` outside Tor** is refused before any lookup.
+2. **Helper** with your own Tor, circuit labels and the stand-in for tests. Not reachable from the app.
+3. **Closed profile**: its own process in memory, with every row of [no way around it](#no-way-around-it) tested. Not reachable from
+   the app.
+4. **The same for everyone**: every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
+5. **Tor in the app**: pin, signature check, sandbox, SBOM, state.
+6. **Opening it**: the menu entry, the sign, the notice, new circuit, new identity. **Only from here can anyone use it**, marked as
+   experimental.
+7. **Levels**, then **bridges**, pasted ones first.
+
+A part of step 3 or 4 that cannot be closed stops step 6. It is not released with a gap that is only written down.
+
+## Decisions from the review
+
+Made by the maintainer on 31 December 2026:
+
+1. **One mode, and it hides who you are too**, not only the address. The proposal had left that for later.
+2. **A profile that is always on Tor**, not a switch or a private window.
+3. **The Tor Project's program ships in the app**, with a release within days of its security updates.
+4. **The name is "Relay profile"**, described as "uses the Tor network".
+5. **WebRTC is off.** Calls in the browser do not work there.
+6. **No extensions** at first.
+7. **No vault** at first.
+8. **An outside review** comes before the experimental mark goes. Who does it is open.
+
+Hiding who you are led to these choices: nothing is kept after closing, the same values for everyone, no own rules, and no use
+before all parts are in.
+
+## Sources
+
+Read on 31 December 2026: the [Tor manual](https://gitlab.torproject.org/tpo/core/tor/-/raw/main/doc/man/tor.1.txt), the
+[control protocol](https://spec.torproject.org/control-spec/commands.html),
+[Tor Browser's protections](https://support.torproject.org/tor-browser/features/fingerprinting-protections/) and
+[security levels](https://support.torproject.org/tor-browser/features/security-levels/), the
+[bridge service](https://gitlab.torproject.org/tpo/anti-censorship/rdsys/-/raw/main/doc/moat.md), and leaks that Brave fixed in its own
+Tor windows: [DNS lookups by the ad blocker](https://github.com/brave/brave-browser/issues/13527) and
+[onion names in ordinary windows](https://github.com/brave/brave-browser/issues/14261).
+
+Tor is a trademark of The Tor Project. Stainless is not affiliated with it, and the project does not endorse Stainless.

@@ -50,7 +50,7 @@ The 2026-10-29 direction replaces the old all-or-nothing delivery waves:
 - Profiles are identity/vault boundaries; spaces never mix profiles.
 - Tab modes are immutable and transfers carry no implicit identity state.
 - Agent autonomy is limited to disposable policy-controlled sandboxes.
-- Hardened Onion is persistent-state-free and cannot access extensions, vaults, AI, agents,
+- The Relay profile is persistent-state-free and cannot access extensions, vaults, AI, agents,
   repositories, or local services.
 - Search sanitization runs locally after direct provider fetches.
 - Sync servers store ciphertext only and cannot reset keys.
@@ -347,16 +347,16 @@ ordinary browser usable when these optional tools are disabled and ship the next
    ([sync design](sync-design.md), reviewed). Validate
    two-device pairing, conflict handling, revocation, offline use, and recovery without a
    server-side reset. Later workspace/extension data integrates only when implemented.
-3. Implement #14 after the mode, network, audit, and clean-search foundations. Clearly separate
-   convenient Tor Proxy from experimental Hardened Onion; verify route/DNS/WebRTC/storage
-   isolation, daemon/bridge failure, and no clearnet fallback before enabling a mode.
-4. Gate Hardened Onion's availability and claims on its specific review and tests. Chromium over
+3. Implement #14 following its reviewed [design](tor-design.md): one Relay profile that uses Tor and hides who
+   you are. Verify route/DNS/WebRTC/storage isolation, equal values for every user, daemon/bridge
+   failure, and no clearnet fallback before anyone can open it.
+4. Keep it experimental, and gate its claims, until an outside review. Chromium over
    Tor is not equivalent to Tor Browser's anonymity set; do not make that promise or reuse #30's
    randomized identities. Keep AI, extensions, vault, agents, and local/repository access prohibited.
 
 **Exit gate:** Search failures never masquerade as authoritative results, sync never requires a
 Stainless account or exposes plaintext to its server, and Tor failure cannot leak to clearnet.
-The packaged browser works with sync and both Tor modes disabled.
+The packaged browser works with sync and the Relay profile disabled.
 
 ### Phase 5: Extensions and workspaces
 
@@ -404,7 +404,7 @@ headless share policy conformance. Package the browser and the separately usable
    resource controls. Validate actual model availability, licenses, hardware fit, and pinned
    backend versions before selecting defaults; old model names are not evidence of compatibility.
 2. Add explicit context consent and previewed actions, local-first translation/media tools, and
-   opt-in retained memory. Hardened Onion prohibits AI; private/Tor Proxy cloud use needs separate
+   opt-in retained memory. The Relay profile has no cloud AI; private cloud use needs separate
    per-session consent.
 3. Add #24's encrypted notes, reader/RSS, captures, citations, and profile-scoped local search.
    Default capture viewing is non-networked and script-disabled; replay requires a separate sandbox.
@@ -485,7 +485,7 @@ Every capability has one primary owner; later integrations can add explicit scop
 - #8 owns dashboard/hibernation UX; #29 owns resource attribution and manual controls. Extension,
   agent, and model owners supply adapters when available, without blocking the base resource view.
 - #9 owns entropy reporting/privacy receipts; #30 owns randomized container identities;
-  #14 keeps Hardened Onion standardized fingerprints and owns the limits of anonymity claims.
+  #14 keeps the Relay profile's standardized fingerprints and owns the limits of anonymity claims.
 - #21 owns runtime policy/ceilings; #31 owns skill packaging/lifecycle, reusing #16's registry.
 - #27 owns documentation readiness throughout; future public schemas do not block Phase 1
   installation, source instructions, third-party notices, or private download access.
@@ -502,12 +502,12 @@ Every capability has one primary owner; later integrations can add explicit scop
   Pull requests, main pushes and manual runs execute source/native checks and dependency
   auditing. They do not prove a Chromium build or satisfy installed-release gates.
 - **Built-in modes:** Seven eventual tab modes (Standard, Incognito, Privacy Container, Developer,
-  Agent Sandbox, Tor Proxy, Hardened Onion), plus Guest as a separate memory-only profile.
-- **Tor:** Hardened Onion bundles pinned Tor; Tor Proxy may use bundled or user-managed Tor.
+  Agent Sandbox, Relay profile), plus Guest as a separate memory-only profile.
+- **Tor:** One Relay profile, with pinned Tor in the app or a user-managed one.
   Neither routing alone nor a leak test establishes Tor Browser-equivalent anonymity.
 - **Leak testing:** Configuration-time DNS/route checks are user-facing; comprehensive isolation
   and fingerprint tests are developer-run initially and may be automated later.
-- **AI:** Hardened Onion prohibits AI. Private/Tor Proxy cloud AI needs explicit per-session opt-in.
+- **AI:** The Relay profile has no cloud AI. Private cloud AI needs explicit per-session opt-in.
   Arbitrary inert local weights are allowed; executable custom code needs approval and isolation.
 - **Collaboration:** Live multi-user browsing/debugging is excluded; same-user observation and
   takeover of an agent session remains in scope.

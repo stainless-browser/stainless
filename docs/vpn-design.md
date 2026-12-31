@@ -95,7 +95,7 @@ Three things still connect directly:
 | Firewall | Unchanged. It sees the name of the site before the proxy does |
 | Stainless Search | Uses the VPN like pages. A SearXNG on this Mac contacts search engines without it, and its page says so |
 | [Search through Tor](https://github.com/stainless-browser/stainless/issues/211) | Goes to Tor, not into the VPN |
-| Hardened Onion windows | Never use the VPN |
+| Relay profile (Tor) | Never use the VPN |
 | Sync and settings transfer | The configuration and whether it is on never leave this Mac |
 | Audit log | Records that the VPN was set up, turned on, turned off or removed. Never the server, the keys or the file name |
 
