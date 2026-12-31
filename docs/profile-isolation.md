@@ -221,11 +221,10 @@ launcher, not a settings mock or a replacement shell. Mode selection is immutabl
 | Standard | The selected managed root and its existing local identity/passwords | Chromium's history preferences and user-controlled extensions | Ordinary direct networking; user-directed files persist |
 | Managed Incognito | A new, owner-only temporary root/cache for each launch; no copied cookies, passwords, bookmarks, preferences or other profile files | Forced Chromium Incognito; no browsing history; extensions and password saving disabled | Ordinary direct networking, not anonymity; downloaded files persist outside the temporary root |
 | Guest | A separate, fresh root and cache on a hidden RAM disk; no managed profile, registry entry or copied data. Ejected on exit | Forced Chromium Incognito; no browsing history; extensions and password saving disabled | Ordinary direct networking, not anonymity. Downloads, Save Page As, Save as PDF and File System Access writes are blocked |
-| Relay (not available yet) | A fresh root, on a RAM disk once the app can open it | Forced Chromium Incognito; no browsing history; extensions and password saving disabled | Only through the helper that connects to Tor ([design](tor-design.md#no-way-around-it)). Downloads, Save as PDF, File System Access writes and links to other apps are blocked |
+| [Relay](relay-profile.md) (experimental) | A fresh root and cache on a hidden RAM disk, like Guest. Only the folder of Tor stays on disk | Forced Chromium Incognito; no browsing history; extensions and password saving disabled | Only through the helper that connects to Tor ([design](tor-design.md#no-way-around-it)). Downloads and links to other apps ask each time. Save Page As, Save as PDF and File System Access writes are blocked |
 | Privacy Container | Unavailable: verified storage/network partitioning and privacy enforcement are missing | Unavailable | Unavailable |
 | Developer | Unavailable: workspace trust and scoped developer capabilities are missing | Unavailable | Unavailable |
 | Agent Sandbox | Unavailable: disposable isolation, approvals and resource ceilings are missing | Unavailable | Unavailable |
-| [Relay profile](tor-design.md) through Tor | Unavailable: verified routing, leak prevention and failure isolation are missing | Unavailable | Unavailable |
 
 `StainlessModePolicyMatrixBrowserTest` launches the browser with each available mode's
 production switches and checks every row against the browser: off-the-record windows and
@@ -369,6 +368,8 @@ or an automatic switch of the app's default identity. Older published helpers do
   Downloads still persist; crash/power-loss cleanup is not guaranteed.
 - **Open Guest** needs no selected profile. It starts a [memory-only Guest](#memory-only-guest)
   on a hidden RAM disk with downloads blocked, and erases it when the browser closes.
+- **Open Relay** shows a notice, then starts a memory-only profile that uses the Tor network. See
+  [Relay profile](relay-profile.md).
 - **Open Safe Mode** temporarily opens the selected Standard identity without risky startup
   facilities. See [startup restrictions and the normal-return route](#managed-startup-safe-mode).
 - Tab/Shift-Tab navigate native controls; the picker uses native arrow-key selection. Return
@@ -410,8 +411,8 @@ capabilities are packaged in its `Info.plist`. Package assets include this guide
 
 Native launch authority is a **separate local operator command**, not an extension of the
 metadata endpoint: `profile-launch` accepts one bounded protocol-1 JSON request containing
-only `profile_id`, `mode` (`standard`, `incognito` or `guest`) and an optional `safe_mode`
-boolean (default `false`, Standard only). `guest` must omit `profile_id`; the other modes
+only `profile_id`, `mode` (`standard`, `incognito`, `guest` or `relay`) and an optional `safe_mode`
+boolean (default `false`, Standard only). `guest` and `relay` must omit `profile_id`; the other modes
 require it. The app path is bound by the native
 helper to its containing app; the Rust invocation verifies its own bundled executable while
 holding the installation lock. No renderer supplies an app/data/cache path, URL, browser

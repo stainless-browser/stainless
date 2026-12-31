@@ -264,6 +264,12 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
             && build["managed_guest_version"] == stainless_profiles::app::MANAGED_GUEST_VERSION,
         "Build manifest does not record a compatible native/browser Guest pair"
     );
+    ensure!(
+        build["profile_relay_version"] == stainless_profiles::native::RELAY_VERSION
+            && build["managed_relay_version"] == stainless_profiles::app::MANAGED_RELAY_VERSION,
+        "Build manifest does not record a compatible native/browser Relay pair"
+    );
+    stainless_profiles::app::require_managed_relay(&workspace.output().join("Stainless.app"))?;
     stainless_profiles::app::require_managed_guest(&workspace.output().join("Stainless.app"))?;
     ensure!(
         build["gn_args_sha256"].as_str() == Some(&sha256_reader(workspace.gn_args()?.as_bytes())?),
@@ -435,6 +441,7 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
         "StainlessProfileRecoveryVersion": stainless_profiles::native::RECOVERY_VERSION,
         "StainlessProfileSafeModeVersion": stainless_profiles::native::SAFE_MODE_VERSION,
         "StainlessProfileGuestVersion": stainless_profiles::native::GUEST_VERSION,
+        "StainlessProfileRelayVersion": stainless_profiles::native::RELAY_VERSION,
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": format!("{}.{}.{}",
             workspace.manifest.product.version.major, workspace.manifest.product.version.minor,

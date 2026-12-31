@@ -38,9 +38,22 @@ impl Mode {
         }
     }
 
+    /// What people read.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Incognito => "Incognito",
+            Self::Guest => "Guest",
+            Self::PrivacyContainer => "Privacy container",
+            Self::Developer => "Developer",
+            Self::AgentSandbox => "Agent sandbox",
+            Self::Relay => "Relay",
+        }
+    }
+
     pub fn policy(self) -> ModePolicy {
         let unavailable_reason = match self {
-            Self::Standard | Self::Incognito | Self::Guest => None,
+            Self::Standard | Self::Incognito | Self::Guest | Self::Relay => None,
             Self::PrivacyContainer => Some(
                 "Container storage/network partitioning and privacy enforcement are not implemented",
             ),
@@ -50,9 +63,6 @@ impl Mode {
             Self::AgentSandbox => Some(
                 "Disposable agent isolation, approvals and resource ceilings are not implemented",
             ),
-            Self::Relay => {
-                Some("Tor in the app and the same values for every user are not implemented")
-            }
         };
         ModePolicy {
             mode: self,
@@ -60,22 +70,22 @@ impl Mode {
             storage: match self {
                 Self::Standard => StoragePolicy::ManagedProfile,
                 Self::Incognito => StoragePolicy::TemporaryRoot,
-                Self::Guest => StoragePolicy::MemoryOnly,
+                Self::Guest | Self::Relay => StoragePolicy::MemoryOnly,
                 _ => StoragePolicy::Unavailable,
             },
             identity: match self {
                 Self::Standard => IdentityPolicy::ExistingLocalProfile,
-                Self::Incognito | Self::Guest => IdentityPolicy::FreshSession,
+                Self::Incognito | Self::Guest | Self::Relay => IdentityPolicy::FreshSession,
                 _ => IdentityPolicy::Unavailable,
             },
             history: match self {
                 Self::Standard => HistoryPolicy::ChromiumPreference,
-                Self::Incognito | Self::Guest => HistoryPolicy::NotRecorded,
+                Self::Incognito | Self::Guest | Self::Relay => HistoryPolicy::NotRecorded,
                 _ => HistoryPolicy::Unavailable,
             },
             extensions: match self {
                 Self::Standard => ExtensionPolicy::ChromiumUserChoice,
-                Self::Incognito | Self::Guest => ExtensionPolicy::Disabled,
+                Self::Incognito | Self::Guest | Self::Relay => ExtensionPolicy::Disabled,
                 _ => ExtensionPolicy::Unavailable,
             },
             local_passwords: self == Self::Standard,
@@ -83,10 +93,12 @@ impl Mode {
             agents: false,
             vault: self == Self::Standard,
             // Guest blocks downloads, Save Page As, Save as PDF and File System Access writes.
-            user_directed_downloads: matches!(self, Self::Standard | Self::Incognito),
-            direct_network: unavailable_reason.is_none(),
+            // Relay asks each time, with a warning.
+            user_directed_downloads: matches!(self, Self::Standard | Self::Incognito | Self::Relay),
+            // Relay reaches the internet only through the Tor network.
+            direct_network: unavailable_reason.is_none() && self != Self::Relay,
             // Warns before unencrypted sites, with no way past a certificate error.
-            strict_tls: matches!(self, Self::Incognito | Self::Guest),
+            strict_tls: matches!(self, Self::Incognito | Self::Guest | Self::Relay),
         }
     }
 

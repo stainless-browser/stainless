@@ -98,10 +98,10 @@ fn mode_cli_reports_availability_and_rejects_unsafe_launches_before_creating_sta
     assert_eq!(modes.as_array().unwrap().len(), 7);
     for mode in modes.as_array().unwrap() {
         let name = mode["mode"].as_str().unwrap();
-        if matches!(name, "standard" | "incognito" | "guest") {
+        if matches!(name, "standard" | "incognito" | "guest" | "relay") {
             assert!(mode["unavailable_reason"].is_null());
         }
-        if name == "guest" {
+        if matches!(name, "guest" | "relay") {
             let result = invoke(
                 &home,
                 &[
@@ -113,7 +113,9 @@ fn mode_cli_reports_availability_and_rejects_unsafe_launches_before_creating_sta
                 None,
             );
             assert!(!result.status.success());
-            assert!(String::from_utf8_lossy(&result.stderr).contains("profiles guest APP"));
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(&format!("profiles {name} APP"))
+            );
         } else if !matches!(name, "standard" | "incognito") {
             let result = invoke(
                 &home,

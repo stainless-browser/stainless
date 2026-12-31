@@ -3,7 +3,7 @@ pub mod app;
 pub mod archive;
 mod backups;
 pub mod files;
-pub mod guest;
+pub mod memory;
 pub mod modes;
 pub mod native;
 mod process;

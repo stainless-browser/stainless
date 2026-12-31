@@ -206,6 +206,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
   [new tab page](docs/new-tab-dashboard.md) with quick searches.
 - An encrypted, optional [vault](docs/vault.md) for passwords, passkeys,
   one-time codes, cards, addresses, SSH keys and notes, opened with Touch ID, a passphrase or a recovery key.
+- An experimental [Relay profile](docs/relay-profile.md) that browses only through the Tor network.
 - Experimental [sync](docs/sync-server.md) of bookmarks, some settings, shortcuts and the vault through your own server.
 - Opt-in automatic updates with hash verification and failed-launch rollback.
 - A [command palette](docs/build-macos.md#browser-command-palette) (**Command+Shift+P**), a

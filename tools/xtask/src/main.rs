@@ -716,6 +716,8 @@ impl Workspace {
             "managed_safe_mode_version": stainless_profiles::app::MANAGED_SAFE_MODE_VERSION,
             "profile_guest_version": stainless_profiles::native::GUEST_VERSION,
             "managed_guest_version": stainless_profiles::app::MANAGED_GUEST_VERSION,
+            "profile_relay_version": stainless_profiles::native::RELAY_VERSION,
+            "managed_relay_version": stainless_profiles::app::MANAGED_RELAY_VERSION,
             "branding_renderer_sha256": sha256(&self.root.join("target/native/render-icon"))?,
             "dmg_renderer_sha256": sha256(&self.root.join("target/native/render-dmg-background"))?,
             "branding_logo_sha256": sha256(&self.root.join("chromium/branding/stainless-logo.png"))?,

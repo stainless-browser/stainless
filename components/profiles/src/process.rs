@@ -51,6 +51,7 @@ impl Store {
                         data: &data,
                         cache: &cache,
                         private: None,
+                        tor: None,
                     },
                     request,
                     &mut true,
@@ -87,6 +88,7 @@ impl Store {
                             data: &data,
                             cache: &cache,
                             private: None,
+                            tor: None,
                         },
                         request,
                         &mut quiescent,
@@ -116,8 +118,9 @@ impl Store {
                 }
                 result
             }
-            Mode::Guest => anyhow::bail!(
-                "Guest is a separate memory-only profile; launch it without a managed profile"
+            Mode::Guest | Mode::Relay => anyhow::bail!(
+                "{} is a separate memory-only profile; launch it without a managed profile",
+                request.mode().label()
             ),
             _ => anyhow::bail!("Browsing mode is unavailable"),
         }
@@ -170,8 +173,10 @@ pub(crate) struct Child<'a> {
     pub(crate) app: &'a Path,
     pub(crate) data: &'a Path,
     pub(crate) cache: &'a Path,
-    /// Private temporary and crash-dump directories, such as on Guest's RAM disk.
+    /// Private temporary and crash-dump directories, such as on a RAM disk.
     pub(crate) private: Option<PrivateDirectories<'a>>,
+    /// The folder of Tor, for a Relay profile.
+    pub(crate) tor: Option<&'a Path>,
 }
 
 pub(crate) struct PrivateDirectories<'a> {
@@ -196,8 +201,11 @@ pub(crate) fn run_child(
             "--stainless-managed-mode={}",
             request.mode().name()
         ));
-    if matches!(request.mode(), Mode::Incognito | Mode::Guest) {
+    if matches!(request.mode(), Mode::Incognito | Mode::Guest | Mode::Relay) {
         command.args(["--incognito", "--disable-extensions", "--no-first-run"]);
+    }
+    if let Some(tor) = child.tor {
+        command.arg(format!("--stainless-relay-tor-data={}", tor.display()));
     }
     if let Some(private) = &child.private {
         // Chromium's base::GetTempDir on macOS reads MAC_CHROMIUM_TMPDIR, not TMPDIR.
