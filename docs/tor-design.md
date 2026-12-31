@@ -130,7 +130,7 @@ flowchart LR
 5. The helper follows Tor's start through its control socket and reports it. Tor ends when the helper ends.
 
 **Two sites must never share a connection**, or the label means nothing. Chromium can keep connections apart by site
-(`PartitionConnectionsByNetworkIsolationKey`), but does not by default. The Relay profile depends on it, so it refuses to load pages without it. Requests
+(`PartitionConnectionsByNetworkIsolationKey`), but does not by default. Stainless turns it on for [every profile](profile-isolation.md#third-parties-on-websites). The Relay profile depends on it, so it refuses to load pages without it. Requests
 that belong to no site each get a label of their own.
 
 ### Which Tor

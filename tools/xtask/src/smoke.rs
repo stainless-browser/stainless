@@ -1,6 +1,7 @@
 mod always_incognito;
 mod clean_search;
 mod relay;
+mod site_separation;
 mod vpn;
 
 use crate::{Workspace, output, run};
@@ -4678,6 +4679,12 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &downloads,
         &fixture,
     )?;
+    site_separation::check(
+        &driver,
+        app,
+        &temporary.path().join("site-separation"),
+        &downloads,
+    )?;
     clean_search::check(
         &driver,
         app,
@@ -4777,6 +4784,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     record["public_root_not_reported_as_added"] = json!(true);
     record["clean_search_hides_by_rule_and_skips_tracking_links"] = json!(true);
     record["always_incognito_opens_every_page_in_incognito_and_keeps_nothing"] = json!(true);
+    record["third_parties_cannot_connect_visits_to_two_sites"] = json!(true);
     fs::write(report, serde_json::to_vec_pretty(&record)?)?;
     println!("Synthetic full-browser smoke record: {}", report.display());
     Ok(())

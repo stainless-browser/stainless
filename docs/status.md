@@ -190,6 +190,8 @@ Open for the current source:
   rules for Google, DuckDuckGo and Ecosia on their real pages, which ask a test browser to prove that it is human.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
+- [Third parties kept apart](profile-isolation.md#managed-browsing-modes) on real websites with embedded sign-ins, and the icon
+  that allows them in the address bar of a real window. The smoke uses synthetic sites.
 - A SOCKS5 or HTTPS proxy, and a proxy that asks for a password. The smoke uses an HTTP proxy.
 - Stainless Search with a SearXNG instance at a real onion address, and through Tor with a certificate that the user added.
   The smoke uses a synthetic SOCKS server. Tried by hand on 2026-12-30: Wikipedia through the real Tor network, an onion
