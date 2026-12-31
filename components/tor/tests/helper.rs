@@ -3,11 +3,13 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use stainless_tor::Address;
 use stainless_tor_test_server::{Asked, Kind, Server};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -49,7 +51,11 @@ impl Helper {
     }
 
     fn start(tor: SocketAddr) -> Self {
-        let mut helper = Self::launch(&request(&tor.to_string(), PASSWORD));
+        Self::listening(&request(&tor.to_string(), PASSWORD))
+    }
+
+    fn listening(request: &str) -> Self {
+        let mut helper = Self::launch(request);
         let listening = helper.next();
         assert_eq!(listening["event"], "listening");
         helper.port = u16::try_from(listening["port"].as_u64().unwrap()).unwrap();
@@ -112,6 +118,32 @@ impl Drop for Helper {
 
 fn request(socks: &str, password: &str) -> String {
     format!("{}\n", json!({"socks": socks, "password": password}))
+}
+
+/// A folder for the stand-in of the Tor program, which connects to `server`.
+fn data(server: SocketAddr, version: &str) -> tempfile::TempDir {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("server"), server.to_string()).unwrap();
+    std::fs::write(data.path().join("version"), version).unwrap();
+    data
+}
+
+fn program() -> PathBuf {
+    let folder = Path::new(env!("CARGO_BIN_EXE_stainless-tor")).parent();
+    folder.unwrap().join("examples/synthetic_tor")
+}
+
+fn own_request(data: &Path) -> String {
+    let tor = json!({"program": program(), "data": data});
+    format!("{}\n", json!({"tor": tor, "password": PASSWORD}))
+}
+
+fn wait_for(file: &Path) {
+    let started = Instant::now();
+    while !file.exists() {
+        assert!(started.elapsed() < Duration::from_secs(5), "{file:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Answers each connection once and remembers what it got.
@@ -276,6 +308,61 @@ fn uses_nothing_that_is_not_tor() {
 }
 
 #[test]
+fn starts_a_tor_of_its_own_in_a_sandbox() {
+    let (address, _) = site();
+    let server = Server::start(Kind::Tor, &[("site.example:80", address)]).unwrap();
+    let data = data(server.address, "obsolete");
+    let mut helper = Helper::listening(&own_request(data.path()));
+    let mut events: Vec<_> = (0..4).map(|_| helper.next()).collect();
+    // The check for Tor and what Tor reports come independently.
+    events.sort_by_key(|event| event["event"] == "state");
+    assert_eq!(
+        events,
+        [
+            json!({"event": "network", "percent": 10}),
+            json!({"event": "network", "percent": 100}),
+            json!({"event": "unsafe_version"}),
+            json!({"event": "state", "state": "on"}),
+        ]
+    );
+    assert!(helper.get("http://site.example/", "one").ends_with("hello"));
+    assert!(passwords(&server.asked())[0].ends_with("-one"));
+    let allowed = std::fs::read_to_string(data.path().join("allowed")).unwrap();
+    assert_eq!(allowed, "");
+
+    drop(helper.input.take());
+    assert_eq!(helper.wait(), (0, String::new()));
+    wait_for(&data.path().join("ended"));
+}
+
+#[test]
+fn tor_ends_when_the_helper_is_killed() {
+    let server = Server::start(Kind::Tor, &[]).unwrap();
+    let data = data(server.address, "recommended");
+    let mut helper = Helper::listening(&own_request(data.path()));
+    helper.child.kill().unwrap();
+    wait_for(&data.path().join("ended"));
+}
+
+#[test]
+fn ends_when_its_tor_does() {
+    let server = Server::start(Kind::Tor, &[]).unwrap();
+    let data = data(server.address, "recommended");
+    std::fs::write(data.path().join("stop"), "").unwrap();
+    let mut helper = Helper::launch(&own_request(data.path()));
+    let (code, errors) = helper.wait();
+    assert_eq!(code, 1);
+    assert!(errors.contains("Tor has ended"), "{errors}");
+
+    std::fs::remove_file(data.path().join("stop")).unwrap();
+    std::fs::write(data.path().join("fail"), "").unwrap();
+    let (code, errors) = Helper::launch(&own_request(data.path())).wait();
+    assert_eq!(code, 1);
+    assert!(errors.contains("synthetic failure"), "{errors}");
+    assert!(errors.contains("right after its start"), "{errors}");
+}
+
+#[test]
 fn ends_with_its_input() {
     let tor = Server::start(Kind::Tor, &[]).unwrap();
     let mut helper = Helper::start(tor.address);
@@ -295,6 +382,15 @@ fn refuses_requests_that_are_not_valid_without_quoting_them() {
         // Not encrypted on the way there.
         request("192.0.2.1:9050", secret),
         request(&format!("{secret}:9050"), secret),
+        format!("{}\n", json!({"password": secret})),
+        format!(
+            "{}\n",
+            json!({"password": secret, "tor": {"program": "tor", "data": "/"}})
+        ),
+        format!(
+            "{}\n",
+            json!({"password": secret, "socks": "127.0.0.1:9050", "tor": {"program": "/x", "data": "/"}})
+        ),
     ] {
         let mut helper = Helper::launch(&broken);
         drop(helper.input.take());
@@ -333,7 +429,7 @@ fn the_sandbox_leaves_only_the_way_to_tor() {
     UnixStream::connect("/private/var/run/mDNSResponder").unwrap();
     Command::new("/usr/bin/true").status().unwrap();
 
-    stainless_tor::sandbox::enter(tor.local_addr().unwrap().port()).unwrap();
+    stainless_tor::sandbox::enter(&Address::Port(tor.local_addr().unwrap())).unwrap();
     TcpStream::connect(tor.local_addr().unwrap()).unwrap();
     let denied = |result: std::io::Result<()>, what: &str| {
         let kind = result.expect_err(what).kind();

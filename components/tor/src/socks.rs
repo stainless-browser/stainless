@@ -1,8 +1,7 @@
 //! SOCKS5 as Tor speaks it: <https://spec.torproject.org/socks-extensions.html>.
 
 use std::net::{IpAddr, Ipv4Addr};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const VERSION: u8 = 5;
 const WITH_PASSWORD: u8 = 2;
@@ -36,7 +35,7 @@ impl From<std::io::Error> for Error {
 
 /// Connections with different `isolation` never share a circuit.
 pub(crate) async fn connect(
-    tor: &mut TcpStream,
+    tor: &mut (impl AsyncRead + AsyncWrite + Unpin),
     isolation: &str,
     host: &str,
     port: u16,
@@ -48,7 +47,7 @@ pub(crate) async fn connect(
 /// Whether this is Tor: it can look up names, and gives an address back unchanged. It needs no
 /// connection to the Tor network for that. Tor warns about it in its log, as an address can mean that
 /// the name was looked up elsewhere, so this is not for asking again and again.
-pub(crate) async fn check(tor: &mut TcpStream) -> Result<(), Error> {
+pub(crate) async fn check(tor: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<(), Error> {
     log_in(tor, CHECK).await?;
     match ask(tor, RESOLVE, &ANY_ADDRESS.to_string(), 0).await {
         Ok(Some(address)) if address == ANY_ADDRESS => Ok(()),
@@ -58,7 +57,10 @@ pub(crate) async fn check(tor: &mut TcpStream) -> Result<(), Error> {
 }
 
 /// A server that wants no password would not keep sites apart either.
-pub(crate) async fn log_in(tor: &mut TcpStream, isolation: &str) -> Result<(), Error> {
+pub(crate) async fn log_in(
+    tor: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    isolation: &str,
+) -> Result<(), Error> {
     tor.write_all(&[VERSION, 1, WITH_PASSWORD]).await?;
     let mut answer = [0; 2];
     tor.read_exact(&mut answer).await?;
@@ -79,7 +81,7 @@ pub(crate) async fn log_in(tor: &mut TcpStream, isolation: &str) -> Result<(), E
 
 /// Returns the IPv4 address in the answer, if it has one.
 async fn ask(
-    tor: &mut TcpStream,
+    tor: &mut (impl AsyncRead + AsyncWrite + Unpin),
     command: u8,
     host: &str,
     port: u16,

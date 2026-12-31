@@ -1,36 +1,63 @@
 //! The program that the browser starts for a Relay profile. See `stainless_local_proxy::helper`
 //! for how the two talk.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use stainless_local_proxy::helper::{self, MIN_PASSWORD, USER, closed, say};
-use stainless_tor::{Password, State, Tor, sandbox, serve};
+use stainless_tor::own::{self, OwnTor};
+use stainless_tor::{Address, Password, State, Tor, sandbox, serve};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::BufReader;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
-const MAX_REQUEST: usize = 1024;
+const MAX_REQUEST: usize = 8 * 1024;
 
 /// Has no `Debug`, so that the password does not end up in a log.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    /// Where a Tor on this computer takes SOCKS connections.
-    socks: SocketAddr,
+    /// Where a Tor on this computer takes SOCKS connections. Without it, the helper starts one.
+    socks: Option<SocketAddr>,
+    tor: Option<Program>,
     /// For the proxy.
     password: Zeroizing<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Program {
+    program: PathBuf,
+    /// Only for this profile and only for Tor.
+    data: PathBuf,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Event {
-    Listening { port: u16 },
-    State { state: &'static str },
+    Listening {
+        port: u16,
+    },
+    State {
+        state: &'static str,
+    },
+    /// The connection to the Tor network. Only of a Tor that the helper started, as the next one.
+    Network {
+        percent: u8,
+    },
+    UnsafeVersion,
 }
 
 fn main() {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some((first, paths)) = arguments.split_first()
+        && first == own::BECOME
+    {
+        eprintln!("Stainless Tor: {:#}", own::become_tor(paths));
+        std::process::exit(1);
+    }
     helper::main("Stainless Tor", run());
 }
 
@@ -41,18 +68,28 @@ async fn run() -> Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let request: Request = helper::read_request(&mut input, MAX_REQUEST).await?;
     ensure!(
-        request.socks.ip().is_loopback() && request.socks.port() != 0,
-        "The Tor has to run on this computer"
-    );
-    ensure!(
         request.password.len() >= MIN_PASSWORD,
         "The password is too short"
     );
-    // Nothing was sent anywhere before.
-    sandbox::enter(request.socks.port()).context("The sandbox did not start")?;
+    let (address, mut own) = match (request.socks, request.tor) {
+        (Some(socks), None) => {
+            ensure!(
+                socks.ip().is_loopback() && socks.port() != 0,
+                "The Tor has to run on this computer"
+            );
+            (Address::Port(socks), None)
+        }
+        (None, Some(tor)) => {
+            let own = OwnTor::start(&tor.program, &tor.data).await?;
+            (own.address(), Some(own))
+        }
+        _ => bail!("The request has to name one Tor"),
+    };
+    // The helper itself was in contact with nothing but Tor before.
+    sandbox::enter(&address).context("The sandbox did not start")?;
 
     let password = Arc::new(Password::new(USER, &request.password));
-    let tor = Arc::new(Tor::new(request.socks));
+    let tor = Arc::new(Tor::new(address));
     say(&Event::Listening {
         port: listener.local_addr()?.port(),
     })?;
@@ -74,8 +111,20 @@ async fn run() -> Result<()> {
             states.changed().await.context("The check has stopped")?;
         }
     };
+    let follow = async {
+        let Some(own) = &mut own else {
+            return std::future::pending().await;
+        };
+        loop {
+            say(&match own.next().await? {
+                own::Event::Network { percent } => Event::Network { percent },
+                own::Event::UnsafeVersion => Event::UnsafeVersion,
+            })?;
+        }
+    };
     tokio::select! {
         result = report => result,
+        result = follow => result,
         result = serve(listener, tor, password) => result.context("The proxy has stopped"),
         () = closed(&mut input) => Ok(()),
     }

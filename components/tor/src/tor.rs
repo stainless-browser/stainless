@@ -1,14 +1,14 @@
-//! The Tor that the user runs, and connections through it.
+//! Connections through a Tor on this computer.
 
 use crate::socks::{self, Error};
 use stainless_local_proxy::{Broken, Destination, Failure, Network, Stream};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Join, join};
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 
@@ -45,9 +45,36 @@ pub enum OpenError {
     TimedOut,
 }
 
+type ReadSide = Box<dyn AsyncRead + Send + Unpin>;
+type WriteSide = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// Where Tor takes SOCKS connections. They are not encrypted, so it has to be on this computer.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum Address {
+    Port(SocketAddr),
+    Socket(PathBuf),
+}
+
+impl Address {
+    async fn connect(&self) -> std::io::Result<Join<ReadSide, WriteSide>> {
+        Ok(match self {
+            Self::Port(address) => {
+                let tor = TcpStream::connect(address).await?;
+                let _ = tor.set_nodelay(true);
+                let (reader, writer) = tor.into_split();
+                join(Box::new(reader), Box::new(writer))
+            }
+            Self::Socket(path) => {
+                let (reader, writer) = UnixStream::connect(path).await?.into_split();
+                join(Box::new(reader), Box::new(writer))
+            }
+        })
+    }
+}
+
 /// Stops checking when dropped.
 pub struct Tor {
-    address: SocketAddr,
+    address: Address,
     /// New for each start, so that no circuit is shared with an earlier one or another program.
     session: String,
     places: Arc<Semaphore>,
@@ -57,16 +84,18 @@ pub struct Tor {
 }
 
 impl Tor {
-    /// `address` has to be on this computer, as the connection to it is not encrypted. Has to be
-    /// called inside a Tokio runtime.
-    pub fn new(address: SocketAddr) -> Self {
+    /// Has to be called inside a Tokio runtime.
+    pub fn new(address: Address) -> Self {
         let (report, state) = watch::channel(State::Checking);
         let check = Arc::new(Notify::new());
         let again = check.clone();
+        let checked = address.clone();
+        // A program that Stainless started needs no proof that it is Tor.
+        let own = matches!(address, Address::Socket(_));
         let task = tokio::spawn(async move {
             loop {
-                let known = *report.borrow() == State::On;
-                report.send_replace(check_once(address, known).await);
+                let known = own || *report.borrow() == State::On;
+                report.send_replace(check_once(&checked, known).await);
                 let _ = tokio::time::timeout(CHECK_EVERY, again.notified()).await;
             }
         });
@@ -122,8 +151,7 @@ impl Tor {
         let label = label.map_or_else(random_label, str::to_owned);
         let isolation = format!("{}-{label}", self.session);
         let connected = async {
-            let mut tor = TcpStream::connect(self.address).await?;
-            let _ = tor.set_nodelay(true);
+            let mut tor = self.address.connect().await?;
             socks::connect(&mut tor, &isolation, host, port).await?;
             Ok(tor)
         };
@@ -139,7 +167,7 @@ impl Tor {
                 Error::Refused(_) => OpenError::Failed,
             }
         })?;
-        let (reader, writer) = tor.into_split();
+        let (reader, writer) = tor.into_inner();
         Ok(Stream {
             reader: Reader(reader, place.clone()),
             writer: Writer(writer, place),
@@ -177,8 +205,8 @@ impl Network for Tor {
 pub type Connection = Stream<Reader, Writer>;
 type Place = Arc<tokio::sync::OwnedSemaphorePermit>;
 
-pub struct Reader(OwnedReadHalf, #[expect(dead_code)] Place);
-pub struct Writer(OwnedWriteHalf, #[expect(dead_code)] Place);
+pub struct Reader(ReadSide, #[expect(dead_code)] Place);
+pub struct Writer(WriteSide, #[expect(dead_code)] Place);
 
 impl stainless_local_proxy::Reader for Reader {
     async fn read(&mut self) -> Result<Option<Vec<u8>>, Broken> {
@@ -195,9 +223,9 @@ impl stainless_local_proxy::Writer for Writer {
 }
 
 /// `known` if it was Tor the last time.
-async fn check_once(address: SocketAddr, known: bool) -> State {
+async fn check_once(address: &Address, known: bool) -> State {
     let check = async {
-        let mut tor = TcpStream::connect(address).await?;
+        let mut tor = address.connect().await?;
         if known {
             socks::log_in(&mut tor, socks::CHECK).await
         } else {
