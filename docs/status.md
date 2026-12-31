@@ -161,6 +161,12 @@ It pins Chromium **160.0.8195.45**
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
 30 December 2026, and unlocking the vault with Touch ID was checked by hand. What was not run is
 listed under [tests not run](#tests-not-run).
+New since that preview:
+
+- One look for all Stainless pages, dark by default.
+- The [new tab page](new-tab-dashboard.md) with your choice of sites and background.
+- [Always use Incognito](profile-isolation.md#always-use-incognito) for a profile.
+
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
 isolated VM, and browser tests enforce the
@@ -174,7 +180,9 @@ Tests that open windows do not run on the maintainer's desktop. They need a sepa
 Open for the current source:
 
 - The native browser tests for the network rate, the update notice, the battery and site storage columns,
-  the encryption rules of each mode and the spaces. They compile.
+  the encryption rules of each mode, the spaces, and Always use Incognito from the Dock, New Window, New Tab, a link from another
+  app, a second start, a bookmark and a web app. They compile. The smoke covers its other ways to open a page: links, redirects,
+  typed addresses, a file, a start with an address, a restart after a crash and lost settings.
 - A changed privacy setting reaching the audit log of an installed app. Both halves have tests; test
   browsers never write to the real log.
 - A SOCKS5 or HTTPS proxy, and a proxy that asks for a password. The smoke uses an HTTP proxy.
@@ -202,7 +210,7 @@ Open for the current source:
   the glass look of Stainless pages in a window, the
   question before an unencrypted site in private modes, the list of allowed permissions with a real device
   in it, the warning for a held download in the toolbar, the proxy setting, the firewall rules and the
-  space prompts and menus.
+  space prompts and menus, and the bar that says why a profile opened Incognito after its settings were lost.
 - A breach check of the vault's passwords against the real Have I Been Pwned service.
 - With the vault's Touch ID prompt: opening a note, changing how the vault opens and deleting it in a
   real window. Also choosing one of its passwords in a login form, also one inside another site's page, its other rows there (unlock, add this site,
