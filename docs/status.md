@@ -215,6 +215,8 @@ Open for the current source:
   unit tests, and the native browser test compiles.
 - The [encrypted history](profile-isolation.md#history) with a real Keychain, one that refuses the key, a very large history and a
   full disk. The smoke uses a test Keychain. A crash in the middle of a change has a unit test.
+- The [sandbox for listing and creating profiles](profile-isolation.md#listing-profiles-without-reading-them) from the chooser's
+  window, and with the real audit log. The program itself is tested in the sandbox.
 - Use per space in the resource overview, and tab sleep pausing a tab that was used, with a real page. The rules have unit tests and
   the native browser test compiles.
 - Spaces on the new tab page in a real window. The smoke test shows one there, closes it and opens it again.

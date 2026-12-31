@@ -2,6 +2,7 @@ mod age;
 pub mod app;
 pub mod archive;
 mod backups;
+mod confine;
 pub mod files;
 pub mod memory;
 pub mod modes;

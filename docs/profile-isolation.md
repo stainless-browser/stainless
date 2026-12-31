@@ -13,7 +13,7 @@ Phase 2's protected-data isolation gate.
 **Separate roots and browser processes are not whole-profile encryption or an OS security
 boundary between same-user browser processes.** History, bookmarks, preferences, sessions and
 backups remain ordinary Chromium data. The current trusted browser/maintenance processes can
-read those files. A metadata-only registry is not a sandboxed metadata-only coordinator.
+read those files. The part that lists and creates managed profiles [cannot](#listing-profiles-without-reading-them).
 
 ## Versioned ownership
 
@@ -496,7 +496,24 @@ require it. The app path is bound by the native
 helper to its containing app; the Rust invocation verifies its own bundled executable while
 holding the installation lock. No renderer supplies an app/data/cache path, URL, browser
 argument, PID or secret handle. This is trusted native authority, not an exposed IPC/network
-service, sandboxed metadata coordinator or protection from malicious same-user code.
+service or protection from malicious same-user code.
+
+### Listing profiles without reading them
+
+The chooser gets the names of the profiles from `stainless-update profile-metadata`, one process for each question. Before it
+opens the registry, that process gives up what it doesn't need, for good, with a macOS sandbox:
+
+| Request | What it can still do |
+| --- | --- |
+| List | In the user's folder, read the app, the registry, the locks and the updater's state. No other files there, no Keychain, no other programs, no network. |
+| Create | The same as before, but no network and nothing from the profiles and backups that exist. It adds an entry to the audit log, which needs the Keychain. |
+
+Neither can open the data or cache of a profile, a backup, what a failed update left, or the profile that Stainless uses
+without the chooser. If macOS refuses the sandbox, the request fails. Tests start each request in a process of its own and
+try all of that.
+
+Opening, backing up and restoring a profile need its files and are not limited this way. The browser of a profile and the
+menu bar helper are not either.
 
 ## Managed startup Safe Mode
 

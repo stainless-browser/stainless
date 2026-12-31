@@ -1,7 +1,6 @@
 //! The browser writes one line of JSON to the standard input of a helper, and reads one line of
 //! JSON for each event. The helper ends when its input closes, so it never outlives the browser.
 
-use crate::sandbox;
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::Write;
@@ -14,7 +13,7 @@ pub const MIN_PASSWORD: usize = 32;
 
 /// `name` is for messages about errors.
 pub fn main(name: &str, run: impl Future<Output = Result<()>>) {
-    let result = sandbox::no_core_dumps()
+    let result = stainless_sandbox::no_core_dumps()
         .context("Core dumps cannot be turned off")
         .and_then(|()| {
             tokio::runtime::Builder::new_current_thread()
