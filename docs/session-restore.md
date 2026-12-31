@@ -1,6 +1,6 @@
 # Session restore
 
-*From preview.11.* Two additions to Chromium's session restore, part of
+*From preview.11.* Additions to Chromium's session restore, part of
 [#8](https://github.com/stainless-browser/stainless/issues/8).
 
 ## Load restored tabs only when you select them
@@ -19,6 +19,24 @@ before. It also applies to tabs reopened from
 first tab loads until you select another, so a tab that caused the failed startups does not
 load on its own. It does not affect **Reopen closed tab**, and it can be moved between
 profiles with [settings transfer](settings-transfer.md).
+
+## What you typed into forms
+
+*From preview.20.* Chromium saves what you typed into a page with its tab, so that it is still
+there after a restart. It leaves out password fields and fields for which the page turns
+autocomplete off. Stainless also leaves out:
+
+- fields that the page marks as a card number, a card's security code, a one-time code or a
+  password
+- a password field that the page is showing as text
+
+You have to type those again. A secret in a field that the page does not mark is still saved.
+
+## Pictures of tabs
+
+The pictures shown when the pointer rests on a tab stay in memory. Stainless on the Mac writes
+no pictures of pages to the disk, apart from site icons and the background you choose for the
+[new tab page](new-tab-dashboard.md#background).
 
 ## Review the previous session in Safe Mode
 
