@@ -1546,56 +1546,165 @@ fn change_appearance(driver: &Driver, session: &str, key: &str, value: Value) ->
     )
 }
 
-/// Turns the new tab dashboard on in Settings, opens a new tab, and turns it off there.
-fn check_dashboard(driver: &Driver, session: &str) -> Result<()> {
-    let setting = |on: Value| change_appearance(driver, session, "stainless.new_tab_dashboard", on);
-    let enabled = setting(json!(true))?;
-    ensure!(
-        enabled == json!({"before": false, "saved": true}),
-        "The dashboard is not off by default or cannot be turned on: {enabled}"
-    );
-    driver.post(session, "/url", json!({"url": "chrome://newtab/"}))?;
-    let page = driver.post(
+/// Makes `name` the search engine of the profile, and adds it at `url` if it is not there yet.
+fn set_search_engine(driver: &Driver, session: &str, name: &str, url: &str) -> Result<()> {
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "chrome://settings/searchEngines"}),
+    )?;
+    let set = driver.post(
         session,
         "/execute/async",
-        json!({
-            "script": r#"
-            const done = arguments[arguments.length - 1];
-            const deadline = Date.now() + 15000;
-            const shown = () => document.querySelector('#dashboard')?.getBoundingClientRect().height > 0;
-            const rows = section => Array.from(document.querySelectorAll(`#${section} li`)).map(row => row.textContent);
-            function check(ready, finish) {
-                if (ready()) finish();
-                else if (Date.now() > deadline) done({error: 'The dashboard did not change', address: location.href, shown: shown()});
-                else setTimeout(() => check(ready, finish), 100);
-            }
-            check(shown, () => {
-                const result = {
-                    address: location.href,
-                    privacy: rows('privacy'),
-                    tabs: rows('tabs'),
-                    remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name)),
-                };
-                document.querySelector('#turn-off').click();
-                check(() => !shown(), () => done(result));
-            });
-        "#,
-            "args": []
-        }),
+        json!({"script": r#"
+            const [name, url, done] = arguments;
+            import('chrome://resources/js/cr.js').then(async ({sendWithPromise}) => {
+                const find = async () => Object.values(await sendWithPromise('getSearchEnginesList')).flat()
+                    .find(engine => engine.name === name || engine.displayName === name);
+                if (url && !await find()) {
+                    chrome.send('searchEngineEditStarted', [null]);
+                    chrome.send('searchEngineEditCompleted', [name, 'fixture', url]);
+                }
+                chrome.send('setDefaultSearchEngine', [(await find()).id, 2, null]);
+                done((await find()).default);
+            }).catch(error => done(String(error)));
+        "#, "args": [name, url]}),
     )?;
     ensure!(
-        page["address"]
-            .as_str()
-            .is_some_and(|address| !address.starts_with("http"))
-            && page["privacy"][0] == "Ad and tracker blocking: on"
-            && page["tabs"][0] == "Open tabs: 1"
-            && page["remote"] == json!([]),
-        "The new tab dashboard is incomplete or not local: {page}"
+        set == true,
+        "{name} did not become the search engine: {set}"
     );
-    let disabled = setting(Value::Null)?;
+    Ok(())
+}
+
+/// The new tab page is on by default, contacts nobody until a search, keeps what the user chose,
+/// and gives way to the search engine's page.
+fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()> {
+    let open = |script: &str| -> Result<Value> {
+        driver.post(session, "/url", json!({"url": "chrome://newtab/"}))?;
+        driver.post(
+            session,
+            "/execute/async",
+            json!({"script": format!(r#"
+                const done = arguments[arguments.length - 1];
+                const deadline = Date.now() + 15000;
+                const $ = selector => document.querySelector(selector);
+                const until = async (what, ready) => {{
+                    while (!ready()) {{
+                        if (Date.now() > deadline) throw new Error('Never happened: ' + what);
+                        await new Promise(resolve => setTimeout(resolve, 50));
+                    }}
+                }};
+                const box = section => Array.from(document.querySelectorAll('#section-list label'))
+                    .find(label => label.textContent === section).querySelector('input');
+                const cards = () => Array.from(document.querySelectorAll('#sections section')).map(card => card.ariaLabel);
+                (async () => {{
+                    await until('the page', () => document.querySelectorAll('#kinds input').length === 7);
+                    {script}
+                }})().then(done, error => done({{error: String(error), address: location.href}}));
+            "#), "args": []}),
+        )
+    };
+
+    let first = open(
+        r#"
+        const sites = {};
+        for (const input of document.querySelectorAll('#kinds input')) {
+            input.click();
+            sites[input.parentElement.textContent] = $('#site').textContent;
+        }
+        $('#query').value = 'synthetic words';
+        $('#query').dispatchEvent(new InputEvent('input', {bubbles: true}));
+        const notice = !$('#notice').hidden;
+        const before = cards();
+        $('#customize').click();
+        box('Privacy').click();
+        box('This window').click();
+        await until('two sections', () => cards().length === 2);
+        $('[data-section="5"] .up').click();
+        await until('the new order', () => cards()[0] === 'This window');
+        await new Promise(resolve => setTimeout(resolve, 500));
+        const focused = document.activeElement.ariaLabel;
+        const rows = Array.from(document.querySelectorAll('#sections li')).map(row => row.innerText.replace(/\s+/g, ' '));
+        $('#done').click();
+        $('#keep').click();
+        await new Promise(resolve => setTimeout(resolve, 500));
+        return {
+            sites, notice, before, focused, rows, address: location.href,
+            remote: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => /^https?:/.test(name)),
+        };
+    "#,
+    )?;
     ensure!(
-        disabled["before"] == false,
-        "The dashboard's own button did not turn it off: {disabled}"
+        first["sites"]
+            == json!({
+                "Web": "DuckDuckGo",
+                "Shopping": "DuckDuckGo Shopping",
+                "Wikipedia": "Wikipedia (en)",
+                "YouTube": "YouTube",
+                "Images": "DuckDuckGo Images",
+                "Maps": "Google Maps",
+                "News": "DuckDuckGo News",
+            })
+            && first["notice"] == true
+            && first["before"] == json!([])
+            && first["focused"] == "Move This window down"
+            && first["rows"][0] == "Open tabs 1"
+            && first["rows"][2] == "Ad and tracker blocking On"
+            && first["address"]
+                .as_str()
+                .is_some_and(|address| address.starts_with("chrome:"))
+            && first["remote"] == json!([]),
+        "The new tab page is incomplete or not local: {first}"
+    );
+
+    let engine = "Synthetic engine";
+    set_search_engine(driver, session, engine, &fixture.url("/normal?words=%s"))?;
+    let second = open(
+        r#"
+        await until('the sections', () => cards().length === 2);
+        const found = {notice: !$('#notice').hidden, cards: cards(), site: $('#site').textContent};
+        $('#query').value = ' café & 50%+ ';
+        setTimeout(() => $('#bar button').click(), 100);
+        return found;
+    "#,
+    )?;
+    ensure!(
+        second == json!({"notice": false, "cards": ["This window", "Privacy"], "site": engine}),
+        "The new tab page did not keep what the user chose: {second}"
+    );
+    let expected = fixture.url("/normal?words=caf%C3%A9+%26+50%25%2B");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let address = driver.post(
+            session,
+            "/execute/sync",
+            json!({"script": "return location.href;", "args": []}),
+        )?;
+        if address == expected.as_str() {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "The quick search opened {address}, not {expected}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    set_search_engine(driver, session, "DuckDuckGo", "")?;
+
+    let off = open(
+        "document.querySelector('#panel .use-engine').click(); await until('the answer', () => !$('#status').hidden); return true;",
+    )?;
+    ensure!(off == true, "The page cannot be turned off: {off}");
+    let on = change_appearance(driver, session, "stainless.new_tab.own_page", json!(true))?;
+    ensure!(
+        on == json!({"before": false, "saved": true}),
+        "The page's own button did not turn it off, or it cannot be turned on: {on}"
+    );
+    let again = open("await until('the sections', () => cards().length === 2); return cards();")?;
+    ensure!(
+        again == json!(["This window", "Privacy"]),
+        "The sections did not come back: {again}"
     );
     Ok(())
 }
@@ -4220,7 +4329,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_builtin_policies(&driver, &session)?;
     check_component_delivery(&driver, &session)?;
     check_settings_ui(&driver, &session)?;
-    check_dashboard(&driver, &session)?;
+    check_new_tab_page(&driver, &session, &fixture)?;
     check_page_style(&driver, &session)?;
     check_internal_addresses(&driver, &session)?;
     check_search(&driver, &session, &fixture, tls_port)?;

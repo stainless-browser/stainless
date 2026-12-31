@@ -201,8 +201,8 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
   [audit log](docs/audit-log.md) of changes.
 - [Connection details and warnings](docs/connection-details.md), and [risky downloads](docs/risky-downloads.md)
   that wait until you keep them.
-- [Spaces](docs/spaces.md), named windows to switch between, and an optional local
-  [dashboard](docs/new-tab-dashboard.md) on new tabs.
+- [Spaces](docs/spaces.md), named windows to switch between, and a local
+  [new tab page](docs/new-tab-dashboard.md) with quick searches.
 - An encrypted, optional [vault](docs/vault.md) for passwords, passkeys,
   one-time codes, cards, addresses, SSH keys and notes, opened with Touch ID, a passphrase or a recovery key.
 - Experimental [sync](docs/sync-server.md) of bookmarks, some settings, shortcuts and the vault through your own server.
