@@ -1,6 +1,7 @@
 mod always_incognito;
 mod clean_search;
 mod import_preview;
+mod page_keys;
 mod relay;
 mod site_separation;
 mod vpn;
@@ -4698,6 +4699,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &downloads,
     )?;
     import_preview::check(workspace, app, &temporary.path().join("import-preview"))?;
+    page_keys::check(
+        &driver,
+        app,
+        &temporary.path().join("page-keys"),
+        &downloads,
+        &fixture,
+    )?;
     clean_search::check(
         &driver,
         app,
