@@ -42,6 +42,7 @@ from which preview a newer feature is available.
 | [Import](import.md) | Bookmarks, history and form entries from Chrome, Edge, Brave, Firefox and others, with a preview |
 | [Settings transfer](settings-transfer.md) | Exporting and importing an allowlist of settings with a preview |
 | [Portable keymaps](keymaps.md) | Keyboard shortcut export, import and format |
+| [Vim keys](page-keys.md) | Scroll, follow links and change tabs with single keys. Off by default |
 | [File format schemas](schemas/README.md) | JSON Schemas, conformance cases and compatibility rules for keymaps, settings files and the update feed |
 | [Self-hosted Web Push](web-push-self-hosting.md) | Optional, user-controlled push server fixture (*experimental*) |
 | [Accessibility](../ACCESSIBILITY.md) | Guidelines, known limitations and how to report barriers |

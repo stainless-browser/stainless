@@ -1,0 +1,966 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index c35cff9b05499d797328552d5f1d3b28eb6f82a8..41a77a74d1668e828a9241e79c826a01d7d522d5 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4137,6 +4137,12 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_TAB_WITH_HIDDEN_TABS" desc="Title of a tab that hides other tabs in the tree under it." translateable="false">
+         (+<ph name="COUNT">$1<ex>3</ex></ph>) <ph name="TITLE">$2<ex>News</ex></ph>
+       </message>
++      <message name="IDS_STAINLESS_PAGE_KEYS" desc="Setting to scroll, follow links and change tabs with single keys." translateable="false">
++        Move around pages with Vim keys
++      </message>
++      <message name="IDS_STAINLESS_PAGE_KEYS_DETAILS" desc="Explains the setting to use Vim keys on pages." translateable="false">
++        Scroll with j and k, go to the top or bottom with gg and G, and press f to label the links and pick one. Keys that a page uses itself go to the page.
++      </message>
+       <message name="IDS_STAINLESS_TAB_TREE" desc="Setting to show the tabs that a page opened under its own tab." translateable="false">
+         Show tabs that a page opened under its tab
+       </message>
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index 7c314673900dfcd69c9858a5fa6fc21bcd40a8f4..ba1baa071682266263ceb59b106245bb199f678c 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -285,6 +285,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+       settings_api::PrefType::kDictionary;
+   (*s_allowlist)[::prefs::kVerticalTabsEnabled] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kStainlessPageKeys] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kStainlessTabTree] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kVerticalTabsExpandOnHoverEnabled] =
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index ed42b9c03813c948a491fdbcae2b5f9d900e8a99..632df0dad0f459e5cef63e7c42de9a429514f405 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -2179,6 +2179,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   stainless::RegisterSiteCompatibilityProfilePrefs(registry);
+ #endif
+   registry->RegisterBooleanPref(prefs::kStainlessLazyTabRestoration, false);
++  registry->RegisterBooleanPref(prefs::kStainlessPageKeys, false);
+   stainless_incognito::RegisterProfilePrefs(*registry);
+   stainless_new_tab::RegisterProfilePrefs(*registry);
+   registry->RegisterStringPref(prefs::kStainlessPageTheme, "dark");
+diff --git a/chrome/browser/resources/settings/a11y_page/a11y_page.html.ts b/chrome/browser/resources/settings/a11y_page/a11y_page.html.ts
+index 9fffaacd260e2d9d5266b826be98b1c74208b7f9..437cf2e96e0ce73fc48a1f715c7859dbb4d2fcf2 100644
+--- a/chrome/browser/resources/settings/a11y_page/a11y_page.html.ts
++++ b/chrome/browser/resources/settings/a11y_page/a11y_page.html.ts
+@@ -65,6 +65,10 @@ export function getHtml(this: SettingsA11yPageElement) {
+         label="$i18n{caretBrowsingTitle}"
+         sub-label="$i18n{caretBrowsingSubtitle}">
+     </settings-toggle-button>
++    <settings-toggle-button id="stainlessPageKeys" class="hr"
++        pref-key="stainless.page_keys" label="$i18n{stainlessPageKeys}"
++        sub-label="$i18n{stainlessPageKeysDetails}">
++    </settings-toggle-button>
+ </if>
+     <if expr="is_win or is_linux">
+     <settings-toggle-button class="hr"
+diff --git a/chrome/browser/stainless_page_keys/BUILD.gn b/chrome/browser/stainless_page_keys/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..714fe16b287795c492d65acfc9b990489cd93612
+--- /dev/null
++++ b/chrome/browser/stainless_page_keys/BUILD.gn
+@@ -0,0 +1,43 @@
++# Copyright 2026 Synctune Open
++
++source_set("key_commands") {
++  sources = [
++    "key_commands.cc",
++    "key_commands.h",
++  ]
++  public_deps = [ "//base" ]
++}
++
++source_set("stainless_page_keys") {
++  sources = [
++    "page_keys.cc",
++    "page_keys.h",
++    "page_scripts.cc",
++    "page_scripts.h",
++  ]
++  public_deps = [
++    ":key_commands",
++    "//base",
++    "//components/input",
++    "//content/public/browser",
++  ]
++  deps = [
++    "//chrome/app:command_ids",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/ui:browser_commands",
++    "//chrome/browser/ui/browser_window",
++    "//chrome/common:constants",
++    "//components/prefs",
++    "//third_party/blink/public/common",
++    "//ui/events:events_base",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "key_commands_unittest.cc" ]
++  deps = [
++    ":key_commands",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/stainless_page_keys/key_commands.cc b/chrome/browser/stainless_page_keys/key_commands.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf960cf049fa047d1764a1ef92a58a70115d24a9
+--- /dev/null
++++ b/chrome/browser/stainless_page_keys/key_commands.cc
+@@ -0,0 +1,64 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_page_keys/key_commands.h"
++
++#include <string_view>
++
++#include "base/containers/fixed_flat_map.h"
++
++namespace stainless_page_keys {
++namespace {
++
++constexpr auto kCommands =
++    base::MakeFixedFlatMap<std::u16string_view, KeyCommand>({
++        {u"j", KeyCommand::kScrollDown},
++        {u"k", KeyCommand::kScrollUp},
++        {u"h", KeyCommand::kScrollLeft},
++        {u"l", KeyCommand::kScrollRight},
++        {u"d", KeyCommand::kHalfPageDown},
++        {u"u", KeyCommand::kHalfPageUp},
++        {u"gg", KeyCommand::kTop},
++        {u"G", KeyCommand::kBottom},
++        {u"H", KeyCommand::kBack},
++        {u"L", KeyCommand::kForward},
++        {u"r", KeyCommand::kReload},
++        {u"J", KeyCommand::kPreviousTab},
++        {u"K", KeyCommand::kNextTab},
++        {u"gT", KeyCommand::kPreviousTab},
++        {u"gt", KeyCommand::kNextTab},
++        {u"t", KeyCommand::kNewTab},
++        {u"x", KeyCommand::kCloseTab},
++        {u"X", KeyCommand::kReopenTab},
++        {u"/", KeyCommand::kFind},
++        {u"n", KeyCommand::kFindNext},
++        {u"N", KeyCommand::kFindPrevious},
++        {u"o", KeyCommand::kAddressBar},
++        {u"yy", KeyCommand::kCopyAddress},
++        {u"f", KeyCommand::kFollowLink},
++        {u"F", KeyCommand::kFollowLinkInNewTab},
++        {u"i", KeyCommand::kKeysToPage},
++    });
++
++}  // namespace
++
++KeyCommands::KeyCommands() = default;
++KeyCommands::~KeyCommands() = default;
++
++KeyCommand KeyCommands::Press(char16_t key) {
++  const bool first = typed_.empty();
++  typed_ += key;
++  if (const auto found = kCommands.find(typed_); found != kCommands.end()) {
++    typed_.clear();
++    return found->second;
++  }
++  for (const auto& [keys, command] : kCommands) {
++    if (keys.starts_with(typed_)) {
++      return KeyCommand::kMore;
++    }
++  }
++  typed_.clear();
++  // Such as "gj": there is no such command, but "j" is one.
++  return first ? KeyCommand::kNone : Press(key);
++}
++
++}  // namespace stainless_page_keys
+diff --git a/chrome/browser/stainless_page_keys/key_commands.h b/chrome/browser/stainless_page_keys/key_commands.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d4c674adf433a16d7e1e71170f697049fd98b58
+--- /dev/null
++++ b/chrome/browser/stainless_page_keys/key_commands.h
+@@ -0,0 +1,59 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_PAGE_KEYS_KEY_COMMANDS_H_
++#define CHROME_BROWSER_STAINLESS_PAGE_KEYS_KEY_COMMANDS_H_
++
++#include <string>
++
++namespace stainless_page_keys {
++
++enum class KeyCommand {
++  // Not a key of ours.
++  kNone,
++  // The start of a command with more keys.
++  kMore,
++  kScrollDown,
++  kScrollUp,
++  kScrollLeft,
++  kScrollRight,
++  kHalfPageDown,
++  kHalfPageUp,
++  kTop,
++  kBottom,
++  kBack,
++  kForward,
++  kReload,
++  kPreviousTab,
++  kNextTab,
++  kNewTab,
++  kCloseTab,
++  kReopenTab,
++  kFind,
++  kFindNext,
++  kFindPrevious,
++  kAddressBar,
++  kCopyAddress,
++  kFollowLink,
++  kFollowLinkInNewTab,
++  kKeysToPage,
++};
++
++// Finds the command for the keys that the user presses one after the other, as
++// in Vim.
++class KeyCommands {
++ public:
++  KeyCommands();
++  KeyCommands(const KeyCommands&) = delete;
++  KeyCommands& operator=(const KeyCommands&) = delete;
++  ~KeyCommands();
++
++  KeyCommand Press(char16_t key);
++  void Reset() { typed_.clear(); }
++
++ private:
++  std::u16string typed_;
++};
++
++}  // namespace stainless_page_keys
++
++#endif  // CHROME_BROWSER_STAINLESS_PAGE_KEYS_KEY_COMMANDS_H_
+diff --git a/chrome/browser/stainless_page_keys/key_commands_unittest.cc b/chrome/browser/stainless_page_keys/key_commands_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..23cf75e8fc6c92f4cecc9f6b44d41cb252f20ff0
+--- /dev/null
++++ b/chrome/browser/stainless_page_keys/key_commands_unittest.cc
+@@ -0,0 +1,42 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_page_keys/key_commands.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_page_keys {
++namespace {
++
++TEST(StainlessKeyCommandsTest, FindsCommands) {
++  KeyCommands keys;
++  EXPECT_EQ(KeyCommand::kScrollDown, keys.Press('j'));
++  EXPECT_EQ(KeyCommand::kPreviousTab, keys.Press('J'));
++  EXPECT_EQ(KeyCommand::kBottom, keys.Press('G'));
++  EXPECT_EQ(KeyCommand::kNone, keys.Press('q'));
++  EXPECT_EQ(KeyCommand::kNone, keys.Press(' '));
++  EXPECT_EQ(KeyCommand::kNone, keys.Press(0));
++}
++
++TEST(StainlessKeyCommandsTest, WaitsForTheSecondKey) {
++  KeyCommands keys;
++  EXPECT_EQ(KeyCommand::kMore, keys.Press('g'));
++  EXPECT_EQ(KeyCommand::kTop, keys.Press('g'));
++  EXPECT_EQ(KeyCommand::kMore, keys.Press('g'));
++  EXPECT_EQ(KeyCommand::kNextTab, keys.Press('t'));
++  EXPECT_EQ(KeyCommand::kNewTab, keys.Press('t'));
++}
++
++TEST(StainlessKeyCommandsTest, StartsAgainAfterAWrongSecondKey) {
++  KeyCommands keys;
++  EXPECT_EQ(KeyCommand::kMore, keys.Press('y'));
++  EXPECT_EQ(KeyCommand::kScrollDown, keys.Press('j'));
++  EXPECT_EQ(KeyCommand::kMore, keys.Press('y'));
++  EXPECT_EQ(KeyCommand::kMore, keys.Press('g'));
++  EXPECT_EQ(KeyCommand::kNone, keys.Press('q'));
++  EXPECT_EQ(KeyCommand::kMore, keys.Press('g'));
++  keys.Reset();
++  EXPECT_EQ(KeyCommand::kMore, keys.Press('g'));
++}
++
++}  // namespace
++}  // namespace stainless_page_keys
+diff --git a/chrome/browser/stainless_page_keys/page_keys.cc b/chrome/browser/stainless_page_keys/page_keys.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ebca479a21f1da20c910951f4d093f70ad38bd9
+--- /dev/null
++++ b/chrome/browser/stainless_page_keys/page_keys.cc
+@@ -0,0 +1,240 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_page_keys/page_keys.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "components/input/native_web_keyboard_event.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "third_party/blink/public/common/input/web_input_event.h"
++#include "ui/events/keycodes/dom/dom_key.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++
++namespace stainless_page_keys {
++namespace {
++
++using blink::WebInputEvent;
++
++bool HasShortcutModifier(const input::NativeWebKeyboardEvent& event) {
++  return event.GetModifiers() &
++         (WebInputEvent::kControlKey | WebInputEvent::kMetaKey);
++}
++
++}  // namespace
++
++PageKeys::PageKeys(content::WebContents* contents)
++    : content::WebContentsObserver(contents),
++      content::WebContentsUserData<PageKeys>(*contents) {}
++
++PageKeys::~PageKeys() = default;
++
++// static
++bool PageKeys::HandleBeforePage(content::WebContents& contents,
++                                const input::NativeWebKeyboardEvent& event) {
++  PageKeys* const keys = FromWebContents(&contents);
++  if (!keys || keys->mode_ == Mode::kCommands ||
++      event.GetType() != WebInputEvent::Type::kRawKeyDown) {
++    return false;
++  }
++  const bool escape = event.windows_key_code == ui::VKEY_ESCAPE;
++  if (keys->mode_ == Mode::kPage) {
++    if (escape) {
++      keys->mode_ = Mode::kCommands;
++    }
++    return escape;
++  }
++
++  content::RenderFrameHost* const frame = contents.GetPrimaryMainFrame();
++  if (escape || HasShortcutModifier(event)) {
++    keys->mode_ = Mode::kCommands;
++    keys->RunScript(frame, HideLabelsScript(), base::DoNothing());
++    return escape;
++  }
++  const ui::DomKey key(event.dom_key);
++  const bool back = event.windows_key_code == ui::VKEY_BACK;
++  if (back || (key.IsCharacter() && key.ToCharacter() < 0x80)) {
++    keys->RunScript(
++        frame,
++        TypeLabelScript(back ? 0 : static_cast<char16_t>(key.ToCharacter())),
++        base::BindOnce(&PageKeys::OnLabels, keys->weak_factory_.GetWeakPtr()));
++  }
++  return true;
++}
++
++// static
++bool PageKeys::HandleAfterPage(BrowserWindowInterface& window,
++                               content::WebContents& contents,
++                               const input::NativeWebKeyboardEvent& event) {
++  if (HasShortcutModifier(event) ||
++      (window.GetType() != BrowserWindowInterface::Type::TYPE_NORMAL &&
++       window.GetType() != BrowserWindowInterface::Type::TYPE_POPUP) ||
++      !window.GetProfile()->GetPrefs()->GetBoolean(prefs::kStainlessPageKeys)) {
++    return false;
++  }
++  CreateForWebContents(&contents);
++  PageKeys& keys = *FromWebContents(&contents);
++  if (keys.mode_ != Mode::kCommands) {
++    return false;
++  }
++  if (event.GetType() == WebInputEvent::Type::kRawKeyDown &&
++      event.windows_key_code == ui::VKEY_ESCAPE) {
++    keys.keys_.Reset();
++    if (!contents.IsFocusedElementEditable()) {
++      return false;
++    }
++    keys.RunScript(contents.GetFocusedFrame(), LeaveFieldScript(),
++                   base::DoNothing());
++    return true;
++  }
++  // Has the character for the keyboard layout. A text field takes it.
++  if (event.GetType() != WebInputEvent::Type::kChar ||
++      contents.IsFocusedElementEditable()) {
++    return false;
++  }
++  return keys.Run(window, keys.keys_.Press(event.text[0]),
++                  event.GetModifiers() & WebInputEvent::kIsAutoRepeat);
++}
++
++void PageKeys::PrimaryPageChanged(content::Page& page) {
++  mode_ = Mode::kCommands;
++  keys_.Reset();
++  weak_factory_.InvalidateWeakPtrs();
++}
++
++bool PageKeys::Run(BrowserWindowInterface& window,
++                   KeyCommand command,
++                   bool repeats) {
++  const auto execute = [&window](int id) {
++    chrome::ExecuteCommand(&window, id);
++    return true;
++  };
++  switch (command) {
++    case KeyCommand::kNone:
++      return false;
++    case KeyCommand::kMore:
++      return true;
++    case KeyCommand::kScrollDown:
++      Scroll(0, 1, ScrollBy::kStep, repeats);
++      return true;
++    case KeyCommand::kScrollUp:
++      Scroll(0, -1, ScrollBy::kStep, repeats);
++      return true;
++    case KeyCommand::kScrollLeft:
++      Scroll(-1, 0, ScrollBy::kStep, repeats);
++      return true;
++    case KeyCommand::kScrollRight:
++      Scroll(1, 0, ScrollBy::kStep, repeats);
++      return true;
++    case KeyCommand::kHalfPageDown:
++      Scroll(0, 1, ScrollBy::kHalfPage, repeats);
++      return true;
++    case KeyCommand::kHalfPageUp:
++      Scroll(0, -1, ScrollBy::kHalfPage, repeats);
++      return true;
++    case KeyCommand::kTop:
++      Scroll(0, -1, ScrollBy::kToEnd, repeats);
++      return true;
++    case KeyCommand::kBottom:
++      Scroll(0, 1, ScrollBy::kToEnd, repeats);
++      return true;
++    case KeyCommand::kFollowLink:
++      ShowLabels(/*in_new_tab=*/false);
++      return true;
++    case KeyCommand::kFollowLinkInNewTab:
++      ShowLabels(/*in_new_tab=*/true);
++      return true;
++    case KeyCommand::kKeysToPage:
++      mode_ = Mode::kPage;
++      return true;
++    case KeyCommand::kBack:
++      return execute(IDC_BACK);
++    case KeyCommand::kForward:
++      return execute(IDC_FORWARD);
++    case KeyCommand::kReload:
++      return execute(IDC_RELOAD);
++    case KeyCommand::kPreviousTab:
++      return execute(IDC_SELECT_PREVIOUS_TAB);
++    case KeyCommand::kNextTab:
++      return execute(IDC_SELECT_NEXT_TAB);
++    case KeyCommand::kNewTab:
++      return execute(IDC_NEW_TAB);
++    case KeyCommand::kCloseTab:
++      return execute(IDC_CLOSE_TAB);
++    case KeyCommand::kReopenTab:
++      return execute(IDC_RESTORE_TAB);
++    case KeyCommand::kFind:
++      return execute(IDC_FIND);
++    case KeyCommand::kFindNext:
++      return execute(IDC_FIND_NEXT);
++    case KeyCommand::kFindPrevious:
++      return execute(IDC_FIND_PREVIOUS);
++    case KeyCommand::kAddressBar:
++      return execute(IDC_FOCUS_LOCATION);
++    case KeyCommand::kCopyAddress:
++      return execute(IDC_COPY_URL);
++  }
++}
++
++void PageKeys::Scroll(int x, int y, ScrollBy by, bool repeats) {
++  // Repeated smooth scrolling would start over each time.
++  const std::u16string script = ScrollScript(x, y, by, /*smooth=*/!repeats);
++  content::RenderFrameHost* const main = web_contents()->GetPrimaryMainFrame();
++  content::RenderFrameHost* const focused = web_contents()->GetFocusedFrame();
++  if (!focused || focused == main) {
++    RunScript(main, script, base::DoNothing());
++    return;
++  }
++  RunScript(focused, script,
++            base::BindOnce(
++                [](base::WeakPtr<PageKeys> keys, const std::u16string& script,
++                   bool scrolled) {
++                  if (keys && !scrolled) {
++                    keys->RunScript(keys->web_contents()->GetPrimaryMainFrame(),
++                                    script, base::DoNothing());
++                  }
++                },
++                weak_factory_.GetWeakPtr(), script));
++}
++
++void PageKeys::ShowLabels(bool in_new_tab) {
++  mode_ = Mode::kLabels;
++  RunScript(web_contents()->GetPrimaryMainFrame(), ShowLabelsScript(in_new_tab),
++            base::BindOnce(&PageKeys::OnLabels, weak_factory_.GetWeakPtr()));
++}
++
++void PageKeys::RunScript(content::RenderFrameHost* frame,
++                         const std::u16string& script,
++                         Answer answer) {
++  if (!frame || !frame->IsRenderFrameLive()) {
++    std::move(answer).Run(false);
++    return;
++  }
++  frame->ExecuteJavaScriptInIsolatedWorld(
++      script,
++      base::BindOnce(
++          [](Answer answer, base::Value value) {
++            std::move(answer).Run(value.GetIfBool().value_or(false));
++          },
++          std::move(answer)),
++      ISOLATED_WORLD_ID_CHROME_INTERNAL);
++}
++
++void PageKeys::OnLabels(bool waiting) {
++  if (!waiting && mode_ == Mode::kLabels) {
++    mode_ = Mode::kCommands;
++  }
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(PageKeys);
++
++}  // namespace stainless_page_keys
+diff --git a/chrome/browser/stainless_page_keys/page_keys.h b/chrome/browser/stainless_page_keys/page_keys.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fdc6d223bfc4775f49f5f7b76905da2d8c820d4
+--- /dev/null
++++ b/chrome/browser/stainless_page_keys/page_keys.h
+@@ -0,0 +1,74 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_PAGE_KEYS_PAGE_KEYS_H_
++#define CHROME_BROWSER_STAINLESS_PAGE_KEYS_PAGE_KEYS_H_
++
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_page_keys/key_commands.h"
++#include "chrome/browser/stainless_page_keys/page_scripts.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++
++class BrowserWindowInterface;
++
++namespace content {
++class RenderFrameHost;
++}
++
++namespace input {
++struct NativeWebKeyboardEvent;
++}
++
++namespace stainless_page_keys {
++
++// Scrolls, follows links and changes tabs with single keys, as in Vim. Off
++// unless the user turns it on.
++class PageKeys : public content::WebContentsObserver,
++                 public content::WebContentsUserData<PageKeys> {
++ public:
++  PageKeys(const PageKeys&) = delete;
++  PageKeys& operator=(const PageKeys&) = delete;
++  ~PageKeys() override;
++
++  // Return whether the key was for the browser. The page gets a key first,
++  // except while links have labels.
++  static bool HandleBeforePage(content::WebContents& contents,
++                               const input::NativeWebKeyboardEvent& event);
++  static bool HandleAfterPage(BrowserWindowInterface& window,
++                              content::WebContents& contents,
++                              const input::NativeWebKeyboardEvent& event);
++
++  // content::WebContentsObserver:
++  void PrimaryPageChanged(content::Page& page) override;
++
++ private:
++  friend class content::WebContentsUserData<PageKeys>;
++  using Answer = base::OnceCallback<void(bool)>;
++
++  enum class Mode { kCommands, kLabels, kPage };
++
++  explicit PageKeys(content::WebContents* contents);
++
++  // Runs the command and says whether there was one. The tab may be gone then.
++  bool Run(BrowserWindowInterface& window, KeyCommand command, bool repeats);
++  void Scroll(int x, int y, ScrollBy by, bool repeats);
++  void ShowLabels(bool in_new_tab);
++  void RunScript(content::RenderFrameHost* frame,
++                 const std::u16string& script,
++                 Answer answer);
++  void OnLabels(bool waiting);
++
++  KeyCommands keys_;
++  Mode mode_ = Mode::kCommands;
++  base::WeakPtrFactory<PageKeys> weak_factory_{this};
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++}  // namespace stainless_page_keys
++
++#endif  // CHROME_BROWSER_STAINLESS_PAGE_KEYS_PAGE_KEYS_H_
+diff --git a/chrome/browser/stainless_page_keys/page_scripts.cc b/chrome/browser/stainless_page_keys/page_scripts.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a3fe7f0db00161688bf8ed276e30d671621b281
+--- /dev/null
++++ b/chrome/browser/stainless_page_keys/page_scripts.cc
+@@ -0,0 +1,224 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_page_keys/page_scripts.h"
++
++#include <string_view>
++#include <utility>
++
++#include "base/check.h"
++#include "base/json/json_writer.h"
++#include "base/strings/strcat.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++
++namespace stainless_page_keys {
++namespace {
++
++constexpr std::string_view kScroll = R"js((x, y, by, smooth) => {
++  const root = document.scrollingElement;
++  if (!root) return false;
++  const parentOf = element =>
++      element.parentElement || element.getRootNode().host;
++  const canScroll = element => {
++    const style = getComputedStyle(element);
++    const overflow = y ? style.overflowY : style.overflowX;
++    const more = y ? element.scrollHeight - element.clientHeight :
++                     element.scrollWidth - element.clientWidth;
++    return more > 1 && (element === root ? overflow !== 'hidden' :
++                                           /auto|scroll/.test(overflow));
++  };
++  const find = element => {
++    while (element && !canScroll(element)) element = parentOf(element);
++    return element;
++  };
++  const target = find(document.activeElement) ||
++      find(document.elementFromPoint(innerWidth / 2, innerHeight / 2)) ||
++      find(root);
++  if (!target) return false;
++  const size = y ? target.clientHeight : target.clientWidth;
++  const amount = by === 'step' ? 60 : by === 'half' ? size / 2 :
++      y ? target.scrollHeight : target.scrollWidth;
++  if (matchMedia('(prefers-reduced-motion: reduce)').matches) smooth = false;
++  target.scrollBy({left: x * amount, top: y * amount,
++                   behavior: smooth ? 'smooth' : 'instant'});
++  return true;
++})js";
++
++constexpr std::string_view kLabels = R"js((action, argument) => {
++  const letters = 'sadfjklewcmpgh';
++  const name = 'stainlessPageKeyLabels';
++  const state = globalThis[name];
++  const hide = () => {
++    globalThis[name]?.close();
++    delete globalThis[name];
++  };
++
++  if (action === 'hide') {
++    hide();
++    return false;
++  }
++
++  if (action === 'type') {
++    if (!state) return false;
++    state.typed = argument ? state.typed + argument.toLowerCase() :
++                             state.typed.slice(0, -1);
++    const left = state.labels.filter(item => {
++      const fits = item.text.startsWith(state.typed);
++      item.view.hidden = !fits;
++      item.view.firstChild.textContent = item.text.slice(0, state.typed.length);
++      item.view.lastChild.textContent = item.text.slice(state.typed.length);
++      return fits;
++    });
++    if (left.length && left[0].text !== state.typed) return true;
++    hide();
++    const element = left[0]?.element;
++    if (!element?.isConnected) return false;
++    if (element.matches('textarea, select, [contenteditable], ' +
++                        'input:not([type=button], [type=submit], ' +
++                        '[type=reset], [type=checkbox], [type=radio], ' +
++                        '[type=image], [type=file], [type=color])')) {
++      element.focus();
++      return false;
++    }
++    const box = element.getBoundingClientRect();
++    for (const type of ['pointerover', 'mouseover', 'pointerdown', 'mousedown',
++                        'pointerup', 'mouseup', 'click']) {
++      const Kind = type.startsWith('pointer') ? PointerEvent : MouseEvent;
++      element.dispatchEvent(new Kind(type, {
++        bubbles: true, cancelable: true, composed: true, view: window,
++        detail: type === 'click' ? 1 : 0, metaKey: state.inNewTab,
++        clientX: box.x + box.width / 2, clientY: box.y + box.height / 2,
++      }));
++    }
++    return false;
++  }
++
++  hide();
++  const selector = 'a[href], button, input:not([type=hidden]), select, ' +
++      'textarea, summary, area[href], [contenteditable=""], ' +
++      '[contenteditable=true], [onclick], [role=button], [role=link], ' +
++      '[role=tab], [role=menuitem], [role=checkbox], [role=radio], ' +
++      '[role=switch], [role=option], [tabindex]:not([tabindex^="-"])';
++  const found = [];
++  const search = root => {
++    for (const element of root.querySelectorAll('*')) {
++      if (found.length === 1000) return;
++      if (element.shadowRoot) search(element.shadowRoot);
++      if (!element.matches(selector) || element.disabled) continue;
++      const box = [...element.getClientRects()].find(rect =>
++          rect.width > 2 && rect.height > 2 && rect.bottom > 0 &&
++          rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth);
++      if (!box || !element.checkVisibility({visibilityProperty: true})) {
++        continue;
++      }
++      // Something else may be on top of it.
++      const at = (x, y) => {
++        const top = element.getRootNode().elementFromPoint(
++            Math.min(Math.max(x, 0), innerWidth - 1),
++            Math.min(Math.max(y, 0), innerHeight - 1));
++        return top && (element.contains(top) || top.contains(element) ||
++                       top.shadowRoot?.contains(element));
++      };
++      if (at(box.x + box.width / 2, box.y + box.height / 2) ||
++          at(box.x + 2, box.y + 2)) {
++        found.push({element, box});
++      }
++    }
++  };
++  search(document);
++  if (!found.length) return false;
++
++  let length = 1;
++  while (letters.length ** length < found.length) length++;
++  const host = document.createElement('div');
++  host.setAttribute('aria-hidden', 'true');
++  // Above open dialogs too.
++  host.popover = 'manual';
++  const shadow = host.attachShadow({mode: 'closed'});
++  // Unlike a style element, this works whatever the policy of the page is.
++  const sheet = new CSSStyleSheet();
++  sheet.replaceSync(`
++    :host {
++      all: initial !important; position: fixed !important;
++      inset: 0 !important; width: auto !important; height: auto !important;
++      display: block !important; overflow: hidden !important;
++      pointer-events: none !important; background: none !important;
++    }
++    span {
++      position: absolute; padding: 1px 5px; border-radius: 6px;
++      font: 600 12px/16px system-ui; color: #fff; text-transform: uppercase;
++      background: rgb(24 27 34 / .92); border: 1px solid rgb(255 255 255 / .35);
++      box-shadow: 0 2px 8px rgb(0 0 0 / .4);
++    }
++    span[hidden] { display: none; }
++    i { font-style: normal; opacity: .45; }`);
++  shadow.adoptedStyleSheets = [sheet];
++  const labels = found.map(({element, box}, index) => {
++    let text = '';
++    for (let i = 0; i < length; i++) {
++      text = letters[index % letters.length] + text;
++      index = Math.floor(index / letters.length);
++    }
++    const view = document.createElement('span');
++    const rest = document.createElement('b');
++    rest.textContent = text;
++    view.append(document.createElement('i'), rest);
++    view.style.left = Math.max(box.x, 0) + 'px';
++    view.style.top = Math.max(box.y, 0) + 'px';
++    shadow.append(view);
++    return {element, text, view};
++  });
++  document.documentElement.append(host);
++  host.showPopover();
++  // The labels don't move with the page.
++  const stop = new AbortController();
++  for (const type of ['scroll', 'resize', 'mousedown']) {
++    addEventListener(type, hide,
++                     {capture: true, passive: true, signal: stop.signal});
++  }
++  globalThis[name] = {
++    labels, typed: '', inNewTab: argument,
++    close: () => {
++      stop.abort();
++      host.remove();
++    },
++  };
++  return true;
++})js";
++
++template <typename... Arguments>
++std::u16string Call(std::string_view function, Arguments... arguments) {
++  base::ListValue list;
++  (list.Append(arguments), ...);
++  const auto json = base::WriteJson(base::Value(std::move(list)));
++  CHECK(json);
++  return base::UTF8ToUTF16(base::StrCat({"(", function, ")(...", *json, ")"}));
++}
++
++}  // namespace
++
++std::u16string ScrollScript(int x, int y, ScrollBy by, bool smooth) {
++  return Call(kScroll, x, y,
++              by == ScrollBy::kStep       ? "step"
++              : by == ScrollBy::kHalfPage ? "half"
++                                          : "end",
++              smooth);
++}
++
++std::u16string ShowLabelsScript(bool in_new_tab) {
++  return Call(kLabels, "show", in_new_tab);
++}
++
++std::u16string TypeLabelScript(char16_t key) {
++  return Call(kLabels, "type", key ? std::u16string(1, key) : std::u16string());
++}
++
++std::u16string HideLabelsScript() {
++  return Call(kLabels, "hide");
++}
++
++std::u16string LeaveFieldScript() {
++  return u"document.activeElement?.blur()";
++}
++
++}  // namespace stainless_page_keys
+diff --git a/chrome/browser/stainless_page_keys/page_scripts.h b/chrome/browser/stainless_page_keys/page_scripts.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..231b0c690b05caa8c15ce1d26e6abce5d289eb9e
+--- /dev/null
++++ b/chrome/browser/stainless_page_keys/page_scripts.h
+@@ -0,0 +1,33 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_PAGE_KEYS_PAGE_SCRIPTS_H_
++#define CHROME_BROWSER_STAINLESS_PAGE_KEYS_PAGE_SCRIPTS_H_
++
++#include <string>
++
++namespace stainless_page_keys {
++
++// Scripts for an isolated world: the page can't see or change them.
++
++enum class ScrollBy { kStep, kHalfPage, kToEnd };
++
++// `x` and `y` are the direction: -1, 0 or 1. The answer is whether there was
++// something to scroll.
++std::u16string ScrollScript(int x, int y, ScrollBy by, bool smooth);
++
++// Puts a label on everything in sight that can be clicked. The answer is
++// whether there are labels.
++std::u16string ShowLabelsScript(bool in_new_tab);
++
++// Clicks what has the label, once it is complete. An empty key takes the last
++// one back. The answer is whether the labels still wait for a key.
++std::u16string TypeLabelScript(char16_t key);
++
++std::u16string HideLabelsScript();
++
++// Takes the focus out of a text field.
++std::u16string LeaveFieldScript();
++
++}  // namespace stainless_page_keys
++
++#endif  // CHROME_BROWSER_STAINLESS_PAGE_KEYS_PAGE_SCRIPTS_H_
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
+index 7dbf9fb2fdb74c29b8f149ab7c7bbc098d95a371..c04ac9fa8da604506d9126c3485226e584deb3db 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
++++ b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
+@@ -25,6 +25,7 @@ if (!is_android) {
+       "//chrome/browser/picture_in_picture",
+       "//chrome/browser/preloading:prefs",
+       "//chrome/browser/search",
++      "//chrome/browser/stainless_page_keys",
+       "//chrome/browser/ui:browser_command_controller",
+       "//chrome/browser/ui:browser_commands",
+       "//chrome/browser/ui:browser_tabstrip",
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+index 5b0f5bb4ff93ed05ab2aab86fb3f9bfe199d881d..819138817ff8563319268d8061f61fe3986fed6b 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/repost_form_warning_controller.h"
+ #include "chrome/browser/search/search.h"
+ #include "chrome/browser/sessions/session_tab_helper_factory.h"
++#include "chrome/browser/stainless_page_keys/page_keys.h"
+ #include "chrome/browser/ui/blocked_content/chrome_popup_navigation_delegate.h"
+ #include "chrome/browser/ui/blocked_content/framebust_block_tab_helper.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
+@@ -392,6 +393,9 @@ BrowserWebContentsDelegate::PreHandleKeyboardEvent(
+   if (exclusive_access_manager_->HandleUserKeyEvent(event)) {
+     return content::KeyboardEventProcessingResult::HANDLED;
+   }
++  if (stainless_page_keys::PageKeys::HandleBeforePage(*source, event)) {
++    return content::KeyboardEventProcessingResult::HANDLED;
++  }
+ 
+   return window_->PreHandleKeyboardEvent(event);
+ }
+@@ -402,6 +406,8 @@ bool BrowserWebContentsDelegate::HandleKeyboardEvent(
+   DevToolsWindow* devtools_window =
+       DevToolsWindow::GetInstanceForInspectedWebContents(source);
+   return (devtools_window && devtools_window->ForwardKeyboardEvent(event)) ||
++         stainless_page_keys::PageKeys::HandleAfterPage(*browser_, *source,
++                                                        event) ||
+          window_->HandleKeyboardEvent(event);
+ }
+ 
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index 843202a06f404b5072c218e3b8a49bbf435d1250..ac688f8aa2fdf1a0965df038fe9a55207c6abce6 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -288,6 +288,8 @@ void AddA11yStrings(content::WebUIDataSource* html_source) {
+        IDS_SETTINGS_ACCESSIBLE_IMAGE_LABELS_SUBTITLE},
+       {"settingsSliderRoleDescription",
+        IDS_SETTINGS_SLIDER_MIN_MAX_ARIA_ROLE_DESCRIPTION},
++      {"stainlessPageKeys", IDS_STAINLESS_PAGE_KEYS},
++      {"stainlessPageKeysDetails", IDS_STAINLESS_PAGE_KEYS_DETAILS},
+       {"caretBrowsingTitle", IDS_SETTINGS_ENABLE_CARET_BROWSING_TITLE},
+       {"caretBrowsingSubtitle", IDS_SETTINGS_ENABLE_CARET_BROWSING_SUBTITLE},
+ #if BUILDFLAG(IS_CHROMEOS)
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index f0ccd09b34c118f30dcbfe649856647916073c20..7f3c8c4b425ccc3defa43251f8642a4905063a79 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -25,6 +25,9 @@ inline constexpr char kStainlessBackgroundTabMemoryLimit[] =
+ inline constexpr char kStainlessTabSleepMinutes[] =
+     "stainless.resources.tab_sleep_minutes";
+ 
++// Whether single keys scroll, follow links and change tabs, as in Vim.
++inline constexpr char kStainlessPageKeys[] = "stainless.page_keys";
++
+ // Profile, unsynced. When true, new tabs open Stainless's own page instead of
+ // the search engine's.
+ inline constexpr char kStainlessNewTabPage[] = "stainless.new_tab.own_page";
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index c9c8e0236cf22517bd3b2aaf7203d123af24e228..0bb3d484a1542fae7a4e0983a1b1cea4b4e74eb8 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1473,6 +1473,7 @@ if (!is_android) {
+         "//chrome/utility:stainless_unit_tests",
+         "//chrome/browser/stainless_new_tab:unit_tests",
+         "//chrome/browser/stainless_resources:controls_unit_tests",
++        "//chrome/browser/stainless_page_keys:unit_tests",
+         "//chrome/browser/stainless_screen_privacy:profile_unit_tests",
+         "//chrome/browser/stainless_tab_tree:unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
