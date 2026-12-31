@@ -205,6 +205,8 @@ Open for the current source:
   rest but open windows.
 - Moving a tab to Incognito and back from its menu. When it is offered has unit tests, and the native browser test for what goes along
   compiles.
+- Tree tabs in a real window: the steps, folding, dragging and the menu. The tree itself has unit tests, and the native browser test
+  compiles.
 - Importing from a real browser, and from a bookmarks file. The smoke imports from a made-up Chrome profile. The page test for the
   dialog was updated but not run, because it opens a window.
 - Hiding private details on the screen: in a real window, and with a real screen share. The rules, suggestions and window titles have

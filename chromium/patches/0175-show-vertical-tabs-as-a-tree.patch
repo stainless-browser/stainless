@@ -1,0 +1,1759 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 9a78c7fa0d8afa6da7747dc9314f856be2b4af2d..c35cff9b05499d797328552d5f1d3b28eb6f82a8 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4125,6 +4125,21 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_VAULT_LOCK_MENU" desc="Locks the encrypted vault." translateable="false">
+         Lock Vault
+       </message>
++      <message name="IDS_STAINLESS_TAB_HIDE_TABS_UNDER" desc="Tab menu item that hides the tabs in the tree under this one." translateable="false">
++        Hide Tabs Under This One
++      </message>
++      <message name="IDS_STAINLESS_TAB_SHOW_TABS_UNDER" desc="Tab menu item that shows the tabs in the tree under this one again." translateable="false">
++        Show Tabs Under This One
++      </message>
++      <message name="IDS_STAINLESS_TAB_CLOSE_TABS_UNDER" desc="Tab menu item that closes the tabs in the tree under this one." translateable="false">
++        Close Tabs Under This One
++      </message>
++      <message name="IDS_STAINLESS_TAB_WITH_HIDDEN_TABS" desc="Title of a tab that hides other tabs in the tree under it." translateable="false">
++        (+<ph name="COUNT">$1<ex>3</ex></ph>) <ph name="TITLE">$2<ex>News</ex></ph>
++      </message>
++      <message name="IDS_STAINLESS_TAB_TREE" desc="Setting to show the tabs that a page opened under its own tab." translateable="false">
++        Show tabs that a page opened under its tab
++      </message>
+       <message name="IDS_STAINLESS_IMPORT_PREVIEW" desc="Button that shows what there is to import from another browser." translateable="false">
+         Preview
+       </message>
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index 5955caceb792465b8aa5cfbf7e5c52a20000bcda..7c314673900dfcd69c9858a5fa6fc21bcd40a8f4 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -285,6 +285,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+       settings_api::PrefType::kDictionary;
+   (*s_allowlist)[::prefs::kVerticalTabsEnabled] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kStainlessTabTree] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kVerticalTabsExpandOnHoverEnabled] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kTabSearchPinnedToTabstrip] =
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+index b8815e9c5488c03af7fce1761f0e5ff2614eba1e..c92dca91e4f3f539acb04e310dca55483e903d12 100644
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -193,6 +193,10 @@ export function getHtml(this: SettingsAppearancePageElement) {
+         </settings-toggle-button>
+       ` : ''}
+ 
++      <settings-toggle-button id="stainlessTabTree"
++          pref-key="stainless.tabs.tree" label="$i18n{stainlessTabTree}">
++      </settings-toggle-button>
++
+       ${this.showEverythingMenuToggle_() ? html`
+         <settings-toggle-button id="showEverythingMenuButton"
+             pref-key="everything_menu.pinned_to_tabstrip"
+diff --git a/chrome/browser/sessions/BUILD.gn b/chrome/browser/sessions/BUILD.gn
+index 497dbac5de72d7d97a9dd6b20f539571426c4211..23e070f280fcf026197d7346634b54848f8e4c6f 100644
+--- a/chrome/browser/sessions/BUILD.gn
++++ b/chrome/browser/sessions/BUILD.gn
+@@ -140,6 +140,7 @@ source_set("impl") {
+ 
+     deps += [
+       "//chrome/browser/stainless_incognito:prefs",
++      "//chrome/browser/stainless_tab_tree:place",
+       "//chrome/browser:after_startup_task_utils",
+       "//chrome/browser/content_settings:content_settings_factory",
+       "//chrome/browser/devtools",
+diff --git a/chrome/browser/sessions/session_service.cc b/chrome/browser/sessions/session_service.cc
+index 57c0b3260543bb5d1b611315061437aabb98bc92..12254e289a32c5eeb52f624ab34c90c3873052f8 100644
+--- a/chrome/browser/sessions/session_service.cc
++++ b/chrome/browser/sessions/session_service.cc
+@@ -37,6 +37,7 @@
+ #include "chrome/browser/sessions/session_service_log.h"
+ #include "chrome/browser/sessions/session_service_utils.h"
+ #include "chrome/browser/sessions/tab_restore_service_factory.h"
++#include "chrome/browser/stainless_tab_tree/tab_place.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/stainless_incognito/always_incognito.h"
+ #include "chrome/browser/ui/browser_init_state.h"
+@@ -705,6 +706,13 @@ void SessionService::BuildCommandsForTab(
+     command_storage_manager()->AppendRebuildCommand(
+         sessions::CreateSplitTabCommand(session_id, std::move(split)));
+   }
++
++  if (const auto* const place = StainlessTabPlace::FromWebContents(tab)) {
++    command_storage_manager()->AppendRebuildCommand(
++        sessions::CreateAddTabExtraDataCommand(
++            session_id, StainlessTabPlace::kSessionKey,
++            place->ToSessionData()));
++  }
+ }
+ 
+ void SessionService::ScheduleResetCommands() {
+diff --git a/chrome/browser/stainless_tab_tree/BUILD.gn b/chrome/browser/stainless_tab_tree/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..313ffaa0f50253f790526b35f5afc5fc3ee379ea
+--- /dev/null
++++ b/chrome/browser/stainless_tab_tree/BUILD.gn
+@@ -0,0 +1,31 @@
++# Copyright 2026 Synctune Open
++
++source_set("place") {
++  sources = [
++    "tab_place.cc",
++    "tab_place.h",
++  ]
++  public_deps = [
++    "//base",
++    "//content/public/browser",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "tab_tree_unittest.cc" ]
++  deps = [
++    ":place",
++    "//base",
++    "//base/test:test_support",
++    "//chrome/browser/ui/tabs:tab_strip",
++    "//chrome/browser/ui/tabs:test_support",
++    "//chrome/common:constants",
++    "//chrome/test:test_support",
++    "//components/prefs:test_support",
++    "//components/tabs:public",
++    "//content/test:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/stainless_tab_tree/tab_place.cc b/chrome/browser/stainless_tab_tree/tab_place.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3df06e3f5ce5ac3e9dca6d603144f9b5b0a51c9
+--- /dev/null
++++ b/chrome/browser/stainless_tab_tree/tab_place.cc
+@@ -0,0 +1,57 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_tab_tree/tab_place.h"
++
++#include <string_view>
++
++#include "base/memory/ptr_util.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++
++StainlessTabPlace::StainlessTabPlace(content::WebContents* contents,
++                                     int depth,
++                                     bool folded)
++    : content::WebContentsUserData<StainlessTabPlace>(*contents),
++      depth_(depth),
++      folded_(folded) {}
++
++StainlessTabPlace::~StainlessTabPlace() = default;
++
++// static
++void StainlessTabPlace::Set(content::WebContents* contents,
++                            int depth,
++                            bool folded) {
++  contents->SetUserData(UserDataKey(), base::WrapUnique(new StainlessTabPlace(
++                                           contents, depth, folded)));
++}
++
++// static
++void StainlessTabPlace::Clear(content::WebContents* contents) {
++  contents->RemoveUserData(UserDataKey());
++}
++
++// static
++void StainlessTabPlace::RestoreFromExtraData(
++    content::WebContents* contents,
++    const std::map<std::string, std::string>& extra_data) {
++  const auto it = extra_data.find(kSessionKey);
++  if (it == extra_data.end()) {
++    return;
++  }
++  std::string_view text = it->second;
++  const bool folded = base::EndsWith(text, "f");
++  if (folded) {
++    text.remove_suffix(1);
++  }
++  int depth = 0;
++  if (base::StringToInt(text, &depth) && depth >= 0) {
++    Set(contents, depth, folded);
++  }
++}
++
++std::string StainlessTabPlace::ToSessionData() const {
++  return base::StrCat({base::NumberToString(depth_), folded_ ? "f" : ""});
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(StainlessTabPlace);
+diff --git a/chrome/browser/stainless_tab_tree/tab_place.h b/chrome/browser/stainless_tab_tree/tab_place.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3616c612849d167db1a01b7410c8e6064d61ae34
+--- /dev/null
++++ b/chrome/browser/stainless_tab_tree/tab_place.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_TAB_TREE_TAB_PLACE_H_
++#define CHROME_BROWSER_STAINLESS_TAB_TREE_TAB_PLACE_H_
++
++#include <map>
++#include <string>
++
++#include "content/public/browser/web_contents_user_data.h"
++
++// Where a tab is in the tree of its window. It is kept with the page, for
++// session restore. StainlessTabTree owns the tree.
++class StainlessTabPlace
++    : public content::WebContentsUserData<StainlessTabPlace> {
++ public:
++  static constexpr char kSessionKey[] = "stainless_tab_place";
++
++  ~StainlessTabPlace() override;
++
++  static void Set(content::WebContents* contents, int depth, bool folded);
++  static void Clear(content::WebContents* contents);
++  static void RestoreFromExtraData(
++      content::WebContents* contents,
++      const std::map<std::string, std::string>& extra_data);
++
++  int depth() const { return depth_; }
++  bool folded() const { return folded_; }
++  std::string ToSessionData() const;
++
++ private:
++  friend class content::WebContentsUserData<StainlessTabPlace>;
++
++  StainlessTabPlace(content::WebContents* contents, int depth, bool folded);
++
++  const int depth_;
++  const bool folded_;
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++#endif  // CHROME_BROWSER_STAINLESS_TAB_TREE_TAB_PLACE_H_
+diff --git a/chrome/browser/stainless_tab_tree/tab_tree_unittest.cc b/chrome/browser/stainless_tab_tree/tab_tree_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..daf66761060a4f8f41f3fb486f374c6ef0323104
+--- /dev/null
++++ b/chrome/browser/stainless_tab_tree/tab_tree_unittest.cc
+@@ -0,0 +1,233 @@
++// Copyright 2026 Synctune Open
++
++#include <map>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "chrome/browser/stainless_tab_tree/tab_place.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
++#include "chrome/browser/ui/tabs/tab_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/tabs/test_tab_strip_model_delegate.h"
++#include "chrome/common/pref_names.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/prefs/pref_service.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/test/browser_task_environment.h"
++#include "content/public/test/test_renderer_host.h"
++#include "content/public/test/web_contents_tester.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/unowned_user_data/unowned_user_data_host.h"
++#include "url/gurl.h"
++
++namespace {
++
++class StainlessTabTreeTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    profile_.GetPrefs()->SetBoolean(prefs::kVerticalTabsEnabled, true);
++    profile_.GetPrefs()->SetBoolean(prefs::kStainlessTabTree, true);
++    tree_ = std::make_unique<StainlessTabTree>(
++        host_, &strip_, profile_.GetPrefs(),
++        base::BindRepeating([](int* saved, content::WebContents*) { ++*saved; },
++                            &saved_));
++    Open(ui::PAGE_TRANSITION_TYPED, true);
++  }
++
++  void TearDown() override {
++    tree_.reset();
++    strip_.CloseAllTabs();
++  }
++
++  // Each tab gets the next letter as its name.
++  std::unique_ptr<content::WebContents> CreatePage() {
++    auto page =
++        content::WebContentsTester::CreateTestWebContents(&profile_, nullptr);
++    names_[page.get()] = static_cast<char>('A' + names_.size());
++    return page;
++  }
++
++  void Open(ui::PageTransition transition, bool foreground = false) {
++    auto page = CreatePage();
++    page->GetController().LoadURL(GURL("https://a.test/"), {}, transition, "");
++    strip_.AddWebContents(
++        std::move(page), -1, transition,
++        foreground ? AddTabTypes::ADD_ACTIVE : AddTabTypes::ADD_NONE);
++  }
++
++  void OpenLink(bool foreground = false) {
++    Open(ui::PAGE_TRANSITION_LINK, foreground);
++  }
++
++  tabs::TabHandle At(int index) {
++    return strip_.GetTabAtIndex(index)->GetHandle();
++  }
++
++  // Such as "A B1 C2": the tabs with their depth. "-" is a hidden tab, and
++  // "+1" a tab that hides another one.
++  std::string Tree() {
++    std::vector<std::string> tabs;
++    for (tabs::TabInterface* tab : strip_) {
++      const auto place = tree_->GetPlace(tab->GetHandle());
++      tabs.push_back(base::StrCat(
++          {std::string(1, names_[tab->GetContents()]),
++           place.depth ? base::NumberToString(place.depth) : "",
++           place.hidden ? "-" : "",
++           place.folded_tabs
++               ? base::StrCat({"+", base::NumberToString(place.folded_tabs)})
++               : ""}));
++    }
++    return base::JoinString(tabs, " ");
++  }
++
++  // A with B and D under it, and C under B.
++  void OpenFour() {
++    OpenLink();
++    strip_.ActivateTabAt(1);
++    OpenLink();
++    strip_.ActivateTabAt(0);
++    OpenLink();
++    // Chromium forgets openers when the user changes tabs, so put it last.
++    strip_.MoveWebContentsAt(strip_.GetIndexOfTab(HandleOf('D')), 3, false);
++  }
++
++  tabs::TabHandle HandleOf(char name) {
++    for (tabs::TabInterface* tab : strip_) {
++      if (names_[tab->GetContents()] == name) {
++        return tab->GetHandle();
++      }
++    }
++    return tabs::TabHandle::Null();
++  }
++
++  content::BrowserTaskEnvironment task_environment_;
++  content::RenderViewHostTestEnabler renderers_;
++  tabs::TabModel::PreventFeatureInitializationForTesting no_features_;
++  TestingProfile profile_;
++  TestTabStripModelDelegate delegate_;
++  TabStripModel strip_{&delegate_, &profile_};
++  ui::UnownedUserDataHost host_;
++  std::map<content::WebContents*, char> names_;
++  int saved_ = 0;
++  std::unique_ptr<StainlessTabTree> tree_;
++};
++
++TEST_F(StainlessTabTreeTest, LinksGoUnderTheirPage) {
++  OpenLink();
++  OpenLink();
++  EXPECT_EQ("A B1 C1", Tree());
++  strip_.ActivateTabAt(1);
++  OpenLink(/*foreground=*/true);
++  EXPECT_EQ("A B1 D2 C1", Tree());
++}
++
++TEST_F(StainlessTabTreeTest, NewTabsStartATree) {
++  Open(ui::PAGE_TRANSITION_TYPED, /*foreground=*/true);
++  Open(ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++  EXPECT_EQ("A B C", Tree());
++}
++
++TEST_F(StainlessTabTreeTest, TabsMoveUpWhenTheirPageCloses) {
++  OpenLink();
++  strip_.ActivateTabAt(1);
++  OpenLink();
++  EXPECT_EQ("A B1 C2", Tree());
++  strip_.CloseWebContentsAt(1, TabCloseTypes::CLOSE_NONE);
++  EXPECT_EQ("A C1", Tree());
++  strip_.CloseWebContentsAt(0, TabCloseTypes::CLOSE_NONE);
++  EXPECT_EQ("C", Tree());
++}
++
++TEST_F(StainlessTabTreeTest, AMovedTabTakesTheDepthOfItsNewPlace) {
++  OpenLink();
++  OpenLink();
++  Open(ui::PAGE_TRANSITION_TYPED);
++  EXPECT_EQ("A B1 C1 D", Tree());
++  strip_.MoveWebContentsAt(3, 1, false);
++  EXPECT_EQ("A D1 B1 C1", Tree());
++  strip_.MoveWebContentsAt(0, 3, false);
++  EXPECT_EQ("D B C A", Tree());
++}
++
++TEST_F(StainlessTabTreeTest, PinnedTabsAndGroupsAreApart) {
++  OpenLink();
++  OpenLink();
++  const auto group = strip_.AddToNewGroup({1, 2});
++  EXPECT_EQ("A B C1", Tree());
++  strip_.MoveGroupTo(group, 0);
++  EXPECT_EQ("B C1 A", Tree());
++  strip_.SetTabPinned(2, true);
++  EXPECT_EQ("A B C1", Tree());
++}
++
++TEST_F(StainlessTabTreeTest, FoldsAndUnfolds) {
++  OpenFour();
++  const std::string all = Tree();
++  int changes = 0;
++  auto subscription = tree_->AddCallback(
++      base::BindRepeating([](int* changes) { ++*changes; }, &changes));
++
++  // The active tab stays in sight.
++  strip_.ActivateTabAt(1);
++  tree_->SetFolded(At(0), true);
++  EXPECT_EQ(0, strip_.active_index());
++  EXPECT_EQ(3u, tree_->GetTabsUnder(At(0)).size());
++  EXPECT_EQ(3, tree_->GetPlace(At(0)).folded_tabs);
++  EXPECT_TRUE(tree_->GetPlace(At(2)).hidden);
++  EXPECT_GT(changes, 0);
++
++  strip_.ActivateTabAt(2);
++  EXPECT_EQ(all, Tree());
++}
++
++TEST_F(StainlessTabTreeTest, OffShowsAllTabs) {
++  OpenLink();
++  tree_->SetFolded(At(0), true);
++  EXPECT_EQ("A+1 B1-", Tree());
++  profile_.GetPrefs()->SetBoolean(prefs::kVerticalTabsEnabled, false);
++  EXPECT_EQ("A B", Tree());
++  EXPECT_TRUE(tree_->GetTabsUnder(At(0)).empty());
++}
++
++TEST_F(StainlessTabTreeTest, ComesBackAfterARestart) {
++  OpenLink();
++  tree_->SetFolded(At(0), true);
++  EXPECT_GT(saved_, 0);
++
++  std::vector<std::string> session;
++  for (tabs::TabInterface* tab : strip_) {
++    session.push_back(StainlessTabPlace::FromWebContents(tab->GetContents())
++                          ->ToSessionData());
++  }
++  EXPECT_EQ((std::vector<std::string>{"0f", "1"}), session);
++
++  strip_.CloseAllTabs();
++  names_.clear();
++  // The active tab can come first.
++  for (int index : {1, 0}) {
++    auto page = CreatePage();
++    StainlessTabPlace::RestoreFromExtraData(
++        page.get(), {{StainlessTabPlace::kSessionKey, session[index]}});
++    strip_.InsertWebContentsAt(0, std::move(page), AddTabTypes::ADD_NONE);
++  }
++  EXPECT_EQ("B+1 A1-", Tree());
++}
++
++TEST_F(StainlessTabTreeTest, IgnoresDamagedSessionData) {
++  for (const char* text : {"", "f", "-1", "x", "1x", "99999999999"}) {
++    auto page = CreatePage();
++    StainlessTabPlace::RestoreFromExtraData(
++        page.get(), {{StainlessTabPlace::kSessionKey, text}});
++    EXPECT_FALSE(StainlessTabPlace::FromWebContents(page.get())) << text;
++  }
++}
++
++}  // namespace
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 31a0103b3cad9df0fbadc6d6d85e41d881969e8d..32ce61f7ac337095743579238c930c36652067a1 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -484,6 +484,7 @@ if (!is_android) {
+       "//chrome/browser/glic",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/sessions",
++      "//chrome/browser/stainless_tab_tree:place",
+       "//chrome/browser/ui/browser_window",
+       "//chrome/browser/ui/send_tab_to_self",
+       "//chrome/browser/ui/tabs:tab_enums",
+diff --git a/chrome/browser/ui/browser_tab_strip_model_delegate.cc b/chrome/browser/ui/browser_tab_strip_model_delegate.cc
+index 251f02b9f9b52352a52f763c877b1ba3012f2a17..aac0a1212fc246aeb35731a33d0736a2f9bba323 100644
+--- a/chrome/browser/ui/browser_tab_strip_model_delegate.cc
++++ b/chrome/browser/ui/browser_tab_strip_model_delegate.cc
+@@ -36,6 +36,7 @@
+ #include "chrome/browser/ui/tabs/tab_group_deletion_dialog_controller.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_menu_model_delegate.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/unload_controller.h"
+@@ -372,6 +373,10 @@ void BrowserTabStripModelDelegate::CopyURL(content::WebContents* web_contents) {
+   chrome::CopyURL(browser_, web_contents);
+ }
+ 
++StainlessTabTree* BrowserTabStripModelDelegate::GetTabTree() {
++  return StainlessTabTree::From(browser_);
++}
++
+ bool BrowserTabStripModelDelegate::CanChangeMode(
+     content::WebContents* web_contents) {
+   return IsNormalWindow() &&
+diff --git a/chrome/browser/ui/browser_tab_strip_model_delegate.h b/chrome/browser/ui/browser_tab_strip_model_delegate.h
+index d9449356fbfc31f3e0d278437447faf641a6c83b..2efc420dfb15988c52b08bebc19f34a89c1a6078 100644
+--- a/chrome/browser/ui/browser_tab_strip_model_delegate.h
++++ b/chrome/browser/ui/browser_tab_strip_model_delegate.h
+@@ -81,6 +81,7 @@ class BrowserTabStripModelDelegate : public TabStripModelDelegate {
+   bool SupportsReadLater() override;
+   bool IsForWebApp() override;
+   void CopyURL(content::WebContents* web_contents) override;
++  StainlessTabTree* GetTabTree() override;
+   bool CanChangeMode(content::WebContents* web_contents) override;
+   void ChangeMode(content::WebContents* web_contents) override;
+   void GoBack(content::WebContents* web_contents) override;
+diff --git a/chrome/browser/ui/browser_tabrestore.cc b/chrome/browser/ui/browser_tabrestore.cc
+index 359b914e32c9418943a5ad1ce45cfeaf64b500aa..6a264849eb886e29ab2cc267d91e5930798dc147 100644
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/browser/sessions/session_restore.h"
+ #include "chrome/browser/sessions/session_service_base.h"
+ #include "chrome/browser/sessions/session_service_lookup.h"
++#include "chrome/browser/stainless_tab_tree/tab_place.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_activation_tracker.h"
+@@ -89,6 +90,8 @@ std::unique_ptr<WebContents> CreateRestoredTab(
+   send_tab_to_self::SendTabToSelfActivationTracker::RestoreFromExtraData(
+       web_contents.get(), extra_data);
+ 
++  StainlessTabPlace::RestoreFromExtraData(web_contents.get(), extra_data);
++
+   std::vector<std::unique_ptr<NavigationEntry>> entries =
+       ContentSerializedNavigationBuilder::ToNavigationEntries(
+           navigations, browser->GetProfile());
+diff --git a/chrome/browser/ui/browser_window/internal/BUILD.gn b/chrome/browser/ui/browser_window/internal/BUILD.gn
+index 1168a108e283a53a2894c4203a71629fd01b75ee..59f6d809b369678402ff212b2ca60a717145e0d9 100644
+--- a/chrome/browser/ui/browser_window/internal/BUILD.gn
++++ b/chrome/browser/ui/browser_window/internal/BUILD.gn
+@@ -88,6 +88,7 @@ source_set("internal") {
+       "//chrome/browser/profiles",
+       "//chrome/browser/signin",
+       "//chrome/browser/skills:public",
++      "//chrome/browser/stainless_tab_tree:place",
+       "//chrome/browser/tab_group_sync:factories",
+       "//chrome/browser/ttc/core",
+       "//chrome/browser/ui:browser_actions",
+diff --git a/chrome/browser/ui/browser_window/internal/browser_window_features.cc b/chrome/browser/ui/browser_window/internal/browser_window_features.cc
+index b6230cf12dd581e2a540fa191ce4297f97009595..77a5684a3dab073848b3996ebe5dc3767f152ff5 100644
+--- a/chrome/browser/ui/browser_window/internal/browser_window_features.cc
++++ b/chrome/browser/ui/browser_window/internal/browser_window_features.cc
+@@ -41,9 +41,11 @@
+ #include "chrome/browser/metrics/critical_user_journeys/features.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search_engines/ai_mode_button_service_factory.h"
++#include "chrome/browser/sessions/session_service.h"
+ #include "chrome/browser/sessions/session_service_factory.h"
+ #include "chrome/browser/signin/identity_manager_factory.h"
+ #include "chrome/browser/skills/skills_ui_window_controller.h"
++#include "chrome/browser/stainless_tab_tree/tab_place.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ttc/core/entrypoint_controller.h"
+ #include "chrome/browser/ttc/core/ttc_keyed_service.h"
+@@ -109,6 +111,7 @@
+ #include "chrome/browser/ui/tabs/tab_drag_api/desktop_tab_drag_impl/tab_drag_window_adapter_impl.h"
+ #include "chrome/browser/ui/tabs/tab_drag_api/tab_drag_service_feature.h"
+ #include "chrome/browser/ui/tabs/tab_group_deletion_dialog_controller.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
+ #include "chrome/browser/ui/tabs/tab_group_focus_iph_controller.h"
+ #include "chrome/browser/ui/tabs/tab_list_bridge.h"
+ #include "chrome/browser/ui/tabs/tab_strip_api/controllers/tab_strip_ui_controller_impl.h"
+@@ -208,6 +211,7 @@
+ #include "components/saved_tab_groups/public/features.h"
+ #include "components/search/ntp_features.h"
+ #include "components/search/search.h"
++#include "components/sessions/content/session_tab_helper.h"
+ #include "components/sessions/core/session_id.h"
+ #include "content/public/common/content_constants.h"
+ #include "extensions/buildflags/buildflags.h"
+@@ -664,6 +668,24 @@ void BrowserWindowFeatures::Init(BrowserWindowInterface* browser) {
+                 browser_->GetSessionID(), restored_state_collapsed,
+                 restored_state_uncollapsed_width);
+ 
++    tab_tree_ = GetUserDataFactory().CreateInstance<StainlessTabTree>(
++        *browser, browser->GetUnownedUserDataHost(), tab_strip_model_,
++        profile->GetPrefs(),
++        base::BindRepeating(
++            [](BrowserWindowInterface* window, content::WebContents* contents) {
++              if (SessionService* const service =
++                      SessionServiceFactory::GetForProfile(
++                          window->GetProfile())) {
++                service->AddTabExtraData(
++                    window->GetSessionID(),
++                    sessions::SessionTabHelper::IdForTab(contents),
++                    StainlessTabPlace::kSessionKey,
++                    StainlessTabPlace::FromWebContents(contents)
++                        ->ToSessionData());
++              }
++            },
++            browser));
++
+     // This relies on the vertical tab strip state controller.
+     if (organizer_panel::IsOrganizerPanelFeatureEnabled()) {
+       organizer_panel_controller_ =
+@@ -1230,6 +1252,7 @@ void BrowserWindowFeatures::TearDownPreBrowserWindowDestruction() {
+   tab_strip_focus_announcer_.reset();
+   send_tab_to_self_iph_controller_.reset();
+   vertical_tab_iph_controller_.reset();
++  tab_tree_.reset();
+   ttc_entrypoint_controller_.reset();
+   split_view_iph_controller_.reset();
+   split_tab_highlight_controller_.reset();
+diff --git a/chrome/browser/ui/browser_window/public/browser_window_features.h b/chrome/browser/ui/browser_window/public/browser_window_features.h
+index 89012e564ddd01281398f8823c93a183145e08d2..22ae9f5373cdbcb1fd3efe52c94d07832933313d 100644
+--- a/chrome/browser/ui/browser_window/public/browser_window_features.h
++++ b/chrome/browser/ui/browser_window/public/browser_window_features.h
+@@ -108,6 +108,7 @@ class SigninViewController;
+ class SplitViewCujController;
+ class SplitViewIphController;
+ class TabDragServiceFeature;
++class StainlessTabTree;
+ class TabGroupFocusIphController;
+ class TabListBridge;
+ class TabStripFocusAnnouncer;
+@@ -484,6 +485,7 @@ class BrowserWindowFeatures {
+   std::unique_ptr<VerticalTabIphController> vertical_tab_iph_controller_;
+   std::unique_ptr<tabs::VerticalTabStripStateController>
+       vertical_tab_strip_state_controller_;
++  std::unique_ptr<StainlessTabTree> tab_tree_;
+ 
+   // Must come after fullscreen_controller_.
+   std::unique_ptr<WindowFeatureController> window_feature_controller_;
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+index 8412b9addf12283b8ed0404966c29ee7d39b024f..02aa17593fcbdbc3b0da5e52f178f6e611b60b3a 100644
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -353,6 +353,7 @@ if (!is_android) {
+ 
+   source_set("tab_strip") {
+     sources = [
++      "stainless_tab_tree.h",
+       "tab_close_types_data.h",
+       "tab_strip_model.h",
+       "tab_strip_model_delegate.h",
+@@ -370,6 +371,9 @@ if (!is_android) {
+       ":tabs",
+       "//base",
+       "//chrome/browser/tab_list",
++      "//components/prefs",
++      "//components/tabs:public",
++      "//ui/base/unowned_user_data",
+       "//components/sessions:session_id",
+       "//components/tab_groups",
+       "//ui/base",
+@@ -378,6 +382,7 @@ if (!is_android) {
+ 
+   source_set("tab_strip_impl") {
+     sources = [
++      "stainless_tab_tree.cc",
+       "tab_close_types_data.cc",
+       "tab_strip_model.cc",
+       "tab_strip_model_delegate.cc",
+@@ -405,6 +410,7 @@ if (!is_android) {
+       "//chrome/browser/reading_list",
+       "//chrome/browser/resource_coordinator",
+       "//chrome/browser/search",
++      "//chrome/browser/stainless_tab_tree:place",
+       "//chrome/browser/ui:browser_command_controller",
+       "//chrome/browser/ui:browser_commands",
+       "//chrome/browser/ui:browser_element_identifiers",
+diff --git a/chrome/browser/ui/tabs/stainless_tab_tree.cc b/chrome/browser/ui/tabs/stainless_tab_tree.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..978a09dedf9e434cf6cef946ca60b277af01baf6
+--- /dev/null
++++ b/chrome/browser/ui/tabs/stainless_tab_tree.cc
+@@ -0,0 +1,312 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
++
++#include <algorithm>
++#include <iterator>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "chrome/browser/stainless_tab_tree/tab_place.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/page_transition_types.h"
++
++namespace {
++
++// A new tab from the keyboard, a bookmark or the address bar has the active tab
++// as its opener too, but no page opened it.
++bool IsOpenedByPage(content::WebContents* contents) {
++  content::NavigationEntry* entry = contents->GetController().GetPendingEntry();
++  return !entry || ui::PageTransitionCoreTypeIs(entry->GetTransitionType(),
++                                                ui::PAGE_TRANSITION_LINK);
++}
++
++}  // namespace
++
++DEFINE_USER_DATA(StainlessTabTree);
++
++StainlessTabTree::StainlessTabTree(ui::UnownedUserDataHost& host,
++                                   TabStripModel* model,
++                                   PrefService* prefs,
++                                   SaveCallback save)
++    : model_(model),
++      prefs_(prefs),
++      save_(std::move(save)),
++      scoped_data_(host, *this) {
++  pref_registrar_.Init(prefs_);
++  for (const char* pref :
++       {prefs::kStainlessTabTree, prefs::kVerticalTabsEnabled}) {
++    pref_registrar_.Add(pref, base::BindRepeating(&StainlessTabTree::Update,
++                                                  base::Unretained(this)));
++  }
++  model_->AddObserver(this);
++  Update();
++}
++
++StainlessTabTree::~StainlessTabTree() {
++  model_->RemoveObserver(this);
++}
++
++// static
++StainlessTabTree* StainlessTabTree::From(BrowserWindowInterface* browser) {
++  return browser ? Get(browser->GetUnownedUserDataHost()) : nullptr;
++}
++
++bool StainlessTabTree::IsEnabled() const {
++  return prefs_->GetBoolean(prefs::kStainlessTabTree) &&
++         prefs_->GetBoolean(prefs::kVerticalTabsEnabled);
++}
++
++StainlessTabTree::Place StainlessTabTree::GetPlace(tabs::TabHandle tab) const {
++  const auto it = places_.find(tab);
++  return it == places_.end() ? Place() : it->second;
++}
++
++std::vector<tabs::TabHandle> StainlessTabTree::GetTabsUnder(
++    tabs::TabHandle tab) const {
++  std::vector<tabs::TabHandle> tabs;
++  if (!IsEnabled()) {
++    return tabs;
++  }
++  auto it = std::ranges::find(entries_, tab, &Entry::tab);
++  if (it == entries_.end()) {
++    return tabs;
++  }
++  const int depth = it->depth;
++  for (++it; it != entries_.end() && it->depth > depth; ++it) {
++    tabs.push_back(it->tab);
++  }
++  return tabs;
++}
++
++bool StainlessTabTree::IsFolded(tabs::TabHandle tab) const {
++  const auto it = nodes_.find(tab);
++  return it != nodes_.end() && it->second.folded;
++}
++
++void StainlessTabTree::SetFolded(tabs::TabHandle tab, bool folded) {
++  const auto it = nodes_.find(tab);
++  if (it == nodes_.end() || it->second.folded == folded) {
++    return;
++  }
++  it->second.folded = folded;
++  if (folded) {
++    // The active tab must stay in sight.
++    tabs::TabInterface* const active = model_->GetActiveTab();
++    if (active &&
++        std::ranges::contains(GetTabsUnder(tab), active->GetHandle())) {
++      model_->ActivateTabAt(model_->GetIndexOfTab(tab.Get()));
++    }
++  }
++  Update();
++}
++
++base::CallbackListSubscription StainlessTabTree::AddCallback(
++    base::RepeatingClosure callback) {
++  return callbacks_.Add(std::move(callback));
++}
++
++void StainlessTabTree::OnTabStripModelChanged(
++    TabStripModel* model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  switch (change.type()) {
++    case TabStripModelChange::kInserted:
++      for (const auto& inserted : change.GetInsert()->contents) {
++        PlaceInsertedTab(inserted.tab);
++      }
++      break;
++    case TabStripModelChange::kRemoved:
++      for (const auto& removed : change.GetRemove()->contents) {
++        const tabs::TabHandle tab = removed.tab->GetHandle();
++        LiftTabsUnder(tab);
++        nodes_.erase(tab);
++        std::erase_if(entries_,
++                      [&](const Entry& entry) { return entry.tab == tab; });
++        StainlessTabPlace::Clear(removed.contents);
++      }
++      break;
++    case TabStripModelChange::kMoved:
++      PlaceMovedTab(change.GetMove()->tab->GetHandle());
++      break;
++    case TabStripModelChange::kReplaced:
++    case TabStripModelChange::kSelectionOnly:
++      break;
++  }
++  Update();
++  if (selection.active_tab_changed() && selection.new_tab) {
++    Unfold(selection.new_tab->GetHandle());
++  }
++}
++
++void StainlessTabTree::OnTabPinnedStateChanged(tabs::TabHandle tab) {
++  Update();
++}
++
++void StainlessTabTree::TabGroupedStateChanged(
++    TabStripModel* model,
++    std::optional<tab_groups::TabGroupId> old_group,
++    std::optional<tab_groups::TabGroupId> new_group,
++    tabs::TabHandle tab) {
++  Update();
++}
++
++void StainlessTabTree::OnSplitTabChanged(const SplitTabChange& change) {
++  Update();
++}
++
++std::vector<StainlessTabTree::Entry> StainlessTabTree::ReadEntries() const {
++  std::vector<Entry> entries;
++  tabs::TabInterface* before = nullptr;
++  for (tabs::TabInterface* tab : *model_) {
++    int depth = 0;
++    if (before && !tab->IsPinned() && !before->IsPinned() &&
++        tab->GetGroup() == before->GetGroup()) {
++      const int depth_before = entries.back().depth;
++      const auto node = nodes_.find(tab->GetHandle());
++      if (tab->GetSplit() && tab->GetSplit() == before->GetSplit()) {
++        depth = depth_before;
++      } else if (node != nodes_.end()) {
++        depth = std::min(node->second.depth, depth_before + 1);
++      }
++    }
++    entries.emplace_back(tab->GetHandle(), depth);
++    before = tab;
++  }
++  return entries;
++}
++
++void StainlessTabTree::LiftTabsUnder(tabs::TabHandle tab) {
++  auto it = std::ranges::find(entries_, tab, &Entry::tab);
++  if (it == entries_.end()) {
++    return;
++  }
++  const int depth = it->depth;
++  for (++it; it != entries_.end() && it->depth > depth; ++it) {
++    nodes_[it->tab].depth = --it->depth;
++  }
++}
++
++void StainlessTabTree::PlaceInsertedTab(tabs::TabInterface* tab) {
++  const tabs::TabHandle handle = tab->GetHandle();
++  Node& node = nodes_[handle];
++  content::WebContents* const contents = tab->GetContents();
++  if (const auto* saved = StainlessTabPlace::FromWebContents(contents)) {
++    node = {.depth = saved->depth(), .folded = saved->folded()};
++    return;
++  }
++
++  // Under its opener, if it comes right after that or after a tab under it.
++  tabs::TabInterface* const opener = model_->GetOpenerOfTab(handle);
++  if (opener && IsOpenedByPage(contents)) {
++    const std::vector<Entry> entries = ReadEntries();
++    const auto parent =
++        std::ranges::find(entries, opener->GetHandle(), &Entry::tab);
++    const auto self = std::ranges::find(entries, handle, &Entry::tab);
++    if (parent < self &&
++        std::all_of(
++            parent + 1, self,
++            [&](const Entry& entry) {
++              return entry.depth > parent->depth ||
++                     (opener->GetSplit() &&
++                      entry.tab.Get()->GetSplit() == opener->GetSplit());
++            })) {
++      node.depth = parent->depth + 1;
++      return;
++    }
++  }
++  node.depth = DepthFromNext(handle);
++}
++
++void StainlessTabTree::PlaceMovedTab(tabs::TabHandle tab) {
++  // A group moves one tab at a time, and its tree must stay.
++  const std::vector<Entry> entries = ReadEntries();
++  const auto neighbor = [&tab](const std::vector<Entry>& from, int offset) {
++    const auto it = std::ranges::find(from, tab, &Entry::tab);
++    const int index = std::distance(from.begin(), it) + offset;
++    return it != from.end() && index >= 0 &&
++                   index < static_cast<int>(from.size())
++               ? std::optional(from[index].tab)
++               : std::nullopt;
++  };
++  if (neighbor(entries, 1) != neighbor(entries_, 1)) {
++    LiftTabsUnder(tab);
++  }
++  if (neighbor(entries, -1) != neighbor(entries_, -1)) {
++    nodes_[tab].depth = DepthFromNext(tab);
++  }
++}
++
++int StainlessTabTree::DepthFromNext(tabs::TabHandle tab) const {
++  const std::vector<Entry> entries = ReadEntries();
++  auto it = std::ranges::find(entries, tab, &Entry::tab);
++  if (it == entries.end() || ++it == entries.end()) {
++    return 0;
++  }
++  const tabs::TabInterface* const next = it->tab.Get();
++  // With the depth it should have, because the tab between hides its parent.
++  const auto node = nodes_.find(it->tab);
++  return node != nodes_.end() && !next->IsPinned() &&
++                 next->GetGroup() == tab.Get()->GetGroup()
++             ? node->second.depth
++             : 0;
++}
++
++void StainlessTabTree::Unfold(tabs::TabHandle hidden_tab) {
++  if (!GetPlace(hidden_tab).hidden) {
++    return;
++  }
++  auto it = std::ranges::find(entries_, hidden_tab, &Entry::tab);
++  int depth = it->depth;
++  while (it != entries_.begin() && depth > 0) {
++    --it;
++    if (it->depth < depth) {
++      depth = it->depth;
++      nodes_[it->tab].folded = false;
++    }
++  }
++  Update();
++}
++
++void StainlessTabTree::Update() {
++  entries_ = ReadEntries();
++
++  std::map<tabs::TabHandle, Place> places;
++  if (IsEnabled()) {
++    Place* folded = nullptr;
++    int folded_depth = 0;
++    for (const Entry& entry : entries_) {
++      Place& place = places[entry.tab];
++      place.depth = entry.depth;
++      if (folded && entry.depth > folded_depth) {
++        place.hidden = true;
++        ++folded->folded_tabs;
++        continue;
++      }
++      folded = nodes_[entry.tab].folded ? &place : nullptr;
++      folded_depth = entry.depth;
++    }
++  }
++
++  for (const Entry& entry : entries_) {
++    content::WebContents* const contents = entry.tab.Get()->GetContents();
++    const bool folded = nodes_[entry.tab].folded;
++    const auto* const saved = StainlessTabPlace::FromWebContents(contents);
++    if (saved ? saved->depth() != entry.depth || saved->folded() != folded
++              : entry.depth != 0 || folded) {
++      StainlessTabPlace::Set(contents, entry.depth, folded);
++      save_.Run(contents);
++    }
++  }
++
++  if (places != places_) {
++    places_ = std::move(places);
++    callbacks_.Notify();
++  }
++}
+diff --git a/chrome/browser/ui/tabs/stainless_tab_tree.h b/chrome/browser/ui/tabs/stainless_tab_tree.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7321577477b0878b23032f582824c2e750eed35
+--- /dev/null
++++ b/chrome/browser/ui/tabs/stainless_tab_tree.h
+@@ -0,0 +1,118 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_UI_TABS_STAINLESS_TAB_TREE_H_
++#define CHROME_BROWSER_UI_TABS_STAINLESS_TAB_TREE_H_
++
++#include <map>
++#include <optional>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "components/tab_groups/tab_group_id.h"
++#include "components/tabs/public/tab_interface.h"
++#include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
++
++class BrowserWindowInterface;
++class PrefService;
++class TabStripModel;
++
++// Shows the tabs of a vertical tab strip as a tree: a tab that a page opened
++// comes under the tab of that page. The tree is only a depth for each tab. The
++// order of the tabs stays the one of TabStripModel. Pinned tabs have no tree,
++// and each tab group has its own.
++class StainlessTabTree : public TabStripModelObserver {
++ public:
++  DECLARE_USER_DATA(StainlessTabTree);
++
++  static constexpr int kIndent = 14;
++
++  // What the tab strip needs to know to show a tab.
++  struct Place {
++    bool operator==(const Place&) const = default;
++
++    int depth = 0;
++    // Under a folded tab.
++    bool hidden = false;
++    // How many tabs are hidden under this one.
++    int folded_tabs = 0;
++  };
++
++  using SaveCallback = base::RepeatingCallback<void(content::WebContents*)>;
++
++  // `save` runs when the StainlessTabPlace of a tab changed.
++  StainlessTabTree(ui::UnownedUserDataHost& host,
++                   TabStripModel* model,
++                   PrefService* prefs,
++                   SaveCallback save);
++  StainlessTabTree(const StainlessTabTree&) = delete;
++  StainlessTabTree& operator=(const StainlessTabTree&) = delete;
++  ~StainlessTabTree() override;
++
++  static StainlessTabTree* From(BrowserWindowInterface* browser);
++
++  bool IsEnabled() const;
++  Place GetPlace(tabs::TabHandle tab) const;
++
++  // All tabs in the tree under this one.
++  std::vector<tabs::TabHandle> GetTabsUnder(tabs::TabHandle tab) const;
++
++  bool IsFolded(tabs::TabHandle tab) const;
++  void SetFolded(tabs::TabHandle tab, bool folded);
++
++  // Runs `callback` when the place of any tab changed.
++  base::CallbackListSubscription AddCallback(base::RepeatingClosure callback);
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override;
++  void OnTabPinnedStateChanged(tabs::TabHandle tab) override;
++  void TabGroupedStateChanged(TabStripModel* model,
++                              std::optional<tab_groups::TabGroupId> old_group,
++                              std::optional<tab_groups::TabGroupId> new_group,
++                              tabs::TabHandle tab) override;
++  void OnSplitTabChanged(const SplitTabChange& change) override;
++
++ private:
++  struct Node {
++    // The depth that the tab should have. It has less if the tab before it is
++    // not deep enough.
++    int depth = 0;
++    bool folded = false;
++  };
++
++  // A tab in the order of the strip, with its real depth.
++  struct Entry {
++    bool operator==(const Entry&) const = default;
++
++    tabs::TabHandle tab;
++    int depth = 0;
++  };
++
++  std::vector<Entry> ReadEntries() const;
++  // Moves the tabs under `tab` up by one, as it was in `entries_`.
++  void LiftTabsUnder(tabs::TabHandle tab);
++  void PlaceInsertedTab(tabs::TabInterface* tab);
++  void PlaceMovedTab(tabs::TabHandle tab);
++  // The depth between its neighbors for a tab that is just there.
++  int DepthFromNext(tabs::TabHandle tab) const;
++  void Unfold(tabs::TabHandle hidden_tab);
++  void Update();
++
++  const raw_ptr<TabStripModel> model_;
++  const raw_ptr<PrefService> prefs_;
++  const SaveCallback save_;
++  PrefChangeRegistrar pref_registrar_;
++  std::map<tabs::TabHandle, Node> nodes_;
++  std::vector<Entry> entries_;
++  std::map<tabs::TabHandle, Place> places_;
++  base::RepeatingClosureList callbacks_;
++  ui::ScopedUnownedUserData<StainlessTabTree> scoped_data_;
++};
++
++#endif  // CHROME_BROWSER_UI_TABS_STAINLESS_TAB_TREE_H_
+diff --git a/chrome/browser/ui/tabs/tab_data.cc b/chrome/browser/ui/tabs/tab_data.cc
+index 39fce3e1c924f044304bae4507b152830fd8b26d..baf26c1c7904fa4ae7eb1c61af25d8022ca512fe 100644
+--- a/chrome/browser/ui/tabs/tab_data.cc
++++ b/chrome/browser/ui/tabs/tab_data.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/check.h"
+ #include "base/functional/bind.h"
++#include "base/i18n/number_formatting.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "chrome/browser/collaboration/messaging/messaging_backend_service_factory.h"
+ #include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
+@@ -19,6 +20,7 @@
+ #include "chrome/browser/ui/tabs/public/tab_features.h"
+ #include "chrome/browser/ui/tabs/saved_tab_groups/collaboration_messaging_tab_data.h"
+ #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
+ #include "chrome/browser/ui/tabs/tab_change_type.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_image.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_tab_helper.h"
+@@ -75,6 +77,12 @@ TabData TabData::FromTabInterface(tabs::TabInterface* tab_interface) {
+   tab_data.collaboration_messaging =
+       collaboration_messaging ? collaboration_messaging->GetWeakPtr() : nullptr;
+ 
++  int hidden_tabs = 0;
++  if (const auto* const tree =
++          StainlessTabTree::From(tab_interface->GetBrowserWindowInterface())) {
++    hidden_tabs = tree->GetPlace(tab_interface->GetHandle()).folded_tabs;
++  }
++
+   if (stainless_screen_privacy::IsActive()) {
+     tab_data.title = l10n_util::GetStringUTF16(IDS_STAINLESS_SCREEN_TAB);
+     tab_data.favicon = favicon::GetDefaultFaviconModel();
+@@ -84,6 +92,11 @@ TabData TabData::FromTabInterface(tabs::TabInterface* tab_interface) {
+     tab_data.thumbnail = nullptr;
+     tab_data.collaboration_messaging = nullptr;
+   }
++  if (hidden_tabs > 0) {
++    tab_data.title = l10n_util::GetStringFUTF16(
++        IDS_STAINLESS_TAB_WITH_HIDDEN_TABS, base::FormatNumber(hidden_tabs),
++        tab_data.title);
++  }
+ 
+   return tab_data;
+ }
+@@ -148,6 +161,12 @@ TabDataObserver::TabDataObserver(TabInterface* tab_interface)
+           base::BindRepeating(&TabDataObserver::OnResourceUsageChanged,
+                               base::Unretained(this)));
+ 
++  if (auto* const tree =
++          StainlessTabTree::From(tab_interface->GetBrowserWindowInterface())) {
++    tab_tree_subscription_ = tree->AddCallback(base::BindRepeating(
++        &TabDataObserver::OnTabUIChange, base::Unretained(this)));
++  }
++
+   screen_privacy_subscription_ =
+       stainless_screen_privacy::AddCallback(base::BindRepeating(
+           &TabDataObserver::OnTabUIChange, base::Unretained(this)));
+@@ -224,6 +243,7 @@ void TabDataObserver::OnTabDetached(tabs::TabInterface* tab_interface,
+     tab_detached_subscription_ = base::CallbackListSubscription();
+     tab_resource_usage_subscription_ = base::CallbackListSubscription();
+     screen_privacy_subscription_ = base::CallbackListSubscription();
++    tab_tree_subscription_ = base::CallbackListSubscription();
+     tab_interface_ = nullptr;
+   }
+ }
+diff --git a/chrome/browser/ui/tabs/tab_data.h b/chrome/browser/ui/tabs/tab_data.h
+index b9c248f3df329c87733e044cd8fe6ef448ab9642..6eae9018a71e9b8d2b0205ec132faffc97a0c514 100644
+--- a/chrome/browser/ui/tabs/tab_data.h
++++ b/chrome/browser/ui/tabs/tab_data.h
+@@ -112,6 +112,7 @@ class TabDataObserver {
+   base::CallbackListSubscription tab_discarded_subscription_;
+   base::CallbackListSubscription tab_detached_subscription_;
+   base::CallbackListSubscription screen_privacy_subscription_;
++  base::CallbackListSubscription tab_tree_subscription_;
+   base::CallbackListSubscription tab_resource_usage_subscription_;
+   base::RepeatingCallbackList<void(TabChangeType, const TabData&)>
+       tab_data_changed_callback_list_;
+diff --git a/chrome/browser/ui/tabs/tab_menu_model.cc b/chrome/browser/ui/tabs/tab_menu_model.cc
+index 4ecdd6fa3eabc0198ad81f8781b4623c8ff82f2b..b8a75e02c96c057081a2b24dab29ba71812b1a3b 100644
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -40,6 +40,7 @@
+ #include "chrome/browser/ui/tabs/split_tab_swap_menu_model.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_menu_model_delegate.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_delegate.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+@@ -526,6 +527,17 @@ void TabMenuModel::Build(tabs::TabHandle context_tab) {
+                             : IDS_STAINLESS_TAB_TO_INCOGNITO);
+   }
+ 
++  if (tab_strip_->IsContextMenuCommandEnabled(
++          context_tab, TabStripModel::CommandStainlessFoldTabs)) {
++    AddItemWithStringId(
++        TabStripModel::CommandStainlessFoldTabs,
++        tab_strip_->delegate()->GetTabTree()->IsFolded(context_tab)
++            ? IDS_STAINLESS_TAB_SHOW_TABS_UNDER
++            : IDS_STAINLESS_TAB_HIDE_TABS_UNDER);
++    AddItemWithStringId(TabStripModel::CommandStainlessCloseTabsUnder,
++                        IDS_STAINLESS_TAB_CLOSE_TABS_UNDER);
++  }
++
+   bool will_pin = tab_strip_->WillContextMenuPin(context_tab);
+   AddItemWithStringId(
+       TabStripModel::CommandTogglePinned,
+diff --git a/chrome/browser/ui/tabs/tab_strip_model.cc b/chrome/browser/ui/tabs/tab_strip_model.cc
+index a56ae7d5ee265bd593e37e9a6e4e5a8887a38f34..ee285e31a18acddb19babdd215b8c19d6f9c3dd4 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -74,6 +74,7 @@
+ #include "chrome/browser/ui/tabs/tab_model.h"
+ #include "chrome/browser/ui/tabs/tab_muted_utils.h"
+ #include "chrome/browser/ui/tabs/tab_strip_focus_announcer.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_delegate.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "chrome/browser/ui/tabs/tab_strip_user_gesture_details.h"
+@@ -263,6 +264,8 @@ bool ShouldActivateWindowForContextMenuCommand(
+     case TabStripModel::CommandMoveTabsToNewWindow:
+     case TabStripModel::CommandCopyURL:
+     case TabStripModel::CommandStainlessChangeMode:
++    case TabStripModel::CommandStainlessFoldTabs:
++    case TabStripModel::CommandStainlessCloseTabsUnder:
+     case TabStripModel::CommandGoBack:
+     case TabStripModel::CommandToggleVertical:
+     case TabStripModel::CommandGlicShare:
+@@ -3403,6 +3406,12 @@ bool TabStripModel::IsContextMenuCommandEnabled(
+       CHECK(delegate()->IsForWebApp(), base::NotFatalUntil::M162);
+       return true;
+ 
++    case CommandStainlessFoldTabs:
++    case CommandStainlessCloseTabsUnder: {
++      const StainlessTabTree* const tree = delegate()->GetTabTree();
++      return tree && !tree->GetTabsUnder(context_tab).empty();
++    }
++
+     case CommandStainlessChangeMode:
+       return std::ranges::any_of(
+           GetTabsForCommand(context_tab), [this](tabs::TabHandle tab) {
+@@ -3879,6 +3888,25 @@ void TabStripModel::ExecuteContextMenuCommand(tabs::TabHandle context_tab,
+       break;
+     }
+ 
++    case CommandStainlessFoldTabs: {
++      if (StainlessTabTree* const tree = delegate()->GetTabTree()) {
++        tree->SetFolded(context_tab, !tree->IsFolded(context_tab));
++      }
++      break;
++    }
++
++    case CommandStainlessCloseTabsUnder: {
++      std::vector<content::WebContents*> closing_tabs;
++      if (const StainlessTabTree* const tree = delegate()->GetTabTree()) {
++        for (tabs::TabHandle tab : tree->GetTabsUnder(context_tab)) {
++          closing_tabs.push_back(tab.Get()->GetContents());
++        }
++      }
++      CloseTabs(closing_tabs, TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB |
++                                  TabCloseTypes::CLOSE_USER_GESTURE);
++      break;
++    }
++
+     case CommandStainlessChangeMode: {
+       for (tabs::TabHandle tab : GetTabsForCommand(context_tab)) {
+         if (tab.Get() && delegate()->CanChangeMode(tab.Get()->GetContents())) {
+diff --git a/chrome/browser/ui/tabs/tab_strip_model_delegate.cc b/chrome/browser/ui/tabs/tab_strip_model_delegate.cc
+index 53609d86d561d9af7d071ef76433f8173ce13657..e34d40017fb2d04fd87091e86c6a1a24cf77b485 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model_delegate.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model_delegate.cc
+@@ -15,6 +15,10 @@ TabStripModelDelegate::NewStripContents::NewStripContents(NewStripContents&&) =
+ void TabStripModelDelegate::GlicUnpinTabsFromAllConversations(
+     base::span<const tabs::TabHandle> tab_handles) {}
+ 
++StainlessTabTree* TabStripModelDelegate::GetTabTree() {
++  return nullptr;
++}
++
+ bool TabStripModelDelegate::CanChangeMode(content::WebContents* web_contents) {
+   return false;
+ }
+diff --git a/chrome/browser/ui/tabs/tab_strip_model_delegate.h b/chrome/browser/ui/tabs/tab_strip_model_delegate.h
+index b11ba5e0ca8db069f0aa6853bc9417e2419ab591..5789f96b176f8a96b75e9e1de2d97d4f89ae3dc7 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model_delegate.h
++++ b/chrome/browser/ui/tabs/tab_strip_model_delegate.h
+@@ -24,6 +24,8 @@ namespace tabs {
+ class TabModel;
+ }
+ 
++class StainlessTabTree;
++
+ namespace content {
+ class WebContents;
+ }
+@@ -203,6 +205,9 @@ class TabStripModelDelegate {
+   // Copies the URL of the given WebContents.
+   virtual void CopyURL(content::WebContents* web_contents) = 0;
+ 
++  // The tree of a window with vertical tabs. Null if there is none.
++  virtual StainlessTabTree* GetTabTree();
++
+   // Whether the page can move between a normal window and Incognito.
+   virtual bool CanChangeMode(content::WebContents* web_contents);
+ 
+diff --git a/chrome/browser/ui/tabs/tab_strip_prefs.cc b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+index 9a855747c23c7f62e34b71004df2cb68850cd7d0..267dce6819df45bf2ac9de801e70e9f3d63deb8c 100644
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -27,6 +27,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
+   registry->RegisterBooleanPref(prefs::kTabScrollButtonsPinnedToTabstrip, true);
+   registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, false);
+   registry->RegisterBooleanPref(prefs::kVerticalTabsExpandOnHoverEnabled, true);
++  registry->RegisterBooleanPref(prefs::kStainlessTabTree, false);
+   registry->RegisterBooleanPref(prefs::kVerticalTabsEnabledFirstTime, false);
+   registry->RegisterBooleanPref(prefs::kVerticalTabsCollapsedState, false);
+   registry->RegisterIntegerPref(prefs::kVerticalTabsUncollapsedWidth,
+diff --git a/chrome/browser/ui/views/stainless_tab_tree_browsertest.cc b/chrome/browser/ui/views/stainless_tab_tree_browsertest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9eae3c6f5beb79fb3ee82a2ababb7e24b8451c63
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_tab_tree_browsertest.cc
+@@ -0,0 +1,73 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
++
++#include "base/test/run_until.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_view.h"
++#include "chrome/common/pref_names.h"
++#include "chrome/test/base/in_process_browser_test.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "ui/views/view_utils.h"
++#include "url/gurl.h"
++
++namespace {
++
++using StainlessTabTreeBrowserTest = InProcessBrowserTest;
++
++TabView* FindTabView(views::View* root, const tabs::TabInterface* tab) {
++  if (auto* const view = views::AsViewClass<TabView>(root);
++      view && view->GetTabInterface() == tab) {
++    return view;
++  }
++  for (views::View* child : root->children()) {
++    if (TabView* const found = FindTabView(child, tab)) {
++      return found;
++    }
++  }
++  return nullptr;
++}
++
++IN_PROC_BROWSER_TEST_F(StainlessTabTreeBrowserTest, IndentsAndFolds) {
++  PrefService* const prefs = browser()->GetProfile()->GetPrefs();
++  prefs->SetBoolean(prefs::kVerticalTabsEnabled, true);
++  prefs->SetBoolean(prefs::kStainlessTabTree, true);
++
++  TabStripModel* const strip = browser()->GetTabStripModel();
++  ui_test_utils::AllBrowserTabAddedWaiter waiter;
++  ASSERT_TRUE(content::ExecJs(strip->GetActiveWebContents(),
++                              "window.open('about:blank');"));
++  ASSERT_TRUE(waiter.Wait());
++  ASSERT_EQ(2, strip->count());
++
++  views::View* const root = BrowserView::GetBrowserViewForBrowser(browser());
++  const auto left = [&](int index) {
++    const TabView* const view = FindTabView(root, strip->GetTabAtIndex(index));
++    return view ? view->GetBoundsInScreen().x() : -1;
++  };
++  EXPECT_TRUE(base::test::RunUntil(
++      [&] { return left(1) == left(0) + StainlessTabTree::kIndent; }));
++
++  strip->ExecuteContextMenuCommand(0, TabStripModel::CommandStainlessFoldTabs);
++  EXPECT_EQ(0, strip->active_index());
++  EXPECT_TRUE(base::test::RunUntil([&] {
++    return !FindTabView(root, strip->GetTabAtIndex(1))->GetVisible();
++  }));
++
++  strip->ActivateTabAt(1);
++  EXPECT_TRUE(base::test::RunUntil([&] {
++    return FindTabView(root, strip->GetTabAtIndex(1))->GetVisible();
++  }));
++
++  strip->ExecuteContextMenuCommand(
++      0, TabStripModel::CommandStainlessCloseTabsUnder);
++  EXPECT_TRUE(base::test::RunUntil([&] { return strip->count() == 1; }));
++}
++
++}  // namespace
+diff --git a/chrome/browser/ui/views/tabs/common/tab_collection_node.cc b/chrome/browser/ui/views/tabs/common/tab_collection_node.cc
+index 9f29b17ece788d45f86594f20dd76ca17c344cf1..17f92ff0ebf63af80e4882c9eb7adb4e91283f4a 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_node.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_node.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
+ #include "components/tabs/public/tab_collection.h"
+ #include "components/tabs/public/tab_collection_types.h"
+ #include "components/tabs/public/tab_interface.h"
+@@ -398,6 +399,22 @@ void TabCollectionNode::UpdateAccessibleTabIndex(int pos_in_set, int set_size) {
+   }
+ }
+ 
++StainlessTabTree::Place TabCollectionNode::GetTreePlace() const {
++  if (!tab_strip_controller_ ||
++      (type_ != Type::TAB && type_ != Type::SPLIT)) {
++    return {};
++  }
++  const auto* const tree = StainlessTabTree::From(
++      tab_strip_controller_->GetBrowserWindowInterface());
++  const tabs::TabInterface* const tab =
++      type_ == Type::TAB
++          ? std::get<tabs::ConstDanglingUntriagedTabInterface>(node_data_).get()
++          : *std::get<tabs::ConstDanglingUntriagedTabCollection>(node_data_)
++                 ->begin();
++  return tree && tab ? tree->GetPlace(tab->GetHandle())
++                     : StainlessTabTree::Place();
++}
++
+ void TabCollectionNode::SetController(
+     TabStripCollectionController* controller) {
+   tab_strip_controller_ = controller;
+diff --git a/chrome/browser/ui/views/tabs/common/tab_collection_node.h b/chrome/browser/ui/views/tabs/common/tab_collection_node.h
+index ba41690581cd760cc5d9372f62b76cbeb4276db6..9adfe5b7ad153f365d81be43b5a6e925d0155665 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_node.h
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_node.h
+@@ -16,6 +16,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/types/pass_key.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+ #include "components/tabs/public/tab_collection.h"
+ #include "components/tabs/public/tab_collection_types.h"
+@@ -205,6 +206,9 @@ class TabCollectionNode {
+   // its view, skipping redundant updates when the values have not changed.
+   void UpdateAccessibleTabIndex(int pos_in_set, int set_size);
+ 
++  // Where the tab is in the tree. For a split view, its first tab.
++  StainlessTabTree::Place GetTreePlace() const;
++
+   void SetController(TabStripCollectionController* controller);
+   TabStripCollectionController* GetController() {
+     return tab_strip_controller_;
+diff --git a/chrome/browser/ui/views/tabs/common/tab_group_view.cc b/chrome/browser/ui/views/tabs/common/tab_group_view.cc
+index 66a4e8ee69d12756eac88d770abc481f29a5f9cc..d124b3369fb0dd8bd0fc4612ca69fdbb2bcae65b 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view.cc
+@@ -12,6 +12,7 @@
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_group_data.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/views/animations/focus_mode_animations.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -144,6 +145,13 @@ TabGroupView::TabGroupView(TabCollectionNode* collection_node)
+             &TabGroupView::OnCollapseStateChanged, base::Unretained(this)));
+   }
+ 
++  if (auto* const tree = StainlessTabTree::From(
++          collection_node_->GetController()->GetBrowserWindowInterface())) {
++    tab_tree_subscription_ = tree->AddCallback(base::BindRepeating(
++        [](views::View* view) { view->InvalidateLayout(); },
++        base::Unretained(this)));
++  }
++
+   focus_animation_subscription_ =
+       collection_node_->GetController()
+           ->GetBrowserAnimationController()
+diff --git a/chrome/browser/ui/views/tabs/common/tab_group_view.h b/chrome/browser/ui/views/tabs/common/tab_group_view.h
+index ee9978a420b7c2efdd738bbd2646af8756d0ee9d..a8c1274737840ee310cab3959353abbf103463d4 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view.h
+@@ -218,6 +218,7 @@ class TabGroupView : public TabCollectionZOrderManager,
+   base::CallbackListSubscription collapsed_state_changed_subscription_;
+   base::CallbackListSubscription paint_as_active_subscription_;
+   base::CallbackListSubscription focus_animation_subscription_;
++  base::CallbackListSubscription tab_tree_subscription_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_TABS_COMMON_TAB_GROUP_VIEW_H_
+diff --git a/chrome/browser/ui/views/tabs/common/tab_group_view_vertical_layout.cc b/chrome/browser/ui/views/tabs/common/tab_group_view_vertical_layout.cc
+index 85c7771c572a22635cda77b0fe9a300188d077a2..caa1b887952a4def767481e219adf917a6171352 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view_vertical_layout.cc
+@@ -12,6 +12,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_group_line_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_unfocus_button.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.h"
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -125,28 +126,39 @@ views::ProposedLayout TabGroupViewVerticalLayout::CalculateProposedLayout(
+     group_line_bounds.set_y(height);
+   }
+ 
+-  const auto children =
+-      TabGroupView().collection_node_
+-          ? TabGroupView().collection_node_->GetDirectChildren()
+-          : TabCollectionNode::ChildViews();
++  const TabCollectionNode* const group_node = TabGroupView().collection_node_;
++  const auto children = group_node ? group_node->GetDirectChildren()
++                                   : TabCollectionNode::ChildViews();
+ 
+   // Layout children in order. Children will have their preferred height and
+   // fill available width.
+-  for (auto* child : children) {
++  for (size_t i = 0; i < children.size(); ++i) {
++    views::View* const child = children[i];
++    const StainlessTabTree::Place place =
++        group_node->children()[i]->GetTreePlace();
++    const int indent = tab_strip_collapse_state ==
++                               tabs::VerticalTabStripCollapseState::kExpanded
++                           ? TreeIndent(place.depth, size_bounds.width())
++                           : 0;
+     gfx::Rect bounds = gfx::Rect(child->GetPreferredSize(size_bounds));
+ 
+     auto drag_data = TabGroupView().GetVisualDataForDraggedView(*child);
+     CHECK(!drag_data || !drag_data->should_hide);
+     bounds.set_y(drag_data ? drag_data->offset.y() : height);
+-    bounds.set_x(child_x);
++    bounds.set_x(child_x + indent);
+     // If width is bounded, child views should respect the width constraints
+     // and take up the available width excluding trailing horizontal padding.
+     if (size_bounds.width().is_bounded()) {
+-      bounds.set_width(size_bounds.width().value() - base_child_x);
++      bounds.set_width(size_bounds.width().value() - base_child_x - indent);
+     }
+-    layouts.child_layouts.emplace_back(child, child->GetVisible(), bounds);
++    if (place.hidden) {
++      bounds.set_height(0);
++      layouts.child_layouts.emplace_back(child, false, bounds);
++      continue;
++    }
++    layouts.child_layouts.emplace_back(child, CanBeVisible(child), bounds);
+     height += bounds.height() + kTabVerticalPadding;
+-    width = std::max(width, bounds.width() + base_child_x);
++    width = std::max(width, bounds.width() + base_child_x + indent);
+   }
+   // Remove excess padding.
+   height -= kTabVerticalPadding;
+diff --git a/chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.cc b/chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.cc
+index f47b4201106c31ed89999a14d683e864788da663..ef3d14610eefde0d1e4ef5db4cee396bc136a2bc 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/check_deref.h"
+ #include "base/check_op.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
+ #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_style.h"
+@@ -275,3 +276,8 @@ views::ProposedLayout BlendProposedLayouts(float progress,
+   }
+   return layout;
+ }
++
++int TreeIndent(int depth, const views::SizeBound& width) {
++  const int indent = depth * StainlessTabTree::kIndent;
++  return width.is_bounded() ? std::clamp(indent, 0, width.value() / 3) : indent;
++}
+diff --git a/chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.h b/chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.h
+index 260506662938c0ceb9666b0bda55450f5c86d51f..65ad5ed17a4428aa755614215492e84ab546a397 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.h
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.h
+@@ -97,4 +97,8 @@ views::ProposedLayout BlendProposedLayouts(float progress,
+                                            const views::ProposedLayout& from,
+                                            const views::ProposedLayout& to);
+ 
++// How far a tab of a vertical tab strip moves in for its depth in the tree. The
++// tab keeps enough of `width` for its icon and some of its title.
++int TreeIndent(int depth, const views::SizeBound& width);
++
+ #endif  // CHROME_BROWSER_UI_VIEWS_TABS_COMMON_TAB_STRIP_LAYOUT_UTILS_H_
+diff --git a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+index a690db41498dcf3403231e1796cb28f9c3a238c2..bc3e2fc4dc02d9ae771a6f864a3f29ad5365c0b4 100644
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
++#include "chrome/browser/ui/tabs/stainless_tab_tree.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/views/animations/focus_mode_animations.h"
+ #include "chrome/browser/ui/views/tabs/common/dragged_tabs_container.h"
+@@ -208,6 +209,13 @@ UnpinnedTabContainerView::UnpinnedTabContainerView(
+             base::Unretained(this)));
+   }
+ 
++  if (auto* const tree = StainlessTabTree::From(
++          collection_node_->GetController()->GetBrowserWindowInterface())) {
++    tab_tree_subscription_ = tree->AddCallback(base::BindRepeating(
++        [](views::View* view) { view->InvalidateLayout(); },
++        base::Unretained(this)));
++  }
++
+   focus_animation_subscription_ =
+       collection_node_->GetController()
+           ->GetBrowserAnimationController()
+diff --git a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+index aca93c4f4a1c5ee7da967130d489528854d97356..7c2b22dbf0ede78e64de6f31b0c762a2872ebd99 100644
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -141,6 +141,7 @@ class UnpinnedTabContainerView
+   base::CallbackListSubscription node_destroyed_subscription_;
+   base::CallbackListSubscription collapsed_state_changed_subscription_;
+   base::CallbackListSubscription focus_animation_subscription_;
++  base::CallbackListSubscription tab_tree_subscription_;
+   base::RepeatingClosureList leading_edge_paint_scheduled_callbacks_;
+ 
+   gfx::Rect scheduled_paint_rect_for_testing_;
+diff --git a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+index 959e8b76e724cf0ed50f7c465a5de77422c74eef..250d97c6d73f1ce8b6cc27e1eba7a722af846294 100644
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ #include "components/tab_groups/tab_group_id.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -70,9 +71,6 @@ UnpinnedTabContainerViewVerticalLayout::CalculateProposedLayout(
+     return layouts;
+   }
+ 
+-  const auto children =
+-      UnpinnedTabContainerView().collection_node_->GetDirectChildren();
+-
+   int width = 0;
+   int height = 0;
+   int dragged_view_bottom = 0;
+@@ -81,12 +79,18 @@ UnpinnedTabContainerViewVerticalLayout::CalculateProposedLayout(
+   const int horizontal_padding =
+       GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
+ 
+-  for (auto* child : children) {
++  for (const auto& node :
++       UnpinnedTabContainerView().collection_node_->children()) {
++    views::View* const child = node->view();
++    const StainlessTabTree::Place place = node->GetTreePlace();
+     int x =
+         views::AsViewClass<TabGroupView>(child) &&
+                 collapse_state != tabs::VerticalTabStripCollapseState::kExpanded
+             ? 0
+             : horizontal_padding;
++    if (collapse_state == tabs::VerticalTabStripCollapseState::kExpanded) {
++      x += TreeIndent(place.depth, size_bounds.width());
++    }
+     views::SizeBound child_height_bound = size_bounds.height();
+     // In focused mode, pass the scroll viewport height constraint to the child
+     // focused group if the incoming size bounds height is unbounded, so that
+@@ -113,7 +117,8 @@ UnpinnedTabContainerViewVerticalLayout::CalculateProposedLayout(
+ 
+     auto drag_data =
+         UnpinnedTabContainerView().GetVisualDataForDraggedView(*child);
+-    bool should_show_child = IsChildVisibleInContainer(focused_group_id, child);
++    bool should_show_child =
++        !place.hidden && IsChildVisibleInContainer(focused_group_id, child);
+ 
+     if (!should_show_child) {
+       layouts.child_layouts.emplace_back(
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index a194348f95ba498c8d0a747904a9f058b499b759..843202a06f404b5072c218e3b8a49bbf435d1250 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -645,6 +645,7 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+       {"showTabSearchButton", IDS_SETTINGS_SHOW_TAB_SEARCH_BUTTON},
+       {"showEverythingMenuButton", IDS_SETTINGS_SHOW_EVERYTHING_MENU_BUTTON},
+       {"tabStripPosition", IDS_SETTINGS_TAB_STRIP_POSITION},
++      {"stainlessTabTree", IDS_STAINLESS_TAB_TREE},
+       {"tabScrollAutoShowOnOverflow", IDS_TAB_SCROLL_AUTO_SHOW_ON_OVERFLOW},
+       {"showVerticalTabsExpandOnHover",
+        IDS_SETTINGS_VERTICAL_TABS_EXPAND_ON_HOVER},
+diff --git a/chrome/common/pref_names.h b/chrome/common/pref_names.h
+index 86920468b63b618e4ae7383424047f1a9cfd46a7..ee99a7668f81ea4be385b0c20f1e29b5c302bc62 100644
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -1134,6 +1134,9 @@ inline constexpr char kTabScrollButtonsPinnedToTabstrip[] =
+ // Boolean determining whether vertical tabs are enabled.
+ inline constexpr char kVerticalTabsEnabled[] = "vertical_tabs.enabled";
+ 
++// Whether vertical tabs show the tabs that a page opened under its own tab.
++inline constexpr char kStainlessTabTree[] = "stainless.tabs.tree";
++
+ // Boolean determining whether expand on hover for vertical tabs is enabled.
+ inline constexpr char kVerticalTabsExpandOnHoverEnabled[] =
+     "vertical_tabs.expand_on_hover";
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 588ac31e5694380e8e3f9403198466154aaa63bd..c9c8e0236cf22517bd3b2aaf7203d123af24e228 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1284,6 +1284,7 @@ if (!is_android) {
+         "../browser/ui/views/stainless_caption_browsertest.cc",
+         "../browser/ui/views/stainless_screen_privacy_browsertest.cc",
+         "../browser/ui/views/stainless_change_mode_browsertest.cc",
++        "../browser/ui/views/stainless_tab_tree_browsertest.cc",
+         "../browser/ui/views/stainless_ocr_browsertest.cc",
+         "../browser/ui/views/stainless_image_descriptions_browsertest.cc",
+         "../browser/ui/views/stainless_summary_browsertest.cc",
+@@ -1473,6 +1474,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_new_tab:unit_tests",
+         "//chrome/browser/stainless_resources:controls_unit_tests",
+         "//chrome/browser/stainless_screen_privacy:profile_unit_tests",
++        "//chrome/browser/stainless_tab_tree:unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
+         "//chrome/browser/download:target_determiner_unit_tests",
+         "//chrome/browser/stainless_vault:autofill_unit_tests",
+diff --git a/components/tabs/public/tab_context_menu_command.h b/components/tabs/public/tab_context_menu_command.h
+index b50c2435ef12d7a74dbf295b6d5dbd10519e1def..1aa7096dbf6dd883a1fdc3d8e361ce6c62bf6c28 100644
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -44,6 +44,8 @@ enum TabContextMenuCommand {
+   CommandToggleFocusGroup,
+   CommandCopyLinks,
+   CommandStainlessChangeMode,
++  CommandStainlessFoldTabs,
++  CommandStainlessCloseTabsUnder,
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/tab/histograms.xml:TabContextMenuCommand)
+ 
