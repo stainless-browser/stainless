@@ -128,7 +128,7 @@ zoom_reset          focus_location      bookmark_tab
 bookmark_manager    history             downloads
 settings            command_palette     new_space
 switch_space        next_space          vault
-lock_vault
+lock_vault          screen_privacy
 ```
 
 These are a bounded allowlist, not arbitrary Chromium command IDs. Defaults are

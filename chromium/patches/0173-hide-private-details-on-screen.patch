@@ -1,0 +1,1159 @@
+diff --git a/chrome/app/chrome_command_ids.h b/chrome/app/chrome_command_ids.h
+index 482492e6d18d14394ee2b806350f7c691a6f6e0d..35f4ab2bab82058e64b96fc9b39b4abbe7b1d577 100644
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -48,6 +48,7 @@
+ #define IDC_STAINLESS_NEXT_SPACE         33024
+ #define IDC_STAINLESS_VAULT              33025
+ #define IDC_STAINLESS_LOCK_VAULT         33026
++#define IDC_STAINLESS_SCREEN_PRIVACY     33027
+ 
+ // Window management commands
+ #define IDC_NEW_WINDOW                  34000
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 47faa6d1616bda2120aeea3b9b857a798747bc73..31b11f7e4568b70464fb329e6bcc3f90230a820f 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4125,6 +4125,12 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_VAULT_LOCK_MENU" desc="Locks the encrypted vault." translateable="false">
+         Lock Vault
+       </message>
++      <message name="IDS_STAINLESS_SCREEN_PRIVACY_MENU" desc="Turns hiding of private details in all windows on or off." translateable="false">
++        Hide Private Details on Screen
++      </message>
++      <message name="IDS_STAINLESS_SCREEN_TAB" desc="Shown in place of the title of a tab while private details are hidden." translateable="false">
++        Hidden
++      </message>
+       <message name="IDS_STAINLESS_SETTINGS_MENU" desc="Native browser menu route to export or import settings." translateable="false">
+         Settings Transfer...
+       </message>
+diff --git a/chrome/browser/autocomplete/BUILD.gn b/chrome/browser/autocomplete/BUILD.gn
+index bb6d9db614459a380fe58d8bd6dc48e066cbbe41..dc79a1f80511bdbfb579a43c11ce8020afe30de2 100644
+--- a/chrome/browser/autocomplete/BUILD.gn
++++ b/chrome/browser/autocomplete/BUILD.gn
+@@ -69,6 +69,7 @@ source_set("impl") {
+     "zero_suggest_cache_service_factory.cc",
+   ]
+   deps = [
++    "//chrome/browser/stainless_screen_privacy",
+     ":aim_eligibility_service",
+     ":autocomplete",
+     "//chrome/app:command_ids",
+diff --git a/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc b/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
+index 6bd7ee9b5df902ef09d96fed772d1e14d0f2f5cd..3ead2a95dc1c72500e31889facf176eac0589705 100644
+--- a/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
++++ b/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
+@@ -47,6 +47,7 @@
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/sessions/tab_restore_service_factory.h"
+ #include "chrome/browser/signin/identity_manager_factory.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
+ #include "chrome/browser/sync/session_sync_service_factory.h"
+ #include "chrome/browser/sync/sync_service_factory.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+@@ -501,6 +502,10 @@ AiModeButtonService* ChromeAutocompleteProviderClient::GetAiModeButtonService()
+   return AiModeButtonServiceFactory::GetForProfile(profile_);
+ }
+ 
++bool ChromeAutocompleteProviderClient::HidesPersonalSuggestions() const {
++  return stainless_screen_privacy::IsActive();
++}
++
+ bool ChromeAutocompleteProviderClient::IsOffTheRecord() const {
+   return profile_->IsOffTheRecord();
+ }
+diff --git a/chrome/browser/autocomplete/chrome_autocomplete_provider_client.h b/chrome/browser/autocomplete/chrome_autocomplete_provider_client.h
+index b04a4f4e18d005cb0ce73194bf2efb83b5eeae63..b05d0141e0d9913ef10b5d2d862a19e2c533e7e1 100644
+--- a/chrome/browser/autocomplete/chrome_autocomplete_provider_client.h
++++ b/chrome/browser/autocomplete/chrome_autocomplete_provider_client.h
+@@ -114,6 +114,7 @@ class ChromeAutocompleteProviderClient : public AutocompleteProviderClient {
+   bool IsPrimaryOTRProfileWithRegularParent() const override;
+   bool IsIncognitoProfile() const override;
+   bool IsGuestSession() const override;
++  bool HidesPersonalSuggestions() const override;
+   bool SearchSuggestEnabled() const override;
+   bool AllowDeletingBrowserHistory() const override;
+   bool IsUrlDataCollectionActive() const override;
+diff --git a/chrome/browser/media/webrtc/BUILD.gn b/chrome/browser/media/webrtc/BUILD.gn
+index 9ce20f6ebf81ad337cfa8a7fb83bdc66d97174f2..53e59b92ac2ce05622e97a133d0c6e52e480b21d 100644
+--- a/chrome/browser/media/webrtc/BUILD.gn
++++ b/chrome/browser/media/webrtc/BUILD.gn
+@@ -137,6 +137,7 @@ source_set("webrtc") {
+   ]
+ 
+   deps = [
++    "//chrome/browser/stainless_screen_privacy",
+     "//base:i18n",
+     "//chrome/app:branded_strings_grit",
+     "//chrome/app:command_ids",
+diff --git a/chrome/browser/media/webrtc/media_stream_capture_indicator.cc b/chrome/browser/media/webrtc/media_stream_capture_indicator.cc
+index fba481bfcec2db14c34c9539e66b5cd6ad4c9e34..d93ac2e8b0ba4e3994d35c4a9b1101e0f99fe049 100644
+--- a/chrome/browser/media/webrtc/media_stream_capture_indicator.cc
++++ b/chrome/browser/media/webrtc/media_stream_capture_indicator.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <stddef.h>
+ 
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -22,6 +23,7 @@
+ #include "chrome/browser/content_settings/chrome_content_settings_utils.h"
+ #include "chrome/browser/media/webrtc/capture_policy_utils.h"
+ #include "chrome/browser/media/webrtc/same_origin_observer.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
+ #include "chrome/browser/status_icons/status_icon.h"
+ #include "chrome/browser/status_icons/status_tray.h"
+ #include "chrome/browser/tab_contents/tab_util.h"
+@@ -924,6 +926,12 @@ void MediaStreamCaptureIndicator::MaybeDestroyStatusTrayIcon() {
+ void MediaStreamCaptureIndicator::UpdateNotificationUserInterface() {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
+ 
++  stainless_screen_privacy::SetScreenShared(
++      std::ranges::any_of(usage_map_, [](const auto& entry) {
++        return entry.second->IsCapturingDisplay() ||
++               entry.second->IsCapturingWindow();
++      }));
++
+   std::unique_ptr<StatusIconMenuModel> menu(new StatusIconMenuModel(this));
+   bool audio = false;
+   bool video = false;
+diff --git a/chrome/browser/notifications/BUILD.gn b/chrome/browser/notifications/BUILD.gn
+index 7406a8e4bf995ad5c53b99a2272dc09288b489d1..d7c182b79f3d719bc01bcfd37f43be6fe1fea113 100644
+--- a/chrome/browser/notifications/BUILD.gn
++++ b/chrome/browser/notifications/BUILD.gn
+@@ -254,9 +254,12 @@ source_set("impl") {
+       "profile_notification.cc",
+       "screen_capture_notification_blocker.cc",
+       "screen_capture_notification_blocker.h",
++      "stainless_screen_privacy_blocker.cc",
++      "stainless_screen_privacy_blocker.h",
+     ]
+ 
+     deps += [
++      "//chrome/browser/stainless_screen_privacy",
+       "//chrome/app:generated_resources",
+       "//chrome/browser/actor",
+       "//chrome/browser/glic",
+diff --git a/chrome/browser/notifications/notification_display_service_impl.cc b/chrome/browser/notifications/notification_display_service_impl.cc
+index b22f4c110ca7f233405fcc8a7890dbf8ca3d7ce4..ab676f29760e9d7649e9e469e23fa1b1ef86369b 100644
+--- a/chrome/browser/notifications/notification_display_service_impl.cc
++++ b/chrome/browser/notifications/notification_display_service_impl.cc
+@@ -42,6 +42,7 @@
+ #include "chrome/browser/notifications/glic_actor_task_notification_handler.h"
+ #include "chrome/browser/notifications/muted_notification_handler.h"
+ #include "chrome/browser/notifications/screen_capture_notification_blocker.h"
++#include "chrome/browser/notifications/stainless_screen_privacy_blocker.h"
+ #if !BUILDFLAG(IS_CHROMEOS)
+ #include "chrome/browser/default_browser/default_browser_changed_notification_handler.h"
+ #include "chrome/browser/default_browser/default_browser_features.h"
+@@ -113,6 +114,8 @@ NotificationDisplayServiceImpl::NotificationDisplayServiceImpl(Profile* profile)
+                                screen_capture_blocker.get()));
+     notification_queue_.AddNotificationBlocker(
+         std::move(screen_capture_blocker));
++    notification_queue_.AddNotificationBlocker(
++        std::make_unique<StainlessScreenPrivacyBlocker>());
+ 
+ #if !BUILDFLAG(IS_CHROMEOS)
+     if (default_browser::IsDefaultBrowserChangedOsNotificationEnabled()) {
+diff --git a/chrome/browser/notifications/stainless_screen_privacy_blocker.cc b/chrome/browser/notifications/stainless_screen_privacy_blocker.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8baf81feca5ed839d5923778cd97c7b250337840
+--- /dev/null
++++ b/chrome/browser/notifications/stainless_screen_privacy_blocker.cc
+@@ -0,0 +1,18 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/notifications/stainless_screen_privacy_blocker.h"
++
++#include "base/functional/bind.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
++
++StainlessScreenPrivacyBlocker::StainlessScreenPrivacyBlocker()
++    : subscription_(stainless_screen_privacy::AddCallback(base::BindRepeating(
++          &StainlessScreenPrivacyBlocker::NotifyBlockingStateChanged,
++          base::Unretained(this)))) {}
++
++StainlessScreenPrivacyBlocker::~StainlessScreenPrivacyBlocker() = default;
++
++bool StainlessScreenPrivacyBlocker::ShouldBlockNotification(
++    const message_center::Notification& notification) {
++  return stainless_screen_privacy::IsChosen();
++}
+diff --git a/chrome/browser/notifications/stainless_screen_privacy_blocker.h b/chrome/browser/notifications/stainless_screen_privacy_blocker.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c6b136b980500fbf5563451f4770f5aab4d9f21
+--- /dev/null
++++ b/chrome/browser/notifications/stainless_screen_privacy_blocker.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_NOTIFICATIONS_STAINLESS_SCREEN_PRIVACY_BLOCKER_H_
++#define CHROME_BROWSER_NOTIFICATIONS_STAINLESS_SCREEN_PRIVACY_BLOCKER_H_
++
++#include "base/callback_list.h"
++#include "chrome/browser/notifications/notification_blocker.h"
++
++// Holds notifications back while the user hides private details on the screen.
++// ScreenCaptureNotificationBlocker does so while a website sees the screen.
++class StainlessScreenPrivacyBlocker : public NotificationBlocker {
++ public:
++  StainlessScreenPrivacyBlocker();
++  ~StainlessScreenPrivacyBlocker() override;
++
++  // NotificationBlocker:
++  bool ShouldBlockNotification(
++      const message_center::Notification& notification) override;
++
++ private:
++  base::CallbackListSubscription subscription_;
++};
++
++#endif  // CHROME_BROWSER_NOTIFICATIONS_STAINLESS_SCREEN_PRIVACY_BLOCKER_H_
+diff --git a/chrome/browser/stainless_screen_privacy/BUILD.gn b/chrome/browser/stainless_screen_privacy/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..1466cff1a130e5182496232236d6925828ed2959
+--- /dev/null
++++ b/chrome/browser/stainless_screen_privacy/BUILD.gn
+@@ -0,0 +1,40 @@
++# Copyright 2026 Synctune Open
++
++source_set("stainless_screen_privacy") {
++  sources = [
++    "screen_privacy.cc",
++    "screen_privacy.h",
++  ]
++  public_deps = [ "//base" ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "screen_privacy_unittest.cc" ]
++  deps = [
++    ":stainless_screen_privacy",
++    "//base",
++    "//testing/gtest",
++  ]
++}
++
++source_set("profile_unit_tests") {
++  testonly = true
++  sources = [ "hidden_details_unittest.cc" ]
++  deps = [
++    ":stainless_screen_privacy",
++    "//base",
++    "//chrome/browser/autocomplete",
++    "//chrome/browser/history",
++    "//chrome/browser/search_engines",
++    "//chrome/browser/ui/window_metadata",
++    "//chrome/test:test_support",
++    "//components/history/core/browser",
++    "//components/history/core/test",
++    "//components/omnibox/browser",
++    "//content/test:test_support",
++    "//testing/gtest",
++    "//third_party/metrics_proto",
++    "//url",
++  ]
++}
+diff --git a/chrome/browser/stainless_screen_privacy/hidden_details_unittest.cc b/chrome/browser/stainless_screen_privacy/hidden_details_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a57b9a98dfbcc5c1b6f18d31b3520b4bb2708647
+--- /dev/null
++++ b/chrome/browser/stainless_screen_privacy/hidden_details_unittest.cc
+@@ -0,0 +1,88 @@
++// Copyright 2026 Synctune Open
++
++#include <algorithm>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/memory/scoped_refptr.h"
++#include "base/time/time.h"
++#include "chrome/browser/autocomplete/chrome_autocomplete_provider_client.h"
++#include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
++#include "chrome/browser/history/history_service_factory.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
++#include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/history/core/browser/history_service.h"
++#include "components/history/core/test/history_service_test_util.h"
++#include "components/omnibox/browser/autocomplete_input.h"
++#include "components/omnibox/browser/history_url_provider.h"
++#include "content/public/test/browser_task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/metrics_proto/omnibox_event.pb.h"
++#include "url/gurl.h"
++
++namespace stainless_screen_privacy {
++namespace {
++
++class StainlessScreenPrivacyDetailsTest : public testing::Test {
++ protected:
++  StainlessScreenPrivacyDetailsTest() {
++    TestingProfile::Builder builder;
++    builder.AddTestingFactory(HistoryServiceFactory::GetInstance(),
++                              HistoryServiceFactory::GetDefaultFactory());
++    builder.AddTestingFactory(
++        TemplateURLServiceFactory::GetInstance(),
++        base::BindRepeating(&TemplateURLServiceFactory::BuildInstanceFor));
++    profile_ = builder.Build();
++  }
++  ~StainlessScreenPrivacyDetailsTest() override { SetScreenShared(false); }
++
++  // The addresses offered for `text`.
++  std::vector<GURL> Suggest(const std::u16string& text) {
++    ChromeAutocompleteProviderClient client(profile_.get());
++    auto provider = base::MakeRefCounted<HistoryURLProvider>(&client, nullptr);
++    AutocompleteInput input(text, metrics::OmniboxEventProto::OTHER,
++                            ChromeAutocompleteSchemeClassifier(profile_.get()));
++    provider->Start(input, false);
++    std::vector<GURL> urls;
++    for (const AutocompleteMatch& match : provider->matches()) {
++      urls.push_back(match.destination_url);
++    }
++    provider->Stop(AutocompleteStopReason::kClobbered);
++    return urls;
++  }
++
++  content::BrowserTaskEnvironment environment_;
++  std::unique_ptr<TestingProfile> profile_;
++};
++
++TEST_F(StainlessScreenPrivacyDetailsTest, KeepsTheHistoryOutOfSuggestions) {
++  auto* history = HistoryServiceFactory::GetForProfile(
++      profile_.get(), ServiceAccessType::EXPLICIT_ACCESS);
++  const GURL visited("https://private.test/secret");
++  history->AddPageWithDetails(visited, u"Secret", 9, 9, base::Time::Now(),
++                              false, history::SOURCE_BROWSED);
++  history::BlockUntilHistoryProcessesPendingRequests(history);
++
++  EXPECT_TRUE(std::ranges::contains(Suggest(u"private.te"), visited));
++  SetScreenShared(true);
++  EXPECT_FALSE(std::ranges::contains(Suggest(u"private.te"), visited));
++  // What was typed still works as an address.
++  EXPECT_TRUE(std::ranges::contains(Suggest(u"private.test"),
++                                    GURL("https://private.test/")) ||
++              std::ranges::contains(Suggest(u"private.test"),
++                                    GURL("http://private.test/")));
++}
++
++TEST_F(StainlessScreenPrivacyDetailsTest, HidesWindowTitles) {
++  EXPECT_EQ(u"Secret",
++            WindowMetadataController::FormatTitleForDisplay(u"Secret"));
++  SetScreenShared(true);
++  EXPECT_NE(u"Secret",
++            WindowMetadataController::FormatTitleForDisplay(u"Secret"));
++}
++
++}  // namespace
++}  // namespace stainless_screen_privacy
+diff --git a/chrome/browser/stainless_screen_privacy/screen_privacy.cc b/chrome/browser/stainless_screen_privacy/screen_privacy.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d68f24970ec191b29e05b75b982fd94cfcaf92b8
+--- /dev/null
++++ b/chrome/browser/stainless_screen_privacy/screen_privacy.cc
+@@ -0,0 +1,60 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
++
++#include <optional>
++#include <utility>
++
++#include "base/no_destructor.h"
++
++namespace stainless_screen_privacy {
++namespace {
++
++struct State {
++  bool shared = false;
++  std::optional<bool> choice;
++  base::RepeatingClosureList callbacks;
++};
++
++State& GetState() {
++  static base::NoDestructor<State> state;
++  return *state;
++}
++
++void Set(bool shared, std::optional<bool> choice) {
++  State& state = GetState();
++  const std::pair before(IsActive(), IsChosen());
++  state.shared = shared;
++  state.choice = choice;
++  if (before != std::pair(IsActive(), IsChosen())) {
++    state.callbacks.Notify();
++  }
++}
++
++}  // namespace
++
++bool IsActive() {
++  return GetState().choice.value_or(GetState().shared);
++}
++
++bool IsChosen() {
++  return GetState().choice.value_or(false);
++}
++
++void Toggle() {
++  const bool shared = GetState().shared;
++  const bool active = !IsActive();
++  Set(shared, active == shared ? std::nullopt : std::optional(active));
++}
++
++void SetScreenShared(bool shared) {
++  if (shared != GetState().shared) {
++    Set(shared, IsChosen() ? std::optional(true) : std::nullopt);
++  }
++}
++
++base::CallbackListSubscription AddCallback(base::RepeatingClosure callback) {
++  return GetState().callbacks.Add(std::move(callback));
++}
++
++}  // namespace stainless_screen_privacy
+diff --git a/chrome/browser/stainless_screen_privacy/screen_privacy.h b/chrome/browser/stainless_screen_privacy/screen_privacy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..830776eba59d939dd759349dd1b9251c23775108
+--- /dev/null
++++ b/chrome/browser/stainless_screen_privacy/screen_privacy.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_SCREEN_PRIVACY_SCREEN_PRIVACY_H_
++#define CHROME_BROWSER_STAINLESS_SCREEN_PRIVACY_SCREEN_PRIVACY_H_
++
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
++
++// Hides tab titles, addresses, bookmarks and personal suggestions in all
++// windows while someone else can see the screen. Only what is shown changes.
++namespace stainless_screen_privacy {
++
++bool IsActive();
++
++// Whether the user turned it on, no matter if a website sees the screen.
++bool IsChosen();
++
++// Turns it on or off. Off lasts until a website sees the screen the next time.
++void Toggle();
++
++// Whether a website sees a screen or a window now.
++void SetScreenShared(bool shared);
++
++// Runs `callback` after IsActive() or IsChosen() changed.
++base::CallbackListSubscription AddCallback(base::RepeatingClosure callback);
++
++}  // namespace stainless_screen_privacy
++
++#endif  // CHROME_BROWSER_STAINLESS_SCREEN_PRIVACY_SCREEN_PRIVACY_H_
+diff --git a/chrome/browser/stainless_screen_privacy/screen_privacy_unittest.cc b/chrome/browser/stainless_screen_privacy/screen_privacy_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc8a4c5784397082c2b4a5d1de101f1502c0c27b
+--- /dev/null
++++ b/chrome/browser/stainless_screen_privacy/screen_privacy_unittest.cc
+@@ -0,0 +1,69 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
++
++#include "base/functional/bind.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_screen_privacy {
++namespace {
++
++class StainlessScreenPrivacyTest : public testing::Test {
++ protected:
++  ~StainlessScreenPrivacyTest() override {
++    SetScreenShared(false);
++    if (IsActive()) {
++      Toggle();
++    }
++  }
++
++  int changes_ = 0;
++  base::CallbackListSubscription subscription_ =
++      AddCallback(base::BindRepeating([](int* changes) { ++*changes; },
++                                      base::Unretained(&changes_)));
++};
++
++TEST_F(StainlessScreenPrivacyTest, FollowsTheSharing) {
++  EXPECT_FALSE(IsActive());
++  SetScreenShared(true);
++  EXPECT_TRUE(IsActive());
++  EXPECT_FALSE(IsChosen());
++  SetScreenShared(true);
++  EXPECT_EQ(1, changes_);
++  SetScreenShared(false);
++  EXPECT_FALSE(IsActive());
++  EXPECT_EQ(2, changes_);
++}
++
++TEST_F(StainlessScreenPrivacyTest, AChoiceToHideOutlivesTheSharing) {
++  Toggle();
++  EXPECT_TRUE(IsActive());
++  EXPECT_TRUE(IsChosen());
++  SetScreenShared(true);
++  SetScreenShared(false);
++  EXPECT_TRUE(IsActive());
++  Toggle();
++  EXPECT_FALSE(IsActive());
++}
++
++TEST_F(StainlessScreenPrivacyTest, AChoiceToShowEndsWithTheSharing) {
++  SetScreenShared(true);
++  Toggle();
++  EXPECT_FALSE(IsActive());
++  SetScreenShared(false);
++  EXPECT_FALSE(IsActive());
++  SetScreenShared(true);
++  EXPECT_TRUE(IsActive());
++}
++
++TEST_F(StainlessScreenPrivacyTest, TurningItOffWhileSharedShows) {
++  Toggle();
++  SetScreenShared(true);
++  Toggle();
++  EXPECT_FALSE(IsActive());
++  Toggle();
++  EXPECT_TRUE(IsActive());
++}
++
++}  // namespace
++}  // namespace stainless_screen_privacy
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 574aa8e2fdfa4356594b50bf15d9a5243898cfa2..31a0103b3cad9df0fbadc6d6d85e41d881969e8d 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -1114,6 +1114,7 @@ if (!is_android) {
+     public = [ "browser_location_bar_model_delegate.h" ]
+     sources = [ "browser_location_bar_model_delegate.cc" ]
+     deps = [
++      "//chrome/browser/stainless_screen_privacy",
+       "//chrome/browser/ui/tabs:tab_strip",
+       "//chrome/browser/ui/toolbar",
+     ]
+diff --git a/chrome/browser/ui/actions/chrome_action_id.h b/chrome/browser/ui/actions/chrome_action_id.h
+index 8ccc09bd867f1568091915ff72093d72860e33d7..ca3874c13445b410ab0b2e4364ee9cbc9477aafb 100644
+--- a/chrome/browser/ui/actions/chrome_action_id.h
++++ b/chrome/browser/ui/actions/chrome_action_id.h
+@@ -45,6 +45,7 @@
+   E(kActionStainlessNextSpace, IDC_STAINLESS_NEXT_SPACE) \
+   E(kActionStainlessVault, IDC_STAINLESS_VAULT) \
+   E(kActionStainlessLockVault, IDC_STAINLESS_LOCK_VAULT) \
++  E(kActionStainlessScreenPrivacy, IDC_STAINLESS_SCREEN_PRIVACY) \
+   /* Window management commands */ \
+   E(kActionNewWindow, IDC_NEW_WINDOW) \
+   E(kActionCloseWindow, IDC_CLOSE_WINDOW) \
+diff --git a/chrome/browser/ui/bookmarks/BUILD.gn b/chrome/browser/ui/bookmarks/BUILD.gn
+index b830ac52d59ad9c4e6427163d1334226640081b3..43f2f66dde711a171cb2b4369c546307a6e265e1 100644
+--- a/chrome/browser/ui/bookmarks/BUILD.gn
++++ b/chrome/browser/ui/bookmarks/BUILD.gn
+@@ -66,6 +66,7 @@ source_set("impl") {
+   ]
+ 
+   deps = [
++    "//chrome/browser/stainless_screen_privacy",
+     ":bookmarks",
+     "//chrome/app:command_ids",
+     "//chrome/browser:browser_features",
+diff --git a/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc b/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc
+index 8ac4f45ab906336aa4605e99be93b0c080a8fa0e..040b22b864f1b9e77cd0dea53733dfd7a98c2781 100644
+--- a/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc
++++ b/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc
+@@ -12,6 +12,7 @@
+ #include "chrome/browser/defaults.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search/search.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ui/bookmarks/bookmark_bar.h"
+ #include "chrome/browser/ui/browser_window.h"
+@@ -141,6 +142,11 @@ BookmarkBarController::BookmarkBarController(BrowserWindowInterface& browser,
+     OnBookmarkBarVisibilityStateChanged();
+   }
+ 
++  screen_privacy_subscription_ =
++      stainless_screen_privacy::AddCallback(base::BindRepeating(
++          &BookmarkBarController::UpdateBookmarkBarState,
++          base::Unretained(this), StateChangeReason::kPrefChange));
++
+   // Initialize the bookmark bar state.
+   UpdateBookmarkBarState(StateChangeReason::kInit);
+ }
+@@ -238,7 +244,7 @@ void BookmarkBarController::OnSplitTabChanged(const SplitTabChange& change) {
+ 
+ bool BookmarkBarController::ShouldShowBookmarkBar() const {
+   Profile* profile = browser_->GetProfile();
+-  if (profile->IsGuestSession()) {
++  if (profile->IsGuestSession() || stainless_screen_privacy::IsActive()) {
+     return false;
+   }
+ 
+diff --git a/chrome/browser/ui/bookmarks/bookmark_bar_controller.h b/chrome/browser/ui/bookmarks/bookmark_bar_controller.h
+index 499eeb97e4a1f656593aa4f1263c49b8a4410999..57f1af00748c0a31b050ab63e099f67c605bbadc 100644
+--- a/chrome/browser/ui/bookmarks/bookmark_bar_controller.h
++++ b/chrome/browser/ui/bookmarks/bookmark_bar_controller.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_BOOKMARKS_BOOKMARK_BAR_CONTROLLER_H_
+ #define CHROME_BROWSER_UI_BOOKMARKS_BOOKMARK_BAR_CONTROLLER_H_
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ref.h"
+ #include "base/scoped_observation.h"
+ #include "chrome/browser/ui/bookmarks/bookmark_bar.h"
+@@ -122,6 +123,8 @@ class BookmarkBarController : public TabStripModelObserver,
+ 
+   PrefChangeRegistrar pref_change_registrar_;
+ 
++  base::CallbackListSubscription screen_privacy_subscription_;
++
+   raw_ptr<Delegate> delegate_ = nullptr;
+ 
+   ui::ScopedUnownedUserData<BookmarkBarController> scoped_data_holder_;
+diff --git a/chrome/browser/ui/browser_actions.cc b/chrome/browser/ui/browser_actions.cc
+index 625f978a8c27929b042c332576d0a8a4af686eb0..9e3a2f8591a4236a2958a8818cb3957baa2762f7 100644
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -2448,7 +2448,10 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+                       &chrome::ShowStainlessVault},
+            std::tuple{kActionStainlessLockVault,
+                       IDS_STAINLESS_VAULT_LOCK_MENU,
+-                      &chrome::LockStainlessVault}}) {
++                      &chrome::LockStainlessVault},
++           std::tuple{kActionStainlessScreenPrivacy,
++                      IDS_STAINLESS_SCREEN_PRIVACY_MENU,
++                      &chrome::ToggleStainlessScreenPrivacy}}) {
+     const auto& [id, label, callback] = entry;
+     root_action_item_->AddChild(
+         actions::ActionItem::Builder(base::BindRepeating(
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+index 3f55dcc77eaa226a61c5699e1c435358d7f5479a..5c2d0cf38d5fd14094d411a7b436b07cb3ddae20 100644
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -793,6 +793,8 @@ void BrowserCommandController::InitCommandState() {
+       CanShowStainlessSessionReview(browser_));
+   command_updater_->UpdateCommandEnabled(IDC_STAINLESS_SETTINGS_TRANSFER,
+                                          normal_window);
++  command_updater_->UpdateCommandEnabled(IDC_STAINLESS_SCREEN_PRIVACY,
++                                         normal_window);
+   for (int command : {IDC_STAINLESS_NEW_SPACE, IDC_STAINLESS_SWITCH_SPACE,
+                       IDC_STAINLESS_NEXT_SPACE, IDC_STAINLESS_VAULT,
+                       IDC_STAINLESS_LOCK_VAULT}) {
+diff --git a/chrome/browser/ui/browser_commands.h b/chrome/browser/ui/browser_commands.h
+index ec6b2ade2508e482e357947a5139ea06a763e576..5ff868c56c124ad243d7ad5791c95999f9d0a805 100644
+--- a/chrome/browser/ui/browser_commands.h
++++ b/chrome/browser/ui/browser_commands.h
+@@ -333,6 +333,7 @@ void ShowStainlessSpaceSwitcher(BrowserWindowInterface* browser);
+ void SwitchToNextStainlessSpace(BrowserWindowInterface* browser);
+ void ShowStainlessVault(BrowserWindowInterface* browser);
+ void LockStainlessVault(BrowserWindowInterface* browser);
++void ToggleStainlessScreenPrivacy(BrowserWindowInterface* browser);
+ void ShowStainlessOnboarding(BrowserWindowInterface* browser);
+ bool CanOpenStainlessLocalControls(BrowserWindowInterface* browser);
+ bool CanOpenLocalTranslation(BrowserWindowInterface* browser);
+diff --git a/chrome/browser/ui/browser_location_bar_model_delegate.cc b/chrome/browser/ui/browser_location_bar_model_delegate.cc
+index 4742779b3a55816799c5e180bbe17f83cd17055b..863847b4b269fcf9ca6d3d161fd8d783138a0852 100644
+--- a/chrome/browser/ui/browser_location_bar_model_delegate.cc
++++ b/chrome/browser/ui/browser_location_bar_model_delegate.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/browser_location_bar_model_delegate.h"
+ 
+ #include "base/check_deref.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ 
+ BrowserLocationBarModelDelegate::BrowserLocationBarModelDelegate(
+@@ -17,3 +18,8 @@ content::WebContents* BrowserLocationBarModelDelegate::GetActiveWebContents()
+     const {
+   return tab_strip_model_->GetActiveWebContents();
+ }
++
++bool BrowserLocationBarModelDelegate::ShouldTrimDisplayUrlAfterHostName()
++    const {
++  return stainless_screen_privacy::IsActive();
++}
+diff --git a/chrome/browser/ui/browser_location_bar_model_delegate.h b/chrome/browser/ui/browser_location_bar_model_delegate.h
+index 95ea5d88f542832649bbe80e09d8fb243fa49a22..dd64e97f4cc60fb5a36559df887a9e9bf96d516e 100644
+--- a/chrome/browser/ui/browser_location_bar_model_delegate.h
++++ b/chrome/browser/ui/browser_location_bar_model_delegate.h
+@@ -25,6 +25,7 @@ class BrowserLocationBarModelDelegate : public ChromeLocationBarModelDelegate {
+ 
+   // ChromeLocationBarModelDelegate:
+   content::WebContents* GetActiveWebContents() const override;
++  bool ShouldTrimDisplayUrlAfterHostName() const override;
+ 
+  private:
+   const raw_ref<TabStripModel> tab_strip_model_;
+diff --git a/chrome/browser/ui/stainless_browser_actions.h b/chrome/browser/ui/stainless_browser_actions.h
+index 63437066194a0bd0995f5162480b41602afad821..a203758b759aa3e7f1d41806e8641d4d5f59138e 100644
+--- a/chrome/browser/ui/stainless_browser_actions.h
++++ b/chrome/browser/ui/stainless_browser_actions.h
+@@ -44,6 +44,7 @@ inline constexpr std::array kShortcutActions = {
+     BrowserAction{IDC_STAINLESS_NEXT_SPACE, "next_space"},
+     BrowserAction{IDC_STAINLESS_VAULT, "vault"},
+     BrowserAction{IDC_STAINLESS_LOCK_VAULT, "lock_vault"},
++    BrowserAction{IDC_STAINLESS_SCREEN_PRIVACY, "screen_privacy"},
+     BrowserAction{IDC_SHOW_COMMAND_PALETTE, "command_palette"},
+ };
+ 
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+index ccac03b6f8f99a91344f3b3e091ed30a8264c64b..8412b9addf12283b8ed0404966c29ee7d39b024f 100644
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -550,6 +550,7 @@ if (!is_android) {
+     }
+ 
+     deps = [
++      "//chrome/browser/stainless_screen_privacy",
+       "//chrome/browser/stainless_connection",
+       "//chrome/browser/stainless_search:clean",
+       "//chrome/browser/stainless_site_compatibility",
+diff --git a/chrome/browser/ui/tabs/tab_data.cc b/chrome/browser/ui/tabs/tab_data.cc
+index a7264840a596a28974487bd4392c800b3a36aa01..39fce3e1c924f044304bae4507b152830fd8b26d 100644
+--- a/chrome/browser/ui/tabs/tab_data.cc
++++ b/chrome/browser/ui/tabs/tab_data.cc
+@@ -10,6 +10,8 @@
+ #include "base/functional/bind.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "chrome/browser/collaboration/messaging/messaging_backend_service_factory.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
++#include "chrome/browser/favicon/favicon_utils.h"
+ #include "chrome/browser/ui/performance_controls/tab_resource_usage_tab_helper.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
+@@ -20,10 +22,12 @@
+ #include "chrome/browser/ui/tabs/tab_change_type.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_image.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_tab_helper.h"
++#include "chrome/grit/branded_strings.h"
+ #include "components/collaboration/public/messaging/messaging_backend_service.h"
+ #include "components/tabs/public/tab_alert.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
++#include "ui/base/l10n/l10n_util.h"
+ 
+ namespace tabs {
+ 
+@@ -71,6 +75,16 @@ TabData TabData::FromTabInterface(tabs::TabInterface* tab_interface) {
+   tab_data.collaboration_messaging =
+       collaboration_messaging ? collaboration_messaging->GetWeakPtr() : nullptr;
+ 
++  if (stainless_screen_privacy::IsActive()) {
++    tab_data.title = l10n_util::GetStringUTF16(IDS_STAINLESS_SCREEN_TAB);
++    tab_data.favicon = favicon::GetDefaultFaviconModel();
++    tab_data.should_themify_favicon = false;
++    tab_data.is_monochrome_favicon = false;
++    tab_data.should_display_url = false;
++    tab_data.thumbnail = nullptr;
++    tab_data.collaboration_messaging = nullptr;
++  }
++
+   return tab_data;
+ }
+ 
+@@ -134,6 +148,10 @@ TabDataObserver::TabDataObserver(TabInterface* tab_interface)
+           base::BindRepeating(&TabDataObserver::OnResourceUsageChanged,
+                               base::Unretained(this)));
+ 
++  screen_privacy_subscription_ =
++      stainless_screen_privacy::AddCallback(base::BindRepeating(
++          &TabDataObserver::OnTabUIChange, base::Unretained(this)));
++
+   // Initialize the tab data.
+   OnTabUIChange();
+ }
+@@ -189,7 +207,7 @@ void TabDataObserver::OnTabDiscarded(tabs::TabInterface* tab_interface,
+   ThumbnailTabHelper* const thumbnail_tab_helper =
+       ThumbnailTabHelper::From(tab_interface);
+   scoped_refptr<ThumbnailImage> updated_thumbnail =
+-      thumbnail_tab_helper ? thumbnail_tab_helper->thumbnail() : nullptr;
++      thumbnail_tab_helper && !stainless_screen_privacy::IsActive() ? thumbnail_tab_helper->thumbnail() : nullptr;
+   if (tab_data_.thumbnail != updated_thumbnail) {
+     tab_data_.thumbnail = updated_thumbnail;
+     NotifyTabDataChanged(TabChangeType::kAll);
+@@ -205,6 +223,7 @@ void TabDataObserver::OnTabDetached(tabs::TabInterface* tab_interface,
+     blocked_state_change_subscription_ = base::CallbackListSubscription();
+     tab_detached_subscription_ = base::CallbackListSubscription();
+     tab_resource_usage_subscription_ = base::CallbackListSubscription();
++    screen_privacy_subscription_ = base::CallbackListSubscription();
+     tab_interface_ = nullptr;
+   }
+ }
+diff --git a/chrome/browser/ui/tabs/tab_data.h b/chrome/browser/ui/tabs/tab_data.h
+index 13cf9c48d22a2f7d58f97b3c1d8a4942fea6dd2e..b9c248f3df329c87733e044cd8fe6ef448ab9642 100644
+--- a/chrome/browser/ui/tabs/tab_data.h
++++ b/chrome/browser/ui/tabs/tab_data.h
+@@ -111,6 +111,7 @@ class TabDataObserver {
+   base::CallbackListSubscription blocked_state_change_subscription_;
+   base::CallbackListSubscription tab_discarded_subscription_;
+   base::CallbackListSubscription tab_detached_subscription_;
++  base::CallbackListSubscription screen_privacy_subscription_;
+   base::CallbackListSubscription tab_resource_usage_subscription_;
+   base::RepeatingCallbackList<void(TabChangeType, const TabData&)>
+       tab_data_changed_callback_list_;
+diff --git a/chrome/browser/ui/toolbar/BUILD.gn b/chrome/browser/ui/toolbar/BUILD.gn
+index e35179fa41827de9a699eebb6d830d0f3a2cd1e1..c4fad8daabce8f01e9a0619263487487ce502470 100644
+--- a/chrome/browser/ui/toolbar/BUILD.gn
++++ b/chrome/browser/ui/toolbar/BUILD.gn
+@@ -312,6 +312,7 @@ if (!is_android) {
+       "toolbar_actions_model_unittest.cc",
+     ]
+     deps = [
++      "//chrome/browser/stainless_screen_privacy",
+       ":test_support",
+       ":toolbar",
+       "//base",
+diff --git a/chrome/browser/ui/toolbar/app_menu_model.cc b/chrome/browser/ui/toolbar/app_menu_model.cc
+index 91d59edad76ffb1d03daa44a19cc1e565105c3ee..1362351f248e2b470f612b724b4423caa8ddc839 100644
+--- a/chrome/browser/ui/toolbar/app_menu_model.cc
++++ b/chrome/browser/ui/toolbar/app_menu_model.cc
+@@ -52,6 +52,7 @@
+ #include "chrome/browser/signin/identity_manager_factory.h"
+ #include "chrome/browser/signin/signin_ui_util.h"
+ #include "chrome/browser/signin/signin_util.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
+ #include "chrome/browser/stainless_updates/ready_update.h"
+ #include "chrome/browser/sync/sync_service_factory.h"
+ #include "chrome/browser/sync/sync_ui_util.h"
+@@ -2093,6 +2094,9 @@ bool AppMenuModel::IsCommandIdChecked(int command_id) const {
+            static_cast<int>(
+                bookmarks::BookmarkBarVisibilityState::kOnlyShowOnNtp);
+   }
++  if (command_id == IDC_STAINLESS_SCREEN_PRIVACY) {
++    return stainless_screen_privacy::IsActive();
++  }
+   if (command_id == IDC_PROFILING_ENABLED) {
+     return content::Profiling::BeingProfiled();
+   }
+@@ -2227,6 +2231,8 @@ void AppMenuModel::Build() {
+       AddItemWithStringId(IDC_STAINLESS_LOCK_VAULT,
+                           IDS_STAINLESS_VAULT_LOCK_MENU);
+     }
++    AddCheckItemWithStringId(IDC_STAINLESS_SCREEN_PRIVACY,
++                             IDS_STAINLESS_SCREEN_PRIVACY_MENU);
+     AddItemWithStringId(IDC_STAINLESS_TRANSLATE_PAGE,
+                         IDS_STAINLESS_TRANSLATION_PAGE);
+     AddItemWithStringId(IDC_STAINLESS_TRANSLATE_SELECTION,
+diff --git a/chrome/browser/ui/views/BUILD.gn b/chrome/browser/ui/views/BUILD.gn
+index 780d5de5c760cac6c6b35e02cbef557a534b14c3..78686ca79107f16aac8cf198027a699376840e69 100644
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -177,6 +177,7 @@ source_set("browser_commands_views") {
+       "stainless_summary_view.h",
+       "stainless_translation_view.cc",
+       "stainless_translation_view.h",
++      "stainless_screen_privacy_commands.cc",
+       "stainless_vault_commands.cc",
+     ]
+     deps += [
+@@ -223,6 +224,7 @@ source_set("browser_commands_views") {
+ source_set("browser_dialogs_views") {
+   sources = [ "browser_dialogs_views.cc" ]
+   deps = [
++    "//chrome/browser/stainless_screen_privacy",
+     ":task_manager_view",
+     "//base",
+     "//build:buildflag_header_h",
+diff --git a/chrome/browser/ui/views/stainless_screen_privacy_browsertest.cc b/chrome/browser/ui/views/stainless_screen_privacy_browsertest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..50bc1090c69d7a69abb7a85f9b73bac8a928a879
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_screen_privacy_browsertest.cc
+@@ -0,0 +1,59 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/bookmarks/bookmark_bar_controller.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tab_ui_helper.h"
++#include "chrome/browser/ui/tabs/tab_data.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
++#include "chrome/test/base/in_process_browser_test.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/bookmarks/common/bookmark_pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/test/browser_test.h"
++#include "net/test/embedded_test_server/embedded_test_server.h"
++#include "url/gurl.h"
++
++namespace {
++
++using StainlessScreenPrivacyBrowserTest = InProcessBrowserTest;
++
++IN_PROC_BROWSER_TEST_F(StainlessScreenPrivacyBrowserTest, HidesAndShowsAgain) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  ASSERT_TRUE(ui_test_utils::NavigateToURL(
++      browser(), embedded_test_server()->GetURL("/title2.html?secret")));
++  browser()->GetProfile()->GetPrefs()->SetBoolean(
++      bookmarks::prefs::kShowBookmarkBar, true);
++  tabs::TabInterface* tab = browser()->GetTabStripModel()->GetActiveTab();
++  tabs::TabDataObserver observer(tab);
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser());
++  auto address = [&] {
++    return view->GetLocationBarView()->omnibox_view()->GetText();
++  };
++  const std::u16string title = observer.tab_data().title;
++  ASSERT_TRUE(address().contains(u"secret"));
++  ASSERT_EQ(BookmarkBar::SHOW,
++            BookmarkBarController::From(browser())->bookmark_bar_state());
++
++  chrome::ExecuteCommand(browser(), IDC_STAINLESS_SCREEN_PRIVACY);
++  EXPECT_NE(title, observer.tab_data().title);
++  EXPECT_FALSE(address().contains(u"secret"));
++  EXPECT_FALSE(view->GetWindowTitle().contains(title));
++  EXPECT_EQ(BookmarkBar::HIDDEN,
++            BookmarkBarController::From(browser())->bookmark_bar_state());
++  // What is saved, for example in a tab group, stays.
++  EXPECT_EQ(title, TabUIHelper::From(tab)->GetTitle());
++
++  chrome::ExecuteCommand(browser(), IDC_STAINLESS_SCREEN_PRIVACY);
++  EXPECT_EQ(title, observer.tab_data().title);
++  EXPECT_TRUE(address().contains(u"secret"));
++  EXPECT_EQ(BookmarkBar::SHOW,
++            BookmarkBarController::From(browser())->bookmark_bar_state());
++}
++
++}  // namespace
+diff --git a/chrome/browser/ui/views/stainless_screen_privacy_commands.cc b/chrome/browser/ui/views/stainless_screen_privacy_commands.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b4abc07d15a2f8a59cf996d52b9fe8388f7d517
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_screen_privacy_commands.cc
+@@ -0,0 +1,12 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
++#include "chrome/browser/ui/browser_commands.h"
++
++namespace chrome {
++
++void ToggleStainlessScreenPrivacy(BrowserWindowInterface* browser) {
++  stainless_screen_privacy::Toggle();
++}
++
++}  // namespace chrome
+diff --git a/chrome/browser/ui/views/stainless_shortcut_keymap_browsertest.mm b/chrome/browser/ui/views/stainless_shortcut_keymap_browsertest.mm
+index 3309283a67471843bf53103469a25ba0c90a79a4..71045e680946b04b49d182baac8c786c41b53795 100644
+--- a/chrome/browser/ui/views/stainless_shortcut_keymap_browsertest.mm
++++ b/chrome/browser/ui/views/stainless_shortcut_keymap_browsertest.mm
+@@ -164,7 +164,7 @@ class StainlessKeymapBrowserTest : public StainlessShortcutEditorBrowserTest {
+     }
+     EXPECT_EQ("stainless-keymap", (*root)[0].GetString());
+     EXPECT_EQ(1, (*root)[1].GetInt());
+-    EXPECT_EQ(20u, (*root)[2].GetList().size());
++    EXPECT_EQ(stainless::kShortcutActions.size(), (*root)[2].GetList().size());
+     for (const auto& value : (*root)[2].GetList()) {
+       const auto& row = value.GetList();
+       if (row[0].GetString() == action) {
+diff --git a/chrome/browser/ui/window_metadata/BUILD.gn b/chrome/browser/ui/window_metadata/BUILD.gn
+index 0151f04771a712b22bef58dff82af2c4aeef8b2f..70cca3c0047c8e378fbfa51ef6ccb2e2308cd6ba 100644
+--- a/chrome/browser/ui/window_metadata/BUILD.gn
++++ b/chrome/browser/ui/window_metadata/BUILD.gn
+@@ -20,6 +20,7 @@ source_set("window_metadata") {
+   ]
+ 
+   deps = [
++    "//chrome/browser/stainless_screen_privacy",
+     "//chrome/app:generated_resources",
+     "//chrome/browser/picture_in_picture",
+     "//chrome/browser/sessions",
+diff --git a/chrome/browser/ui/window_metadata/window_metadata_controller.cc b/chrome/browser/ui/window_metadata/window_metadata_controller.cc
+index 3e088fbc77e209206990d46c1ab6ac722a955fca..847c0f71494234932a2c1af87fdd1fa9736bd104 100644
+--- a/chrome/browser/ui/window_metadata/window_metadata_controller.cc
++++ b/chrome/browser/ui/window_metadata/window_metadata_controller.cc
+@@ -6,11 +6,13 @@
+ 
+ #include <string>
+ 
++#include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+ #include "chrome/browser/sessions/session_service.h"
+ #include "chrome/browser/sessions/session_service_factory.h"
+ #include "chrome/browser/sessions/session_service_lookup.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
+ #include "chrome/browser/stainless_spaces/spaces.h"
+ #include "chrome/browser/ui/browser_init_state.h"
+ #include "chrome/browser/ui/browser_window.h"
+@@ -65,6 +67,9 @@ WindowMetadataController::WindowMetadataController(
+   if (!user_title_.empty()) {
+     stainless_spaces::NotifyNamesChanged();
+   }
++  screen_privacy_subscription_ = stainless_screen_privacy::AddCallback(
++      base::BindRepeating(&WindowMetadataController::OnScreenPrivacyChanged,
++                          base::Unretained(this)));
+ }
+ 
+ WindowMetadataController::~WindowMetadataController() {
+@@ -273,6 +278,10 @@ std::u16string WindowMetadataController::GetWindowTitleFromWebContents(
+ // static
+ std::u16string WindowMetadataController::FormatTitleForDisplay(
+     std::u16string title) {
++  if (stainless_screen_privacy::IsActive()) {
++    return l10n_util::GetStringUTF16(IDS_STAINLESS_SCREEN_TAB);
++  }
++
+   size_t current_index = 0;
+   size_t match_index;
+   while ((match_index = title.find(L'\n', current_index)) !=
+@@ -284,6 +293,14 @@ std::u16string WindowMetadataController::FormatTitleForDisplay(
+   return title;
+ }
+ 
++void WindowMetadataController::OnScreenPrivacyChanged() {
++  if (auto* const window = BrowserWindow::FromBrowser(browser_)) {
++    window->UpdateTitleBar();
++    // The address bar shows less or more of the address.
++    window->UpdateToolbar(nullptr);
++  }
++}
++
+ void WindowMetadataController::SetWindowUserTitle(
+     const std::string& user_title) {
+   user_title_ = user_title;
+diff --git a/chrome/browser/ui/window_metadata/window_metadata_controller.h b/chrome/browser/ui/window_metadata/window_metadata_controller.h
+index 0360bc4813b0a7978721977f20b1703af6021ba2..a8a74228893698d88ee684ab3188dd072c592b6a 100644
+--- a/chrome/browser/ui/window_metadata/window_metadata_controller.h
++++ b/chrome/browser/ui/window_metadata/window_metadata_controller.h
+@@ -7,6 +7,7 @@
+ 
+ #include <string>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
+@@ -76,8 +77,12 @@ class WindowMetadataController {
+   const std::string& user_title() const { return user_title_; }
+ 
+  private:
++  void OnScreenPrivacyChanged();
++
+   raw_ptr<BrowserWindowInterface> browser_;
+ 
++  base::CallbackListSubscription screen_privacy_subscription_;
++
+   // User-defined window title. Empty if not set.
+   std::string user_title_;
+ 
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 7cc665b1c42fae181d03437a5b21f0942c9bf494..68655ce90a72c9700c255aa9e97b3da26885ce36 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1282,6 +1282,7 @@ if (!is_android) {
+         "../browser/ui/views/stainless_translation_browsertest.cc",
+         "../browser/ui/views/stainless_updates_browsertest.cc",
+         "../browser/ui/views/stainless_caption_browsertest.cc",
++        "../browser/ui/views/stainless_screen_privacy_browsertest.cc",
+         "../browser/ui/views/stainless_change_mode_browsertest.cc",
+         "../browser/ui/views/stainless_ocr_browsertest.cc",
+         "../browser/ui/views/stainless_image_descriptions_browsertest.cc",
+@@ -1469,6 +1470,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_incognito:unit_tests",
+         "//chrome/browser/stainless_new_tab:unit_tests",
+         "//chrome/browser/stainless_resources:controls_unit_tests",
++        "//chrome/browser/stainless_screen_privacy:profile_unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
+         "//chrome/browser/download:target_determiner_unit_tests",
+         "//chrome/browser/stainless_vault:autofill_unit_tests",
+@@ -1499,6 +1501,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_blocker:unit_tests",
+         "//chrome/browser/stainless_relay:unit_tests",
+         "//chrome/browser/stainless_resources:unit_tests",
++        "//chrome/browser/stainless_screen_privacy:unit_tests",
+         "//chrome/browser/stainless_search:unit_tests",
+         "//chrome/browser/stainless_spaces:unit_tests",
+         "//chrome/browser/stainless_startup:unit_tests",
+diff --git a/components/omnibox/browser/autocomplete_controller.cc b/components/omnibox/browser/autocomplete_controller.cc
+index 68c4ede1fb9f646473062c068d3e881f7fda7d8e..9b1fb4d69f813739974f276e060452ac02e120bd 100644
+--- a/components/omnibox/browser/autocomplete_controller.cc
++++ b/components/omnibox/browser/autocomplete_controller.cc
+@@ -1183,6 +1183,16 @@ bool AutocompleteController::ShouldRunProvider(
+     return false;
+   }
+ 
++  // These two also handle what was typed, and leave out the history themselves.
++  if (provider_client_->HidesPersonalSuggestions() &&
++      provider->type() != AutocompleteProvider::Type::kHistoryUrl &&
++      provider->type() != AutocompleteProvider::Type::kSearch &&
++      provider->type() != AutocompleteProvider::Type::kKeyword &&
++      provider->type() != AutocompleteProvider::Type::kBuiltin &&
++      provider->type() != AutocompleteProvider::Type::kCalculator) {
++    return false;
++  }
++
+   // If zero prefix suggest is disabled for the Lens contextual searchbox, only
+   // run the typed search provider. Else, will use the IsLensSearchbox check
+   // below.
+diff --git a/components/omnibox/browser/autocomplete_provider_client.cc b/components/omnibox/browser/autocomplete_provider_client.cc
+index 37656b49a36db8c46487c291d0935776de9ab3ce..e0f5ac7bc61dbcac1a4d4700217d1d6c008525a1 100644
+--- a/components/omnibox/browser/autocomplete_provider_client.cc
++++ b/components/omnibox/browser/autocomplete_provider_client.cc
+@@ -32,6 +32,10 @@ AiModeButtonService* AutocompleteProviderClient::GetAiModeButtonService()
+   return nullptr;
+ }
+ 
++bool AutocompleteProviderClient::HidesPersonalSuggestions() const {
++  return false;
++}
++
+ bool AutocompleteProviderClient::AllowDeletingBrowserHistory() const {
+   return true;
+ }
+diff --git a/components/omnibox/browser/autocomplete_provider_client.h b/components/omnibox/browser/autocomplete_provider_client.h
+index b5e09fac90c4d6d5e32eea749e6545df5bb5c058..8e91f76268a0d55c3ffaaff506b34daeb4621e26 100644
+--- a/components/omnibox/browser/autocomplete_provider_client.h
++++ b/components/omnibox/browser/autocomplete_provider_client.h
+@@ -165,6 +165,10 @@ class AutocompleteProviderClient : public OmniboxAction::Client {
+   virtual bool IsIncognitoProfile() const = 0;
+   virtual bool IsGuestSession() const = 0;
+ 
++  // Whether suggestions from history, bookmarks, tabs and the like stay away
++  // because someone else sees the screen.
++  virtual bool HidesPersonalSuggestions() const;
++
+   virtual bool SearchSuggestEnabled() const = 0;
+ 
+   // True for almost all users except ones with a specific enterprise policy.
+diff --git a/components/omnibox/browser/history_url_provider.cc b/components/omnibox/browser/history_url_provider.cc
+index 5067628f1f948856a99da41808a05d9d564c6299..a0573ed0f1a94a2b756f1e77c55791a77c4ec5ae 100644
+--- a/components/omnibox/browser/history_url_provider.cc
++++ b/components/omnibox/browser/history_url_provider.cc
+@@ -490,8 +490,9 @@ void HistoryURLProvider::Start(const AutocompleteInput& input,
+   // We'll need the history service to run both passes, so try to obtain it.
+   history::HistoryService* const history_service =
+       client()->GetHistoryService();
+-  if (!history_service)
++  if (!history_service || client()->HidesPersonalSuggestions()) {
+     return;
++  }
+ 
+   // Get the default search provider and search terms data now since we have to
+   // retrieve these on the UI thread, and the second pass runs on the history
+diff --git a/components/omnibox/browser/search_provider.cc b/components/omnibox/browser/search_provider.cc
+index 051291fc6cc3d88d3dacfed0701236e159aa3744..da758c947630bd7930740fb989b550764eb30f1f 100644
+--- a/components/omnibox/browser/search_provider.cc
++++ b/components/omnibox/browser/search_provider.cc
+@@ -693,8 +693,9 @@ void SearchProvider::DoHistoryQuery(bool minimal_changes) {
+   raw_default_history_results_.clear();
+ 
+   history::URLDatabase* url_db = client()->GetInMemoryDatabase();
+-  if (!url_db)
++  if (!url_db || client()->HidesPersonalSuggestions()) {
+     return;
++  }
+ 
+   // Request history for both the keyword and default provider.  We grab many
+   // more matches than we'll ultimately clamp to so that if there are several
