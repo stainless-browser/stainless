@@ -33,13 +33,16 @@ it, and its pages keep running. Full screen windows stay where they are.
 ## Closed spaces
 
 **Switch Space...** also lists spaces you closed. Choosing one brings back its tabs with their history.
-They come from the recently closed windows of the profile, so:
+They come from the recently closed windows of the profile:
 
-- Only the last 25 closed tabs and windows are kept. An older space is gone.
-- Clearing the browsing history also removes them.
-- After you quit, a closed space that had a single tab comes back as a tab without its name.
+- The last 25 closed spaces are kept, however many other tabs and windows you close.
+- Clearing the browsing history also removes them. Clearing only a part of it removes only those pages.
+- Closing the last tab of a space closes the space, and it can come back with that tab.
 - A space with only empty tabs is not kept.
 - In Safe Mode they are not listed.
+
+The [new tab page](new-tab-dashboard.md#customize) can show your spaces too. **Customize > Spaces** turns that
+on.
 
 ## What a space is not
 
@@ -47,7 +50,3 @@ A space only arranges windows. All spaces of a profile share its cookies, sign-i
 extensions. To keep two identities apart, use two [profiles](profile-isolation.md). A space never holds
 tabs of another profile, and other profiles do not see its name. Incognito windows have their own spaces,
 which are gone once closed. Guest has none.
-
-## Not there yet
-
-Colors, and keeping closed spaces for as long as you want.

@@ -1,0 +1,554 @@
+diff --git a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css
+index 3c56335e7c41e6420a64f70c7cb3f0ff334707e6..f78daab93b305554019e56f602f79ce866a7f895 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css
++++ b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css
+@@ -396,6 +396,18 @@ main {
+   text-decoration: underline;
+ }
+ 
++#sections .space {
++  color: var(--ink);
++  font: inherit;
++  padding: 0;
++  text-align: start;
++  text-decoration: none;
++}
++
++#sections .space:hover {
++  text-decoration: underline;
++}
++
+ #customize {
+   border-radius: 99px;
+   bottom: 1.25rem;
+diff --git a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
+index 8758efdb83c1193f409ef1524f2462a71f12aa83..2fae4c62bea81f6bfa385c64930f59b269e0c269 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
++++ b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
+@@ -29,6 +29,7 @@ const SECTIONS: Record<NewTabSection, string> = {
+   [NewTabSection.kDownloads]: 'Downloads',
+   [NewTabSection.kPrivacy]: 'Privacy',
+   [NewTabSection.kThisWindow]: 'This window',
++  [NewTabSection.kSpaces]: 'Spaces',
+ };
+ 
+ const DOWNLOAD_STATES: Record<DashboardDownloadState, string> = {
+@@ -206,6 +207,21 @@ function sectionCard(section: NewTabSection, dashboard: Dashboard): HTMLElement|
+           'Resource overview'));
+       return shown;
+     }
++    case NewTabSection.kSpaces:
++      return dashboard.spaces.length ?
++          card(
++              section, null,
++              dashboard.spaces.map(({name, open, current}) => [
++                current ? name : create('button', {
++                  type: 'button',
++                  className: 'space',
++                  onclick: () => handler.openSpace(name),
++                }, name),
++                current ? 'Here' :
++                    open ? '' :
++                           'Closed',
++              ])) :
++          null;
+     default:
+       return null;
+   }
+diff --git a/chrome/browser/sessions/BUILD.gn b/chrome/browser/sessions/BUILD.gn
+index 23e070f280fcf026197d7346634b54848f8e4c6f..a11b00b4f965859f76e56d43eeed05e75ef9951f 100644
+--- a/chrome/browser/sessions/BUILD.gn
++++ b/chrome/browser/sessions/BUILD.gn
+@@ -236,6 +236,30 @@ if (!is_android) {
+   }
+ }
+ 
++if (!is_android) {
++  source_set("tab_restore_unit_tests") {
++    testonly = true
++    sources = [ "tab_restore_service_unittest.cc" ]
++    deps = [
++      ":impl",
++      ":sessions",
++      ":test_support",
++      "//base",
++      "//base/test:test_support",
++      "//chrome/browser/profiles:profile",
++      "//chrome/common",
++      "//chrome/test:test_support",
++      "//chrome/test/base:chrome_render_view_host_test_harness",
++      "//chrome/test/base:chrome_render_view_test",
++      "//components/sessions",
++      "//components/sessions:test_support",
++      "//content/test:test_support",
++      "//testing/gmock",
++      "//testing/gtest",
++    ]
++  }
++}
++
+ source_set("unit_tests") {
+   testonly = true
+ 
+@@ -294,11 +318,9 @@ source_set("unit_tests") {
+   }
+ 
+   if (!is_android) {
+-    sources += [
+-      "restore_on_startup_policy_handler_unittest.cc",
+-      "tab_restore_service_unittest.cc",
+-    ]
++    sources += [ "restore_on_startup_policy_handler_unittest.cc" ]
+     deps += [
++      ":tab_restore_unit_tests",
+       "//chrome/test/base:chrome_render_view_test",
+       "//components/policy/core/browser",
+       "//components/policy/core/common:common_constants",
+diff --git a/chrome/browser/sessions/tab_restore_service_unittest.cc b/chrome/browser/sessions/tab_restore_service_unittest.cc
+index b93739f5116d54656122c2370c972357a9264b68..f2c0db228e419ebb657000ebb9d03d4077cedc75 100644
+--- a/chrome/browser/sessions/tab_restore_service_unittest.cc
++++ b/chrome/browser/sessions/tab_restore_service_unittest.cc
+@@ -625,6 +625,37 @@ TEST_F(TabRestoreServiceImplWithMockClientTest, BrowserClosingReturnsWindowId) {
+   EXPECT_EQ(*id, service_->entries().front()->id);
+ }
+ 
++TEST_F(TabRestoreServiceImplWithMockClientTest,
++       ClosingTheLastTabOfASpaceKeepsTheSpace) {
++  testing::NiceMock<MockLiveTab> tab;
++  ON_CALL(tab, GetSessionID).WillByDefault(Return(SessionID::NewUnique()));
++  ON_CALL(tab, GetEntryCount).WillByDefault(Return(1));
++  ON_CALL(tab, GetEntryAtIndex)
++      .WillByDefault(Return(
++          SerializedNavigationEntryTestHelper::CreateNavigationForTest()));
++  testing::NiceMock<MockLiveTabContext> context;
++  ON_CALL(context, GetSessionID).WillByDefault(Return(SessionID::NewUnique()));
++  ON_CALL(context, GetUserTitle).WillByDefault(Return("Work"));
++  ON_CALL(context, GetLiveTabAt).WillByDefault(Return(&tab));
++  ON_CALL(*mock_tab_restore_service_client_, FindLiveTabContextForTab(_))
++      .WillByDefault(Return(&context));
++
++  ON_CALL(context, GetTabCount).WillByDefault(Return(2));
++  service_->CreateHistoricalTab(&tab, 0);
++  ASSERT_EQ(1u, service_->entries().size());
++  EXPECT_EQ(sessions::tab_restore::Type::TAB,
++            service_->entries().front()->type);
++
++  ON_CALL(context, GetTabCount).WillByDefault(Return(1));
++  service_->CreateHistoricalTab(&tab, 0);
++  ASSERT_EQ(2u, service_->entries().size());
++  ASSERT_EQ(sessions::tab_restore::Type::WINDOW,
++            service_->entries().front()->type);
++  EXPECT_EQ("Work", static_cast<const sessions::tab_restore::Window&>(
++                        *service_->entries().front())
++                        .user_title);
++}
++
+ TEST_F(TabRestoreServiceImplWithMockClientTest,
+        BrowserClosingReturnsNulloptWithNoNavigations) {
+   testing::NiceMock<MockLiveTab> mock_live_tab;
+@@ -1492,6 +1523,76 @@ TEST_F(TabRestoreServiceImplTest, PruneEntries) {
+ }
+ 
+ // Regression test for crbug.com/40122191
++// Closed tabs don't push out the spaces of the user, nor the other way round.
++TEST_F(TabRestoreServiceImplTest, NamedWindowsHaveTheirOwnLimit) {
++  const auto window = [](std::string name, int tabs) {
++    auto window = std::make_unique<sessions::tab_restore::Window>();
++    window->user_title = std::move(name);
++    window->selected_tab_index = 0;
++    for (int i = 0; i < tabs; ++i) {
++      auto& tab = window->tabs.emplace_back(std::make_unique<Tab>());
++      tab->navigations.push_back(
++          ContentTestHelper::CreateNavigation("http://window.test", "Page"));
++      tab->current_navigation_index = 0;
++    }
++    return window;
++  };
++  const auto named_windows = [&] {
++    return std::ranges::count_if(service_->entries(), [](const auto& entry) {
++      return entry->type == sessions::tab_restore::Type::WINDOW &&
++             !static_cast<const sessions::tab_restore::Window&>(*entry)
++                  .user_title.empty();
++    });
++  };
++
++  mutable_entries()->push_back(window("Work", 1));
++  for (int i = 0; i < kMaxEntries + 5; ++i) {
++    NavigateAndCommit(GURL(base::StringPrintf("http://%d", i)));
++    service_->CreateHistoricalTab(live_tab(), -1);
++  }
++  EXPECT_EQ(static_cast<size_t>(kMaxEntries) + 1, service_->entries().size());
++  EXPECT_EQ(1, named_windows());
++
++  // They are still there after a restart.
++  RecreateService();
++  EXPECT_EQ(static_cast<size_t>(kMaxEntries) + 1, service_->entries().size());
++  ASSERT_EQ(1, named_windows());
++
++  for (int i = 0; i < 40; ++i) {
++    mutable_entries()->push_back(
++        window("Space " + base::NumberToString(i), 1 + i % 2));
++  }
++  mutable_entries()->push_back(window("", 2));
++  PruneEntries();
++  EXPECT_EQ(sessions::TabRestoreServiceHelper::kMaxNamedWindows,
++            named_windows());
++  EXPECT_EQ(static_cast<size_t>(kMaxEntries) + named_windows(),
++            service_->entries().size());
++}
++
++TEST_F(TabRestoreServiceImplTest, ASpaceStaysOneWhenHistoryIsDeleted) {
++  auto window = std::make_unique<sessions::tab_restore::Window>();
++  window->user_title = "Work";
++  window->selected_tab_index = 0;
++  for (const char* url : {"http://keep.test", "http://delete.test"}) {
++    auto& tab = window->tabs.emplace_back(std::make_unique<Tab>());
++    tab->navigations.push_back(ContentTestHelper::CreateNavigation(url, "Page"));
++    tab->current_navigation_index = 0;
++  }
++  mutable_entries()->push_back(std::move(window));
++  service_->DeleteNavigationEntries(
++      base::BindRepeating([](const SerializedNavigationEntry& entry) {
++        return entry.virtual_url() == GURL("http://delete.test");
++      }));
++  ASSERT_EQ(1U, service_->entries().size());
++  ASSERT_EQ(sessions::tab_restore::Type::WINDOW,
++            service_->entries().front()->type);
++  const auto& kept = static_cast<const sessions::tab_restore::Window&>(
++      *service_->entries().front());
++  EXPECT_EQ("Work", kept.user_title);
++  EXPECT_EQ(1U, kept.tabs.size());
++}
++
+ TEST_F(TabRestoreServiceImplTest, PruneIsCalled) {
+   CreateSessionServiceWithOneWindow(false);
+ 
+diff --git a/chrome/browser/stainless_new_tab/new_tab_prefs.cc b/chrome/browser/stainless_new_tab/new_tab_prefs.cc
+index 83fa98ec49416e1cab530243181eed5e38847e27..a52649183522a8851c3cd91cae32db69524e5e9e 100644
+--- a/chrome/browser/stainless_new_tab/new_tab_prefs.cc
++++ b/chrome/browser/stainless_new_tab/new_tab_prefs.cc
+@@ -20,6 +20,7 @@ constexpr std::pair<Section, std::string_view> kNames[] = {
+     {Section::kShortcuts, "shortcuts"}, {Section::kClosedTabs, "closed_tabs"},
+     {Section::kBookmarks, "bookmarks"}, {Section::kDownloads, "downloads"},
+     {Section::kPrivacy, "privacy"},     {Section::kThisWindow, "this_window"},
++    {Section::kSpaces, "spaces"},
+ };
+ 
+ }  // namespace
+diff --git a/chrome/browser/stainless_new_tab/new_tab_prefs_unittest.cc b/chrome/browser/stainless_new_tab/new_tab_prefs_unittest.cc
+index a53cf388e973102d248c475110f411d5b20e7b08..1a6c1dfe0109c0796e392467a94024d2bd9ff041 100644
+--- a/chrome/browser/stainless_new_tab/new_tab_prefs_unittest.cc
++++ b/chrome/browser/stainless_new_tab/new_tab_prefs_unittest.cc
+@@ -43,7 +43,8 @@ TEST_F(StainlessNewTabPrefsTest, TheOldDashboardKeepsItsSections) {
+   EXPECT_THAT(Sections(prefs()),
+               ElementsAre(Section::kShortcuts, Section::kClosedTabs,
+                           Section::kBookmarks, Section::kDownloads,
+-                          Section::kPrivacy, Section::kThisWindow));
++                          Section::kPrivacy, Section::kThisWindow,
++                          Section::kSpaces));
+ 
+   // The next start must not bring back what the user hides now.
+   SetSections(prefs(), {});
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+index b0305c58d191f5eee8884b3b39a78a982346f8b5..e96bed9b162f3a2bcf6c943c99cf5b494e1f8eb7 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+@@ -92,4 +92,10 @@ source_set("impl") {
+       "//chrome/browser/ui/webui/util",
+     ]
+   }
++  if (is_mac) {
++    deps += [
++      "//chrome/browser/stainless_spaces",
++      "//chrome/browser/ui/views/stainless_spaces",
++    ]
++  }
+ }
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
+index d9c5fe35577089d78c7b1be189be335fdc7fa70f..0a3977b0ae742286d9e46397e88103a74e85b6ed 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
+@@ -38,6 +38,7 @@ enum NewTabSection {
+   kDownloads,
+   kPrivacy,
+   kThisWindow,
++  kSpaces,
+ };
+ 
+ enum QuickSearchKind {
+@@ -123,6 +124,14 @@ struct DashboardPrivacy {
+   DashboardSecureDns secure_dns;
+ };
+ 
++// A named window, see chrome/browser/stainless_spaces.
++struct DashboardSpace {
++  string name;
++  bool open;
++  // Whether the page is in it.
++  bool current;
++};
++
+ struct Dashboard {
+   array<DashboardLink> closed_tabs;
+   array<DashboardLink> bookmarks;
+@@ -131,6 +140,7 @@ struct Dashboard {
+   // The tabs of this window.
+   uint32 open_tabs;
+   uint32 sleeping_tabs;
++  array<DashboardSpace> spaces;
+ };
+ 
+ // Used by the WebUI page to bootstrap bidirectional communication.
+@@ -178,6 +188,9 @@ interface PageHandler {
+   GetDashboard() => (Dashboard dashboard);
+ 
+   OpenResourceOverview();
++
++  // Goes to a space of the dashboard. Does nothing if it is gone.
++  OpenSpace(string name);
+ };
+ 
+ // WebUI-side handler for requests from the browser.
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+index 125ebf9f63afa5c1195b66c1c87f04d2f74f81c1..be39e2d17cfe3f2b695962ae956ebcc9c5a15647 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+@@ -53,6 +53,11 @@
+ #include "chrome/browser/ui/webui/util/webui_util_desktop.h"
+ #endif
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_spaces/spaces.h"
++#include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
++#endif
++
+ namespace {
+ 
+ namespace mojom = new_tab_page_third_party::mojom;
+@@ -88,6 +93,11 @@ NewTabPageThirdPartyHandler::NewTabPageThirdPartyHandler(
+         base::BindRepeating(&NewTabPageThirdPartyHandler::OnNewTabStateChanged,
+                             base::Unretained(this)));
+   }
++#if BUILDFLAG(IS_MAC)
++  space_names_subscription_ =
++      stainless_spaces::AddNamesCallback(base::BindRepeating(
++          &mojom::Page::DashboardChanged, base::Unretained(page_.get())));
++#endif
+   engines_observation_.Observe(
+       TemplateURLServiceFactory::GetForProfile(profile_));
+   // Listen for theme installation.
+@@ -263,6 +273,13 @@ void NewTabPageThirdPartyHandler::GetDashboard(GetDashboardCallback callback) {
+     for (int index = 0; index < tabs->count(); ++index) {
+       dashboard->sleeping_tabs += tabs->GetWebContentsAt(index)->WasDiscarded();
+     }
++#if BUILDFLAG(IS_MAC)
++    for (const stainless_spaces::Space& space : stainless::GetSpaces(browser)) {
++      dashboard->spaces.push_back(mojom::DashboardSpace::New(
++          space.name, space.open,
++          space.open && space.id == browser->GetSessionID()));
++    }
++#endif
+   }
+   std::move(callback).Run(std::move(dashboard));
+ }
+@@ -273,6 +290,21 @@ void NewTabPageThirdPartyHandler::OpenResourceOverview() {
+   }
+ }
+ 
++void NewTabPageThirdPartyHandler::OpenSpace(const std::string& name) {
++#if BUILDFLAG(IS_MAC)
++  auto* const browser = webui::GetBrowserWindowInterface(web_contents_);
++  if (!browser) {
++    return;
++  }
++  for (const stainless_spaces::Space& space : stainless::GetSpaces(browser)) {
++    if (space.name == name) {
++      stainless::SwitchToSpace(browser, space);
++      return;
++    }
++  }
++#endif
++}
++
+ void NewTabPageThirdPartyHandler::TabRestoreServiceChanged(
+     sessions::TabRestoreService* service) {
+   page_->DashboardChanged();
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
+index 26c7c2731f53ffe4b8f7bdf50ab0b6f4e858acc6..ea06650d04d9e13452e0c87cbd4baed3f29533aa 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
+@@ -86,6 +87,7 @@ class NewTabPageThirdPartyHandler
+   void UseSearchEnginePage() override;
+   void GetDashboard(GetDashboardCallback callback) override;
+   void OpenResourceOverview() override;
++  void OpenSpace(const std::string& name) override;
+ 
+  private:
+   // ThemeServiceObserver:
+@@ -141,6 +143,7 @@ class NewTabPageThirdPartyHandler
+   // WebUI page is disconnected before other members are destroyed.
+   mojo::Remote<new_tab_page_third_party::mojom::Page> page_;
+   mojo::Receiver<new_tab_page_third_party::mojom::PageHandler> receiver_;
++  base::CallbackListSubscription space_names_subscription_;
+ 
+   base::WeakPtrFactory<NewTabPageThirdPartyHandler> weak_ptr_factory_{this};
+ 
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 8b93d1f8443ba634d09ac28d55b3ea3e09dcb466..1f9406e7fcc07b38379ac2d5694494615a3eb8db 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1473,6 +1473,7 @@ if (!is_android) {
+         "//chrome/utility:stainless_unit_tests",
+         "//chrome/browser/stainless_new_tab:unit_tests",
+         "//chrome/browser/stainless_resources:controls_unit_tests",
++        "//chrome/browser/sessions:tab_restore_unit_tests",
+         "//chrome/browser/stainless_macros:unit_tests",
+         "//chrome/browser/stainless_page_keys:unit_tests",
+         "//chrome/browser/stainless_screen_privacy:profile_unit_tests",
+diff --git a/components/sessions/core/tab_restore_service_helper.cc b/components/sessions/core/tab_restore_service_helper.cc
+index fddf2d92e877ad7751e2653be2da641d52428ebb..b5dbe08050a692c0297bc65f77693a3e4d912529 100644
+--- a/components/sessions/core/tab_restore_service_helper.cc
++++ b/components/sessions/core/tab_restore_service_helper.cc
+@@ -243,6 +243,11 @@ bool UpdateClosedEntries(
+   return modified;
+ }
+ 
++bool IsNamedWindow(const tab_restore::Entry& entry) {
++  return entry.type == tab_restore::Type::WINDOW &&
++         !static_cast<const tab_restore::Window&>(entry).user_title.empty();
++}
++
+ }  // namespace
+ 
+ // TabRestoreServiceHelper::Observer -------------------------------------------
+@@ -330,9 +335,10 @@ std::optional<SessionID> TabRestoreServiceHelper::CreateHistoricalTab(
+   }
+ 
+   // Save the Window as well as the Tab if this is the last tab of an app
+-  // browser to ensure the tab will reopen in the correct app window.
++  // browser to ensure the tab will reopen in the correct app window, or of a
++  // window with a name, which is a space of the user.
+   if (context && context->GetTabCount() == 1 &&
+-      !context->GetAppName().empty()) {
++      (!context->GetAppName().empty() || !context->GetUserTitle().empty())) {
+     return BrowserClosing(context);
+   }
+ 
+@@ -725,8 +731,8 @@ void TabRestoreServiceHelper::DeleteNavigationEntries(
+       case tab_restore::Type::WINDOW: {
+         Window* window = static_cast<Window*>(entry.get());
+         if (!DeleteFromWindow(predicate, window)) {
+-          // If only a single tab is left, just keep the tab.
+-          if (window->tabs.size() == 1u) {
++          // If only a single tab is left, just keep the tab. A space stays one.
++          if (window->tabs.size() == 1u && !IsNamedWindow(*window)) {
+             new_entries.push_back(std::move(window->tabs.front()));
+           } else {
+             new_entries.push_back(std::move(entry));
+@@ -1370,7 +1376,7 @@ void TabRestoreServiceHelper::NotifyLoaded() {
+ bool TabRestoreServiceHelper::AddEntry(std::unique_ptr<Entry> entry,
+                                        bool notify,
+                                        bool to_front) {
+-  if (!FilterEntry(*entry) || (entries_.size() >= kMaxEntries && !to_front)) {
++  if (!FilterEntry(*entry) || (!to_front && IsFull(*entry))) {
+     return false;
+   }
+ 
+@@ -1428,11 +1434,24 @@ bool TabRestoreServiceHelper::AddEntry(std::unique_ptr<Entry> entry,
+   return true;
+ }
+ 
++bool TabRestoreServiceHelper::IsFull(const Entry& entry) const {
++  const bool named = IsNamedWindow(entry);
++  return std::ranges::count_if(entries_, [named](const auto& other) {
++           return IsNamedWindow(*other) == named;
++         }) >= (named ? kMaxNamedWindows : kMaxEntries);
++}
++
+ void TabRestoreServiceHelper::PruneEntries() {
+   Entries new_entries;
++  int named_windows = 0;
++  int others = 0;
+ 
+   for (auto& entry : entries_) {
+-    if (FilterEntry(*entry) && new_entries.size() < kMaxEntries) {
++    if (!FilterEntry(*entry)) {
++      continue;
++    }
++    if (IsNamedWindow(*entry) ? named_windows++ < kMaxNamedWindows
++                              : others++ < kMaxEntries) {
+       new_entries.push_back(std::move(entry));
+     }
+   }
+diff --git a/components/sessions/core/tab_restore_service_helper.h b/components/sessions/core/tab_restore_service_helper.h
+index d33d368c5408bba48f2223aecce2515bad0b25ee..2ee6407ee5bed432b80a57f44b6ce613f08705ca 100644
+--- a/components/sessions/core/tab_restore_service_helper.h
++++ b/components/sessions/core/tab_restore_service_helper.h
+@@ -74,6 +74,10 @@ class SESSIONS_EXPORT TabRestoreServiceHelper
+   // Max number of entries we'll keep around.
+   static const int kMaxEntries = 25;
+ 
++  // Windows with a name are the spaces of the user. They have a limit of their
++  // own, so that closing tabs doesn't push them out.
++  static constexpr int kMaxNamedWindows = 25;
++
+   // Creates a new TabRestoreServiceHelper and provides an object that provides
+   // the current time. The TabRestoreServiceHelper does not take ownership of
+   // |time_factory| and |observer|. Note that |observer| can also be NULL.
+@@ -152,8 +156,11 @@ class SESSIONS_EXPORT TabRestoreServiceHelper
+   // false if it failed FilterEntry or if the service is full and |to_front| is false.
+   bool AddEntry(std::unique_ptr<Entry> entry, bool notify, bool to_front);
+ 
+-  // Prunes |entries_| to contain only kMaxEntries, and removes uninteresting
+-  // entries.
++  // Whether there are already as many entries like `entry` as there can be.
++  bool IsFull(const Entry& entry) const;
++
++  // Prunes |entries_| to contain only kMaxEntries and kMaxNamedWindows, and
++  // removes uninteresting entries.
+   void PruneEntries();
+ 
+   // Returns an iterator into |entries_| whose id or original_id matches |id|.
+diff --git a/components/sessions/core/tab_restore_service_impl.cc b/components/sessions/core/tab_restore_service_impl.cc
+index 3c8a77e940a248b970f0f6db54cf615db4fff731..cb8290fb8b196a113c766225043104b1a0d016cb 100644
+--- a/components/sessions/core/tab_restore_service_impl.cc
++++ b/components/sessions/core/tab_restore_service_impl.cc
+@@ -135,7 +135,8 @@ const SessionCommand::id_type kCommandSetTabSplitData = 16;
+ // everything.
+ const int kEntriesPerReset = 40;
+ 
+-const size_t kMaxEntries = TabRestoreServiceHelper::kMaxEntries;
++const size_t kMaxEntries = TabRestoreServiceHelper::kMaxEntries +
++                           TabRestoreServiceHelper::kMaxNamedWindows;
+ 
+ void RemoveEntryByID(
+     SessionID id,
+@@ -1775,19 +1776,7 @@ void TabRestoreServiceImpl::PersistenceDelegate::LoadStateChanged() {
+     return;
+   }
+ 
+-  if (staging_entries_.size() + entries.size() > kMaxEntries) {
+-    // If we add all the staged entries we'll end up with more than
+-    // kMaxEntries. Delete entries such that we only end up with at most
+-    // kMaxEntries.
+-    int surplus = kMaxEntries - entries.size();
+-    CHECK_LE(0, surplus);
+-    CHECK_GE(static_cast<int>(staging_entries_.size()), surplus);
+-    staging_entries_.erase(
+-        staging_entries_.begin() + (kMaxEntries - entries.size()),
+-        staging_entries_.end());
+-  }
+-
+-  // And add them.
++  // Add them as far as there is room.
+   for (auto& staging_entry : staging_entries_) {
+     tab_restore_service_helper_->AddEntry(std::move(staging_entry), false,
+                                           false);

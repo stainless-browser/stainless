@@ -215,6 +215,7 @@ Open for the current source:
   unit tests, and the native browser test compiles.
 - Use per space in the resource overview, and tab sleep pausing a tab that was used, with a real page. The rules have unit tests and
   the native browser test compiles.
+- Spaces on the new tab page in a real window. The smoke test shows one there, closes it and opens it again.
 - The spaces button in the toolbar of a real window, its menu, and moving tabs to a space. Tests cover what it says and lists; the
   native browser test for moving tabs compiles.
 - The VPN's sign in the toolbar of a real window. Tests cover when it shows and what it says.

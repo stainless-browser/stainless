@@ -58,9 +58,10 @@ only the shortcuts. Someone who had the dashboard on keeps all of them.
 | Downloads | The names and state of the 5 latest downloads |
 | Privacy | Whether ad blocking, warnings about dangerous and unencrypted sites, and secure DNS are on |
 | This window | How many tabs are open and how many are [asleep](resource-overview.md#automatic-tab-sleep), with a button for the [resource overview](resource-overview.md) |
+| Spaces | Your [spaces](spaces.md), open and closed. Press one to go to it, or to open it again |
 
 A section with nothing to show is hidden. Links open the page again; to get a closed tab back with its
-history, use **History > Reopen Closed Tab**.
+history, use **History > Reopen Closed Tab**. The names of spaces are visible to anyone who sees the screen.
 
 ## Background
 

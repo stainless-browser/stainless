@@ -5,6 +5,7 @@ mod macros;
 mod page_keys;
 mod relay;
 mod site_separation;
+mod spaces;
 mod vpn;
 
 use crate::{Workspace, output, run};
@@ -268,6 +269,8 @@ enum BrowserMode {
     Relay(Option<std::net::SocketAddr>),
     ManagedStandard,
     ManagedSafeMode,
+    /// With a name for the first window.
+    Space(&'static str),
 }
 
 struct Session<'a> {
@@ -494,6 +497,9 @@ impl Driver {
             args.push("--stainless-managed-mode=standard".into());
             // Replay Chromium's explicit restart request, including in Safe Mode.
             args.push("--restore-last-session".into());
+        }
+        if let BrowserMode::Space(name) = mode {
+            args.push(format!("--window-name={name}"));
         }
         if mode == BrowserMode::ManagedSafeMode {
             args.push("--stainless-startup-safe-mode".into());
@@ -4701,6 +4707,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     )?;
     import_preview::check(workspace, app, &temporary.path().join("import-preview"))?;
     macros::check(&driver, app, &temporary.path().join("macros"), &downloads)?;
+    spaces::check(
+        &driver,
+        app,
+        &temporary.path().join("spaces"),
+        &downloads,
+        &fixture,
+    )?;
     page_keys::check(
         &driver,
         app,
