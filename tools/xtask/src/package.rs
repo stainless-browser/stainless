@@ -312,6 +312,10 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
             "Build input/output changed since compilation: {field}"
         );
     }
+    ensure!(
+        build["tor"] == serde_json::to_value(crate::tor::Bundle::load(&workspace.root)?)?,
+        "The pinned Tor changed since compilation"
+    );
     for patch in build["patches"]
         .as_array()
         .context("Missing build patch hashes")?
@@ -417,6 +421,8 @@ pub(super) fn package(workspace: &Workspace) -> Result<()> {
     )
     .context("Compile the release updater before packaging")?;
     stage_browser_helpers(workspace, &app)?;
+    crate::tor::stage(workspace, &app)?;
+    crate::tor::add_sources(workspace, temporary.path())?;
     let info = serde_json::json!({
         "CFBundleIdentifier": "dev.stainless.browser.updater",
         "CFBundleExecutable": "Stainless Updater",

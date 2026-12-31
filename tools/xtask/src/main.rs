@@ -10,6 +10,7 @@ mod reapi;
 mod release_notes;
 mod sbom;
 mod smoke;
+mod tor;
 mod update_keys;
 mod update_patches;
 
@@ -649,6 +650,7 @@ impl Workspace {
             .args(package::BROWSER_HELPERS.map(|name| self.helper_binary(name))))?;
         let app = self.output().join("Stainless.app");
         package::stage_browser_helpers(self, &app)?;
+        tor::stage(self, &app)?;
         package::sign_inside_out(&app)?;
         package::build_ui(self, &self.updater_binary())?;
         self.write_build_manifest(native_tests)?;
@@ -683,6 +685,7 @@ impl Workspace {
             "dirty": !output(Command::new("git").current_dir(&self.root).args(["status", "--porcelain"]))?.is_empty(),
             "patches": patches?,
             "filter_lists": filter_lists::Manifest::load(&self.root)?.provenance(),
+            "tor": tor::Bundle::load(&self.root)?,
             "gn_args_sha256": sha256(&self.output().join("args.gn"))?,
             "xcode": output(self.command("xcodebuild").arg("-version"))?.trim(),
             "sdk": output(self.command("xcrun").args(["--sdk", "macosx", "--show-sdk-version"]))?.trim(),

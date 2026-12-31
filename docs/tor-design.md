@@ -130,10 +130,17 @@ that belong to no site each get a label of their own.
 | Only a Tor that you run | Nothing to ship | Most people have none. Stainless cannot tell what it does |
 
 The helper hides the choice from the browser, so a later move to Arti changes one program. Checked on 31 December 2026:
-Tor 0.4.9.18 (BSD-3-Clause) in the Tor Expert Bundle 16.0.4, and Arti 2.9.0 (MIT or Apache-2.0).
+Tor 0.4.9.18 (GPL-3.0 in this build) in the Tor Expert Bundle 16.0.4, and Arti 2.9.0 (MIT or Apache-2.0).
 
 - The build pins version and SHA-256, and a maintainer checks the Tor Project's signature when the pin changes.
 - Our signature then covers the program. It goes into the [SBOM](sbom.md) and the license notices.
+- Tor itself has a BSD license, but this build is under the GPL 3, because of the puzzles that protect onion services from
+  floods. It runs as a program of its own, so the license of Stainless stays. Each release has the sources of Tor, OpenSSL and
+  libevent next to it, and the app has the license (`TOR-NOTICES.txt`).
+- For a new version: check the signature of the archive with the Tor Browser signing key
+  (`EF6E 286D DA85 EA2A 4BA7 DE68 4E2C 6E87 9329 8290`), put version, addresses and SHA-256 of the archive and of the three
+  sources into [`bundle.json`](../components/tor/bundle.json), and run
+  `cargo test -p xtask the_pinned_program_runs -- --ignored`.
 - **A security update of Tor needs a Stainless release within days.** This is a lasting duty. If a Tor version is
   known to be unsafe, the profile says so.
 - Tor runs in a sandbox: its own folder, outgoing TCP, and nothing else of yours.
