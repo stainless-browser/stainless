@@ -260,8 +260,8 @@ enum BrowserMode {
     InheritedIncognito,
     ManagedIncognito,
     ManagedGuest,
-    /// With the address of the Tor.
-    Relay(std::net::SocketAddr),
+    /// With the address of a Tor, or with the one of the app.
+    Relay(Option<std::net::SocketAddr>),
     ManagedStandard,
     ManagedSafeMode,
 }
@@ -469,7 +469,7 @@ impl Driver {
                 "--no-first-run".into(),
             ]);
         }
-        if let BrowserMode::Relay(tor) = mode {
+        if let BrowserMode::Relay(Some(tor)) = mode {
             args.push(format!("--stainless-relay-tor={tor}"));
         }
         if matches!(
@@ -4655,6 +4655,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         app,
         &temporary.path().join("relay"),
         &fixture,
+        tls_port,
+    )?;
+    relay::check_tor_of_the_app(
+        workspace,
+        &driver,
+        app,
+        &temporary.path().join("relay-app"),
         tls_port,
     )?;
     check_managed_safe_mode(

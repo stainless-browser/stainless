@@ -4,7 +4,7 @@ use super::{
     BrowserMode, Driver, Fixture, check_builtin_policies, descendants, looked_up_names,
     read_network_log, validate_builtin_policy,
 };
-use crate::output;
+use crate::{Workspace, output, run};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use stainless_tor_test_server::{Asked, Kind, Server};
@@ -258,8 +258,12 @@ pub(super) fn check(
     let tor = Server::start(Kind::Tor, &sites)?;
     let downloads = profile.with_extension("downloads");
     std::fs::create_dir_all(&downloads)?;
-    let session =
-        driver.start_session(app, profile, &downloads, BrowserMode::Relay(tor.address))?;
+    let session = driver.start_session(
+        app,
+        profile,
+        &downloads,
+        BrowserMode::Relay(Some(tor.address)),
+    )?;
     let watcher = Watcher::start(session.browser_pid, tor.address);
     let page = Page {
         driver,
@@ -412,6 +416,64 @@ pub(super) fn check(
             host.parse::<std::net::IpAddr>().is_err(),
             "Something looked up a name before Tor: {asked:?}"
         );
+    }
+    Ok(())
+}
+
+/// The browser starts the program in the app. Here that is a stand-in, so nothing contacts the Tor
+/// network.
+pub(super) fn check_tor_of_the_app(
+    workspace: &Workspace,
+    driver: &Driver,
+    app: &Path,
+    folder: &Path,
+    tls_port: u16,
+) -> Result<()> {
+    std::fs::create_dir(folder)?;
+    let copy = folder.join("Stainless.app");
+    run(Command::new("/bin/cp").arg("-Rc").arg(app).arg(&copy))?;
+    let program = copy.join("Contents/Helpers/Tor/tor");
+    ensure!(program.is_file(), "The app has no Tor");
+    run(workspace
+        .command("cargo")
+        .current_dir(&workspace.root)
+        .args([
+            "build",
+            "--locked",
+            "--package=stainless-tor",
+            "--example=synthetic_tor",
+        ]))?;
+    // A program that ran before keeps its old signature at the same file.
+    std::fs::remove_file(&program)?;
+    std::fs::copy(
+        workspace.root.join("target/debug/examples/synthetic_tor"),
+        &program,
+    )?;
+
+    let site = format!("{SITE}:443");
+    let tls = SocketAddr::from(([127, 0, 0, 1], tls_port));
+    let server = Server::start(Kind::Tor, &[(&site, tls)])?;
+    let profile = folder.join("profile");
+    let data = profile.join("Tor");
+    std::fs::create_dir_all(&data)?;
+    std::fs::write(data.join("server"), server.address.to_string())?;
+    std::fs::write(data.join("version"), "recommended")?;
+    let session = driver.start_session(&copy, &profile, folder, BrowserMode::Relay(None))?;
+    Page {
+        driver,
+        session: &session,
+    }
+    .wait_for(&format!("https://{SITE}/"))?;
+    let allowed = std::fs::read_to_string(data.join("allowed"))?;
+    ensure!(allowed.is_empty(), "The sandbox lets Tor {allowed}");
+    session.close()?;
+    let start = Instant::now();
+    while !data.join("ended").exists() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(10),
+            "Tor outlives the browser"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
 }

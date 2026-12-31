@@ -154,7 +154,8 @@ Tor 0.4.9.18 (GPL-3.0 in this build) in the Tor Expert Bundle 16.0.4, and Arti 2
   `cargo test -p xtask the_pinned_program_runs -- --ignored`.
 - **A security update of Tor needs a Stainless release within days.** This is a lasting duty. If a Tor version is
   known to be unsafe, the profile says so.
-- Tor runs in a sandbox: its own folder, outgoing TCP, and nothing else of yours.
+- Tor runs in a sandbox: its own folder, outgoing TCP, and nothing else of yours. It looks up no names at this Mac.
+- Its sockets are in a folder that only you can open, so other users of the Mac cannot use this Tor.
 
 With your own Tor, you enter its SOCKS address, on this Mac only. A Tor elsewhere would see your traffic unprotected on the
 way there. The state then shows less, because Stainless does not control that Tor.
@@ -221,7 +222,7 @@ carry nothing about it. They show that this address uses Stainless, not what a R
 - **A color and a sign** in every window of the profile, which other profiles cannot have.
 - **The state**: starting with percent, connected, no connection, or Tor out of date. A page that fails says that Tor is the
   reason, with **Try again**. It never offers to open the page without Tor.
-- **New circuit for this site**, which reloads the page.
+- **New circuit for this site**, which reloads the page. It also ends what other tabs are loading at that moment.
 - **New identity**, which closes everything, starts a new empty profile and uses new circuits.
 - **A warning before you sign in**, once each time the mode is open: the site then knows who you are.
 - `.onion` in another profile: a page that offers to open it in a Relay profile. Today
@@ -285,7 +286,7 @@ Each step is a change of its own and useful or harmless alone.
 3. **Closed profile** (done): its own process, with every row of [no way around it](#no-way-around-it) closed. Not reachable from
    the app. The RAM disk comes with step 6, where the app starts it.
 4. **The same for everyone** (done): every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
-5. **Tor in the app**: pin, signature check, sandbox, SBOM, state.
+5. **Tor in the app** (done): pin, signature check, sandbox, SBOM, state.
 6. **Opening it**: the menu entry, the sign, the notice, new circuit, new identity. **Only from here can anyone use it**, marked as
    experimental.
 7. **Levels**, then **bridges**, pasted ones first.
