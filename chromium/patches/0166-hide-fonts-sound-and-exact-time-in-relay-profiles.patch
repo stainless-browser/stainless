@@ -1,0 +1,483 @@
+diff --git a/gin/time_clamper.cc b/gin/time_clamper.cc
+index 60594af90b3f2be44f0360b273e9c682947d05b8..db82eeb5f84c2cb5f8218364400c83566113a957 100644
+--- a/gin/time_clamper.cc
++++ b/gin/time_clamper.cc
+@@ -17,4 +17,12 @@ const int64_t TimeClamper::kResolutionMicros = 100;
+ const int64_t TimeClamper::kResolutionMicros = 5;
+ #endif
+ 
++// static
++int64_t TimeClamper::resolution_micros_ = kResolutionMicros;
++
++// static
++void TimeClamper::SetResolution(base::TimeDelta resolution) {
++  resolution_micros_ = resolution.InMicroseconds();
++}
++
+ }  // namespace gin
+diff --git a/gin/time_clamper.h b/gin/time_clamper.h
+index 46dcc0ac99bb1590c1267f59e7e9e44aafd8c84f..2884eae189cbf35f54ac8c02a34be320438a727e 100644
+--- a/gin/time_clamper.h
++++ b/gin/time_clamper.h
+@@ -26,6 +26,9 @@ class GIN_EXPORT TimeClamper {
+   // Public for tests.
+   static const int64_t kResolutionMicros;
+ 
++  // For every clamper of this process. Call it before any script runs.
++  static void SetResolution(base::TimeDelta resolution);
++
+   TimeClamper() : secret_(base::RandUint64()) {}
+   // This constructor should only be used in tests.
+   explicit TimeClamper(uint64_t secret) : secret_(secret) {}
+@@ -48,7 +51,7 @@ class GIN_EXPORT TimeClamper {
+     const int64_t micros = now_micros % 1000;
+     // abs() is necessary for devices with times before unix-epoch (most likely
+     // configured incorrectly).
+-    if (abs(micros) + kResolutionMicros < 1000) {
++    if (abs(micros) + resolution_micros_ < 1000) {
+       return now_micros / 1000;
+     }
+     return ClampTimeResolution(now_micros) / 1000;
+@@ -75,13 +78,13 @@ class GIN_EXPORT TimeClamper {
+     // For each clamped time interval, compute a pseudorandom transition
+     // threshold. The reported time will either be the start of that interval or
+     // the next one depending on which side of the threshold |time_seconds| is.
+-    const int64_t interval = time_micros / kResolutionMicros;
+-    const int64_t clamped_time_micros = interval * kResolutionMicros;
++    const int64_t interval = time_micros / resolution_micros_;
++    const int64_t clamped_time_micros = interval * resolution_micros_;
+     const int64_t tick_threshold = ThresholdFor(clamped_time_micros);
+     if (time_micros - clamped_time_micros < tick_threshold) {
+       return clamped_time_micros;
+     }
+-    return clamped_time_micros + kResolutionMicros;
++    return clamped_time_micros + resolution_micros_;
+   }
+ 
+   inline int64_t ThresholdFor(int64_t clamped_time) const {
+@@ -95,8 +98,8 @@ class GIN_EXPORT TimeClamper {
+     const uint64_t random_value = MurmurHash3(clamped_time ^ secret_);
+     return std::min(static_cast<int64_t>(random_value /
+                                          (std::numeric_limits<uint64_t>::max() /
+-                                          kResolutionMicros)),
+-                    kResolutionMicros);
++                                          resolution_micros_)),
++                    resolution_micros_);
+   }
+ 
+   static inline uint64_t MurmurHash3(uint64_t value) {
+@@ -108,6 +111,8 @@ class GIN_EXPORT TimeClamper {
+     return value;
+   }
+ 
++  static int64_t resolution_micros_;
++
+   const uint64_t secret_;
+ };
+ 
+diff --git a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
+index b3cf35806772374be11e2aa06789494b8d065d81..1f0c1f758736f89038ffab05d312f2df51772960 100644
+--- a/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
++++ b/third_party/blink/renderer/bindings/core/v8/v8_initializer.cc
+@@ -111,6 +111,7 @@
+ #include "v8/include/v8.h"
+ 
+ #if defined(V8_USE_EXTERNAL_STARTUP_DATA)
++#include "gin/public/v8_platform.h"
+ #include "gin/public/v8_snapshot_file_type.h"
+ #endif
+ 
+@@ -980,6 +981,11 @@ void V8Initializer::InitializeInSandboxAllocator() {
+ 
+ v8::Isolate* V8Initializer::InitializeMainThread() {
+   DCHECK(IsMainThread());
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    // For Date. All other clocks use the clamper of Blink.
++    gin::TimeClamper::SetResolution(
++        base::Microseconds(TimeClamper::kRelayResolutionMicroseconds));
++  }
+   ThreadScheduler* scheduler = ThreadScheduler::Current();
+ 
+   V8PerIsolateData::V8ContextSnapshotMode snapshot_mode =
+diff --git a/third_party/blink/renderer/core/timing/time_clamper.cc b/third_party/blink/renderer/core/timing/time_clamper.cc
+index 9ce8552a9dda8f74b03aabfaffe7efb039bf01dd..9424db22cdb890481d9ebd8e103f76787845e2c0 100644
+--- a/third_party/blink/renderer/core/timing/time_clamper.cc
++++ b/third_party/blink/renderer/core/timing/time_clamper.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/timing/time_clamper.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ 
+ #include <cmath>
+ 
+@@ -43,6 +44,10 @@ base::TimeDelta TimeClamper::ClampTimeResolution(
+   int resolution = cross_origin_isolated_capability
+                        ? kFineResolutionMicroseconds
+                        : kCoarseResolutionMicroseconds;
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    static_assert(kTenLowerDigitsMod % kRelayResolutionMicroseconds == 0);
++    resolution = kRelayResolutionMicroseconds;
++  }
+ 
+   // Clamped the time based on the resolution.
+   int64_t clamped_time = time_lower_digits - time_lower_digits % resolution;
+diff --git a/third_party/blink/renderer/core/timing/time_clamper.h b/third_party/blink/renderer/core/timing/time_clamper.h
+index a8b7d042e37e15b051f4b364c7d3e63b169f08c6..e9dafcc4f7405bbd1e09a967ce79a4308314424b 100644
+--- a/third_party/blink/renderer/core/timing/time_clamper.h
++++ b/third_party/blink/renderer/core/timing/time_clamper.h
+@@ -22,6 +22,9 @@ class CORE_EXPORT TimeClamper {
+  public:
+   static constexpr int kCoarseResolutionMicroseconds = 100;
+   static constexpr int kFineResolutionMicroseconds = 5;
++  // About one frame, so that animations stay smooth in a Relay profile. Must
++  // divide the split of the digits in ClampTimeResolution().
++  static constexpr int kRelayResolutionMicroseconds = 16000;
+ 
+   TimeClamper();
+   TimeClamper(const TimeClamper&) = delete;
+diff --git a/third_party/blink/renderer/modules/media_capabilities/navigator_media_capabilities.idl b/third_party/blink/renderer/modules/media_capabilities/navigator_media_capabilities.idl
+index 1014f75aa0744961aa2f193f17b11184a2f25924..8e82ef8b29589716f41619369d4a91be245c64d5 100644
+--- a/third_party/blink/renderer/modules/media_capabilities/navigator_media_capabilities.idl
++++ b/third_party/blink/renderer/modules/media_capabilities/navigator_media_capabilities.idl
+@@ -8,5 +8,5 @@
+     Exposed=Window,
+     ImplementedAs=MediaCapabilities
+ ] partial interface Navigator {
+-    [SameObject] readonly attribute MediaCapabilities mediaCapabilities;
++    [RuntimeEnabled=StainlessOutsideRelay, SameObject] readonly attribute MediaCapabilities mediaCapabilities;
+ };
+diff --git a/third_party/blink/renderer/modules/media_capabilities/worker_navigator_media_capabilities.idl b/third_party/blink/renderer/modules/media_capabilities/worker_navigator_media_capabilities.idl
+index ec7607ad744b52ae9c8f586a069ef72e1301a5d8..7a1f04c7a29ba05f14ccc895c887ccd13f28ec78 100644
+--- a/third_party/blink/renderer/modules/media_capabilities/worker_navigator_media_capabilities.idl
++++ b/third_party/blink/renderer/modules/media_capabilities/worker_navigator_media_capabilities.idl
+@@ -8,5 +8,5 @@
+     Exposed=Worker,
+     ImplementedAs=MediaCapabilities
+ ] partial interface WorkerNavigator {
+-    [SameObject] readonly attribute MediaCapabilities mediaCapabilities;
++    [RuntimeEnabled=StainlessOutsideRelay, SameObject] readonly attribute MediaCapabilities mediaCapabilities;
+ };
+diff --git a/third_party/blink/renderer/modules/webaudio/analyser_handler.cc b/third_party/blink/renderer/modules/webaudio/analyser_handler.cc
+index 425da8d27525a8a254139d13df4c5c29446a99c8..955b74df18b4eb9bb88c3ba0eb6cade9ec61148d 100644
+--- a/third_party/blink/renderer/modules/webaudio/analyser_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/analyser_handler.cc
+@@ -11,6 +11,7 @@
+ #include "third_party/blink/renderer/modules/webaudio/base_audio_context.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_messages.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/text/format.h"
+ #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
+ 
+@@ -64,7 +65,11 @@ void AnalyserHandler::Process(uint32_t frames_to_process) {
+   // Give the analyser the audio which is passing through this
+   // AudioNode.  This must always be done so that the state of the
+   // Analyser reflects the current input.
+-  analyser_.WriteInput(input_bus.get(), frames_to_process);
++  // Pages of a Relay profile read silence, as the exact values depend on the
++  // Mac.
++  if (RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    analyser_.WriteInput(input_bus.get(), frames_to_process);
++  }
+ 
+   // Subsequent steps require `output_bus` to be valid.
+   if (!output_bus) {
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_context.cc b/third_party/blink/renderer/modules/webaudio/audio_context.cc
+index 946ce4bd407d2db524a37f8d1b66925e64c7b3a8..3012e167a56049e22c9be8e0c8b183613e7c842b 100644
+--- a/third_party/blink/renderer/modules/webaudio/audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_context.cc
+@@ -661,6 +661,9 @@ AudioContext::AudioContext(LocalDOMWindow& window,
+   frame->AddVisibilityObserver(this);
+   is_frame_hidden_ = frame->IsHiddenForMediaPlayback();
+ 
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled() && !sample_rate) {
++    sample_rate = 48000;
++  }
+   destination_node_ = RealtimeAudioDestinationNode::Create(
+       this, sink_descriptor_, latency_hint, sample_rate,
+       update_echo_cancellation_on_first_start);
+@@ -1138,6 +1141,13 @@ AudioTimestamp* AudioContext::getOutputTimestamp(
+   WindowPerformance* performance = DOMWindowPerformance::performance(*window);
+   DCHECK(performance);
+ 
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    // The difference to currentTime is the latency of the output device.
++    result->setContextTime(currentTime());
++    result->setPerformanceTime(performance->now());
++    return result;
++  }
++
+   DeferredTaskHandler::GraphAutoLocker locker(GetDeferredTaskHandler());
+   double performance_time = performance->MonotonicTimeToDOMHighResTimeStamp(
+       base::TimeTicks() + base::Seconds(output_position_.timestamp));
+@@ -1435,6 +1445,9 @@ double AudioContext::baseLatency() const {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(main_thread_sequence_checker_);
+   DCHECK(destinationNode());
+ 
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return 0.01;
++  }
+   return base_latency_;
+ }
+ 
+@@ -1444,6 +1457,9 @@ double AudioContext::outputLatency() const {
+ 
+   DeferredTaskHandler::GraphAutoLocker locker(GetDeferredTaskHandler());
+ 
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return 0.016;
++  }
+   double factor = GetOutputLatencyQuantizingFactor();
+   return std::round(output_position_.hardware_output_latency / factor) * factor;
+ }
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_worklet.idl b/third_party/blink/renderer/modules/webaudio/audio_worklet.idl
+index 870581c804e747624fd0d8775c33a930f9105dd1..68f2af9b2cc5a4dcb4bfc621fe830d9260c60533 100644
+--- a/third_party/blink/renderer/modules/webaudio/audio_worklet.idl
++++ b/third_party/blink/renderer/modules/webaudio/audio_worklet.idl
+@@ -5,6 +5,7 @@
+ // See https://webaudio.github.io/web-audio-api/#audioworklet
+ 
+ [
++    RuntimeEnabled=StainlessOutsideRelay,
+     Exposed=Window,
+     SecureContext
+ ] interface AudioWorklet : Worklet {
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_worklet_node.idl b/third_party/blink/renderer/modules/webaudio/audio_worklet_node.idl
+index 15fed283b23754f2ff49823d0b6273e98dbe0b9c..22abdb838f201c9448491f1222a1412111f1409b 100644
+--- a/third_party/blink/renderer/modules/webaudio/audio_worklet_node.idl
++++ b/third_party/blink/renderer/modules/webaudio/audio_worklet_node.idl
+@@ -5,6 +5,7 @@
+ // https://webaudio.github.io/web-audio-api/#audioworkletnode
+ 
+ [
++    RuntimeEnabled=StainlessOutsideRelay,
+     Exposed=Window,
+     ActiveScriptWrappable
+ ] interface AudioWorkletNode : AudioNode {
+diff --git a/third_party/blink/renderer/modules/webaudio/base_audio_context.idl b/third_party/blink/renderer/modules/webaudio/base_audio_context.idl
+index 5d407ed8af7cf99863c65fefcc25a2588c63b3b0..427922e4549bc4fdfe743ad2a3e1962a32eedb4a 100644
+--- a/third_party/blink/renderer/modules/webaudio/base_audio_context.idl
++++ b/third_party/blink/renderer/modules/webaudio/base_audio_context.idl
+@@ -23,7 +23,7 @@ callback DecodeSuccessCallback = void (AudioBuffer decodedData);
+     readonly attribute AudioListener listener;
+     readonly attribute AudioContextState state;
+     [RuntimeEnabled=WebAudioConfigurableRenderQuantum, MeasureAs=WebAudioRenderQuantumSize] readonly attribute unsigned long renderQuantumSize;
+-    [SecureContext] readonly attribute AudioWorklet audioWorklet;
++    [RuntimeEnabled=StainlessOutsideRelay, SecureContext] readonly attribute AudioWorklet audioWorklet;
+     attribute EventHandler onstatechange;
+ 
+     [RaisesException, MeasureAs=AudioContextCreateAnalyser] AnalyserNode createAnalyser();
+diff --git a/third_party/blink/renderer/modules/webaudio/dynamics_compressor_node.cc b/third_party/blink/renderer/modules/webaudio/dynamics_compressor_node.cc
+index 78143d2f98c04d35053032dc0d90ff7114c07d55..c56f3b26b1e0575dba597191f17c0e99e9f8db9b 100644
+--- a/third_party/blink/renderer/modules/webaudio/dynamics_compressor_node.cc
++++ b/third_party/blink/renderer/modules/webaudio/dynamics_compressor_node.cc
+@@ -35,6 +35,7 @@
+ #include "third_party/blink/renderer/platform/bindings/exception_messages.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+ #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ 
+ namespace blink {
+ 
+@@ -171,6 +172,9 @@ AudioParam* DynamicsCompressorNode::ratio() const {
+ }
+ 
+ float DynamicsCompressorNode::reduction() const {
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return 0;
++  }
+   return GetDynamicsCompressorHandler().ReductionValue();
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/webaudio/media_stream_audio_destination_handler.cc b/third_party/blink/renderer/modules/webaudio/media_stream_audio_destination_handler.cc
+index 3a93c7ff5c156ac0db08d09467dbc16b216fbbbf..100e0cb3b30e786bdd063768e2149b2b75ff8636 100644
+--- a/third_party/blink/renderer/modules/webaudio/media_stream_audio_destination_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/media_stream_audio_destination_handler.cc
+@@ -15,6 +15,7 @@
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+ #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
+ #include "third_party/blink/renderer/platform/mediastream/webaudio_destination_consumer.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
+ 
+ namespace blink {
+@@ -75,6 +76,11 @@ void MediaStreamAudioDestinationHandler::Process(uint32_t number_of_frames) {
+     mix_bus_->CopyFrom(*input_bus);
+     bus_to_consume = mix_bus_.get();
+   }
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    // A page can record the stream.
++    mix_bus_->Zero();
++    bus_to_consume = mix_bus_.get();
++  }
+ 
+   ConsumeAudio(bus_to_consume, static_cast<int>(number_of_frames));
+ }
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+index a798c39c5263e554667b6f202c209b87710881ee..4bcced97a7de3d1357eb6614ff72452c4b1ecf17 100644
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -50,6 +50,7 @@
+ #include "third_party/blink/renderer/platform/bindings/script_state.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/math_extras.h"
+ #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
+@@ -604,6 +605,9 @@ void OfflineAudioContext::OnChunkRendered() {
+   Member<AudioBuffer> rendered_buffer = pending_render_targets_.front();
+ 
+   CHECK(rendered_buffer);
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    rendered_buffer->Zero();
++  }
+   // Keep the target queued across `Resolve()` so synchronous thenable getters
+   // can enqueue more chunks without starting a duplicate render.
+   resolver->Resolve(rendered_buffer.Get());
+diff --git a/third_party/blink/renderer/modules/webaudio/realtime_audio_destination_handler.cc b/third_party/blink/renderer/modules/webaudio/realtime_audio_destination_handler.cc
+index e17abd89aa30eeea383e1df6455a80317ee5a771..38d7e94f0d41ce095a98d105ad0c756176dfe03a 100644
+--- a/third_party/blink/renderer/modules/webaudio/realtime_audio_destination_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/realtime_audio_destination_handler.cc
+@@ -26,6 +26,7 @@
+ #include "third_party/blink/renderer/platform/bindings/exception_messages.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+ #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/text/format.h"
+ 
+ namespace blink {
+@@ -213,6 +214,10 @@ void RealtimeAudioDestinationHandler::RestartRendering() {
+ uint32_t RealtimeAudioDestinationHandler::MaxChannelCount() const {
+   // `platform_destination_` is null when its creation failed. The context is
+   // then rejected, but the inspector can still query it during teardown.
++  if (platform_destination_ &&
++      !RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++    return 2;
++  }
+   return platform_destination_ ? platform_destination_->MaxChannelCount() : 0;
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/webaudio/script_processor_handler.cc b/third_party/blink/renderer/modules/webaudio/script_processor_handler.cc
+index 63181930d1127e28471c4e482f9689ee2fc817d3..76539b89414410b546f79261b4658cee01c53a9a 100644
+--- a/third_party/blink/renderer/modules/webaudio/script_processor_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/script_processor_handler.cc
+@@ -24,6 +24,7 @@
+ #include "third_party/blink/renderer/modules/webaudio/realtime_audio_destination_node.h"
+ #include "third_party/blink/renderer/modules/webaudio/script_processor_node.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/text/format.h"
+@@ -173,7 +174,11 @@ void ScriptProcessorHandler::Process(uint32_t frames_to_process) {
+     }
+ 
+     if (number_of_input_channels_) {
+-      internal_input_bus_->CopyFrom(*input_bus);
++      if (RuntimeEnabledFeatures::StainlessOutsideRelayEnabled()) {
++        internal_input_bus_->CopyFrom(*input_bus);
++      } else {
++        internal_input_bus_->Zero();
++      }
+     }
+ 
+     for (uint32_t i = 0; i < number_of_output_channels_; ++i) {
+diff --git a/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm b/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
+index 6a82cf258be7caeb1488f9e70cea24ed9bd2f9ec..ad797eff2db09b72a99b4cbd963186999c21a778 100644
+--- a/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
++++ b/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
+@@ -36,10 +36,12 @@
+ #include <stdint.h>
+ 
+ #include <memory>
++#include <string_view>
+ 
+ #include "base/apple/bridging.h"
+ #include "base/apple/foundation_util.h"
+ #include "base/apple/scoped_cftyperef.h"
++#include "base/containers/fixed_flat_set.h"
+ #include "base/location.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/timer/elapsed_timer.h"
+@@ -265,6 +267,46 @@ bool TraitsMismatch(CTFontSymbolicTraits desired_traits,
+   return (desired_traits & TraitsMask) != (found_traits & TraitsMask);
+ }
+ 
++// The only families that pages of a Relay profile get by name. All of them come
++// with every supported macOS.
++bool IsRelayFontFamily(const AtomicString& family) {
++  // clang-format off
++  static constexpr auto kFamilies = base::MakeFixedFlatSet<std::string_view>({
++      "american typewriter", "andale mono", "apple chancery",
++      "apple color emoji", "apple sd gothic neo", "apple symbols", "arial",
++      "arial black", "arial hebrew", "arial narrow", "arial rounded mt bold",
++      "arial unicode ms", "avenir", "avenir next", "avenir next condensed",
++      "baskerville", "big caslon", "bodoni 72", "bradley hand",
++      "brush script mt", "chalkboard", "chalkboard se", "chalkduster",
++      "charter", "cochin", "comic sans ms", "copperplate", "courier",
++      "courier new", "didot", "futura", "geeza pro", "geneva", "georgia",
++      "gill sans", "heiti sc", "heiti tc", "helvetica", "helvetica neue",
++      "herculanum", "hiragino maru gothic pron", "hiragino mincho pron",
++      "hiragino sans", "hiragino sans gb", "hoefler text", "impact",
++      "kohinoor bangla", "kohinoor devanagari", "kohinoor telugu",
++      "lucida grande", "luminari", "marker felt", "menlo",
++      "microsoft sans serif", "monaco", "noteworthy", "optima", "palatino",
++      "papyrus", "phosphate", "pingfang hk", "pingfang sc", "pingfang tc",
++      "pt mono", "pt sans", "pt serif", "savoye let", "signpainter", "skia",
++      "snell roundhand", "songti sc", "songti tc", "symbol", "tahoma",
++      "thonburi", "times", "times new roman", "trattatello", "trebuchet ms",
++      "verdana", "webdings", "wingdings", "wingdings 2", "wingdings 3",
++      "zapf dingbats", "zapfino"});
++  // clang-format on
++  return family == font_family_names::kSystemUi ||
++         kFamilies.contains(family.GetString().ToAsciiLower().Utf8());
++}
++
++// Fonts of macOS itself, not those that the user installed or that macOS
++// downloaded later.
++bool IsPartOfMacOs(CTFontRef font) {
++  ScopedCFTypeRef<CFURLRef> url(static_cast<CFURLRef>(
++      CTFontCopyAttribute(font, kCTFontURLAttribute)));
++  NSString* path = CFToNSPtrCast(url.get()).path;
++  return [path hasPrefix:@"/System/Library/"] &&
++         ![path hasPrefix:@"/System/Library/Assets"];
++}
++
+ const FontPlatformData* GetAlternateFontPlatformData(
+     const FontDescription& font_description,
+     UChar32 character,
+@@ -279,6 +321,10 @@ const FontPlatformData* GetAlternateFontPlatformData(
+   if (!substitute_font) {
+     return nullptr;
+   }
++  if (!RuntimeEnabledFeatures::StainlessOutsideRelayEnabled() &&
++      !IsPartOfMacOs(substitute_font.get())) {
++    return nullptr;
++  }
+ 
+   auto get_ct_font_weight = [](CTFontRef font) -> float {
+     NSDictionary* font_traits = CFToNSOwnershipCast(CTFontCopyTraits(font));
+@@ -513,6 +559,12 @@ const FontPlatformData* FontCache::CreateFontPlatformData(
+     return nullptr;
+   }
+ 
++  const bool is_relay = !RuntimeEnabledFeatures::StainlessOutsideRelayEnabled();
++  if (is_relay && (alternate_name == AlternateFontName::kLocalUniqueFace ||
++                   !IsRelayFontFamily(creation_params.Family()))) {
++    return nullptr;
++  }
++
+   ScopedCFTypeRef<CTFontRef> matched_font;
+   if (alternate_name == AlternateFontName::kLocalUniqueFace) {
+     matched_font = MatchUniqueFont(creation_params.Family(), size);
+@@ -525,7 +577,7 @@ const FontPlatformData* FontCache::CreateFontPlatformData(
+         creation_params.Family(), font_description.Weight(),
+         font_description.Style(), font_description.Stretch(), size);
+   }
+-  if (!matched_font)
++  if (!matched_font || (is_relay && !IsPartOfMacOs(matched_font.get())))
+     return nullptr;
+ 
+   CTFontSymbolicTraits matched_font_traits =

@@ -82,6 +82,12 @@ standard accent color and scroll bars that take no space, whatever the settings 
 things stay visible. A window smaller than one step keeps its size. And on a display with one pixel per point, thin
 lines are still drawn for that display, so a page that measures them can tell it from the fixed value.
 
+Fonts by name come from a list of about 90 families, and only from the files of macOS itself. For other characters
+macOS picks one of its own fonts, which can differ between versions of macOS. Sound plays, but what a page reads back
+or records is silence, and audio worklets are missing. Every output device is a stereo one at 48 kHz with the same
+delay. Clocks, dates and the times of events move in steps of 16 ms, about one frame. The number of frames per second
+stays visible, and so does the speed of the Mac.
+
 ### Nothing that links visits
 
 - Cookies, storage, cache, connections and circuits are separate for each site in the address bar. Cookies of other sites are
@@ -271,7 +277,7 @@ Each step is a change of its own and useful or harmless alone.
 2. **Helper** (done) with your own Tor, circuit labels and the stand-in for tests: [`components/tor`](../components/tor).
 3. **Closed profile** (done): its own process, with every row of [no way around it](#no-way-around-it) closed. Not reachable from
    the app. The RAM disk comes with step 6, where the app starts it.
-4. **The same for everyone** (fixed values, devices, window and screen done; open: fonts, sound, clocks): every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
+4. **The same for everyone** (done): every row of [the table](#the-same-for-everyone) with its test. Not reachable from the app.
 5. **Tor in the app**: pin, signature check, sandbox, SBOM, state.
 6. **Opening it**: the menu entry, the sign, the notice, new circuit, new identity. **Only from here can anyone use it**, marked as
    experimental.

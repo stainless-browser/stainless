@@ -472,6 +472,40 @@ fn check_values(page: &Page) -> Result<()> {
                     box.remove();
                     return color;
                 })(),
+                fonts: (() => {
+                    const box = document.body.appendChild(document.createElement('span'));
+                    box.textContent = 'mmmmmmmmmmlli';
+                    box.style.fontSize = '99px';
+                    const width = family => { box.style.fontFamily = family; return box.offsetWidth; };
+                    const plain = width('monospace');
+                    const found = ['Georgia', 'Verdana', 'Impact', 'Galvji', 'Party LET', 'STIX Two Text']
+                        .filter(family => width(`"${family}", monospace`) !== plain);
+                    box.remove();
+                    return found;
+                })(),
+                local_font: await new FontFace('synthetic', 'local("Georgia")').load().then(() => 'loaded', error => error.name),
+                sound: await (async () => {
+                    const offline = new OfflineAudioContext(1, 4800, 48000);
+                    const tone = new OscillatorNode(offline);
+                    const reader = new AnalyserNode(offline);
+                    tone.connect(reader).connect(offline.destination);
+                    tone.start();
+                    const heard = (await offline.startRendering()).getChannelData(0);
+                    const read = new Float32Array(reader.fftSize);
+                    reader.getFloatTimeDomainData(read);
+                    const live = new AudioContext();
+                    const values = [live.sampleRate, live.baseLatency, live.outputLatency,
+                        live.destination.maxChannelCount, heard.length, heard.some(Boolean), read.some(Boolean),
+                        'audioWorklet' in live, 'mediaCapabilities' in navigator];
+                    await live.close();
+                    return values;
+                })(),
+                clocks: [() => performance.now(), () => Date.now(), () => new Event('synthetic').timeStamp].map(read => {
+                    const seen = new Set();
+                    for (const start = read(); read() - start < 200;) { seen.add(read()); }
+                    const times = [...seen];
+                    return times.slice(1).every((time, index) => Math.round(time - times[index]) % 16 === 0);
+                }),
                 light: media('(prefers-color-scheme: light)'),
                 calm: ['(prefers-reduced-motion)', '(prefers-reduced-transparency)', '(prefers-contrast)',
                     '(inverted-colors)', '(forced-colors: active)'].filter(media),
@@ -503,6 +537,10 @@ fn check_values(page: &Page) -> Result<()> {
         "display": [],
         "scroll_bar": 0,
         "accent": "rgb(0, 117, 255)",
+        "fonts": ["Georgia", "Verdana", "Impact"],
+        "local_font": "NetworkError",
+        "sound": [48000, 0.01, 0.016, 2, 4800, false, false, false, false],
+        "clocks": [true, true, true],
         "light": true,
         "calm": [],
         "granted": [],
