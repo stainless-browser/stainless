@@ -5,18 +5,15 @@
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use stainless_local_proxy::helper::{self, MIN_PASSWORD, USER, closed, say};
 use stainless_vpn::{Config, Endpoint, MAX_CONFIG, Password, State, Tunnel, sandbox, serve};
-use std::io::Write;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::TcpListener;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// JSON writes some characters as up to six.
 const MAX_REQUEST: usize = 6 * MAX_CONFIG + 1024;
-/// Shorter ones could be guessed by a program on this computer.
-const MIN_PASSWORD: usize = 32;
-const USER: &str = "stainless";
 
 /// Has no `Debug`, so that its keys do not end up in a log.
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -49,33 +46,8 @@ enum Event {
     },
 }
 
-fn say(event: &Event) -> Result<()> {
-    let mut output = std::io::stdout().lock();
-    serde_json::to_writer(&mut output, event)?;
-    output.write_all(b"\n")?;
-    output.flush()?;
-    Ok(())
-}
-
 fn main() {
-    let result = sandbox::no_core_dumps()
-        .context("Core dumps cannot be turned off")
-        .and_then(|()| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("The runtime did not start")
-        })
-        .and_then(|runtime| {
-            let result = runtime.block_on(run());
-            // The thread that waits for the standard input would hold up the end.
-            runtime.shutdown_background();
-            result
-        });
-    if let Err(error) = result {
-        eprintln!("Stainless VPN: {error:#}");
-        std::process::exit(1);
-    }
+    helper::main("Stainless VPN", run());
 }
 
 async fn run() -> Result<()> {
@@ -85,7 +57,7 @@ async fn run() -> Result<()> {
     sandbox::enter().context("The sandbox did not start")?;
 
     let mut input = BufReader::new(tokio::io::stdin());
-    let request = read_request(&mut input).await?;
+    let request: Request = helper::read_request(&mut input, MAX_REQUEST).await?;
     let config = match Config::parse(&request.config) {
         Ok(config) => config,
         Err(error) => {
@@ -131,21 +103,4 @@ async fn run() -> Result<()> {
         result = serve(listener, tunnel, password) => result.context("The proxy has stopped"),
         () = closed(&mut input) => Ok(()),
     }
-}
-
-async fn read_request(input: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Request> {
-    let mut line = zeroize::Zeroizing::new(Vec::with_capacity(MAX_REQUEST + 1));
-    input
-        .take(MAX_REQUEST as u64 + 1)
-        .read_until(b'\n', &mut line)
-        .await
-        .context("The request cannot be read")?;
-    ensure!(line.last() == Some(&b'\n'), "The request is not complete");
-    // The reason could quote the request.
-    serde_json::from_slice(&line).map_err(|_| anyhow::anyhow!("The request is not valid"))
-}
-
-async fn closed(input: &mut (impl AsyncReadExt + Unpin)) {
-    let mut ignored = [0; 256];
-    while input.read(&mut ignored).await.is_ok_and(|read| read > 0) {}
 }

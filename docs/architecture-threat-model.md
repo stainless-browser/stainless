@@ -112,6 +112,7 @@ only; this whole-system map has its own version.
 | `Stainless Updater.app` (Swift/AppKit) | Unsandboxed menu-bar app with no App Sandbox entitlements and no privilege escalation. Started by the default-root browser. Hosts the update menu and managed-profile chooser. | [`components/updater/macos/`](../components/updater/macos/), `tools/xtask/src/package.rs` |
 | `stainless-update` (Rust) | Unsandboxed and trusted. Short-lived update operations; a foreground supervisor per managed launch; cold backup, restore and rollback with file access to every root. Runs `hdiutil` and `diskutil` for Guest. | [`components/updater/src/`](../components/updater/src/), [`components/profiles/src/`](../components/profiles/src/) |
 | `stainless-vpn` (Rust) | One for each connected profile, started by its browser. Puts itself in a Seatbelt sandbox before it reads anything: UDP to the VPN server, connections from this computer, name lookups, no files, no other programs, no outgoing TCP. Ends when the browser closes its input. | [`components/vpn/`](../components/vpn/) |
+| `stainless-tor` (Rust, not in the app yet) | Will connect a [Relay profile](tor-design.md) to a Tor on this Mac. In a Seatbelt sandbox before it contacts anything: only TCP to the port of that Tor and connections from this computer. No name lookups, no files, no other programs. | [`components/tor/`](../components/tor/) |
 | Developer `./tools/stainless profiles` | The same Rust profile runtime from a checkout, for developers only. | `tools/xtask/src/profiles.rs` |
 
 ### IPC boundaries

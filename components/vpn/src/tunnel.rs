@@ -8,6 +8,7 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::dns::{self, GetQueryResultError, QueryHandle};
 use smoltcp::socket::tcp::{self, CongestionControl, RecvError};
 use smoltcp::wire::{DnsQueryType, HardwareAddress, IpAddress, IpCidr};
+use stainless_local_proxy::{Broken, Destination, Failure, Network};
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -78,25 +79,35 @@ struct Open {
 }
 
 /// A TCP connection inside the VPN.
-pub struct Stream {
-    pub(crate) reader: Reader,
-    pub(crate) writer: Writer,
-}
+pub type Stream = stainless_local_proxy::Stream<Reader, Writer>;
 
-pub(crate) struct Reader {
+pub struct Reader {
     chunks: mpsc::Receiver<Vec<u8>>,
     wake: Arc<Notify>,
 }
 
 /// Ends its direction of the connection when dropped.
-pub(crate) struct Writer {
+pub struct Writer {
     chunks: Option<mpsc::Sender<Vec<u8>>>,
     wake: Arc<Notify>,
 }
 
-/// The connection broke, so what came before may not be complete.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Broken;
+impl Network for Tunnel {
+    const NAME: &str = "VPN";
+    type Reader = Reader;
+    type Writer = Writer;
+
+    async fn open(&self, to: &Destination) -> Result<Stream, Failure> {
+        Self::open(self, &to.host, to.port).await.map_err(|error| {
+            let reason = error.to_string();
+            match error {
+                OpenError::TimedOut => Failure::TimedOut(reason),
+                OpenError::TooMany | OpenError::Stopped => Failure::Unavailable(reason),
+                _ => Failure::Failed(reason),
+            }
+        })
+    }
+}
 
 impl Tunnel {
     /// Has to be called inside a Tokio runtime.
@@ -141,17 +152,16 @@ impl Drop for Tunnel {
     }
 }
 
-impl Reader {
-    /// `None` at the end that the other side chose.
-    pub(crate) async fn read(&mut self) -> Result<Option<Vec<u8>>, Broken> {
+impl stainless_local_proxy::Reader for Reader {
+    async fn read(&mut self) -> Result<Option<Vec<u8>>, Broken> {
         let chunk = self.chunks.recv().await.ok_or(Broken)?;
         self.wake.notify_one();
         Ok((!chunk.is_empty()).then_some(chunk))
     }
 }
 
-impl Writer {
-    pub(crate) async fn write(&self, chunk: &[u8]) -> Result<(), Broken> {
+impl stainless_local_proxy::Writer for Writer {
+    async fn write(&mut self, chunk: &[u8]) -> Result<(), Broken> {
         for part in chunk.chunks(CHUNK) {
             let chunks = self.chunks.as_ref().ok_or(Broken)?;
             chunks.send(part.to_vec()).await.map_err(|_| Broken)?;
