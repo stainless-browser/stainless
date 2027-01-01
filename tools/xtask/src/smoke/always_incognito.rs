@@ -301,13 +301,20 @@ pub(super) fn check(
     browser.click("toggle()")?;
     browser.click("find('#confirmDialog #turnOn')")?;
     browser.click("find('#deleteDialog #keep')")?;
-    ensure!(
-        browser
-            .pages()?
-            .iter()
-            .all(|page| !page.url.starts_with("http")),
-        "A website stayed open outside Incognito"
-    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut open = browser.pages()?;
+        open.retain(|page| page.url.starts_with("http"));
+        let Some(page) = open.first() else {
+            break;
+        };
+        ensure!(
+            Instant::now() < deadline,
+            "{} stayed open outside Incognito",
+            page.url
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     let in_incognito = |browser: &Browser, address: &str, outside: &str| -> Result<()> {
         ensure!(

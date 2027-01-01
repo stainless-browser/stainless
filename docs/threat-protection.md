@@ -46,6 +46,9 @@ Stainless downloads the lists as data at runtime and does not ship or modify the
 - A download replaces the cached list only after it parses with a minimum number of valid
   domains (10,000 for HaGeZi, 1,000 for CERT Polska) and stays under 32 MiB. A failed,
   truncated or malformed download keeps the previous list active.
+- A mirror can go on answering with an old list after the original is gone. HaGeZi's lists say when they were made, and
+  change several times a day. If one is more than 3 days old, Stainless asks the next mirror. A list never replaces a newer one. If no
+  mirror has a newer list, the newest stays active and the settings page says how old it is. CERT Polska's list has no date.
 - Turning protection off stops downloads and matching. Cached files stay on disk; delete the
   folder above to remove them.
 
