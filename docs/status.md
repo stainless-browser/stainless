@@ -153,13 +153,13 @@ A Homebrew cask is planned but not available yet; install from Releases.
 
 ## Current source
 
-The default branch is versioned **0.1.0-preview.19, build 19**
-([`chromium/manifest.json`](../chromium/manifest.json)), the same as the newest preview.
+The default branch is versioned **0.1.0-preview.20, build 20**
+([`chromium/manifest.json`](../chromium/manifest.json)), prepared for release.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
-30 December 2026, and unlocking the vault with Touch ID was checked by hand. What was not run is
+1 January 2027, and unlocking the vault with Touch ID was checked by hand. What was not run is
 listed under [tests not run](#tests-not-run).
 New since that preview:
 
@@ -228,8 +228,9 @@ Open for the current source:
   runs a WireGuard server on the same Mac. It covers pages, Incognito, WebRTC, a server that stops answering, a program
   that ends, and a restart. Two profiles at the same time are tested only without windows.
 - The [Relay profile](relay-profile.md) on the real Tor network, for what the trial on 2026-12-31 left out: a new circuit, a new identity,
-  each level and kind of bridge, and asking the Tor Project for bridges, where the tests use stand-ins. That trial, without windows,
-  opened a site, an onion site and DuckDuckGo's onion address. In real windows: the notice, the button and its menu, the question before a site may run scripts, a new
+  each level and kind of bridge. That trial, without windows,
+  opened a site, an onion site and DuckDuckGo's onion address. The program that asks the Tor Project for bridges got obfs4, WebTunnel and
+  Snowflake bridges from the real service on 2027-01-01; the button itself was tested only with stand-ins. In real windows: the notice, the button and its menu, the question before a site may run scripts, a new
   security level, which the smoke saves and then starts by itself, the violet color, the questions
   before a download or another app, the reminder before signing in, moving a window to another display, a display with one pixel
   per point, and VoiceOver. Its values on two different Macs, the same fonts from macOS 13 to 26, and fonts that the user installed.
