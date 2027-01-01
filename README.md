@@ -188,7 +188,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
 
 ## Features
 
-**In published previews** (newest: 0.1.0-preview.19):
+**In published previews** (newest: 0.1.0-preview.20):
 
 - Everyday Chromium browsing: tabs and windows, bookmarks, history, find and zoom, downloads,
   print and PDF, settings, Incognito and DevTools.

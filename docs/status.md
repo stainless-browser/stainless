@@ -8,10 +8,25 @@ truth for published versions; the linked docs hold the detailed evidence.
 
 ## Published previews
 
-- The newest published download is **0.1.0-preview.19, build 19**, an Apple Silicon prerelease
+- The newest published download is **0.1.0-preview.20, build 20**, an Apple Silicon prerelease
   built on official Mac Stable Chromium **160.0.8195.45**
+  ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.20),
+  2027-01-01, source `32b24dc`). The app is unsigned and unnotarized; its update feed is signed. It adds:
+  - Experimental: a [Relay profile](relay-profile.md) that browses only through the Tor network, with security levels, bridges
+    and scripts on single sites. It has no outside review: see [tests not run](#tests-not-run).
+  - A [new tab page](new-tab-dashboard.md) with quick searches and your choice of sites and background.
+  - [Clean search results](clean-search.md) on Google, DuckDuckGo, Bing and Ecosia.
+  - [Third parties kept apart](profile-isolation.md#third-parties-on-websites) on different websites, with third-party cookies blocked by default.
+  - [Bookmarks, tabs](profile-isolation.md#bookmarks-and-tabs) and [history](profile-isolation.md#history) saved only encrypted.
+  - [Always use Incognito](profile-isolation.md#always-use-incognito) for a profile, and [moving a tab](profile-isolation.md#moving-a-tab-to-or-from-incognito) to Incognito or back.
+  - [Private details hidden](screen-privacy.md) while others see the screen, and a [preview before an import](import.md) from more browsers.
+  - [Spaces](spaces.md) in the toolbar, and optional [tree tabs](tab-tree.md), [Vim keys](page-keys.md) and [macros](macros.md).
+  - [Onion addresses](proxy-dns.md#onion-addresses) refused outside Tor before any DNS server, proxy or search engine learns the name.
+  - A search in the [vault](vault.md), which never shows a saved password, and one look for all Stainless pages.
+  - Updates straight to the newest version, and [patches](update-signing.md#patches) for the updates after this one.
+- **0.1.0-preview.19**, build 19
   ([release](https://github.com/stainless-browser/stainless/releases/tag/stainless-preview-v0.1.0-preview.19),
-  2026-12-30, source `72bdae7`). The app is unsigned and unnotarized; its update feed is signed. It adds:
+  2026-12-30, source `72bdae7`), added:
   - Experimental: [your own VPN](vpn.md) for a profile, and [sync](sync-design.md) of bookmarks, some settings, shortcuts and the
     vault through [your own server](sync-server.md). Neither has a finished check: see [tests not run](#tests-not-run).
   - The vault [fills one-time codes](vault.md#one-time-codes-on-websites) into the pages of the item's exact address.
@@ -136,7 +151,7 @@ truth for published versions; the linked docs hold the detailed evidence.
 - Preview.12 and preview.13 passed the built-app browser smoke during packaging in an
   isolated macOS VM. The installed preview.12 to preview.13 update passed on a clean macOS VM
   ([2026-12-13 run](update-verification.md#recorded-run-2026-12-13-preview12-to-preview13)).
-- Preview.14 to preview.19 passed the headless built-app smoke during packaging on
+- Preview.14 to preview.20 passed the headless built-app smoke during packaging on
   the maintainer's Mac. No native browser GUI test run or installed update is recorded for them.
 - **Known issue in preview.12 and preview.13:** an automatic installation can stop with
   "Chromium singleton ownership is present" if it starts as the browser quits; choose
@@ -154,21 +169,13 @@ A Homebrew cask is planned but not available yet; install from Releases.
 ## Current source
 
 The default branch is versioned **0.1.0-preview.20, build 20**
-([`chromium/manifest.json`](../chromium/manifest.json)), prepared for release.
+([`chromium/manifest.json`](../chromium/manifest.json)), the same as the newest preview.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
 1 January 2027, and unlocking the vault with Touch ID was checked by hand. What was not run is
 listed under [tests not run](#tests-not-run).
-New since that preview:
-
-- One look for all Stainless pages, dark by default.
-- The [new tab page](new-tab-dashboard.md) with your choice of sites and background.
-- [Always use Incognito](profile-isolation.md#always-use-incognito) for a profile.
-- [Clean search results](clean-search.md) on Google, DuckDuckGo, Bing and Ecosia.
-- [Onion addresses](proxy-dns.md#onion-addresses) are refused before any DNS server, proxy or search engine learns the name.
-
 
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
 [Web Push](web-push-self-hosting.md#browser-lifecycle-coverage) lifecycle coverage passes in an
