@@ -229,7 +229,7 @@ Open for the current source:
   that ends, and a restart. Two profiles at the same time are tested only without windows.
 - The [Relay profile](relay-profile.md) on the real Tor network, for what the trial on 2026-12-31 left out: a new circuit, a new identity,
   each level and kind of bridge, and asking the Tor Project for bridges, where the tests use stand-ins. That trial, without windows,
-  opened a site, an onion site and DuckDuckGo's onion address. In real windows: the notice, the button and its menu, a new
+  opened a site, an onion site and DuckDuckGo's onion address. In real windows: the notice, the button and its menu, the question before a site may run scripts, a new
   security level, which the smoke saves and then starts by itself, the violet color, the questions
   before a download or another app, the reminder before signing in, moving a window to another display, a display with one pixel
   per point, and VoiceOver. Its values on two different Macs, the same fonts from macOS 13 to 26, and fonts that the user installed.

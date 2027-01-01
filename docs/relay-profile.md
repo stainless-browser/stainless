@@ -42,6 +42,18 @@ less to attack.
 
 A level counts for the whole profile.
 
+### Scripts on single sites
+
+In Safest, you can allow scripts on one site and stay on Safest for all others. Open the site and choose **Allow scripts on this
+site** in the menu of the **Relay** button, or enter the site in the Relay settings. The same places take it back.
+
+**Each exception makes you easier to recognize**, because few people have the same ones. It also lets that site attack the browser in
+more ways. Scripts that its pages load from other sites run too. In the pages of other sites, nothing changes.
+
+- It works only for sites with HTTPS and for onion addresses. Otherwise a network on the way could add its own scripts.
+- It counts for the site with all its subdomains. Scripts still run without the fast compiler and without WebAssembly.
+- Exceptions are only in memory. They end when you close the profile or choose **New identity**.
+
 In Safer, the page in the address bar decides. An onion page without HTTPS can still load scripts from other sites without HTTPS.
 
 ## Bridges

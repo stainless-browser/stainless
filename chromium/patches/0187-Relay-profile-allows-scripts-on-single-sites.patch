@@ -1,0 +1,851 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 2975b6d884780e6791c1159cdbb87c34019e575f..a67a968f7ed7a4ae7c3ae971dab7e3ef42ab20ee 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3657,6 +3657,18 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_RELAY_NEW_IDENTITY_TEXT" desc="Text of the question before a Relay profile is erased and opened anew." translateable="false">
+         This closes all Relay windows and stops downloads. Cookies, history and open pages are erased. Then an empty profile opens, with other computers of the Tor network. Files that you saved stay.
+       </message>
++      <message name="IDS_STAINLESS_RELAY_SCRIPTS_ALLOW" desc="In the menu of the button in the toolbar of a Relay profile that runs no scripts. Asks first." translateable="false">
++        Allow scripts on this site...
++      </message>
++      <message name="IDS_STAINLESS_RELAY_SCRIPTS_BLOCK" desc="In the menu of the button in the toolbar of a Relay profile. Takes back that the site may run scripts." translateable="false">
++        Block scripts on this site again
++      </message>
++      <message name="IDS_STAINLESS_RELAY_SCRIPTS_TITLE" desc="Title of the question before a site may run scripts in a Relay profile." translateable="false">
++        Allow scripts on <ph name="SITE">$1<ex>example.com</ex></ph>?
++      </message>
++      <message name="IDS_STAINLESS_RELAY_SCRIPTS_TEXT" desc="Text of the question before a site may run scripts in a Relay profile." translateable="false">
++        This makes you easier to recognize, because few people have the same exception. It also lets this site attack the browser in more ways. Scripts that its pages load from other sites run too. The exception ends when you close the Relay profile.
++      </message>
+       <message name="IDS_STAINLESS_RELAY_SETTINGS" desc="In the menu of the button in the toolbar of a Relay profile. Opens a page." translateable="false">
+         Relay settings
+       </message>
+diff --git a/chrome/browser/policy/BUILD.gn b/chrome/browser/policy/BUILD.gn
+index 4973d469490cd545c23acf52bfc14eae21a7d019..30ccd5287bcafdab1b89c383e8709410899e5020 100644
+--- a/chrome/browser/policy/BUILD.gn
++++ b/chrome/browser/policy/BUILD.gn
+@@ -1653,6 +1653,9 @@ source_set("impl") {
+   }
+ 
+   if (is_mac) {
+-    deps += [ "//chrome/browser/stainless_relay:settings" ]
++    deps += [
++      "//chrome/browser/stainless_relay:script_exceptions",
++      "//chrome/browser/stainless_relay:settings",
++    ]
+   }
+ }
+diff --git a/chrome/browser/policy/chrome_browser_policy_connector.cc b/chrome/browser/policy/chrome_browser_policy_connector.cc
+index f98f4b374ac6b4ef1dbdacdeffa4016664e838e5..e278f2f5b1af92b07f6a3c0b961c8f5c664590e6 100644
+--- a/chrome/browser/policy/chrome_browser_policy_connector.cc
++++ b/chrome/browser/policy/chrome_browser_policy_connector.cc
+@@ -59,6 +59,7 @@
+ #include "base/apple/foundation_util.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "chrome/browser/stainless_relay/relay_settings.h"
++#include "chrome/browser/stainless_relay/script_exceptions.h"
+ #include "components/policy/core/common/policy_loader_mac.h"
+ #include "components/policy/core/common/preferences_mac.h"
+ #elif BUILDFLAG(IS_ANDROID)
+@@ -198,6 +199,11 @@ class StainlessPolicyProvider final : public ConfigurationPolicyProvider {
+         scripts.Append("https://*");
+         scripts.Append("[*.]onion");
+         set("JavaScriptAllowedForUrls", base::Value(std::move(scripts)));
++      } else if (level == stainless_relay::Level::kSafest) {
++        base::ListValue scripts = stainless_relay::PatternsWithScripts();
++        if (!scripts.empty()) {
++          set("JavaScriptAllowedForUrls", base::Value(std::move(scripts)));
++        }
+       }
+ #endif
+     }
+diff --git a/chrome/browser/stainless_relay/BUILD.gn b/chrome/browser/stainless_relay/BUILD.gn
+index 987aeac4a0d305cc9de7ac2be4ed6211aa952c26..f1e13b81e807e694c8841952e46b94146e6e2e54 100644
+--- a/chrome/browser/stainless_relay/BUILD.gn
++++ b/chrome/browser/stainless_relay/BUILD.gn
+@@ -50,6 +50,33 @@ source_set("settings") {
+   public_deps = [ "//base" ]
+ }
+ 
++source_set("script_exceptions") {
++  sources = [
++    "script_exceptions.cc",
++    "script_exceptions.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    "//net",
++    "//url",
++  ]
++}
++
++source_set("script_access") {
++  sources = [
++    "script_access.cc",
++    "script_access.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    ":script_exceptions",
++    ":settings",
++    "//chrome/browser:browser_process",
++    "//components/policy/core/common",
++    "//content/public/browser",
++  ]
++}
++
+ source_set("url") {
+   sources = [ "relay_url.h" ]
+ }
+@@ -65,6 +92,8 @@ source_set("ui") {
+   deps = [
+     ":bridges",
+     ":new_circuit",
++    ":script_access",
++    ":script_exceptions",
+     ":settings",
+     ":stainless_relay",
+     ":url",
+@@ -77,6 +106,7 @@ source_set("ui") {
+     "//components/os_crypt/async/common",
+     "//content/public/common",
+     "//net",
++    "//url",
+   ]
+ }
+ 
+@@ -110,11 +140,13 @@ source_set("unit_tests") {
+     "page_area_unittest.cc",
+     "relay_connection_unittest.cc",
+     "relay_settings_unittest.cc",
++    "script_exceptions_unittest.cc",
+   ]
+   deps = [
+     ":bridges",
+     ":new_circuit",
+     ":page_area",
++    ":script_exceptions",
+     ":settings",
+     ":stainless_relay",
+     "//base",
+@@ -124,5 +156,6 @@ source_set("unit_tests") {
+     "//content/public/common",
+     "//net",
+     "//testing/gtest",
++    "//url",
+   ]
+ }
+diff --git a/chrome/browser/stainless_relay/relay_page.cc b/chrome/browser/stainless_relay/relay_page.cc
+index 2baaff993bafa33a1b2ebfdffe54c6928e247e92..f2c9b023749cb81ce570a4ed7a45989f11fe71cf 100644
+--- a/chrome/browser/stainless_relay/relay_page.cc
++++ b/chrome/browser/stainless_relay/relay_page.cc
+@@ -98,6 +98,25 @@ you choose and save them again, no page loads and scripts are off.</p>
+   <button id="save" disabled>Save and start anew</button>
+   <p id="status" role="status" aria-live="polite"></p>
+ </form>
++
++<form id="exceptions" hidden>
++  <h2>Scripts on single sites</h2>
++  <p>You use the level Safest, so no site runs scripts. Here you can allow them
++  on one site, also from the Relay button while you are on it. They still run
++  without the fast compiler.</p>
++  <p class="question"><strong>Each exception makes you easier to
++  recognize</strong>, because few people have the same ones. It also lets that
++  site attack the browser in more ways. Scripts that its pages load from other
++  sites run too.</p>
++  <p><label for="site">Site</label>
++    <input id="site" type="text" placeholder="example.org" spellcheck="false"
++    autocomplete="off" required></p>
++  <button id="allow">Allow scripts</button>
++  <p id="changed" role="status" aria-live="polite"></p>
++  <ul id="sites"></ul>
++  <p>They end when you close the Relay profile. Open pages change when you
++  load them again.</p>
++</form>
+ </main>
+ <script type="module" src="relay.js"></script>
+ </body>
+@@ -116,6 +135,11 @@ p.question { padding: 1rem 1.3rem; }
+   box-shadow: inset 0 0 0 1px var(--accent); }
+ .choice input { flex: none; margin-top: .2rem; }
+ .choice small { display: block; }
++#exceptions { margin-top: 2.5rem; }
++#sites { padding: 0; list-style: none; }
++#sites li { display: flex; align-items: center; justify-content: space-between;
++  gap: .7rem; padding: .5rem 0; border-bottom: 1px solid var(--line);
++  overflow-wrap: anywhere; }
+ textarea { display: block; width: 100%; box-sizing: border-box;
+   font-family: ui-monospace, monospace; font-size: .85rem; }
+ )CSS";
+@@ -221,6 +245,38 @@ async function load() {
+   update();
+ }
+ 
++function showScripts({canAllow, sites}) {
++  $('exceptions').hidden = !canAllow;
++  $('sites').replaceChildren(...sites.map(site => {
++    const item = document.createElement('li');
++    const remove = document.createElement('button');
++    remove.type = 'button';
++    remove.textContent = 'Remove';
++    remove.setAttribute('aria-label', `Remove ${site}`);
++    remove.addEventListener('click', async () => {
++      showScripts(await sendWithPromise('blockScripts', site));
++      $('changed').textContent = `${site} runs no scripts any more.`;
++      $('site').focus();
++    });
++    item.append(site, remove);
++    return item;
++  }));
++}
++$('exceptions').addEventListener('submit', async event => {
++  event.preventDefault();
++  const text = $('site').value.trim();
++  const hasScheme = /^https?:\/\//i.test(text);
++  const answer = await sendWithPromise(
++      'allowScripts', hasScheme ? text : `https://${text}`);
++  if (answer) {
++    showScripts(answer);
++    $('site').value = '';
++  }
++  $('changed').textContent = answer ? 'Scripts are allowed.' :
++      'Enter the name of a site with HTTPS, or an onion address.';
++});
++sendWithPromise('getScripts').then(showScripts);
++
+ $('ask').addEventListener('click', ask);
+ form.addEventListener('input', update);
+ form.addEventListener('submit', async event => {
+diff --git a/chrome/browser/stainless_relay/relay_ui.cc b/chrome/browser/stainless_relay/relay_ui.cc
+index 2b465392ca78a4c42ff59f831cfa2f76ad05b033..a9aff7d697ab4db1481cadf8f1c526770ed51ae5 100644
+--- a/chrome/browser/stainless_relay/relay_ui.cc
++++ b/chrome/browser/stainless_relay/relay_ui.cc
+@@ -29,6 +29,8 @@
+ #include "chrome/browser/stainless_relay/relay_settings.h"
+ #include "chrome/browser/stainless_relay/relay_switches.h"
+ #include "chrome/browser/stainless_relay/relay_url.h"
++#include "chrome/browser/stainless_relay/script_access.h"
++#include "chrome/browser/stainless_relay/script_exceptions.h"
+ #include "chrome/browser/stainless_vpn/vpn_helper.h"
+ #include "chrome/common/chrome_paths.h"
+ #include "components/os_crypt/async/browser/os_crypt_async.h"
+@@ -37,6 +39,7 @@
+ #include "content/public/browser/web_ui_message_handler.h"
+ #include "content/public/common/url_constants.h"
+ #include "net/base/stainless_relay.h"
++#include "url/gurl.h"
+ 
+ namespace stainless_relay {
+ namespace {
+@@ -73,6 +76,15 @@ class RelayHandler final : public content::WebUIMessageHandler {
+     web_ui()->RegisterMessageCallback(
+         "save",
+         base::BindRepeating(&RelayHandler::Save, base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "getScripts",
++        base::BindRepeating(&RelayHandler::GetScripts, base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "allowScripts", base::BindRepeating(&RelayHandler::AllowScripts,
++                                            base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "blockScripts", base::BindRepeating(&RelayHandler::BlockScripts,
++                                            base::Unretained(this)));
+     web_ui()->RegisterMessageCallback(
+         "askForBridges", base::BindRepeating(&RelayHandler::AskForBridges,
+                                              base::Unretained(this)));
+@@ -130,6 +142,52 @@ class RelayHandler final : public content::WebUIMessageHandler {
+     ResolveJavascriptCallback(callback, value);
+   }
+ 
++  void GetScripts(const base::ListValue& args) {
++    if (args.size() == 1) {
++      AllowJavascript();
++      SendScripts(args[0].Clone());
++    }
++  }
++
++  void AllowScripts(const base::ListValue& args) {
++    const std::string* const url =
++        args.size() == 2 ? args[1].GetIfString() : nullptr;
++    if (!url || !CanAllowScripts()) {
++      return;
++    }
++    AllowJavascript();
++    const std::optional<std::string> site = SiteForScripts(GURL(*url));
++    if (!site) {
++      ResolveJavascriptCallback(args[0], base::Value());
++      return;
++    }
++    ChangeScripts(*site, /*allowed=*/true,
++                  base::BindOnce(&RelayHandler::SendScripts, weak_.GetWeakPtr(),
++                                 args[0].Clone()));
++  }
++
++  void BlockScripts(const base::ListValue& args) {
++    const std::string* const site =
++        args.size() == 2 ? args[1].GetIfString() : nullptr;
++    if (!site) {
++      return;
++    }
++    AllowJavascript();
++    ChangeScripts(*site, /*allowed=*/false,
++                  base::BindOnce(&RelayHandler::SendScripts, weak_.GetWeakPtr(),
++                                 args[0].Clone()));
++  }
++
++  void SendScripts(base::Value callback) {
++    base::ListValue sites;
++    for (const std::string& site : SitesWithScripts()) {
++      sites.Append(site);
++    }
++    ResolveJavascriptCallback(callback, base::DictValue()
++                                            .Set("canAllow", CanAllowScripts())
++                                            .Set("sites", std::move(sites)));
++  }
++
+   void AskForBridges(const base::ListValue& args) {
+     const std::string* const country =
+         args.size() == 2 ? args[1].GetIfString() : nullptr;
+diff --git a/chrome/browser/stainless_relay/script_access.cc b/chrome/browser/stainless_relay/script_access.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d3a807f01ca8e9adff24f9f6dacda44c66be7dd
+--- /dev/null
++++ b/chrome/browser/stainless_relay/script_access.cc
+@@ -0,0 +1,57 @@
++// Copyright 2027 Synctune Open
++
++#include "chrome/browser/stainless_relay/script_access.h"
++
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/stainless_relay/relay_settings.h"
++#include "chrome/browser/stainless_relay/script_exceptions.h"
++#include "components/policy/core/common/policy_service.h"
++#include "components/policy/core/common/policy_types.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/reload_type.h"
++#include "content/public/browser/web_contents.h"
++
++namespace stainless_relay {
++
++bool CanAllowScripts() {
++  const base::CommandLine& command_line =
++      *base::CommandLine::ForCurrentProcess();
++  return HasUsableSettings(command_line) &&
++         GetLevel(command_line) == Level::kSafest;
++}
++
++void ChangeScripts(const std::string& site,
++                   bool allowed,
++                   base::OnceClosure done) {
++  if (!SetScriptsAllowed(site, allowed)) {
++    std::move(done).Run();
++    return;
++  }
++  // The level turns scripts off with a policy, which only another one can
++  // open again.
++  g_browser_process->policy_service()->RefreshPolicies(
++      std::move(done), policy::PolicyFetchReason::kUserRequest);
++}
++
++void ChangeScriptsOfPage(content::WebContents& contents,
++                         const std::string& site,
++                         bool allowed) {
++  ChangeScripts(site, allowed,
++                base::BindOnce(
++                    [](base::WeakPtr<content::WebContents> contents) {
++                      if (contents) {
++                        contents->GetController().Reload(
++                            content::ReloadType::NORMAL,
++                            /*check_for_repost=*/true);
++                      }
++                    },
++                    contents.GetWeakPtr()));
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/script_access.h b/chrome/browser/stainless_relay/script_access.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..703970ba07bbb03b5f68dce384b3a40daefd8dad
+--- /dev/null
++++ b/chrome/browser/stainless_relay/script_access.h
+@@ -0,0 +1,32 @@
++// Copyright 2027 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_SCRIPT_ACCESS_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_SCRIPT_ACCESS_H_
++
++#include <string>
++
++#include "base/functional/callback_forward.h"
++
++namespace content {
++class WebContents;
++}  // namespace content
++
++namespace stainless_relay {
++
++// Only in the level Safest is there something to allow. Not if that is only in
++// place because the settings cannot be read.
++bool CanAllowScripts();
++
++// For a site from `SiteForScripts`. Pages that load after `done` follow it.
++void ChangeScripts(const std::string& site,
++                   bool allowed,
++                   base::OnceClosure done);
++
++// Also loads the page again.
++void ChangeScriptsOfPage(content::WebContents& contents,
++                         const std::string& site,
++                         bool allowed);
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_SCRIPT_ACCESS_H_
+diff --git a/chrome/browser/stainless_relay/script_exceptions.cc b/chrome/browser/stainless_relay/script_exceptions.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a49bc1413f0dc4936300f6d37b233bf5161cdf04
+--- /dev/null
++++ b/chrome/browser/stainless_relay/script_exceptions.cc
+@@ -0,0 +1,56 @@
++// Copyright 2027 Synctune Open
++
++#include "chrome/browser/stainless_relay/script_exceptions.h"
++
++#include <string_view>
++
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "url/gurl.h"
++#include "url/url_constants.h"
++
++namespace stainless_relay {
++namespace {
++
++// Tor encrypts the way to them, also without HTTPS.
++constexpr std::string_view kOnion = ".onion";
++
++std::set<std::string>& Sites() {
++  static base::NoDestructor<std::set<std::string>> sites;
++  return *sites;
++}
++
++}  // namespace
++
++std::optional<std::string> SiteForScripts(const GURL& url) {
++  if (!url.SchemeIs(url::kHttpsScheme) &&
++      !(url.SchemeIs(url::kHttpScheme) && url.host().ends_with(kOnion))) {
++    return std::nullopt;
++  }
++  std::string site = net::registry_controlled_domains::GetDomainAndRegistry(
++      url, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
++  if (site.empty()) {
++    return std::nullopt;
++  }
++  return site;
++}
++
++const std::set<std::string>& SitesWithScripts() {
++  return Sites();
++}
++
++bool SetScriptsAllowed(const std::string& site, bool allowed) {
++  return allowed ? Sites().insert(site).second : Sites().erase(site) > 0;
++}
++
++base::ListValue PatternsWithScripts() {
++  base::ListValue patterns;
++  for (const std::string& site : Sites()) {
++    patterns.Append(
++        base::StrCat({site.ends_with(kOnion) ? "" : "https://", "[*.]", site}));
++  }
++  return patterns;
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/script_exceptions.h b/chrome/browser/stainless_relay/script_exceptions.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c73be71e76ecf5f1bee867f6466c715ccacfcdb
+--- /dev/null
++++ b/chrome/browser/stainless_relay/script_exceptions.h
+@@ -0,0 +1,34 @@
++// Copyright 2027 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_SCRIPT_EXCEPTIONS_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_SCRIPT_EXCEPTIONS_H_
++
++#include <optional>
++#include <set>
++#include <string>
++
++#include "base/values.h"
++
++class GURL;
++
++namespace stainless_relay {
++
++// Sites that may run scripts although the level of the Relay profile is
++// Safest. Only in memory, so they end with the browser of the profile. All of
++// this is for the UI thread.
++
++// The site of a page as a name, with its subdomains. Nothing for a page that
++// cannot have an exception: without HTTPS, the network could add scripts to it.
++std::optional<std::string> SiteForScripts(const GURL& url);
++
++const std::set<std::string>& SitesWithScripts();
++
++// Returns whether that changed anything. Counts once the policies are new.
++bool SetScriptsAllowed(const std::string& site, bool allowed);
++
++// For the policy JavaScriptAllowedForUrls.
++base::ListValue PatternsWithScripts();
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_SCRIPT_EXCEPTIONS_H_
+diff --git a/chrome/browser/stainless_relay/script_exceptions_unittest.cc b/chrome/browser/stainless_relay/script_exceptions_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..17a1599f452953855f7959e23fe14684045c6461
+--- /dev/null
++++ b/chrome/browser/stainless_relay/script_exceptions_unittest.cc
+@@ -0,0 +1,46 @@
++// Copyright 2027 Synctune Open
++
++#include "chrome/browser/stainless_relay/script_exceptions.h"
++
++#include <optional>
++#include <string>
++
++#include "base/values.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_relay {
++namespace {
++
++TEST(StainlessRelayScriptExceptionsTest, OnlyForSitesThatNobodyCanChange) {
++  for (const auto& [url, site] :
++       {std::pair("https://site.example/a", "site.example"),
++        std::pair("https://www.a.site.co.uk:8443/", "site.co.uk"),
++        std::pair("https://synthetic.onion/", "synthetic.onion"),
++        std::pair("http://www.synthetic.onion/", "synthetic.onion")}) {
++    EXPECT_EQ(SiteForScripts(GURL(url)), site) << url;
++  }
++  for (const char* url :
++       {"http://site.example/", "http://onion/", "https://onion/",
++        "https://co.uk/", "https://192.0.2.1/", "https://localhost/",
++        "chrome://relay/", "data:text/html,a", "about:blank", ""}) {
++    EXPECT_EQ(SiteForScripts(GURL(url)), std::nullopt) << url;
++  }
++}
++
++TEST(StainlessRelayScriptExceptionsTest, CanBeTakenBack) {
++  EXPECT_TRUE(SetScriptsAllowed("synthetic.onion", true));
++  EXPECT_TRUE(SetScriptsAllowed("site.example", true));
++  EXPECT_FALSE(SetScriptsAllowed("site.example", true));
++  EXPECT_EQ(PatternsWithScripts(), base::ListValue()
++                                       .Append("https://[*.]site.example")
++                                       .Append("[*.]synthetic.onion"));
++  EXPECT_TRUE(SetScriptsAllowed("site.example", false));
++  EXPECT_FALSE(SetScriptsAllowed("site.example", false));
++  EXPECT_TRUE(SetScriptsAllowed("synthetic.onion", false));
++  EXPECT_TRUE(SitesWithScripts().empty());
++  EXPECT_TRUE(PatternsWithScripts().empty());
++}
++
++}  // namespace
++}  // namespace stainless_relay
+diff --git a/chrome/browser/ui/views/stainless_relay/relay_button.cc b/chrome/browser/ui/views/stainless_relay/relay_button.cc
+index 769a08c3439135770e424e82245847fa8783c56b..cb12addea6e1d9c28d177d0caec8b1c2b411eefc 100644
+--- a/chrome/browser/ui/views/stainless_relay/relay_button.cc
++++ b/chrome/browser/ui/views/stainless_relay/relay_button.cc
+@@ -19,7 +19,7 @@
+ namespace stainless_relay {
+ namespace {
+ 
+-enum Command { kState, kNewCircuit, kNewIdentity, kSettings };
++enum Command { kState, kNewCircuit, kScripts, kNewIdentity, kSettings };
+ 
+ struct Sign {
+   std::u16string text;
+@@ -48,11 +48,15 @@ Sign SignFor(const RelayState& state) {
+ }
+ 
+ std::unique_ptr<ui::SimpleMenuModel> MakeMenu(
+-    ui::SimpleMenuModel::Delegate* delegate) {
++    ui::SimpleMenuModel::Delegate* delegate,
++    bool has_scripts) {
+   auto menu = std::make_unique<ui::SimpleMenuModel>(delegate);
+   menu->AddItem(kState, std::u16string());
+   menu->AddSeparator(ui::NORMAL_SEPARATOR);
+   menu->AddItemWithStringId(kNewCircuit, IDS_STAINLESS_RELAY_NEW_CIRCUIT);
++  if (has_scripts) {
++    menu->AddItemWithStringId(kScripts, IDS_STAINLESS_RELAY_SCRIPTS_ALLOW);
++  }
+   menu->AddItemWithStringId(kNewIdentity, IDS_STAINLESS_RELAY_NEW_IDENTITY);
+   menu->AddItemWithStringId(kSettings, IDS_STAINLESS_RELAY_SETTINGS);
+   return menu;
+@@ -63,15 +67,19 @@ std::unique_ptr<ui::SimpleMenuModel> MakeMenu(
+ RelayButton::RelayButton(RelayConnection* connection,
+                          base::RepeatingClosure new_circuit,
+                          base::RepeatingClosure new_identity,
+-                         base::RepeatingClosure settings)
++                         base::RepeatingClosure settings,
++                         GetScripts get_scripts,
++                         base::RepeatingClosure change_scripts)
+     : ToolbarButton(PressedCallback(),
+-                    MakeMenu(this),
++                    MakeMenu(this, !get_scripts.is_null()),
+                     /*tab_strip_model=*/nullptr,
+                     /*trigger_menu_on_long_press=*/false),
+       connection_(connection),
+       new_circuit_(std::move(new_circuit)),
+       new_identity_(std::move(new_identity)),
+       settings_(std::move(settings)),
++      get_scripts_(std::move(get_scripts)),
++      change_scripts_(std::move(change_scripts)),
+       subscription_(connection
+                         ? connection->AddStateCallback(
+                               base::BindRepeating(&RelayButton::Update,
+@@ -87,15 +95,23 @@ RelayButton::RelayButton(RelayConnection* connection,
+ RelayButton::~RelayButton() = default;
+ 
+ bool RelayButton::IsCommandIdEnabled(int command_id) const {
++  if (command_id == kScripts) {
++    return get_scripts_.Run() != Scripts::kNotPossible;
++  }
+   return command_id == kNewCircuit || command_id == kSettings ||
+          (command_id == kNewIdentity && new_identity_);
+ }
+ 
+ bool RelayButton::IsItemForCommandIdDynamic(int command_id) const {
+-  return command_id == kState;
++  return command_id == kState || command_id == kScripts;
+ }
+ 
+ std::u16string RelayButton::GetLabelForCommandId(int command_id) const {
++  if (command_id == kScripts) {
++    return l10n_util::GetStringUTF16(get_scripts_.Run() == Scripts::kAllowed
++                                         ? IDS_STAINLESS_RELAY_SCRIPTS_BLOCK
++                                         : IDS_STAINLESS_RELAY_SCRIPTS_ALLOW);
++  }
+   return state_text_;
+ }
+ 
+@@ -104,6 +120,8 @@ void RelayButton::ExecuteCommand(int command_id, int event_flags) {
+     new_circuit_.Run();
+   } else if (command_id == kNewIdentity) {
+     new_identity_.Run();
++  } else if (command_id == kScripts) {
++    change_scripts_.Run();
+   } else if (command_id == kSettings) {
+     settings_.Run();
+   }
+diff --git a/chrome/browser/ui/views/stainless_relay/relay_button.h b/chrome/browser/ui/views/stainless_relay/relay_button.h
+index 57e105d7528a089786e641c0d08d084be57ea700..ea43cc34e98808f8de977c42893e26847e65fed9 100644
+--- a/chrome/browser/ui/views/stainless_relay/relay_button.h
++++ b/chrome/browser/ui/views/stainless_relay/relay_button.h
+@@ -23,12 +23,19 @@ class RelayButton final : public ToolbarButton,
+   METADATA_HEADER(RelayButton, ToolbarButton)
+ 
+  public:
++  // What the page in the window may do.
++  enum class Scripts { kNotPossible, kBlocked, kAllowed };
++  using GetScripts = base::RepeatingCallback<Scripts()>;
++
+   // `connection` is null if the profile has no network. `new_identity` is null
+   // if nothing can open a new profile. `settings` shows the page for them.
++  // `get_scripts` is null if the level leaves nothing to allow.
+   RelayButton(RelayConnection* connection,
+               base::RepeatingClosure new_circuit,
+               base::RepeatingClosure new_identity,
+-              base::RepeatingClosure settings);
++              base::RepeatingClosure settings,
++              GetScripts get_scripts,
++              base::RepeatingClosure change_scripts);
+   RelayButton(const RelayButton&) = delete;
+   RelayButton& operator=(const RelayButton&) = delete;
+   ~RelayButton() override;
+@@ -46,6 +53,8 @@ class RelayButton final : public ToolbarButton,
+   const base::RepeatingClosure new_circuit_;
+   const base::RepeatingClosure new_identity_;
+   const base::RepeatingClosure settings_;
++  const GetScripts get_scripts_;
++  const base::RepeatingClosure change_scripts_;
+   std::u16string state_text_;
+   const base::CallbackListSubscription subscription_;
+ };
+diff --git a/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc b/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc
+index 143a7f9e6f08a062e828a59e8a60a9c9ec628e7d..d6cf846fe3bf47ed74523eb2d04aa29abfa28b2b 100644
+--- a/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc
++++ b/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc
+@@ -23,7 +23,7 @@ namespace {
+ // The button is in no window, so these tests show none.
+ class StainlessRelayButtonTest : public ChromeViewsTestBase {
+  protected:
+-  void Show(bool has_connection = true) {
++  void Show(bool has_connection = true, bool has_scripts = false) {
+     if (has_connection) {
+       connection_ = std::make_unique<RelayConnection>(
+           base::DictValue().Set("tor", base::DictValue()),
+@@ -40,7 +40,10 @@ class StainlessRelayButtonTest : public ChromeViewsTestBase {
+     button_ = std::make_unique<RelayButton>(
+         connection_.get(), new_circuit_.Get(),
+         has_connection ? new_identity_.Get() : base::RepeatingClosure(),
+-        settings_.Get());
++        settings_.Get(),
++        has_scripts ? base::BindLambdaForTesting([&] { return scripts_; })
++                    : RelayButton::GetScripts(),
++        change_scripts_.Get());
+   }
+ 
+   void TearDown() override {
+@@ -59,6 +62,8 @@ class StainlessRelayButtonTest : public ChromeViewsTestBase {
+   testing::StrictMock<base::MockRepeatingClosure> new_circuit_;
+   testing::StrictMock<base::MockRepeatingClosure> new_identity_;
+   testing::StrictMock<base::MockRepeatingClosure> settings_;
++  testing::StrictMock<base::MockRepeatingClosure> change_scripts_;
++  RelayButton::Scripts scripts_ = RelayButton::Scripts::kNotPossible;
+   stainless_vpn::VpnEventCallback on_event_;
+   base::OnceClosure on_end_;
+   std::unique_ptr<RelayConnection> connection_;
+@@ -102,5 +107,19 @@ TEST_F(StainlessRelayButtonTest, HasAMenu) {
+   menu->ActivatedAt(4);
+ }
+ 
++TEST_F(StainlessRelayButtonTest, AllowsScriptsOnOneSite) {
++  Show(/*has_connection=*/true, /*has_scripts=*/true);
++  ui::MenuModel* const menu = button_->menu_model();
++  ASSERT_EQ(menu->GetItemCount(), 6u);
++  EXPECT_FALSE(menu->IsEnabledAt(3));
++  scripts_ = RelayButton::Scripts::kBlocked;
++  EXPECT_TRUE(menu->IsEnabledAt(3));
++  EXPECT_EQ(menu->GetLabelAt(3), u"Allow scripts on this site\u2026");
++  scripts_ = RelayButton::Scripts::kAllowed;
++  EXPECT_EQ(menu->GetLabelAt(3), u"Block scripts on this site again");
++  EXPECT_CALL(change_scripts_, Run());
++  menu->ActivatedAt(3);
++}
++
+ }  // namespace
+ }  // namespace stainless_relay
+diff --git a/chrome/browser/ui/views/toolbar/BUILD.gn b/chrome/browser/ui/views/toolbar/BUILD.gn
+index 6fd933add3e7aa49937dba46433ab0768268d5e8..c79391d7d7fb405fa9550f067b140a5339bed9c2 100644
+--- a/chrome/browser/ui/views/toolbar/BUILD.gn
++++ b/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -407,6 +407,8 @@ source_set("impl") {
+   if (is_mac) {
+     deps += [
+       "//chrome/browser/stainless_relay:new_circuit",
++      "//chrome/browser/stainless_relay:script_access",
++      "//chrome/browser/stainless_relay:script_exceptions",
+       "//chrome/browser/stainless_relay:url",
+       "//chrome/browser/stainless_vpn",
+       "//chrome/browser/stainless_vpn:url",
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+index 57a145aa0c7ce13ff1831b39aa79876b8a82d26a..02fc0a0504c88513e13a95578300b683c98edc61 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <memory>
++#include <optional>
++#include <string>
+ #include <utility>
+ 
+ #include "base/command_line.h"
+@@ -181,6 +183,8 @@
+ #include "chrome/browser/stainless_relay/new_identity.h"
+ #include "chrome/browser/stainless_relay/relay_connection.h"
+ #include "chrome/browser/stainless_relay/relay_url.h"
++#include "chrome/browser/stainless_relay/script_access.h"
++#include "chrome/browser/stainless_relay/script_exceptions.h"
+ #include "chrome/browser/stainless_vpn/vpn_service_factory.h"
+ #include "chrome/browser/stainless_vpn/vpn_url.h"
+ #include "chrome/browser/ui/views/stainless_relay/relay_button.h"
+@@ -601,7 +605,26 @@ void ToolbarView::Init() {
+               browser->OpenGURL(GURL(stainless_relay::kRelayUrl),
+                                 WindowOpenDisposition::kSingletonTab);
+             },
+-            browser_)));
++            browser_),
++        stainless_relay::CanAllowScripts()
++            ? base::BindRepeating(
++                  [](BrowserWindowInterface* browser) {
++                    using State = stainless_relay::RelayButton::Scripts;
++                    content::WebContents* const contents =
++                        browser->GetTabStripModel()->GetActiveWebContents();
++                    const auto site =
++                        contents ? stainless_relay::SiteForScripts(
++                                       contents->GetLastCommittedURL())
++                                 : std::nullopt;
++                    return !site ? State::kNotPossible
++                           : stainless_relay::SitesWithScripts().contains(*site)
++                               ? State::kAllowed
++                               : State::kBlocked;
++                  },
++                  browser_)
++            : stainless_relay::RelayButton::GetScripts(),
++        base::BindRepeating(&ToolbarView::ChangeScriptsOfSite,
++                            base::Unretained(this))));
+   }
+   if (auto* vpn = stainless_vpn::VpnServiceFactory::GetForProfile(
+           browser_->GetProfile())) {
+@@ -2183,6 +2206,36 @@ void ToolbarView::AskForNewRelayIdentity() {
+         }
+       }));
+ }
++
++void ToolbarView::ChangeScriptsOfSite() {
++  content::WebContents* const contents =
++      browser_->GetTabStripModel()->GetActiveWebContents();
++  const std::optional<std::string> site =
++      contents
++          ? stainless_relay::SiteForScripts(contents->GetLastCommittedURL())
++          : std::nullopt;
++  if (!site) {
++    return;
++  }
++  if (stainless_relay::SitesWithScripts().contains(*site)) {
++    stainless_relay::ChangeScriptsOfPage(*contents, *site, /*allowed=*/false);
++    return;
++  }
++  const std::u16string name = base::UTF8ToUTF16(*site);
++  chrome::ShowQuestionMessageBoxAsync(
++      GetWidget()->GetNativeWindow(),
++      l10n_util::GetStringFUTF16(IDS_STAINLESS_RELAY_SCRIPTS_TITLE, name),
++      l10n_util::GetStringUTF16(IDS_STAINLESS_RELAY_SCRIPTS_TEXT),
++      base::BindOnce(
++          [](base::WeakPtr<content::WebContents> contents,
++             const std::string& site, chrome::MessageBoxResult result) {
++            if (contents && result == chrome::MESSAGE_BOX_RESULT_YES) {
++              stainless_relay::ChangeScriptsOfPage(*contents, site,
++                                                   /*allowed=*/true);
++            }
++          },
++          contents->GetWeakPtr(), *site));
++}
+ #endif
+ 
+ void ToolbarView::OnChromeLabsPrefChanged() {
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.h b/chrome/browser/ui/views/toolbar/toolbar_view.h
+index 4a952ede4c2949cca4cc560683e6f222c381aa4a..dfc923462b043e1b1c53eef6ba8ed6c41b315d7b 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -349,6 +349,8 @@ class ToolbarView : public views::AccessiblePaneView,
+ 
+ #if BUILDFLAG(IS_MAC)
+   void AskForNewRelayIdentity();
++  // Asks before it allows them, and not before it takes that back.
++  void ChangeScriptsOfSite();
+ #endif
+ 
+   // Loads the images for all the child views.

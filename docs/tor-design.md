@@ -104,7 +104,12 @@ stays visible, and so does the speed of the Mac.
 
 One choice for the whole profile, which starts it anew: **Standard**; **Safer**, without scripts on pages without HTTPS, without
 the fast script compiler and with media only on a click; **Safest**, without scripts at all. A level can be seen by sites, so
-the page says that Standard has the largest group. Exceptions for single sites come later, if at all.
+the page says that Standard has the largest group.
+
+In Safest, the user can allow scripts on single sites, in memory only. This makes the user easier to recognize, so the app says it
+before each one and next to the list. An exception follows the site in the address bar, and needs HTTPS or an onion address. It is one
+more value in the built-in policy, because a policy cannot be overridden by a site setting. Safer has no exceptions:
+it already runs scripts wherever one would be possible.
 
 The choice is in a small file next to Tor's folder, because the profile itself is erased. Built-in policies apply it, and a
 feature of the page engine for media. If the file cannot be read, the profile has
@@ -221,7 +226,7 @@ carry nothing about it. They show that this address uses Stainless, not what a R
 | Local AI | What runs inside Stainless works. Another AI program on this Mac cannot be reached, because no other program can. Cloud AI does not exist in Stainless. If it comes, it is off here |
 | Agents and developer interception | Refused |
 | [Firewall](firewall.md) | No own rules, because a site can notice them |
-| Settings | Only the level, bridges and an own Tor. They are the same each time it opens |
+| Settings | Only the level, bridges and an own Tor. They are the same each time it opens. Scripts on single sites count until it closes |
 | Audit log | Nothing, as for Guest and Incognito: a record would show when you browse |
 
 ## What you see
@@ -267,8 +272,8 @@ encrypted on disk, never in logs, exports or sync.
 ## Compared with the issue
 
 The issue asks for two modes: a convenient one, and a hardened one that hides identity. The review chose one mode that does both.
-What the hardened one was meant to have is in this design, and so are its limits. Exceptions per site,
-several search engines with onion addresses, removing hidden data from downloads, and opening from a workspace stay open.
+What the hardened one was meant to have is in this design, and so are its limits. Exceptions exist
+only for scripts in Safest. Several search engines with onion addresses, removing hidden data from downloads, and opening from a workspace stay open.
 
 **The mark "experimental" stays until**
 
