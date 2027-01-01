@@ -1,0 +1,588 @@
+diff --git a/chrome/browser/stainless_threats/BUILD.gn b/chrome/browser/stainless_threats/BUILD.gn
+index ce9d6f3fce736cb687d07e5589faceb26880ad8e..45240c79f6ecc33474178f1e60321d93fe8d8251 100644
+--- a/chrome/browser/stainless_threats/BUILD.gn
++++ b/chrome/browser/stainless_threats/BUILD.gn
+@@ -20,12 +20,29 @@ source_set("threat_list") {
+   ]
+ }
+ 
++source_set("service") {
++  sources = [
++    "threat_list_service.cc",
++    "threat_list_service.h",
++  ]
++  public_deps = [
++    ":prefs",
++    ":threat_list",
++    "//base",
++    "//components/prefs",
++    "//services/network/public/cpp",
++  ]
++  deps = [
++    "//net",
++    "//services/network/public/mojom",
++    "//url",
++  ]
++}
++
+ source_set("stainless_threats") {
+   sources = [
+     "threat_blocking_page.cc",
+     "threat_blocking_page.h",
+-    "threat_list_service.cc",
+-    "threat_list_service.h",
+     "threat_navigation_throttle.cc",
+     "threat_navigation_throttle.h",
+     "threat_protection_main_parts.cc",
+@@ -33,6 +50,7 @@ source_set("stainless_threats") {
+   ]
+   public_deps = [
+     ":prefs",
++    ":service",
+     ":threat_list",
+     "//base",
+     "//chrome/browser:main_extra_parts",
+@@ -58,9 +76,21 @@ source_set("stainless_threats") {
+ 
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "threat_list_unittest.cc" ]
++  sources = [
++    "threat_list_service_unittest.cc",
++    "threat_list_unittest.cc",
++  ]
+   deps = [
++    ":prefs",
++    ":service",
+     ":threat_list",
++    "//base",
++    "//base/test:test_support",
++    "//components/prefs:test_support",
++    "//mojo/core/embedder",
++    "//net",
++    "//services/network:test_support",
++    "//services/network/public/mojom",
+     "//testing/gtest",
+   ]
+ }
+diff --git a/chrome/browser/stainless_threats/threat_list.cc b/chrome/browser/stainless_threats/threat_list.cc
+index 0f4abc9b9ea1ada5846a172a520d4fba3bb1bea2..12447b7e11ad9da63ab23934402780daa011f077 100644
+--- a/chrome/browser/stainless_threats/threat_list.cc
++++ b/chrome/browser/stainless_threats/threat_list.cc
+@@ -18,6 +18,8 @@ namespace {
+ 
+ constexpr size_t kMaxDomainLength = 253;
+ constexpr size_t kMaxLabelLength = 63;
++constexpr size_t kMaxHeaderLines = 50;
++constexpr std::string_view kDateLabel = "last modified:";
+ 
+ uint64_t HashDomain(std::string_view domain) {
+   const std::array<uint8_t, crypto::hash::kSha256Size> digest =
+@@ -110,6 +112,32 @@ std::optional<std::string> NormalizeListLine(std::string_view line) {
+   return domain;
+ }
+ 
++std::optional<base::Time> ParseListDate(std::string_view text) {
++  for (size_t i = 0; i < kMaxHeaderLines; ++i) {
++    const size_t end = text.find('\n');
++    std::string_view line =
++        base::TrimWhitespaceASCII(text.substr(0, end), base::TRIM_ALL);
++    if (!line.empty() && line.front() != '#' && line.front() != '!') {
++      return std::nullopt;
++    }
++    line = base::TrimString(line, "#! \t", base::TRIM_LEADING);
++    if (base::StartsWith(line, kDateLabel,
++                         base::CompareCase::INSENSITIVE_ASCII)) {
++      base::Time date;
++      if (!base::Time::FromUTCString(
++              std::string(line.substr(kDateLabel.size())).c_str(), &date)) {
++        return std::nullopt;
++      }
++      return date;
++    }
++    if (end == std::string_view::npos) {
++      return std::nullopt;
++    }
++    text.remove_prefix(end + 1);
++  }
++  return std::nullopt;
++}
++
+ std::optional<ParsedList> ParseList(std::string_view text, size_t min_entries) {
+   if (text.size() > kMaxListBytes) {
+     return std::nullopt;
+diff --git a/chrome/browser/stainless_threats/threat_list.h b/chrome/browser/stainless_threats/threat_list.h
+index b203fb518dc0444b4b4d8bf2eeff4b7cd4b822f7..8fa65ba67e6ef0f617756ed9ec73d78775b08956 100644
+--- a/chrome/browser/stainless_threats/threat_list.h
++++ b/chrome/browser/stainless_threats/threat_list.h
+@@ -10,6 +10,8 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include "base/time/time.h"
++
+ namespace stainless_threats {
+ 
+ // Downloaded list files larger than this are rejected without parsing.
+@@ -37,6 +39,10 @@ std::optional<std::string> NormalizeListLine(std::string_view line);
+ // never silently empty the active protection.
+ std::optional<ParsedList> ParseList(std::string_view text, size_t min_entries);
+ 
++// When the list was made, from a comment such as "# Last modified: 31 Dec 2026
++// 22:54 UTC" before its first entry. Not every list says so.
++std::optional<base::Time> ParseListDate(std::string_view text);
++
+ // A compact, immutable set of listed domains. Domains are stored as 64-bit
+ // prefixes of their SHA-256 digests; matching happens only on this device.
+ class ThreatList {
+diff --git a/chrome/browser/stainless_threats/threat_list_service.cc b/chrome/browser/stainless_threats/threat_list_service.cc
+index 236d443f3af655f2a12f69a8dee781b771e34f65..88952de414b632c373c38bc8da67787d4d1ff775 100644
+--- a/chrome/browser/stainless_threats/threat_list_service.cc
++++ b/chrome/browser/stainless_threats/threat_list_service.cc
+@@ -63,9 +63,14 @@ constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
+           policy_exception_justification: "Stainless-specific feature."
+         })");
+ 
++struct CachedList {
++  size_t entries = 0;
++  std::optional<base::Time> date;
++};
++
+ struct LoadedLists {
+   ThreatList list;
+-  std::vector<size_t> entries;
++  std::vector<CachedList> sources;
+ };
+ 
+ base::FilePath ListPath(const base::FilePath& directory,
+@@ -78,6 +83,13 @@ base::FilePath PartPath(const base::FilePath& directory,
+   return directory.AppendASCII(std::string(source.id) + ".download");
+ }
+ 
++// Without dates in the future, which would keep every later list out.
++std::optional<base::Time> UsableListDate(std::string_view text) {
++  const std::optional<base::Time> date = ParseListDate(text);
++  return date && *date <= base::Time::Now() + base::Days(1) ? date
++                                                            : std::nullopt;
++}
++
+ LoadedLists LoadLists(const base::FilePath& directory) {
+   LoadedLists result;
+   std::vector<std::vector<std::string>> lists;
+@@ -88,7 +100,9 @@ LoadedLists LoadLists(const base::FilePath& directory) {
+                                           kMaxListBytes)) {
+       parsed = ParseList(text, 1);
+     }
+-    result.entries.push_back(parsed ? parsed->domains.size() : 0);
++    result.sources.push_back(
++        parsed ? CachedList{parsed->domains.size(), UsableListDate(text)}
++               : CachedList());
+     if (parsed) {
+       lists.push_back(std::move(parsed->domains));
+     }
+@@ -106,22 +120,6 @@ std::optional<base::DictValue> LoadMetadata(const base::FilePath& directory) {
+   return base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+ }
+ 
+-// Validates a finished download and atomically replaces the cached list.
+-std::optional<size_t> ValidateAndInstall(base::FilePath part,
+-                                         base::FilePath destination,
+-                                         size_t min_entries) {
+-  std::string text;
+-  std::optional<ParsedList> parsed;
+-  if (base::ReadFileToStringWithMaxSize(part, &text, kMaxListBytes)) {
+-    parsed = ParseList(text, min_entries);
+-  }
+-  if (!parsed || !base::ReplaceFile(part, destination, nullptr)) {
+-    base::DeleteFile(part);
+-    return std::nullopt;
+-  }
+-  return parsed->domains.size();
+-}
+-
+ void WriteMetadata(base::FilePath directory, std::string json) {
+   if (!base::CreateDirectory(directory) ||
+       !base::ImportantFileWriter::WriteFileAtomically(
+@@ -136,6 +134,8 @@ struct ThreatListService::SourceState {
+   std::string etag;
+   base::Time last_success;
+   size_t entries = 0;
++  // When the provider made the cached list, if that says so.
++  std::optional<base::Time> date;
+   std::string error;
+ };
+ 
+@@ -144,6 +144,42 @@ struct ThreatListService::LoadResult {
+   std::optional<base::DictValue> metadata;
+ };
+ 
++struct ThreatListService::DownloadedList {
++  size_t entries = 0;
++  std::optional<base::Time> date;
++  // Not if the cached list is newer.
++  bool installed = false;
++
++  // Validates a finished download. Replaces the cached list, which is from
++  // `cached_date`, in one step unless the new one is older.
++  static std::optional<DownloadedList> Install(
++      base::FilePath part,
++      base::FilePath destination,
++      size_t min_entries,
++      std::optional<base::Time> cached_date) {
++    std::string text;
++    std::optional<ParsedList> parsed;
++    if (base::ReadFileToStringWithMaxSize(part, &text, kMaxListBytes)) {
++      parsed = ParseList(text, min_entries);
++    }
++    if (!parsed) {
++      base::DeleteFile(part);
++      return std::nullopt;
++    }
++    DownloadedList list{parsed->domains.size(), UsableListDate(text)};
++    if (cached_date && list.date && *list.date < *cached_date) {
++      base::DeleteFile(part);
++      return list;
++    }
++    if (!base::ReplaceFile(part, destination, nullptr)) {
++      base::DeleteFile(part);
++      return std::nullopt;
++    }
++    list.installed = true;
++    return list;
++  }
++};
++
+ const std::vector<ThreatListSource>& ThreatListSources() {
+   static const base::NoDestructor<std::vector<ThreatListSource>> sources({
+       {"hagezi-tif-mini",
+@@ -280,7 +316,8 @@ void ThreatListService::OnCachedListsLoaded(LoadResult result) {
+   list_ = std::move(result.lists.list);
+   const auto& specs = ThreatListSources();
+   for (size_t i = 0; i < specs.size(); ++i) {
+-    sources_[i].entries = result.lists.entries[i];
++    sources_[i].entries = result.lists.sources[i].entries;
++    sources_[i].date = result.lists.sources[i].date;
+     const base::DictValue* entry =
+         result.metadata ? result.metadata->FindDict(specs[i].id) : nullptr;
+     // Metadata without a matching cached list would suppress a needed fetch.
+@@ -400,8 +437,7 @@ void ThreatListService::OnDownloaded(base::FilePath path) {
+   }
+   if (code == net::HTTP_NOT_MODIFIED && sources_[source_index_].entries > 0) {
+     discard();
+-    sources_[source_index_].last_success = base::Time::Now();
+-    FinishSource(std::string());
++    FinishWithList();
+     return;
+   }
+   if (code != net::HTTP_OK) {
+@@ -409,28 +445,53 @@ void ThreatListService::OnDownloaded(base::FilePath path) {
+     FinishSource("HTTP " + base::NumberToString(code));
+     return;
+   }
+-  sources_[source_index_].etag = etag.value_or(std::string());
+   file_task_runner_->PostTaskAndReplyWithResult(
+       FROM_HERE,
+-      base::BindOnce(&ValidateAndInstall, path, ListPath(directory_, source),
+-                     source.min_entries),
++      base::BindOnce(&DownloadedList::Install, path,
++                     ListPath(directory_, source), source.min_entries,
++                     sources_[source_index_].entries > 0
++                         ? sources_[source_index_].date
++                         : std::nullopt),
+       base::BindOnce(&ThreatListService::OnValidated,
+-                     weak_factory_.GetWeakPtr()));
++                     weak_factory_.GetWeakPtr(), etag.value_or(std::string())));
+ }
+ 
+-void ThreatListService::OnValidated(std::optional<size_t> entries) {
++void ThreatListService::OnValidated(std::string etag,
++                                    std::optional<DownloadedList> list) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   if (!updating_) {
+     return;
+   }
+-  if (!entries) {
+-    sources_[source_index_].etag.clear();
++  SourceState& state = sources_[source_index_];
++  if (!list) {
++    state.etag.clear();
+     FinishSource("Downloaded list was malformed or incomplete");
+     return;
+   }
+-  sources_[source_index_].entries = *entries;
+-  sources_[source_index_].last_success = base::Time::Now();
+-  changed_during_update_ = true;
++  if (list->installed) {
++    state.etag = std::move(etag);
++    state.entries = list->entries;
++    state.date = list->date;
++    changed_during_update_ = true;
++  } else if (base::Time::Now() - *list->date > kMaxListAge) {
++    // The cached list can be new enough, but this mirror does not show that.
++    FinishSource("The download is older than the list in use");
++    return;
++  }
++  FinishWithList();
++}
++
++// The mirror answered, and its list is in the cache or not newer than that.
++void ThreatListService::FinishWithList() {
++  SourceState& state = sources_[source_index_];
++  if (state.date && base::Time::Now() - *state.date > kMaxListAge) {
++    FinishSource(
++        "No newer list than one from " +
++        base::NumberToString((base::Time::Now() - *state.date).InDays()) +
++        " days ago");
++    return;
++  }
++  state.last_success = base::Time::Now();
+   FinishSource(std::string());
+ }
+ 
+@@ -483,8 +544,8 @@ void ThreatListService::ReloadLists() {
+               return;
+             }
+             service->list_ = std::move(lists.list);
+-            for (size_t i = 0; i < lists.entries.size(); ++i) {
+-              service->sources_[i].entries = lists.entries[i];
++            for (size_t i = 0; i < lists.sources.size(); ++i) {
++              service->sources_[i].entries = lists.sources[i].entries;
+             }
+             service->NotifyStatus();
+           },
+diff --git a/chrome/browser/stainless_threats/threat_list_service.h b/chrome/browser/stainless_threats/threat_list_service.h
+index 811cf956372c8a3f4d1bd41fe8651a16adc8ab13..36b1d81a55cf85014c44524e770febc9ac1eaca9 100644
+--- a/chrome/browser/stainless_threats/threat_list_service.h
++++ b/chrome/browser/stainless_threats/threat_list_service.h
+@@ -41,6 +41,9 @@ inline constexpr base::FilePath::CharType kThreatListsDirectory[] =
+ 
+ inline constexpr base::TimeDelta kRefreshInterval = base::Hours(6);
+ inline constexpr base::TimeDelta kRetryInterval = base::Minutes(30);
++// A mirror can go on answering with an old list after the original is gone. The
++// next mirror is asked if the list of one is older than this.
++inline constexpr base::TimeDelta kMaxListAge = base::Days(3);
+ inline constexpr base::TimeDelta kStartupDelay = base::Seconds(30);
+ 
+ struct ThreatListSource {
+@@ -92,6 +95,7 @@ class ThreatListService {
+  private:
+   struct SourceState;
+   struct LoadResult;
++  struct DownloadedList;
+ 
+   void OnEnabledChanged();
+   void OnCachedListsLoaded(LoadResult result);
+@@ -100,7 +104,8 @@ class ThreatListService {
+   void FetchNext();
+   void FetchUrl();
+   void OnDownloaded(base::FilePath path);
+-  void OnValidated(std::optional<size_t> entries);
++  void OnValidated(std::string etag, std::optional<DownloadedList> list);
++  void FinishWithList();
+   void FinishSource(std::string error);
+   void FinishUpdate();
+   void ReloadLists();
+diff --git a/chrome/browser/stainless_threats/threat_list_service_unittest.cc b/chrome/browser/stainless_threats/threat_list_service_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1b7c21af72a79ee36b4ee909ded1d692cdd3164
+--- /dev/null
++++ b/chrome/browser/stainless_threats/threat_list_service_unittest.cc
+@@ -0,0 +1,173 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_threats/threat_list_service.h"
++
++#include <algorithm>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/bind.h"
++#include "base/i18n/time_formatting.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/test/task_environment.h"
++#include "components/prefs/testing_pref_service.h"
++#include "mojo/core/embedder/embedder.h"
++#include "net/http/http_status_code.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "services/network/test/test_url_loader_factory.h"
++#include "services/network/test/test_utils.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace stainless_threats {
++namespace {
++
++// Large enough for every source. `name` is listed too.
++std::string MakeList(std::string_view name, base::TimeDelta age) {
++  std::string text = base::StrCat(
++      {"# Title: synthetic\n# Last modified: ",
++       base::TimeFormatHTTP(base::Time::Now() - age), "\n", name, ".test\n"});
++  for (int i = 0; i < 10000; ++i) {
++    base::StrAppend(&text, {"d", base::NumberToString(i), ".test\n"});
++  }
++  return text;
++}
++
++class StainlessThreatListServiceTest : public testing::Test {
++ protected:
++  static void SetUpTestSuite() { mojo::core::Init(); }
++
++  void SetUp() override {
++    ASSERT_TRUE(directory_.CreateUniqueTempDir());
++    RegisterLocalStatePrefs(prefs_.registry());
++    factory_.SetInterceptor(base::BindRepeating(
++        [](std::vector<GURL>* requests,
++           const network::ResourceRequest& request) {
++          requests->push_back(request.url);
++        },
++        &requests_));
++    Answer(ThreatListSources()[1].urls[0], MakeList("other", base::Hours(1)));
++  }
++
++  void Answer(std::string_view url, std::string text) {
++    factory_.AddResponse(std::string(url), std::move(text));
++  }
++
++  // Of the first source.
++  std::string_view Mirror(size_t index) {
++    return ThreatListSources()[0].urls[index];
++  }
++
++  void Start() {
++    service_ = std::make_unique<ThreatListService>(
++        &prefs_, directory_.GetPath(),
++        base::BindRepeating(
++            [](network::TestURLLoaderFactory* factory)
++                -> scoped_refptr<network::SharedURLLoaderFactory> {
++              return factory->GetSafeWeakWrapper();
++            },
++            &factory_));
++    tasks_.FastForwardBy(kStartupDelay + base::Seconds(5));
++  }
++
++  bool Blocks(std::string_view name) {
++    return service_->Match(GURL(base::StrCat({"https://", name, ".test/"})))
++        .has_value();
++  }
++
++  size_t RequestsTo(size_t mirror) {
++    return std::ranges::count(requests_, GURL(Mirror(mirror)));
++  }
++
++  std::string Error() {
++    return *service_->GetStatus()
++                .FindList("sources")
++                ->front()
++                .GetDict()
++                .FindString("error");
++  }
++
++  base::test::TaskEnvironment tasks_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME,
++      base::test::TaskEnvironment::MainThreadType::IO};
++  base::ScopedTempDir directory_;
++  TestingPrefServiceSimple prefs_;
++  network::TestURLLoaderFactory factory_;
++  std::vector<GURL> requests_;
++  std::unique_ptr<ThreatListService> service_;
++};
++
++TEST_F(StainlessThreatListServiceTest, UsesOnlyTheFirstMirrorIfItIsFresh) {
++  Answer(Mirror(0), MakeList("first", base::Hours(5)));
++  Start();
++  EXPECT_TRUE(Blocks("first"));
++  EXPECT_EQ("", Error());
++  EXPECT_EQ(0u, RequestsTo(1));
++}
++
++TEST_F(StainlessThreatListServiceTest, AsksTheNextMirrorIfAListIsOld) {
++  Answer(Mirror(0), MakeList("old", base::Days(20)));
++  Answer(Mirror(1), MakeList("fresh", base::Hours(5)));
++  Start();
++  EXPECT_TRUE(Blocks("fresh"));
++  EXPECT_FALSE(Blocks("old"));
++  EXPECT_EQ("", Error());
++  EXPECT_EQ(0u, RequestsTo(2));
++}
++
++TEST_F(StainlessThreatListServiceTest, UsesTheNewestListIfAllAreOld) {
++  Answer(Mirror(0), MakeList("older", base::Days(20)));
++  Answer(Mirror(1), MakeList("newest", base::Days(10)));
++  Answer(Mirror(2), MakeList("older", base::Days(30)));
++  Answer(Mirror(3), MakeList("older", base::Days(20)));
++  Start();
++  EXPECT_TRUE(Blocks("newest"));
++  EXPECT_FALSE(Blocks("older"));
++  EXPECT_NE("", Error());
++}
++
++TEST_F(StainlessThreatListServiceTest, KeepsANewerListThanAMirrorHas) {
++  Answer(Mirror(0), MakeList("newer", base::Hours(1)));
++  Start();
++  ASSERT_TRUE(Blocks("newer"));
++  Answer(Mirror(0), MakeList("older", base::Hours(40)));
++  tasks_.FastForwardBy(kRefreshInterval + base::Minutes(1));
++  EXPECT_EQ(2u, RequestsTo(0));
++  EXPECT_TRUE(Blocks("newer"));
++  EXPECT_FALSE(Blocks("older"));
++  EXPECT_EQ("", Error());
++}
++
++TEST_F(StainlessThreatListServiceTest, AsksTheNextMirrorIfNothingChanges) {
++  Answer(Mirror(0), MakeList("first", base::Hours(1)));
++  Start();
++  ASSERT_TRUE(Blocks("first"));
++  auto head = network::CreateURLResponseHead(net::HTTP_NOT_MODIFIED);
++  factory_.AddResponse(GURL(Mirror(0)), std::move(head), "",
++                       network::URLLoaderCompletionStatus());
++  tasks_.FastForwardBy(base::Days(2));
++  EXPECT_EQ(0u, RequestsTo(1));
++  Answer(Mirror(1), MakeList("second", base::Days(-2)));
++  tasks_.FastForwardBy(base::Days(2));
++  EXPECT_TRUE(Blocks("second"));
++}
++
++TEST_F(StainlessThreatListServiceTest, AWrongDateDoesNotKeepLaterListsOut) {
++  Answer(Mirror(0), MakeList("future", base::Days(-300)));
++  Start();
++  ASSERT_TRUE(Blocks("future"));
++  Answer(Mirror(0), MakeList("next", base::Hours(1)));
++  tasks_.FastForwardBy(kRefreshInterval + base::Minutes(1));
++  EXPECT_TRUE(Blocks("next"));
++  EXPECT_FALSE(Blocks("future"));
++}
++
++}  // namespace
++}  // namespace stainless_threats
+diff --git a/chrome/browser/stainless_threats/threat_list_unittest.cc b/chrome/browser/stainless_threats/threat_list_unittest.cc
+index 8915589b083411eb051b8e8be3ec23aaeb0a6edb..0ad925816d753f96a72a4f1dd43aecc9d3f5c0ee 100644
+--- a/chrome/browser/stainless_threats/threat_list_unittest.cc
++++ b/chrome/browser/stainless_threats/threat_list_unittest.cc
+@@ -50,6 +50,20 @@ TEST(StainlessThreatListTest, ParseRequiresMinimumValidEntries) {
+   EXPECT_FALSE(ParseList(std::string(kMaxListBytes + 1, 'a'), 0));
+ }
+ 
++TEST(StainlessThreatListTest, ReadsTheDateBeforeTheFirstEntry) {
++  base::Time expected;
++  ASSERT_TRUE(base::Time::FromUTCString("2026-12-31T22:54:00Z", &expected));
++  EXPECT_EQ(expected, ParseListDate("# Title: synthetic\r\n#\r\n"
++                                    "# Last modified: 31 Dec 2026 22:54 UTC\r\n"
++                                    "example.test\r\n"));
++  EXPECT_EQ(expected, ParseListDate("! Last Modified: 31 Dec 2026 22:54 UTC"));
++  for (const char* text :
++       {"", "example.test\n", "# Title: synthetic\n", "# Last modified: soon\n",
++        "example.test\n# Last modified: 31 Dec 2026 22:54 UTC\n"}) {
++    EXPECT_FALSE(ParseListDate(text)) << text;
++  }
++}
++
+ TEST(StainlessThreatListTest, MatchesHostAndParentsUpToRegistrableDomain) {
+   const ThreatList list(
+       {{"phish.example.test", "evil.example"}, {"bad.github.io", "co.uk"}});
