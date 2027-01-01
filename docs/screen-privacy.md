@@ -1,6 +1,6 @@
 # Private details on screen
 
-*In source, not in a preview yet.*
+*From preview.20.*
 
 **Hide Private Details on Screen** is for calls, presentations and recordings. It is in the browser menu and the command
 palette, and you can give it a [shortcut](keymaps.md). It covers all windows and profiles until you choose it again or quit.

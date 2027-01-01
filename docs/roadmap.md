@@ -3,13 +3,21 @@
 Stainless is a free, Chromium-based, developer-first browser project combining auditable agent
 automation, enhanced DevTools, optional local AI, clean browsing, and explicit identity isolation.
 
-**Current state: Phase 1 implementation in progress.** Local build/release tooling, a pinned
-Chromium patch stack and a native macOS updater are present. Private preview candidates build,
-install/eject and browse locally; separate clean-Mac and actual authorized automatic-update
-evidence remain open. The thirteen-patch source baseline removes built-in Google services and
-records [the resulting replacement gaps](degoogling.md), not implemented private substitutes. See the
-[baseline contract and outstanding gates](phase-one.md) and [build guide](build-macos.md).
-The feature/phase descriptions below are requirements, not claims that a phase has shipped.
+**Current state, 2027-01-01: public previews, and no phase is complete.** The newest preview is
+0.1.0-preview.20. [Project status](status.md) lists what each preview added and which checks are missing.
+
+| Phase | Where it stands |
+| --- | --- |
+| 1 | Shipped as public previews with automatic, signed updates. Some [release evidence](phase-one.md#release-evidence) is missing |
+| 2 | Mostly in the previews. An encrypted store for all profile data and the modes of later phases are open |
+| 3 | Blocking, firewall, proxy, connection details, audit log and vault are in the previews, and the VPN as an experiment. Privacy Containers are open |
+| 4 | Clean search is in the previews. Sync and the Relay profile are too, as experiments without an outside review |
+| 5, 6 | Not started |
+| 7 | Only [local summaries](local-services.md#local-page-and-search-result-summaries) and other small local models |
+| 8 | Signed updates, mirrors, updates from a file, SBOMs and offline docs came early. The rest is open |
+
+The app is not signed with an Apple Developer ID. The descriptions below are requirements, not claims that
+a phase has shipped.
 
 Issue [#1](https://github.com/stainless-browser/stainless/issues/1) is the roadmap and top-level v1 epic.
 Authority is split as follows:
@@ -36,8 +44,8 @@ The 2026-10-29 direction replaces the old all-or-nothing delivery waves:
   them to resist malware running as the user.
   Any local/ad-hoc signatures required to execute Apple Silicon binaries are a build detail, not
   publisher authentication.
-- Update payloads and feed metadata may also be unsigned initially. Use validated HTTPS and
-  final-asset hashes; document their weaker trust model rather than claiming signed-update security.
+- Update payloads and feed metadata were unsigned at first. Since preview.16 the [feed is signed](update-signing.md),
+  and it holds the hashes of the payloads.
 - Public source/native CI is enabled by the 2026-11-12 user decision. It supplements local
   checks; actual browser builds, packaging and installed-release evidence remain separate.
 - The full original capability set remains the v1 destination. Features arrive incrementally;
@@ -90,7 +98,7 @@ epic's explicit release checklist, not by prematurely closing a cross-cutting is
 
 ### Phase 1: Vanilla Chromium on macOS
 
-**Outcome:** An authorized user can download a DMG, install the app, browse, and receive automated
+**Outcome:** Anyone can download a DMG, install the app, browse, and receive automated
 unsigned updates without compiling it. This is the minimum useful release, not a tooling-only milestone.
 
 1. **Freeze the baseline contract (#2, baseline review from #4).** Start with Apple Silicon macOS
@@ -121,7 +129,7 @@ unsigned updates without compiling it. This is the minimum useful release, not a
    image, and launch from Applications. Publish a newer preview and exercise the real automatic
    N-to-N+1 download, installation/relaunch, and state preservation; also test failure recovery and
    removal. Check sandboxing, TLS errors, Incognito history isolation, and downloads with synthetic fixtures.
-8. **Publish private prereleases (#37, minimum docs from #27).** Attach the actual DMG, updater
+8. **Publish prereleases (#37, minimum docs from #27).** Attach the actual DMG, updater
    payload/feed metadata, SHA-256 checksums, source/Chromium/toolchain/build manifests, required
    notices, install/removal steps, update/recovery instructions, and known limitations to accessible
    GitHub releases. A local path, screenshot, successful compile, or expiring CI artifact is not a release.
@@ -166,7 +174,8 @@ are references, not an already implemented Stainless bootstrap.
   wrong versions/targets, interrupted download/replacement, and failed-launch recovery locally.
 - State that unsigned payloads/feed metadata rely on HTTPS and release-host/account trust.
   SHA-256 detects corruption, not an independently authenticated publisher, a compromised release
-  host, or replay-resistant signed metadata. Production signing/transparency remains later work.
+  host, or replay-resistant signed metadata. This changed with [signed updates](update-signing.md) in
+  preview.16. Transparency remains later work.
 
 Manual download-and-replace remains documented recovery only. No signing keys, notarization,
 CI workflow, telemetry, source checkout, or developer tools are prerequisites for this update path.
@@ -178,8 +187,8 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
 1. Implement process/key/storage boundaries and versioned encrypted-store migrations in #4.
    Protect the existing preview profile with a backup and explicit migration/restore rules;
    do not silently reuse plaintext data under an encryption claim.
-   The first bounded [profile ownership/migration slice](profile-isolation.md) is opt-in
-   developer groundwork, not completion of encrypted-store or protected-data isolation.
+   [Managed profiles](profile-isolation.md) each have a folder of their own. That is not yet an encrypted
+   store for all their data.
    The versioned [architecture and threat model](architecture-threat-model.md) maps every
    current process, IPC boundary, key boundary and data store, and each threat to its
    mitigation, test and residual risk. It adds no isolation or encryption.
@@ -193,78 +202,34 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
 2. Add profile/space primitives and the policy matrix in #7. Ship Standard, Incognito, and Guest
    first. Keep future Privacy Container, Developer, Agent Sandbox, and Tor modes unavailable
    until their capability owners implement and verify them.
-   The current opt-in tool supplies the first Standard/fresh-root Incognito policies and
-   foreground consumer. A [memory-only Guest](profile-isolation.md#memory-only-guest) source
-   slice keeps a separate root on a hidden RAM disk, blocks downloads and ejects it on exit;
-   its installed-browser verification, immutable shell tabs and stronger boundaries
-   remain open. The bounded #7/#8 source slice adds a native, account-free managed-profile
-   chooser to the existing AppKit helper, reusing list/create/foreground Standard/Incognito paths
-   through bundled runtime components. It does not import the preview, switch an active identity
-   or expose arbitrary launch authority to a renderer. The verified .37 Stable source baseline
-   has [separate browser evidence](build-macos.md#maintaining-chromium); this is not a published
-   native feature, installed-workflow proof or completion of either epic.
-   The bounded #8 recovery source slice also exposes the existing verified cold backup and clone-restore
-   paths in that helper. Users explicitly enter recovery, close browsers normally, review backup
-   metadata and approve a new managed identity/root. Updates wait until recovery finishes;
-   originals, failed roots and snapshots are retained. This unpublished source work does not
-   overwrite existing profiles, restore an app/Keychain, add encryption or complete safe mode,
-   onboarding or either epic.
-   A further bounded #8 slice adds explicit [managed Standard startup Safe Mode](profile-isolation.md#managed-startup-safe-mode)
-   and a normal-return action through that same production launcher. Restrictions are per-launch:
-   extensions/background apps and previous-session/startup restoration are suppressed without
-   resetting saved configuration or replacing the prior session journals. Unsupported browser/helper
-   pairs fail visibly; ownership, compatibility and pending-update rules still apply.
-   It is not a corrupt-store repair guarantee, full crash-safe journals, selective
-   restoration or a new browsing/anonymity mode. Those broader #8 items and installed/release
-   gates remain open.
-   The next bounded #8 slice adds [automatic Safe Mode](profile-isolation.md#automatic-safe-mode-after-repeated-failed-startups):
-   after two failed startups in a row, the next launch of any Standard root uses the same
-   per-launch restrictions, with a notice, until it proves healthy or quits normally.
-   Safe Mode can now [review the previous session](session-restore.md#review-the-previous-session-in-safe-mode)
-   and reopen only selected tabs, without changing the kept session files.
-   `StainlessModePolicyMatrixBrowserTest` checks the Standard, managed Incognito and Guest rows
-   of the policy matrix against the running browser for #7's tested-matrix criterion; the
-   future modes stay unavailable.
+   In the previews: a native profile chooser with Standard, managed Incognito and a
+   [memory-only Guest](profile-isolation.md#memory-only-guest), cold backup and restore as a new profile, and
+   [encrypted backup files](profile-isolation.md#encrypted-backup-files). A profile can
+   [always use Incognito](profile-isolation.md#always-use-incognito), and a tab can be
+   [opened again in the other mode](profile-isolation.md#moving-a-tab-to-or-from-incognito). Websites keep
+   [third parties apart](profile-isolation.md#third-parties-on-websites).
+   [Safe Mode](profile-isolation.md#managed-startup-safe-mode) starts a Standard profile with restrictions for that launch only,
+   on request or [after two failed startups](profile-isolation.md#automatic-safe-mode-after-repeated-failed-startups),
+   and can [review the previous session](session-restore.md#review-the-previous-session-in-safe-mode). It does not repair
+   damaged files.
+   `StainlessModePolicyMatrixBrowserTest` checks the policy matrix against the running browser. Most of this was not
+   tried in an installed app yet.
 3. Add the shell improvements in #8: keyboard commands, optional vertical/tree tabs, groups,
    splits, spaces, lazy restoration, dashboard, consented migration, skippable onboarding, and
    startup safe mode. Show only available capabilities; vault/extension/sync imports and their
    dashboard/onboarding integrations land with those capabilities, not before.
-   The initial [command-palette source slice](build-macos.md#browser-command-palette) uses
-   Chromium's native Views controls, local label search and existing browser command dispatch.
-   It exposes only available actions for its owning browser/profile, with native menu discovery,
-   keyboard result navigation, activation and focus-return dismissal. It adds no browsing-data
-   collection, generic privileged renderer dispatcher, macros or new service.
-   The next bounded [profile shortcut slice](build-macos.md#profile-keyboard-shortcuts) supplies
-   a native editor for those 19 actions and palette invocation on macOS, with explicit capture,
-   apply/removal, conflicts, defaults and confirmed reset. It changes the actual native
-   accelerator and menu/action labels, using unsynced Chromium profile preferences and a
-   private in-memory overlay, not the managed-identity registry. Safe Mode temporarily uses
-   read-only defaults. The bounded [portable keymap slice](keymaps.md) adds explicit native
-   file export/import for this same action set, a local change preview and atomic, revalidated
-   approval. Files contain only versioned shortcut data; private imports stay in memory and
-   Safe Mode exports only active defaults without allowing mutation.
-   Bounded [first-run setup](first-run-setup.md) is skippable and account-free. It offers only
-   implemented choices (search, threat lists, opt-in breach checks, default browser and the
-   existing per-category import dialog); skipping keeps DuckDuckGo and changes nothing.
-   Stainless now sends a [distinct user agent](site-compatibility.md) with visible, expiring
-   per-site Google Chrome identity overrides that record their compatibility/privacy change.
-   Opt-in [lazy tab restoration](session-restore.md#load-restored-tabs-only-when-you-select-them)
-   loads restored background tabs only when selected, and
-   [settings transfer](settings-transfer.md) exports and imports an allowlist of settings with
-   a per-setting preview, without addresses, secrets or keys.
-   A local [new tab page](new-tab-dashboard.md) has quick searches and optional sections with closed
-   tabs, bookmarks, downloads and privacy settings.
-   Chromium 159 already supplies optional vertical tabs, tab groups and split view.
-   Arbitrary Chromium/platform commands, settings beyond that allowlist, macros, Vim navigation,
-   tree tabs, browser data migration beyond Chromium's importer and
-   the rest of the shell remain later slices.
-   A first slice of [spaces](spaces.md) exists in source: named windows with commands to open, switch and
-   reopen them. Icons and a visible switcher remain.
-   Source/browser checks do not publish an installed feature or complete #8.
+   In the previews: the [command palette](build-macos.md#browser-command-palette), a
+   [shortcut editor](build-macos.md#profile-keyboard-shortcuts) with [portable keymaps](keymaps.md),
+   [spaces](spaces.md), [tree tabs](tab-tree.md), [Vim keys](page-keys.md), [macros](macros.md), a local
+   [new tab page](new-tab-dashboard.md), [lazy tab restoration](session-restore.md#load-restored-tabs-only-when-you-select-them),
+   account-free [first-run setup](first-run-setup.md), [import with a preview](import.md),
+   [settings transfer](settings-transfer.md), [private details hidden](screen-privacy.md) on a shared screen, and a
+   [distinct user agent](site-compatibility.md) with expiring per-site overrides. Chromium supplies vertical tabs, tab groups and split view.
+   What is missing is listed in #8. An Arc mode is proposed in #285.
 4. Add local tab/process attribution and safe manual resource controls in #29. Do not silently
    lose unsaved state or impose ordinary-browsing hard limits by default. Later extension,
    agent, and model owners add their metrics when those runtimes exist.
-   The first bounded [resource overview](resource-overview.md) adds native, local
+   The [resource overview](resource-overview.md) shows native, local
    CPU, memory footprint and network visibility using Chromium's task providers.
    One row represents one process; only the owning window/profile's tab details
    are shown. Shared totals and unavailable samples are explicitly labeled.
@@ -277,8 +242,8 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
    [background tab memory limit](resource-overview.md#background-tab-memory-limit), off by
    default, hibernates only background tabs that lose nothing. A
    [network rate](resource-overview.md#metrics-and-attribution) and estimated battery use are shown per process,
-   and site storage for the sites of the tabs. Other resource domains and adapters remain unimplemented. This
-   source slice is not an installed-preview update or completion of #29.
+   and site storage for the sites of the tabs. The use of each open space is shown too. Extensions, agents and
+   models add theirs when they exist.
 
 **Exit gate:** Separate profiles cannot read each other's protected data; migration/restart/safe-mode
 paths preserve user data; normal browsing remains usable with productivity UI hidden. Resource
@@ -299,29 +264,28 @@ rejected.
 
 1. Build the encrypted audit/event/redaction foundation in #10 on #4. It does not depend on
    completion of every privacy feature in #9; privacy adapters can follow the core store.
-   The foundation exists in source: an encrypted, signed and redacted [audit log](audit-log.md) of
+   The foundation is in the previews: an encrypted, signed and redacted [audit log](audit-log.md) of
    updater decisions, managed profile changes and changed privacy settings, with evidence files,
    retention, signed bundles and OTLP export. Per-profile and per-workspace logs, automatic capture and replay remain, and need
    the agents, developer tools and workspaces of later phases.
 2. Build #9 on the profile/mode and audit foundations: blocking, permission ledger, firewall,
    proxy/DNS controls, explicit boundary transfers, quarantine, panic, and expiring exceptions.
-   Add passive TLS/certificate visibility in #28 without weakening Chromium validation. A first
-   slice exists in source: [connection details and warnings](connection-details.md) in the site
-   information panel, with stricter rules in managed Incognito and Guest. A revocation list remains.
-   information panel. A revocation list and stricter per-mode policy remain.
+   Add passive TLS/certificate visibility in #28 without weakening Chromium validation. In the
+   previews: [connection details and warnings](connection-details.md) in the site information panel, with
+   stricter rules in managed Incognito and Guest. A revocation list remains.
    [Risky downloads](risky-downloads.md) wait until the user keeps them; scanning and a sandboxed
    preview remain.
-   A profile can use its [own proxy](proxy-dns.md); proxy chains, VPN and more kinds of encrypted DNS
-   remain.
-   [Firewall rules](firewall.md) by name, address, port and site exist in source; rules by time, kind of
+   A profile can use its [own proxy](proxy-dns.md) or, as an experiment, its [own VPN](vpn.md). Proxy chains and more
+   kinds of encrypted DNS remain.
+   [Firewall rules](firewall.md) by name, address, port and site are in the previews; rules by time, kind of
    request, extension and workspace remain.
    On-device [threat-list blocking](threat-protection.md) already replaces part of the removed
-   Safe Browsing protection (#42). A first blocker slice exists in source:
+   Safe Browsing protection (#42). So does
    [ad and tracker blocking](ad-tracker-blocking.md) with bundled lists, 30-day site exceptions,
    the matching rule in the console, hidden ad elements, custom rules, optional regional
    lists and a list of blocked sites per page. Scriptlets remain. One
    [list of allowed permissions](permission-list.md) exists too; one-visit grants by default remain.
-3. Implement the vault in #11 following its reviewed [design](vault-design.md), including origin-bound autofill, the existing opt-in
+3. The [vault](vault.md) of #11 is in the previews. Secret handles for agents remain. It follows its reviewed [design](vault-design.md): origin-bound autofill, the existing opt-in
    [password breach checks](threat-protection.md#password-breach-checks), locking/recovery, revocable secret
    handles, and explicitly approved imports. Ordinary nonsecret browsing stays usable while locked.
 4. Add Privacy Containers and evaluate #30's coherent per-site identities against a documented
@@ -339,17 +303,18 @@ ordinary browser usable when these optional tools are disabled and ship the next
 
 1. Ship #13's direct-to-provider clean view, original-view escape hatch, removal report, and
    visible failure behavior. Provider terms and supported transforms are documented.
-   An early aggregation slice for #61 exists in source: [Stainless Search](search-aggregator.md)
+   An early version of #61 is in the previews: [Stainless Search](search-aggregator.md)
    merges results from Wikimedia projects and a user-run SearXNG instance, fetched directly,
    with per-source failures shown. [Clean search results](clean-search.md) hides ads, AI answers and suggestions on
    the pages of four search engines. User rules and other sites are open.
 2. Ship optional E2EE sync/backups/restore in #12 after the vault and audit foundations
-   ([sync design](sync-design.md), reviewed). Validate
+   ([sync design](sync-design.md), reviewed). Backup files and sync are in the previews, sync as an experiment without a
+   menu entry. Validate
    two-device pairing, conflict handling, revocation, offline use, and recovery without a
    server-side reset. Later workspace/extension data integrates only when implemented.
-3. Implement #14 following its reviewed [design](tor-design.md): one Relay profile that uses Tor and hides who
-   you are. Verify route/DNS/WebRTC/storage isolation, equal values for every user, daemon/bridge
-   failure, and no clearnet fallback before anyone can open it.
+3. The [Relay profile](relay-profile.md) of #14 is in the previews as an experiment, following its reviewed
+   [design](tor-design.md): one profile that uses Tor and hides who you are. Keep verifying route/DNS/WebRTC/storage isolation, equal values for every user, daemon/bridge
+   failure, and no clearnet fallback.
 4. Keep it experimental, and gate its claims, until an outside review. Chromium over
    Tor is not equivalent to Tor Browser's anonymity set; do not make that promise or reuse #30's
    randomized identities. Keep AI, extensions, vault, agents, and local/repository access prohibited.
@@ -410,11 +375,11 @@ headless share policy conformance. Package the browser and the separately usable
    Default capture viewing is non-networked and script-disabled; replay requires a separate sandbox.
 4. Integrate user-invoked search summaries and reproducibility manifests without automatic
    background provider requests.
-   An early slice exists in source: [local page and search-result summaries](local-services.md#local-page-and-search-result-summaries)
+   An early version is in the previews: [local page and search-result summaries](local-services.md#local-page-and-search-result-summaries)
    run only when the user asks, behind separate consent in regular profiles. They use the
    published image-description pack's text model in the sandboxed worker and cite numbered
    passages or result snippets without fetching result pages. Provider-neutral adapters, context
-   previews, reproducibility manifests, other languages and #61's aggregator remain open.
+   previews, reproducibility manifests and other languages remain open.
 
 **Exit gate:** All earlier browsing flows still work with AI disabled and models absent. No context
 is sent without approval; captures verify their hashes and export usefully without Stainless.
@@ -427,15 +392,16 @@ release operations, without retroactively blocking the earlier usable previews.
 
 1. Harden #6's existing automatic updater with signed metadata/artifacts, offline verification,
    transparency, stronger rollback protection, and supply-chain evidence.
-   Developer ID signing/notarization and production signing-key operations are later work, not
-   requirements of the current planning task or unsigned previews.
+   [Signed updates](update-signing.md), [mirrors](update-mirrors.md), [updates from a file](offline-updates.md) and
+   [SBOMs](sbom.md) are in the previews. Transparency, provenance, reproducible builds, staged rollout and
+   Developer ID signing/notarization are open.
 2. Extend #25 from the macOS preview path to Linux/Windows packages and richer OS integration.
    State the actual tested OS/architecture matrix; Intel/universal macOS is not assumed.
 3. Complete #26's full hardening, compatibility, independent-review, and stable-API gates.
    Resolve blocking findings before advertising stable security/anonymity guarantees.
 4. Complete #27's versioned public schemas, offline/reference docs, contributor guidance, and
-   release recovery instructions. Choose license/disclosure policy before public publication,
-   without inventing those decisions in this private planning change.
+   release recovery instructions. Each release has its [docs as an offline
+   file](install-macos.md), and some [schemas](schemas/README.md) are public.
 
 **Exit gate:** Every mandatory v1 capability and stable gate passes on every advertised platform.
 Publish the appropriate packages and evidence; do not claim support for untested systems.
@@ -454,7 +420,7 @@ Publish the appropriate packages and evidence; do not claim support for untested
   then browse, quit/restart, upgrade, and uninstall without a checkout or development tools.
 - [ ] Publish a versioned downloadable package, final-asset hashes, build/source manifests, notices,
   supported-system requirements, install/removal/upgrade instructions, and known limitations.
-- [ ] From Phase 1, exercise automatic checks/downloads and unsigned N-to-N+1 installation on a
+- [ ] From Phase 1, exercise automatic checks/downloads and N-to-N+1 installation on a
   user-controlled restart, preserving profile/session state. Test failed-download/install recovery;
   keep manual replacement as a fallback only and stop promoting superseded vulnerable previews.
 - [ ] Preserve the last usable package and documented profile backups/migrations. Rollback must
@@ -473,8 +439,8 @@ Every capability has one primary owner; later integrations can add explicit scop
 
 - #36 owns the initial upstream browsing baseline; #8 owns the enhanced Stainless shell.
 - #37 owns the unsigned Apple Silicon package/download/install path reused across phases;
-  #25 owns additional platforms/native integrations. #6 owns automated unsigned updates from
-  Phase 1, then production signing and stronger verification in Phase 8. Packaging depends only
+  #25 owns additional platforms/native integrations. #6 owns automated updates from
+  Phase 1, and stronger verification in Phase 8. Packaging depends only
   on its Phase 1 updater slice, not the full signing/transparency issue.
 - #4 supplies a Phase 1 baseline review, then stronger storage/process boundaries in Phase 2.
   #26 owns per-phase security checks and the later full stable-review gate.
@@ -488,7 +454,7 @@ Every capability has one primary owner; later integrations can add explicit scop
   #14 keeps the Relay profile's standardized fingerprints and owns the limits of anonymity claims.
 - #21 owns runtime policy/ceilings; #31 owns skill packaging/lifecycle, reusing #16's registry.
 - #27 owns documentation readiness throughout; future public schemas do not block Phase 1
-  installation, source instructions, third-party notices, or private download access.
+  installation, source instructions or third-party notices.
 
 ## Resolved conflicts and ambiguities
 
@@ -496,8 +462,8 @@ Every capability has one primary owner; later integrations can add explicit scop
   on public/private dogfood binaries before complete v1 is superseded, not an additional gate.
 - **Signing:** Unsigned/unnotarized macOS previews are acceptable. Apple distribution signing is
   deferred; integrity checks and signature requirements for skills/extensions are not waived.
-- **Updates:** Automated unsigned updates are required in Phase 1. Manual upgrades are recovery
-  only; signed update metadata, publisher authentication, and transparency are later hardening.
+- **Updates:** Automatic updates are required in Phase 1. Manual upgrades are recovery only. Update metadata
+  is signed since preview.16; publisher authentication by Apple and transparency are later hardening.
 - **CI:** The original no-hosted-CI decision is superseded for the now-public repository.
   Pull requests, main pushes and manual runs execute source/native checks and dependency
   auditing. They do not prove a Chromium build or satisfy installed-release gates.
@@ -522,7 +488,7 @@ Every capability has one primary owner; later integrations can add explicit scop
   still ship with every preview.
 - **Telemetry-free rollout:** Later health pauses use publisher/manual signals or separately
   consented minimal updater health data, not browsing telemetry.
-- **User agent:** Stainless eventually identifies distinctly, with visible expiring per-site
+- **User agent:** Stainless identifies distinctly, with visible expiring per-site
   compatibility overrides; do not couple basic Phase 1 browsing to later fingerprint machinery.
 
 ## Working conventions

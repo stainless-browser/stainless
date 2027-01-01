@@ -26,8 +26,9 @@ or Chromium's importer for those. [Keyboard shortcuts](keymaps.md) have their ow
 | `background_tab_memory_limit` | [Background tab memory limit](resource-overview.md#background-tab-memory-limit) | `off`, `512_mb`, `1_gb`, `2_gb`, `4_gb` |
 | `tab_sleep` | [Automatic tab sleep](resource-overview.md#automatic-tab-sleep) | `never`, `5_minutes`, `15_minutes`, `30_minutes`, `1_hour`, `2_hours`, `4_hours` |
 
-[Sync](sync-design.md) will use the same list, without `warn_before_quitting`, `cookie_controls`, `do_not_track`,
-`password_breach_checks` and `threat_lists`. It is in the source, but no menu links to it yet.
+[Sync](sync-design.md) uses the same list, without `warn_before_quitting`, `cookie_controls`, `do_not_track`,
+`password_breach_checks` and `threat_lists`. It is an experiment from preview.19,
+and no menu links to it yet.
 
 Export writes every setting's current effective value. It never writes addresses (the startup
 page list and home page are left out), history, bookmarks, passwords, cookies, accounts,
