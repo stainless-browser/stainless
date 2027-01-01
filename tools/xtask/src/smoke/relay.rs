@@ -471,14 +471,18 @@ pub(super) fn check_settings(
             "The settings are not those of {level}: {saved}"
         );
         let session = driver.start_session(app, profile, &downloads, BrowserMode::Relay(None))?;
-        check_level(
-            &Page {
-                driver,
-                session: &session,
-            },
-            level,
-            ONION,
-        )?;
+        let page = Page {
+            driver,
+            session: &session,
+        };
+        check_level(&page, level, ONION)?;
+        if level == "safest" {
+            check_script_exceptions(&page, ONION)?;
+            ensure!(
+                serde_json::from_slice::<Value>(&std::fs::read(&settings)?)? == saved,
+                "An exception is on the disk"
+            );
+        }
         if let Some(next) = next {
             let page = settings_page(driver, &session, &json!({"level": next}))?;
             ensure!(
@@ -591,6 +595,88 @@ fn check_level(page: &Page, level: &str, onion: &str) -> Result<()> {
             "The level {level} is different at {address}: {found}"
         );
     }
+    Ok(())
+}
+
+/// One site may run scripts in Safest until the browser ends.
+fn check_script_exceptions(page: &Page, onion: &str) -> Result<()> {
+    let change = |script: &str, text: &str| {
+        page.driver
+            .post(page.session, "/url", json!({"url": "stainless://relay/"}))?;
+        page.driver.post(
+            page.session,
+            "/execute/async",
+            json!({
+                "script": format!(r#"
+                    const [text, done] = arguments;
+                    const find = id => document.getElementById(id);
+                    const until = condition => new Promise((resolve, reject) => {{
+                        const start = Date.now();
+                        (function check() {{
+                            if (condition()) return resolve();
+                            if (Date.now() - start > 10000) return reject(document.body.innerText);
+                            setTimeout(check, 50);
+                        }})();
+                    }});
+                    (async () => {{
+                        await until(() => !find('exceptions').hidden);
+                        {script}
+                        await until(() => find('changed').textContent);
+                        done([find('changed').textContent,
+                            [...document.querySelectorAll('#sites li')].map(
+                                item => item.firstChild.textContent)]);
+                    }})().catch(error => done(String(error)));
+                "#),
+                "args": [text]
+            }),
+        )
+    };
+    let allow = |text: &str| change("find('site').value = text; find('allow').click();", text);
+    let runs = |address: &str| -> Result<Value> {
+        page.open(address)?;
+        page.driver.post(
+            page.session,
+            "/execute/sync",
+            json!({"script": r#"
+                const script = document.createElement('script');
+                script.textContent = "document.documentElement.dataset.ran = 'yes'";
+                document.head.append(script);
+                return [document.documentElement.dataset.ran === 'yes', typeof WebAssembly === 'object'];
+            "#, "args": []}),
+        )
+    };
+    let site = format!("https://{SITE}/");
+    let onion_page = format!("http://{onion}/");
+    let blocked = json!([false, false]);
+    let allowed = json!([true, false]);
+
+    let answer = allow(&format!("http://{SITE}"))?;
+    ensure!(
+        answer[1] == json!([]),
+        "A site without HTTPS may run scripts: {answer}"
+    );
+    for (name, sites, pages) in [
+        (SITE, json!([SITE]), [&allowed, &blocked]),
+        (onion, json!([SITE, onion]), [&allowed, &allowed]),
+    ] {
+        let answer = allow(name)?;
+        ensure!(
+            answer == json!(["Scripts are allowed.", sites]),
+            "The page does not allow scripts on {name}: {answer}"
+        );
+        for (address, expected) in [&site, &onion_page].into_iter().zip(pages) {
+            let found = runs(address)?;
+            ensure!(
+                found == *expected,
+                "After the exception for {name}, {address} has {found}"
+            );
+        }
+    }
+    let answer = change("document.querySelector('#sites button').click();", "")?;
+    ensure!(
+        answer[1] == json!([onion]) && runs(&site)? == blocked && runs(&onion_page)? == allowed,
+        "An exception cannot be taken back: {answer}"
+    );
     Ok(())
 }
 
