@@ -53,12 +53,27 @@ Relay settings:
 | --- | --- |
 | Public bridges (obfs4) | Come with Tor and make it look like random data. Their addresses are public, so some networks block them |
 | Snowflake | Goes through the browsers of volunteers and looks like a video call. Slower, but hard to block |
+| Bridges from the Tor Project | Stainless asks for ones that should work in your country, as Tor Browser does. Many of them are not public |
 | Bridges that I was given | obfs4, WebTunnel, Snowflake or plain ones, one in each line, for example from [bridges.torproject.org](https://bridges.torproject.org/). Nobody else should get them, or they are blocked too |
 
 **Whoever runs the bridge sees your address and that you use Tor**, but not which websites you visit. A bridge makes Tor harder to
 notice, not impossible.
 
-Bridges that you enter are encrypted on your Mac, and the page shows only how many there are. If they cannot be read, nothing
+### Ask the Tor Project
+
+Choose **Bridges from the Tor Project**, then **Ask for bridges**. Pick one of the suggestions and save. The first one should work best.
+
+- The request does not go through Tor, because Tor may be blocked. To your network it looks like a visit to a large website: it goes
+  through the content network CDN77, as in Tor Browser.
+- The Tor Project sees your address and uses it to find your country. If you choose the country yourself, it still sees the address.
+- CDN77 sees your address too, but not what you ask.
+- Nothing is sent before you click the button.
+
+The Tor Project has not said whether other browsers may use this service. If it stops answering, use another choice.
+
+### What is saved
+
+Bridges that you enter or ask for are encrypted on your Mac, and the page shows only how many there are. If they cannot be read, nothing
 connects: Tor without them would show your network what you wanted to hide. Erasing the browser's item in the macOS Keychain has
 this effect. Enter the bridges again then.
 

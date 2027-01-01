@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// Hides what Tor sends, and is next to the program of Tor.
 pub const TRANSPORT_PROGRAM: &str = "lyrebird";
-const MAX_BRIDGES: usize = 30;
+pub(crate) const MAX_BRIDGES: usize = 30;
 const MAX_LINE: usize = 2048;
 
 /// What the sandbox of Tor has to let through. Each one includes those before it.
@@ -93,7 +93,7 @@ fn public(kind: &str, file: &Path) -> Result<Vec<String>> {
 }
 
 /// What a bridge needs, or nothing if it is not one. The browser checks them in the same way.
-fn access(line: &str) -> Option<Access> {
+pub(crate) fn access(line: &str) -> Option<Access> {
     let is_plain = |byte: u8| byte.is_ascii_graphic() && !b"\"#\\".contains(&byte) || byte == b' ';
     if line.len() > MAX_LINE || !line.bytes().all(is_plain) {
         return None;

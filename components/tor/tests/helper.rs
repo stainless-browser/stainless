@@ -388,6 +388,46 @@ fn bridges_get_only_what_they_need() {
 }
 
 #[test]
+fn asks_for_bridges_only_through_what_hides_it() {
+    let (address, requests) = site();
+    let server =
+        Server::start(Kind::OtherSocks, &[("bridges.torproject.org:443", address)]).unwrap();
+    let report = TcpListener::bind("127.0.0.1:0").unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let transport = app.path().join("lyrebird");
+    std::fs::copy(program(), &transport).unwrap();
+    let service = format!("{} {}", report.local_addr().unwrap(), server.address);
+    std::fs::write(app.path().join("service"), service).unwrap();
+
+    let request = json!({"ask": {"program": transport, "country": "xx"}});
+    let mut helper = Helper::launch(&format!("{request}\n"));
+    let mut allowed = String::new();
+    let mut client = report.accept().unwrap().0;
+    client.read_to_string(&mut allowed).unwrap();
+    assert_eq!(allowed, "listen\nlook up a name");
+    // The site here is no safe one, so it learns nothing.
+    let (code, error) = helper.wait();
+    assert_eq!(code, 1);
+    assert!(error.contains("no safe connection"), "{error}");
+    let asked = server.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].to, "bridges.torproject.org:443");
+    let (user, password) = asked[0].login.clone().unwrap();
+    assert!(user.starts_with("targets=https://"), "{user}");
+    assert_eq!(password, "\0");
+    assert!(!requests.lock().unwrap()[0].contains("transports"));
+
+    for wrong in [
+        json!({"program": transport, "country": "XX"}),
+        json!({"program": "/usr/bin/true"}),
+        json!({"program": "lyrebird"}),
+    ] {
+        let mut helper = Helper::launch(&format!("{}\n", json!({"ask": wrong})));
+        assert_eq!(helper.wait().0, 1, "{wrong}");
+    }
+}
+
+#[test]
 fn tor_ends_when_the_helper_is_killed() {
     let server = Server::start(Kind::Tor, &[]).unwrap();
     let data = data(server.address, "recommended");

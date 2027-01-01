@@ -1,0 +1,588 @@
+diff --git a/chrome/browser/stainless_relay/BUILD.gn b/chrome/browser/stainless_relay/BUILD.gn
+index 30a3fa1d436e1756c769069aef35190e61ab3ce4..987aeac4a0d305cc9de7ac2be4ed6211aa952c26 100644
+--- a/chrome/browser/stainless_relay/BUILD.gn
++++ b/chrome/browser/stainless_relay/BUILD.gn
+@@ -66,6 +66,7 @@ source_set("ui") {
+     ":bridges",
+     ":new_circuit",
+     ":settings",
++    ":stainless_relay",
+     ":url",
+     "//base",
+     "//chrome/browser:browser_process",
+@@ -81,6 +82,8 @@ source_set("ui") {
+ 
+ source_set("stainless_relay") {
+   sources = [
++    "bridge_request.cc",
++    "bridge_request.h",
+     "relay_connection.cc",
+     "relay_connection.h",
+   ]
+@@ -91,6 +94,7 @@ source_set("stainless_relay") {
+     "//services/network/public/mojom",
+   ]
+   deps = [
++    ":bridges",
+     "//content/public/common",
+     "//crypto",
+     "//net",
+@@ -100,6 +104,7 @@ source_set("stainless_relay") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "bridge_request_unittest.cc",
+     "bridges_unittest.cc",
+     "new_identity_unittest.cc",
+     "page_area_unittest.cc",
+diff --git a/chrome/browser/stainless_relay/bridge_request.cc b/chrome/browser/stainless_relay/bridge_request.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4be1c6711ac91ecb0ff8b95b24ddf4476cb3403
+--- /dev/null
++++ b/chrome/browser/stainless_relay/bridge_request.cc
+@@ -0,0 +1,107 @@
++// Copyright 2027 Synctune Open
++
++#include "chrome/browser/stainless_relay/bridge_request.h"
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/apple/bundle_locations.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/json/json_writer.h"
++#include "base/logging.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "chrome/browser/stainless_relay/bridges.h"
++
++namespace stainless_relay {
++namespace {
++
++// Nothing if it is not one that the settings can keep.
++std::optional<BridgeSuggestion> ReadSuggestion(const base::Value& value) {
++  const base::DictValue* const suggestion = value.GetIfDict();
++  const std::string* const kind =
++      suggestion ? suggestion->FindString("kind") : nullptr;
++  const base::ListValue* const lines =
++      suggestion ? suggestion->FindList("bridges") : nullptr;
++  if (!kind || !lines) {
++    return std::nullopt;
++  }
++  std::string text;
++  for (const base::Value& line : *lines) {
++    if (!line.is_string()) {
++      return std::nullopt;
++    }
++    base::StrAppend(&text, {line.GetString(), "\n"});
++  }
++  std::optional<base::ListValue> bridges = ParseBridges(text);
++  if (!bridges) {
++    return std::nullopt;
++  }
++  return BridgeSuggestion{
++      .kind = *kind,
++      .is_public = suggestion->FindBool("public").value_or(false),
++      .bridges = std::move(*bridges)};
++}
++
++}  // namespace
++
++bool IsCountry(std::string_view country) {
++  return country.size() == 2 &&
++         std::ranges::all_of(country, base::IsAsciiLower<char>);
++}
++
++BridgeRequest::BridgeRequest(std::string_view country,
++                             const RelayConnection::StartHelper& start_helper,
++                             Callback on_answer)
++    : on_answer_(std::move(on_answer)) {
++  auto ask = base::DictValue().Set("program",
++                                   base::apple::OuterBundlePath()
++                                       .Append("Contents/Helpers/Tor/lyrebird")
++                                       .value());
++  if (!country.empty()) {
++    CHECK(IsCountry(country));
++    ask.Set("country", country);
++  }
++  helper_ = start_helper.Run(
++      base::WriteJson(base::DictValue().Set("ask", std::move(ask))).value() +
++          "\n",
++      base::BindRepeating(&BridgeRequest::OnEvent, weak_factory_.GetWeakPtr()),
++      base::BindOnce(&BridgeRequest::Finish, weak_factory_.GetWeakPtr(),
++                     BridgeAnswer()));
++}
++
++BridgeRequest::~BridgeRequest() = default;
++
++void BridgeRequest::OnEvent(base::DictValue event) {
++  const std::string* const name = event.FindString("event");
++  BridgeAnswer answer;
++  if (name && *name == "unknown_country") {
++    answer.result = BridgeAnswer::Result::kUnknownCountry;
++  } else if (const base::ListValue* const suggestions =
++                 event.FindList("suggestions");
++             suggestions && name && *name == "bridges") {
++    for (const base::Value& value : *suggestions) {
++      if (std::optional<BridgeSuggestion> suggestion = ReadSuggestion(value)) {
++        answer.suggestions.push_back(std::move(*suggestion));
++      }
++    }
++    if (!answer.suggestions.empty()) {
++      answer.result = BridgeAnswer::Result::kBridges;
++      answer.is_needed = event.FindBool("needed").value_or(false);
++    }
++  }
++  Finish(std::move(answer));
++}
++
++void BridgeRequest::Finish(BridgeAnswer answer) {
++  // The program ends after its answer.
++  weak_factory_.InvalidateWeakPtrs();
++  LOG_IF(ERROR, answer.result == BridgeAnswer::Result::kFailed)
++      << "The Tor Project gave no bridges";
++  std::move(on_answer_).Run(std::move(answer));
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/bridge_request.h b/chrome/browser/stainless_relay/bridge_request.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..74878b60cb4598825dca4a3b1c4807cb36d64a10
+--- /dev/null
++++ b/chrome/browser/stainless_relay/bridge_request.h
+@@ -0,0 +1,67 @@
++// Copyright 2027 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_BRIDGE_REQUEST_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_BRIDGE_REQUEST_H_
++
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_relay/relay_connection.h"
++#include "chrome/browser/stainless_vpn/vpn_helper.h"
++
++namespace stainless_relay {
++
++struct BridgeSuggestion {
++  std::string kind;
++  // Everyone gets these.
++  bool is_public = false;
++  // As `ParseBridges` returns them.
++  base::ListValue bridges;
++};
++
++struct BridgeAnswer {
++  enum class Result { kBridges, kUnknownCountry, kFailed };
++
++  Result result = Result::kFailed;
++  // The Tor Project knows that the country blocks Tor.
++  bool is_needed = false;
++  // The best one comes first.
++  std::vector<BridgeSuggestion> suggestions;
++};
++
++// Two small letters.
++bool IsCountry(std::string_view country);
++
++// Asks the Tor Project for bridges, through the program that also connects to
++// Tor. The browser itself stays without another way to the network. Ends the
++// request when it is deleted.
++class BridgeRequest {
++ public:
++  using Callback = base::OnceCallback<void(BridgeAnswer)>;
++
++  // Without a `country`, the Tor Project goes by the address of this computer.
++  // `on_answer` may delete this.
++  BridgeRequest(std::string_view country,
++                const RelayConnection::StartHelper& start_helper,
++                Callback on_answer);
++  BridgeRequest(const BridgeRequest&) = delete;
++  BridgeRequest& operator=(const BridgeRequest&) = delete;
++  ~BridgeRequest();
++
++ private:
++  void OnEvent(base::DictValue event);
++  void Finish(BridgeAnswer answer);
++
++  Callback on_answer_;
++  std::unique_ptr<stainless_vpn::VpnHelper> helper_;
++  base::WeakPtrFactory<BridgeRequest> weak_factory_{this};
++};
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_BRIDGE_REQUEST_H_
+diff --git a/chrome/browser/stainless_relay/bridge_request_unittest.cc b/chrome/browser/stainless_relay/bridge_request_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd63457da989539d31593e1dff5c62c509e8ecfb
+--- /dev/null
++++ b/chrome/browser/stainless_relay/bridge_request_unittest.cc
+@@ -0,0 +1,108 @@
++// Copyright 2027 Synctune Open
++
++#include "chrome/browser/stainless_relay/bridge_request.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/strings/strcat.h"
++#include "base/test/values_test_util.h"
++#include "base/values.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_relay {
++namespace {
++
++using Result = BridgeAnswer::Result;
++
++constexpr char kBridge[] =
++    "obfs4 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=a";
++
++class StainlessRelayBridgeRequestTest : public testing::Test {
++ protected:
++  void Ask(std::string_view country) {
++    request_ = std::make_unique<BridgeRequest>(
++        country,
++        base::BindRepeating(
++            [](StainlessRelayBridgeRequestTest* test, std::string request,
++               stainless_vpn::VpnEventCallback on_event,
++               base::OnceClosure on_end) {
++              test->sent_ = std::move(request);
++              test->on_event_ = std::move(on_event);
++              test->on_end_ = std::move(on_end);
++              return std::make_unique<stainless_vpn::VpnHelper>();
++            },
++            base::Unretained(this)),
++        base::BindOnce(
++            [](StainlessRelayBridgeRequestTest* test, BridgeAnswer answer) {
++              EXPECT_FALSE(test->answer_);
++              test->answer_ = std::move(answer);
++              test->request_.reset();
++            },
++            base::Unretained(this)));
++  }
++
++  Result Answer(std::string_view event) {
++    answer_.reset();
++    Ask("");
++    on_event_.Run(base::test::ParseJsonDict(event));
++    // It has no second answer.
++    std::move(on_end_).Run();
++    return answer_->result;
++  }
++
++  std::string sent_;
++  stainless_vpn::VpnEventCallback on_event_;
++  base::OnceClosure on_end_;
++  std::unique_ptr<BridgeRequest> request_;
++  std::optional<BridgeAnswer> answer_;
++};
++
++TEST_F(StainlessRelayBridgeRequestTest, AsksForACountryOnlyIfThereIsOne) {
++  for (const char* country : {"", "de"}) {
++    Ask(country);
++    const base::DictValue sent = base::test::ParseJsonDict(sent_);
++    const base::DictValue& ask = *sent.FindDict("ask");
++    EXPECT_TRUE(ask.FindString("program")->ends_with("/Tor/lyrebird"));
++    EXPECT_EQ(ask.contains("country"), *country != '\0');
++  }
++  EXPECT_TRUE(IsCountry("de"));
++  for (const char* country : {"", "d", "DE", "deu", "d\n"}) {
++    EXPECT_FALSE(IsCountry(country)) << country;
++  }
++}
++
++TEST_F(StainlessRelayBridgeRequestTest, KeepsOnlyWhatIsABridge) {
++  EXPECT_EQ(Answer(base::StrCat(
++                {R"({"event": "bridges", "needed": true, "suggestions": [
++                     {"kind": "obfs4", "public": false, "bridges": ["none"]},
++                     {"kind": "obfs4", "public": false, "bridges": [")",
++                 kBridge, R"("]},
++                     {"kind": "obfs4", "public": true, "bridges": [1]}, 2
++                     ]})"})),
++            Result::kBridges);
++  EXPECT_TRUE(answer_->is_needed);
++  ASSERT_EQ(answer_->suggestions.size(), 1u);
++  EXPECT_FALSE(answer_->suggestions[0].is_public);
++  EXPECT_EQ(answer_->suggestions[0].bridges, base::ListValue().Append(kBridge));
++}
++
++TEST_F(StainlessRelayBridgeRequestTest, SaysWhyThereIsNone) {
++  EXPECT_EQ(Answer(R"({"event": "unknown_country"})"), Result::kUnknownCountry);
++  EXPECT_EQ(Answer(R"({"event": "bridges", "suggestions": []})"),
++            Result::kFailed);
++  EXPECT_EQ(Answer(R"({"event": "other"})"), Result::kFailed);
++
++  answer_.reset();
++  Ask("");
++  std::move(on_end_).Run();
++  EXPECT_EQ(answer_->result, Result::kFailed);
++}
++
++}  // namespace
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/relay_page.cc b/chrome/browser/stainless_relay/relay_page.cc
+index 76210a800e6eefe46d9e8b4a850963efb1f61f30..2baaff993bafa33a1b2ebfdffe54c6928e247e92 100644
+--- a/chrome/browser/stainless_relay/relay_page.cc
++++ b/chrome/browser/stainless_relay/relay_page.cc
+@@ -59,6 +59,24 @@ you choose and save them again, no page loads and scripts are off.</p>
+       <span><strong>Snowflake</strong>
+       <small>It goes through the browsers of volunteers and looks like a video
+       call. Slower, but hard to block.</small></span></label>
++    <label class="choice"><input type="radio" name="tor" value="asked">
++      <span><strong>Bridges from the Tor Project</strong>
++      <small>Ask for bridges that should work in your country, as Tor Browser
++      does. Many of them are not public.</small></span></label>
++    <div id="asking" hidden>
++      <p>The request does not go through Tor. To your network it looks like a
++      visit to a large website. The Tor Project sees your address, which it uses
++      to give you bridges for your country.</p>
++      <p><label for="country">Country</label>
++        <select id="country"><option value="">Find it from my address</option>
++        </select></p>
++      <button id="ask" type="button">Ask for bridges</button>
++      <p id="answer" role="status" aria-live="polite"></p>
++      <p id="suggested" hidden><label for="suggestion">Suggested bridges</label>
++        <select id="suggestion"></select>
++        <small>The first one should work best. They are saved encrypted.</small>
++      </p>
++    </div>
+     <label class="choice"><input type="radio" name="tor" value="given">
+       <span><strong>Bridges that I was given</strong>
+       <small>obfs4, WebTunnel, Snowflake or plain bridges, for example from
+@@ -116,6 +134,46 @@ const ERRORS = {
+   key: 'Stainless could not encrypt the bridges. Nothing was saved.',
+ };
+ 
++const KINDS = {obfs4: 'obfs4', snowflake: 'Snowflake', webtunnel: 'WebTunnel'};
++const COUNTRIES =
++    'AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI ' +
++    'BJ BL BM BN BO BQ BR BS BT BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO ' +
++    'CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM ' +
++    'FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GT GU GW GY HK HN HR HT ' +
++    'HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW ' +
++    'KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN ' +
++    'MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ ' +
++    'OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC ' +
++    'SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ ' +
++    'TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF ' +
++    'WS YE YT ZA ZM ZW';
++const names = new Intl.DisplayNames(['en'], {type: 'region'});
++$('country').append(
++    ...COUNTRIES.split(' ')
++        .map(code => new Option(names.of(code), code.toLowerCase()))
++        .sort((a, b) => a.text.localeCompare(b.text, 'en')));
++
++async function ask() {
++  $('ask').disabled = true;
++  $('suggestion').replaceChildren();
++  $('answer').textContent = 'Asking. This can take a minute.';
++  update();
++  const answer = await sendWithPromise('askForBridges', $('country').value);
++  $('ask').disabled = false;
++  $('suggestion').append(...answer.suggestions.map(
++      ({kind, count, isPublic}, index) => new Option(
++          `${KINDS[kind] ?? kind}: ${count} ${isPublic ? 'public' : 'private'}`,
++          index)));
++  $('answer').textContent = answer.unknownCountry ?
++      'The Tor Project cannot tell your country. Choose it above.' :
++      !answer.suggestions.length ?
++      'There was no usable answer. Try again later, or use another choice.' :
++      answer.isNeeded ? 'The Tor Project suggests these for your country.' :
++      'As far as the Tor Project knows, your country does not block Tor. ' +
++          'These help if your network does.';
++  update();
++}
++
+ const chosen = () => {
+   const {level, tor} = form.elements;
+   const choice = {level: level.value, tor: tor.value};
+@@ -123,16 +181,21 @@ const chosen = () => {
+   // Without new ones, the saved bridges stay.
+   const bridges = $('bridges').value.trim();
+   if (choice.tor === 'given' && bridges) choice.bridges = bridges;
++  if (choice.tor === 'asked' && $('suggestion').length) {
++    choice.suggestion = $('suggestion').selectedIndex;
++  }
+   return choice;
+ };
+ function update() {
+   const now = chosen();
+   $('own').hidden = $('port').disabled = now.tor !== 'own';
+   $('given').hidden = now.tor !== 'given';
++  $('asking').hidden = now.tor !== 'asked';
++  $('suggested').hidden = !$('suggestion').length;
+   const isSame = !saved.unusable && now.level === saved.level &&
+       now.tor === saved.tor && !now.bridges &&
+       (now.torPort ?? 0) === saved.torPort;
+-  const hasNoBridges =
++  const hasNoBridges = now.tor === 'asked' ? now.suggestion === undefined :
+       now.tor === 'given' && !now.bridges && !saved.bridges;
+   $('save').disabled = !now.level || !now.tor || isSame || hasNoBridges;
+ }
+@@ -158,6 +221,7 @@ async function load() {
+   update();
+ }
+ 
++$('ask').addEventListener('click', ask);
+ form.addEventListener('input', update);
+ form.addEventListener('submit', async event => {
+   event.preventDefault();
+diff --git a/chrome/browser/stainless_relay/relay_ui.cc b/chrome/browser/stainless_relay/relay_ui.cc
+index 77e6e94fa6b92387910f66718920b2ad9f3e40e6..2b465392ca78a4c42ff59f831cfa2f76ad05b033 100644
+--- a/chrome/browser/stainless_relay/relay_ui.cc
++++ b/chrome/browser/stainless_relay/relay_ui.cc
+@@ -6,6 +6,7 @@
+ #include <optional>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
+@@ -20,12 +21,15 @@
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/lifetime/application_lifetime.h"
+ #include "chrome/browser/stainless_pages/page_source.h"
++#include "chrome/browser/stainless_relay/bridge_request.h"
+ #include "chrome/browser/stainless_relay/bridges.h"
+ #include "chrome/browser/stainless_relay/new_identity.h"
++#include "chrome/browser/stainless_relay/relay_connection.h"
+ #include "chrome/browser/stainless_relay/relay_page.h"
+ #include "chrome/browser/stainless_relay/relay_settings.h"
+ #include "chrome/browser/stainless_relay/relay_switches.h"
+ #include "chrome/browser/stainless_relay/relay_url.h"
++#include "chrome/browser/stainless_vpn/vpn_helper.h"
+ #include "chrome/common/chrome_paths.h"
+ #include "components/os_crypt/async/browser/os_crypt_async.h"
+ #include "components/os_crypt/async/common/encryptor.h"
+@@ -41,6 +45,8 @@ namespace {
+ constexpr char kTorOfTheApp[] = "app";
+ constexpr char kOwnTor[] = "own";
+ constexpr char kGivenBridges[] = "given";
++// Saved like those that the user was given.
++constexpr char kAskedBridges[] = "asked";
+ 
+ base::FilePath SettingsPath() {
+   return RelaySettingsPath(
+@@ -67,9 +73,16 @@ class RelayHandler final : public content::WebUIMessageHandler {
+     web_ui()->RegisterMessageCallback(
+         "save",
+         base::BindRepeating(&RelayHandler::Save, base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "askForBridges", base::BindRepeating(&RelayHandler::AskForBridges,
++                                             base::Unretained(this)));
+   }
+ 
+-  void OnJavascriptDisallowed() override { weak_.InvalidateWeakPtrs(); }
++  void OnJavascriptDisallowed() override {
++    weak_.InvalidateWeakPtrs();
++    request_.reset();
++    suggestions_.clear();
++  }
+ 
+  private:
+   void GetSettings(const base::ListValue& args) {
+@@ -117,6 +130,43 @@ class RelayHandler final : public content::WebUIMessageHandler {
+     ResolveJavascriptCallback(callback, value);
+   }
+ 
++  void AskForBridges(const base::ListValue& args) {
++    const std::string* const country =
++        args.size() == 2 ? args[1].GetIfString() : nullptr;
++    // The page waits for the answer before it asks again.
++    if (!country || (!country->empty() && !IsCountry(*country)) || request_) {
++      return;
++    }
++    AllowJavascript();
++    suggestions_.clear();
++    request_ = std::make_unique<BridgeRequest>(
++        *country,
++        base::BindRepeating(&stainless_vpn::StartVpnHelper, RelayHelperPath()),
++        base::BindOnce(&RelayHandler::OnAnswer, weak_.GetWeakPtr(),
++                       args[0].Clone()));
++  }
++
++  // The page gets only their kind and number.
++  void OnAnswer(base::Value callback, BridgeAnswer answer) {
++    request_.reset();
++    suggestions_ = std::move(answer.suggestions);
++    base::ListValue suggestions;
++    for (const BridgeSuggestion& suggestion : suggestions_) {
++      suggestions.Append(
++          base::DictValue()
++              .Set("kind", suggestion.kind)
++              .Set("isPublic", suggestion.is_public)
++              .Set("count", static_cast<int>(suggestion.bridges.size())));
++    }
++    ResolveJavascriptCallback(
++        callback,
++        base::DictValue()
++            .Set("unknownCountry",
++                 answer.result == BridgeAnswer::Result::kUnknownCountry)
++            .Set("isNeeded", answer.is_needed)
++            .Set("suggestions", std::move(suggestions)));
++  }
++
+   void Save(const base::ListValue& args) {
+     const base::DictValue* const values =
+         args.size() == 2 ? args[1].GetIfDict() : nullptr;
+@@ -149,9 +199,16 @@ class RelayHandler final : public content::WebUIMessageHandler {
+         ResolveJavascriptCallback(args[0], base::Value("bridges"));
+         return;
+       }
+-      g_browser_process->os_crypt_async()->GetInstance(base::BindOnce(
+-          &RelayHandler::OnEncryptor, weak_.GetWeakPtr(), args[0].Clone(),
+-          std::move(settings), std::move(*bridges)));
++      Encrypt(args[0].Clone(), std::move(settings), std::move(*bridges));
++      return;
++    } else if (*tor == kAskedBridges) {
++      const std::optional<int> index = values->FindInt("suggestion");
++      if (!index || *index < 0 ||
++          static_cast<size_t>(*index) >= suggestions_.size()) {
++        return;
++      }
++      Encrypt(args[0].Clone(), std::move(settings),
++              suggestions_[*index].bridges.Clone());
+       return;
+     } else if (*tor != kTorOfTheApp) {
+       return;
+@@ -159,6 +216,14 @@ class RelayHandler final : public content::WebUIMessageHandler {
+     Write(args[0].Clone(), std::move(settings), /*keep_bridges=*/false);
+   }
+ 
++  void Encrypt(base::Value callback,
++               RelaySettings settings,
++               base::ListValue bridges) {
++    g_browser_process->os_crypt_async()->GetInstance(base::BindOnce(
++        &RelayHandler::OnEncryptor, weak_.GetWeakPtr(), std::move(callback),
++        std::move(settings), std::move(bridges)));
++  }
++
+   void OnEncryptor(base::Value callback,
+                    RelaySettings settings,
+                    base::ListValue bridges,
+@@ -201,6 +266,9 @@ class RelayHandler final : public content::WebUIMessageHandler {
+   }
+ 
+   const scoped_refptr<base::SequencedTaskRunner> files_;
++  std::unique_ptr<BridgeRequest> request_;
++  // From the last answer.
++  std::vector<BridgeSuggestion> suggestions_;
+   base::WeakPtrFactory<RelayHandler> weak_{this};
+ };
+ 
