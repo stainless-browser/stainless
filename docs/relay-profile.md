@@ -1,7 +1,7 @@
 # Relay profile
 
-A Relay profile reaches the internet only through the Tor network. **It is experimental, in current source and in no
-preview yet.** It hides your address, and makes you look like everyone else who uses this mode. That is still a small group. If
+A Relay profile reaches the internet only through the Tor network. *From preview.20.* **It is experimental.**
+It hides your address, and makes you look like everyone else who uses this mode. That is still a small group. If
 your safety depends on it, use [Tor Browser](https://www.torproject.org/download/).
 
 The Tor Project has no part in Stainless and does not vouch for it. How it works, and what it can and cannot promise, is in the
