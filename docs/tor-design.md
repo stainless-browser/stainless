@@ -1,7 +1,7 @@
 # Browsing through Tor: design
 
 *Design from 31 December 2026, [reviewed](#decisions-from-the-review) the same day. Steps 1 to 6 are built, as the experimental
-[Relay profile](relay-profile.md). Levels and bridges are not.* It covers
+[Relay profile](relay-profile.md). Bridges are not.* It covers
 [#14](https://github.com/stainless-browser/stainless/issues/14): a mode that sends everything through the Tor network
 and also hides who you are, as far as a browser can.
 
@@ -105,6 +105,10 @@ stays visible, and so does the speed of the Mac.
 One choice for the whole profile, which starts it anew: **Standard**; **Safer**, without scripts on pages without HTTPS, without
 the fast script compiler and with media only on a click; **Safest**, without scripts at all. A level can be seen by sites, so
 the page says that Standard has the largest group. Exceptions for single sites come later, if at all.
+
+The choice is in a small file next to Tor's folder, because the profile itself is erased. Built-in policies apply it, and a
+feature of the page engine for media. If the file cannot be read, the profile has
+no network and no scripts: a user who chose another way to Tor may not be safe with the usual one.
 
 ## How it works
 

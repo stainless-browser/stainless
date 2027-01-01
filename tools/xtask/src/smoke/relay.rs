@@ -433,6 +433,204 @@ pub(super) fn check(
     Ok(())
 }
 
+/// Each level does what its page says, and the page changes it for the next start. The Tor comes from the
+/// settings, as the one of a user would.
+pub(super) fn check_settings(
+    driver: &Driver,
+    app: &Path,
+    profile: &Path,
+    fixture: &Fixture,
+    tls_port: u16,
+) -> Result<()> {
+    const ONION: &str = "synthetic.onion";
+    let tor = Server::start(
+        Kind::Tor,
+        &[
+            (&format!("{SITE}:443"), ([127, 0, 0, 1], tls_port).into()),
+            (&format!("{ONION}:80"), fixture.address),
+        ],
+    )?;
+    let downloads = profile.with_extension("downloads");
+    std::fs::create_dir_all(&downloads)?;
+    std::fs::create_dir_all(profile)?;
+    let settings = profile.join("settings.json");
+    let port = tor.address.port();
+    std::fs::write(
+        &settings,
+        json!({"version": 1, "level": "standard", "tor_port": port}).to_string(),
+    )?;
+    for (level, next) in [
+        ("standard", Some("safer")),
+        ("safer", Some("safest")),
+        ("safest", None),
+    ] {
+        let saved: Value = serde_json::from_slice(&std::fs::read(&settings)?)?;
+        // Without the port, the browser would start the Tor of the app.
+        ensure!(
+            saved == json!({"version": 1, "level": level, "tor_port": port}),
+            "The settings are not those of {level}: {saved}"
+        );
+        let session = driver.start_session(app, profile, &downloads, BrowserMode::Relay(None))?;
+        check_level(
+            &Page {
+                driver,
+                session: &session,
+            },
+            level,
+            ONION,
+        )?;
+        if let Some(next) = next {
+            let page = settings_page(driver, &session, Some(next))?;
+            ensure!(
+                page == json!([level, "own", port.to_string(), true, true, false, "Saved."]),
+                "The page of the Relay profile did not save {next}: {page}"
+            );
+        }
+        session.close()?;
+    }
+
+    // What the user chose is not known, so nothing connects and no script runs.
+    std::fs::write(&settings, "synthetic damage")?;
+    let asked = tor.asked().len();
+    let session = driver.start_session(
+        app,
+        profile,
+        &downloads,
+        BrowserMode::Relay(Some(tor.address)),
+    )?;
+    let page = Page {
+        driver,
+        session: &session,
+    };
+    let policies = check_builtin_policies(driver, &session)?;
+    validate_builtin_policy(
+        "DefaultJavaScriptSetting",
+        &policies["DefaultJavaScriptSetting"],
+        &json!(2),
+    )?;
+    let text = page.open(&format!("https://{SITE}/"))?;
+    ensure!(
+        !text.contains(TEXT)
+            && tor.asked().len() == asked
+            && helpers(session.browser_pid)?.is_empty(),
+        "A Relay profile without its settings connected: {text}"
+    );
+    let page = settings_page(driver, &session, None)?;
+    ensure!(
+        page == json!(["", "", "9050", true, true, true, ""]),
+        "The page does not ask for the settings again: {page}"
+    );
+    session.close()
+}
+
+fn check_level(page: &Page, level: &str, onion: &str) -> Result<()> {
+    let policies = check_builtin_policies(page.driver, page.session)?;
+    for (name, value) in [
+        (
+            "DefaultJavaScriptSetting",
+            (level != "standard").then_some(json!(2)),
+        ),
+        (
+            "DefaultJavaScriptJitSetting",
+            (level != "standard").then_some(json!(2)),
+        ),
+        (
+            "JavaScriptAllowedForUrls",
+            (level == "safer").then_some(json!(["https://*", "[*.]onion"])),
+        ),
+    ] {
+        match value {
+            Some(value) => validate_builtin_policy(name, &policies[name], &value)?,
+            None => ensure!(
+                policies[name].is_null(),
+                "{level} has the policy {name}: {}",
+                policies[name]
+            ),
+        }
+    }
+
+    page.wait_for(&format!("https://{SITE}/"))?;
+    let run = |script: &str| {
+        page.driver.post(
+            page.session,
+            "/execute/sync",
+            json!({"script": script, "args": []}),
+        )
+    };
+    for address in [format!("https://{SITE}/"), format!("http://{onion}/")] {
+        page.open(&address)?;
+        // A script of the page, unlike the ones from here. Each media element has a source that is
+        // not one, so that only a load ends in an error.
+        run(r#"
+            const script = document.createElement('script');
+            script.textContent = "document.documentElement.dataset.ran = 'yes'";
+            document.head.append(script);
+            for (const kind of ['audio', 'video']) {
+                const media = document.createElement(kind);
+                media.muted = media.autoplay = true;
+                media.src = '/synthetic-media';
+                document.body.append(media);
+            }
+        "#)?;
+        std::thread::sleep(Duration::from_secs(1));
+        let found = run(r#"
+            return {
+                ran: document.documentElement.dataset.ran === 'yes',
+                assembly: typeof WebAssembly === 'object',
+                media: [...document.querySelectorAll('audio, video')].map(media => media.error !== null),
+            };
+        "#)?;
+        let standard = level == "standard";
+        ensure!(
+            found
+                == json!({
+                    "ran": level != "safest",
+                    "assembly": standard,
+                    "media": [standard, standard],
+                }),
+            "The level {level} is different at {address}: {found}"
+        );
+    }
+    Ok(())
+}
+
+/// What the page shows, and what it says after the change to another level.
+fn settings_page(driver: &Driver, session: &str, next: Option<&str>) -> Result<Value> {
+    driver.post(session, "/url", json!({"url": "stainless://relay/"}))?;
+    driver.post(
+        session,
+        "/execute/async",
+        json!({
+            "script": r#"
+                const [next, done] = arguments;
+                const find = id => document.getElementById(id);
+                const until = condition => new Promise((resolve, reject) => {
+                    const start = Date.now();
+                    (function check() {
+                        if (condition()) return resolve();
+                        if (Date.now() - start > 10000) return reject(document.body.innerText);
+                        setTimeout(check, 50);
+                    })();
+                });
+                (async () => {
+                    const {level, tor} = find('settings').elements;
+                    await until(() => find('port').value);
+                    const before = [level.value, tor.value, find('port').value, find('save').disabled,
+                        getComputedStyle(document.querySelector('main')).backdropFilter !== 'none',
+                        !find('unusable').hidden];
+                    if (next) {
+                        document.querySelector(`[value=${next}]`).click();
+                        find('save').click();
+                        await until(() => find('status').textContent);
+                    }
+                    done([...before, find('status').textContent]);
+                })().catch(error => done(String(error)));
+            "#,
+            "args": [next]
+        }),
+    )
+}
+
 /// The browser starts the program in the app. Here that is a stand-in, so nothing contacts the Tor
 /// network.
 pub(super) fn check_tor_of_the_app(

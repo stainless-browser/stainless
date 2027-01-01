@@ -1,0 +1,1219 @@
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index 88ad30d31b183a4f4b7cb6e45702623174b922f9..17dc0c93991385613d5e58ffd044027c2a299d03 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -127,6 +127,7 @@
+ #include "chrome/browser/mac/code_sign_clone_manager.h"
+ #include "chrome/browser/mac/relauncher.h"
+ #include "chrome/browser/stainless_relay/relay_connection.h"
++#include "chrome/browser/stainless_relay/relay_settings.h"
+ #include "components/crash/core/common/objc_zombie.h"
+ #include "ui/base/l10n/l10n_util_mac.h"
+ #endif  // BUILDFLAG(IS_MAC)
+@@ -1271,6 +1272,11 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+ #if BUILDFLAG(IS_MAC)
+   if (managed_mode == "relay" &&
+       !stainless_command->HasSwitch(switches::kProcessType)) {
++    stainless_relay::ApplySettings(
++        *stainless_command,
++        stainless_relay::ReadRelaySettings(stainless_relay::RelaySettingsPath(
++            *stainless_command,
++            stainless_command->GetSwitchValuePath(switches::kUserDataDir))));
+     if (stainless_command->HasSwitch(stainless_relay::kTorAddressSwitch) &&
+         !stainless_relay::IsTorAddress(stainless_command->GetSwitchValueASCII(
+             stainless_relay::kTorAddressSwitch))) {
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 84f747147664336afd72dd21f3a77e7e9c4e41a3..2975b6d884780e6791c1159cdbb87c34019e575f 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3657,6 +3657,9 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_RELAY_NEW_IDENTITY_TEXT" desc="Text of the question before a Relay profile is erased and opened anew." translateable="false">
+         This closes all Relay windows and stops downloads. Cookies, history and open pages are erased. Then an empty profile opens, with other computers of the Tor network. Files that you saved stay.
+       </message>
++      <message name="IDS_STAINLESS_RELAY_SETTINGS" desc="In the menu of the button in the toolbar of a Relay profile. Opens a page." translateable="false">
++        Relay settings
++      </message>
+       <message name="IDS_STAINLESS_RELAY_DOWNLOAD_TITLE" desc="Title of the question before each download in a Relay profile." translateable="false">
+         Save this file on your Mac?
+       </message>
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index bdc47337dec44541548f0f5d280a27fb8f6610e5..3d022ba318d62f37d86cea6e645dcedec6150fb5 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -907,6 +907,7 @@ bool IsStainlessInternalPage(const GURL& url) {
+   // Pages that ChromeURLHosts() doesn't list.
+   static constexpr auto kOtherHosts = base::MakeFixedFlatSet<std::string_view>({
+       "certificate-manager",
++      "relay",
+       "search",
+       "sync",
+       "vault",
+diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/browser/net/system_network_context_manager.cc
+index c2dc482ca0c638fc0d708e5e88ffc68acb0f8085..10493277d8f958ef991989cdf2f266ce2a5ab8d6 100644
+--- a/chrome/browser/net/system_network_context_manager.cc
++++ b/chrome/browser/net/system_network_context_manager.cc
+@@ -112,6 +112,7 @@
+ #elif BUILDFLAG(IS_MAC)
+ #include "chrome/browser/net/chrome_mojo_proxy_resolver_mac.h"
+ #include "chrome/browser/stainless_relay/relay_connection.h"
++#include "chrome/browser/stainless_relay/relay_settings.h"
+ #include "chrome/browser/stainless_vpn/vpn_helper.h"
+ #elif BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+ #include "base/nix/xdg_util.h"
+@@ -927,6 +928,10 @@ void SystemNetworkContextManager::OnNetworkServiceCreatedInternal(
+             ->IsManaged()) {
+       LOG(ERROR) << "A policy sets a proxy, so this Relay profile stays "
+                     "without a network";
++    } else if (!stainless_relay::HasUsableSettings(
++                   *base::CommandLine::ForCurrentProcess())) {
++      LOG(ERROR) << "This Relay profile stays without a network until its "
++                    "settings are saved again";
+     } else if (!stainless_relay_) {
+       stainless_relay_ = std::make_unique<stainless_relay::RelayConnection>(
+           stainless_relay::TorForHelper(
+diff --git a/chrome/browser/policy/BUILD.gn b/chrome/browser/policy/BUILD.gn
+index 85968cac0e68ce901cb271f25bb27b812669689e..4973d469490cd545c23acf52bfc14eae21a7d019 100644
+--- a/chrome/browser/policy/BUILD.gn
++++ b/chrome/browser/policy/BUILD.gn
+@@ -1651,4 +1651,8 @@ source_set("impl") {
+       "value_provider/extension_policies_value_provider.cc",
+     ]
+   }
++
++  if (is_mac) {
++    deps += [ "//chrome/browser/stainless_relay:settings" ]
++  }
+ }
+diff --git a/chrome/browser/policy/chrome_browser_policy_connector.cc b/chrome/browser/policy/chrome_browser_policy_connector.cc
+index b1a55566344d1b61801c28aa08f734279927dcfb..f98f4b374ac6b4ef1dbdacdeffa4016664e838e5 100644
+--- a/chrome/browser/policy/chrome_browser_policy_connector.cc
++++ b/chrome/browser/policy/chrome_browser_policy_connector.cc
+@@ -58,6 +58,7 @@
+ 
+ #include "base/apple/foundation_util.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "chrome/browser/stainless_relay/relay_settings.h"
+ #include "components/policy/core/common/policy_loader_mac.h"
+ #include "components/policy/core/common/preferences_mac.h"
+ #elif BUILDFLAG(IS_ANDROID)
+@@ -185,6 +186,20 @@ class StainlessPolicyProvider final : public ConfigurationPolicyProvider {
+             "DefaultSensorsSetting", "DefaultWindowManagementSetting"}) {
+         set(name, base::Value(2));
+       }
++#if BUILDFLAG(IS_MAC)
++      const stainless_relay::Level level =
++          stainless_relay::GetLevel(*base::CommandLine::ForCurrentProcess());
++      if (level != stainless_relay::Level::kStandard) {
++        set("DefaultJavaScriptJitSetting", base::Value(2));
++        set("DefaultJavaScriptSetting", base::Value(2));
++      }
++      if (level == stainless_relay::Level::kSafer) {
++        base::ListValue scripts;
++        scripts.Append("https://*");
++        scripts.Append("[*.]onion");
++        set("JavaScriptAllowedForUrls", base::Value(std::move(scripts)));
++      }
++#endif
+     }
+     if (managed_mode == "guest" || relay) {
+       // Guest's root lives on a RAM disk. Block the paths that write files
+diff --git a/chrome/browser/stainless_relay/BUILD.gn b/chrome/browser/stainless_relay/BUILD.gn
+index 0ed8490f654878effac6783c1582ba5f4498d627..b47c6f65afc3796e08b9a7791b9ca61a16a1b382 100644
+--- a/chrome/browser/stainless_relay/BUILD.gn
++++ b/chrome/browser/stainless_relay/BUILD.gn
+@@ -29,12 +29,47 @@ source_set("page_area") {
+   ]
+ }
+ 
++source_set("settings") {
++  sources = [
++    "relay_settings.cc",
++    "relay_settings.h",
++    "relay_switches.h",
++  ]
++  public_deps = [ "//base" ]
++}
++
++source_set("url") {
++  sources = [ "relay_url.h" ]
++}
++
++source_set("ui") {
++  sources = [
++    "relay_page.cc",
++    "relay_page.h",
++    "relay_ui.cc",
++    "relay_ui.h",
++  ]
++  public_deps = [ "//content/public/browser" ]
++  deps = [
++    ":new_circuit",
++    ":settings",
++    ":url",
++    "//base",
++    "//chrome/browser/lifetime",
++    "//chrome/browser/stainless_pages:source",
++    "//chrome/common:constants",
++    "//content/public/common",
++    "//net",
++  ]
++}
++
+ source_set("stainless_relay") {
+   sources = [
+     "relay_connection.cc",
+     "relay_connection.h",
+   ]
+   public_deps = [
++    ":settings",
+     "//base",
+     "//chrome/browser/stainless_vpn:core",
+     "//services/network/public/mojom",
+@@ -52,10 +87,12 @@ source_set("unit_tests") {
+     "new_identity_unittest.cc",
+     "page_area_unittest.cc",
+     "relay_connection_unittest.cc",
++    "relay_settings_unittest.cc",
+   ]
+   deps = [
+     ":new_circuit",
+     ":page_area",
++    ":settings",
+     ":stainless_relay",
+     "//base",
+     "//base/test:test_support",
+diff --git a/chrome/browser/stainless_relay/relay_connection.cc b/chrome/browser/stainless_relay/relay_connection.cc
+index 7110d46ef4e902c1b7af765cb5a274c149139544..26f412f80c1fb62898ae59e3887442bcaa384187 100644
+--- a/chrome/browser/stainless_relay/relay_connection.cc
++++ b/chrome/browser/stainless_relay/relay_connection.cc
+@@ -21,6 +21,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/time/time.h"
++#include "chrome/browser/stainless_relay/relay_settings.h"
+ #include "content/public/common/content_switches.h"
+ #include "crypto/random.h"
+ #include "net/base/features.h"
+@@ -64,6 +65,10 @@ void PrepareCommandLine(base::CommandLine& command_line) {
+               "RemotePlayback,ScriptedSpeechSynthesis,Serial,WebBluetooth,"
+               "WebHID,WebNFC,WebUSB,WebXR");
+   command_line.AppendSwitch(switches::kDisableReadingFromCanvas);
++  if (GetLevel(command_line) != Level::kStandard) {
++    AddToSwitch(command_line, switches::kEnableBlinkFeatures,
++                "StainlessMediaOnClick");
++  }
+   // Child processes get it too.
+   if (!base::Environment::Create()->SetVar("TZ", "UTC")) {
+     // Pages would see the time zone of the user.
+diff --git a/chrome/browser/stainless_relay/relay_connection.h b/chrome/browser/stainless_relay/relay_connection.h
+index 895dd3f16c377d8f9383d81b5ca94d215ff1541c..2846c48338088c892508f668e0f6d1e59310a554 100644
+--- a/chrome/browser/stainless_relay/relay_connection.h
++++ b/chrome/browser/stainless_relay/relay_connection.h
+@@ -16,6 +16,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/timer/timer.h"
+ #include "base/values.h"
++#include "chrome/browser/stainless_relay/relay_switches.h"
+ #include "chrome/browser/stainless_vpn/vpn_helper.h"
+ #include "services/network/public/mojom/network_context.mojom.h"
+ 
+@@ -25,17 +26,11 @@ class CommandLine;
+ 
+ namespace stainless_relay {
+ 
+-// Where the user's own Tor takes connections on this computer, as
+-// "127.0.0.1:port". Without it, a Relay profile starts the Tor of the app.
+-inline constexpr char kTorAddressSwitch[] = "stainless-relay-tor";
+-// Where the app's own Tor keeps its data. Comes from the program that opens
+-// Relay profiles, because the profile itself is in memory only.
+-inline constexpr char kTorDataSwitch[] = "stainless-relay-tor-data";
+-
+ bool IsTorAddress(std::string_view address);
+ 
+ // Before the features are set up. Websites must not share connections, or Tor
+ // could not use other circuits for each. Calls and WebTransport cannot use Tor.
++// The level has to be set.
+ void PrepareCommandLine(base::CommandLine& command_line);
+ 
+ // In this app.
+diff --git a/chrome/browser/stainless_relay/relay_page.cc b/chrome/browser/stainless_relay/relay_page.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0c4eb3f841fa527c9f98a1c6792e7600b0284e7
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_page.cc
+@@ -0,0 +1,158 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/relay_page.h"
++
++namespace stainless_relay {
++namespace {
++
++constexpr char kDocument[] = R"HTML(<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="referrer" content="no-referrer">
++<meta name="color-scheme" content="light dark">
++<title>Relay settings</title>
++<link rel="stylesheet" href="stainless.css">
++<link rel="stylesheet" href="relay.css">
++</head>
++<body>
++<main>
++<h1>Relay settings</h1>
++<p class="experimental"><strong>Experimental.</strong> If your safety depends
++on it, use Tor Browser.</p>
++<p id="unusable" class="question" hidden>The saved settings cannot be read. Until
++you choose and save them again, no page loads and scripts are off.</p>
++
++<form id="settings">
++  <fieldset>
++    <legend>Security level</legend>
++    <p>Websites can tell which level you use. Most people use Standard, so it
++    hides you best among others. The other levels leave less to attack.</p>
++    <label class="choice"><input type="radio" name="level" value="standard">
++      <span><strong>Standard</strong>
++      <small>Websites work as usual in a Relay profile.</small></span></label>
++    <label class="choice"><input type="radio" name="level" value="safer">
++      <span><strong>Safer</strong>
++      <small>No scripts on pages without HTTPS, except onion addresses. Other
++      scripts run slower, because the fast compiler is off, and WebAssembly is
++      missing. Sound and video load only when you start them.</small></span>
++      </label>
++    <label class="choice"><input type="radio" name="level" value="safest">
++      <span><strong>Safest</strong>
++      <small>No scripts at all. Many websites do not work. Sound and video load
++      only when you start them.</small></span></label>
++  </fieldset>
++  <fieldset>
++    <legend>Connection</legend>
++    <label class="choice"><input type="radio" name="tor" value="app">
++      <span><strong>The Tor in Stainless</strong>
++      <small>It comes from the Tor Project and gets updates with
++      Stainless.</small></span></label>
++    <label class="choice"><input type="radio" name="tor" value="own">
++      <span><strong>My own Tor on this Mac</strong>
++      <small>Stainless cannot tell whether that Tor is up to date or how far
++      its start is.</small></span></label>
++    <p id="own" hidden><label for="port">SOCKS port</label>
++      <input id="port" type="number" min="1" max="65535" required>
++      <small>Usually 9050, or 9150 for the one in Tor Browser.</small></p>
++  </fieldset>
++  <p id="restart">A change closes all Relay windows and erases the profile.
++  Then an empty one opens with the new settings.</p>
++  <button id="save" disabled>Save and start anew</button>
++  <p id="status" role="status" aria-live="polite"></p>
++</form>
++</main>
++<script type="module" src="relay.js"></script>
++</body>
++</html>
++)HTML";
++
++constexpr char kStyle[] = R"CSS(
++fieldset { margin: 1.5rem 0 0; padding: 0; border: 0; min-width: 0; }
++legend { padding: 0; font-size: 1.2rem; font-weight: 650; }
++p.question { padding: 1rem 1.3rem; }
++.choice { display: flex; gap: .4rem; margin-top: .7rem; padding: .9rem 1.1rem;
++  font-weight: 400; background: var(--panel); border: 1px solid var(--line);
++  border-radius: var(--radius); cursor: pointer; }
++.choice:hover { background: var(--hover); }
++.choice:has(:checked) { border-color: var(--accent);
++  box-shadow: inset 0 0 0 1px var(--accent); }
++.choice input { flex: none; margin-top: .2rem; }
++.choice small { display: block; }
++)CSS";
++
++constexpr char kScript[] = R"JS(
++import {sendWithPromise} from 'chrome://resources/js/cr.js';
++
++const $ = id => document.getElementById(id);
++const form = $('settings');
++let saved;
++
++const chosen = () => {
++  const {level, tor} = form.elements;
++  return {
++    level: level.value,
++    tor: tor.value,
++    // Zero for the Tor in Stainless.
++    torPort: tor.value === 'own' ? $('port').valueAsNumber || 0 : 0,
++  };
++};
++function update() {
++  const now = chosen();
++  const isOwn = now.tor === 'own';
++  $('own').hidden = !isOwn;
++  $('port').disabled = !isOwn;
++  const isSame = !saved.unusable && now.level === saved.level &&
++      isOwn === (saved.torPort !== 0) && now.torPort === saved.torPort;
++  $('save').disabled = !now.level || !now.tor || isSame;
++}
++
++async function load() {
++  saved = await sendWithPromise('getSettings');
++  $('unusable').hidden = !saved.unusable;
++  $('port').value = saved.torPort || 9050;
++  if (!saved.unusable) {
++    form.elements.level.value = saved.level;
++    form.elements.tor.value = saved.torPort ? 'own' : 'app';
++  }
++  if (!saved.restarts) {
++    $('restart').textContent = 'A change counts from the next start.';
++    $('save').textContent = 'Save';
++  }
++  update();
++}
++
++form.addEventListener('input', update);
++form.addEventListener('submit', async event => {
++  event.preventDefault();
++  $('save').disabled = true;
++  const wasSaved = await sendWithPromise('save', chosen());
++  if (!wasSaved) {
++    $('status').textContent = 'The settings were not saved. Is the disk full?';
++    update();
++  } else if (saved.restarts) {
++    $('status').textContent = 'Closing this profile.';
++  } else {
++    $('status').textContent = 'Saved.';
++    load();
++  }
++});
++load();
++)JS";
++
++}  // namespace
++
++std::string_view RelayPageResource(std::string_view path) {
++  if (path.empty()) {
++    return kDocument;
++  }
++  if (path == "relay.css") {
++    return kStyle;
++  }
++  if (path == "relay.js") {
++    return kScript;
++  }
++  return {};
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/relay_page.h b/chrome/browser/stainless_relay/relay_page.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b456fe773f0d3e1016614b51d954f0e1607bd560
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_page.h
+@@ -0,0 +1,15 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_RELAY_PAGE_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_RELAY_PAGE_H_
++
++#include <string_view>
++
++namespace stainless_relay {
++
++// A file of stainless://relay, or nothing if there is none at `path`.
++std::string_view RelayPageResource(std::string_view path);
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_RELAY_PAGE_H_
+diff --git a/chrome/browser/stainless_relay/relay_settings.cc b/chrome/browser/stainless_relay/relay_settings.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4805927705b2531f7acd7f456dfbb580ab40695c
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_settings.cc
+@@ -0,0 +1,136 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/relay_settings.h"
++
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/files/file_util.h"
++#include "base/files/important_file_writer.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/logging.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_relay/relay_switches.h"
++
++namespace stainless_relay {
++namespace {
++
++constexpr char kLevelSwitch[] = "stainless-relay-level";
++constexpr int kVersion = 1;
++constexpr size_t kMaxBytes = 64 * 1024;
++
++std::optional<RelaySettings> Parse(const base::DictValue& file) {
++  const std::string* const level = file.FindString("level");
++  const std::optional<Level> known =
++      level ? LevelFromName(*level) : std::nullopt;
++  if (!known || file.FindInt("version") != kVersion) {
++    return std::nullopt;
++  }
++  RelaySettings settings{.level = *known};
++  if (const base::Value* const port = file.Find("tor_port")) {
++    if (!port->is_int() || !IsTorPort(port->GetInt())) {
++      return std::nullopt;
++    }
++    settings.tor_port = port->GetInt();
++  }
++  return settings;
++}
++
++}  // namespace
++
++bool IsTorPort(int port) {
++  return port > 0 && port <= 65535;
++}
++
++std::string_view LevelName(Level level) {
++  switch (level) {
++    case Level::kStandard:
++      return "standard";
++    case Level::kSafer:
++      return "safer";
++    case Level::kSafest:
++      return "safest";
++  }
++}
++
++std::optional<Level> LevelFromName(std::string_view name) {
++  for (Level level : {Level::kStandard, Level::kSafer, Level::kSafest}) {
++    if (LevelName(level) == name) {
++      return level;
++    }
++  }
++  return std::nullopt;
++}
++
++base::FilePath RelaySettingsPath(const base::CommandLine& command_line,
++                                 const base::FilePath& user_data) {
++  return (command_line.HasSwitch(kTorDataSwitch)
++              ? command_line.GetSwitchValuePath(kTorDataSwitch).DirName()
++              : user_data)
++      .Append("settings.json");
++}
++
++std::optional<RelaySettings> ReadRelaySettings(const base::FilePath& path) {
++  if (!base::PathExists(path)) {
++    return RelaySettings();
++  }
++  std::string text;
++  std::optional<base::DictValue> file;
++  if (base::ReadFileToStringWithMaxSize(path, &text, kMaxBytes)) {
++    file = base::JSONReader::ReadDict(text, base::JSON_PARSE_RFC);
++  }
++  std::optional<RelaySettings> settings;
++  if (file) {
++    settings = Parse(*file);
++  }
++  LOG_IF(ERROR, !settings)
++      << "The settings of the Relay profile cannot be used: " << path;
++  return settings;
++}
++
++bool WriteRelaySettings(const base::FilePath& path,
++                        const RelaySettings& settings) {
++  auto file = base::DictValue()
++                  .Set("version", kVersion)
++                  .Set("level", LevelName(settings.level));
++  if (settings.tor_port) {
++    file.Set("tor_port", settings.tor_port);
++  }
++  const std::optional<std::string> text = base::WriteJson(file);
++  // The new file is only for this user, as all that this writes.
++  if (!text || !base::ImportantFileWriter::WriteFileAtomically(path, *text)) {
++    PLOG(ERROR) << "Cannot save the settings of the Relay profile";
++    return false;
++  }
++  return true;
++}
++
++void ApplySettings(base::CommandLine& command_line,
++                   const std::optional<RelaySettings>& settings) {
++  command_line.RemoveSwitch(kLevelSwitch);
++  if (!settings) {
++    return;
++  }
++  command_line.AppendSwitchASCII(kLevelSwitch, LevelName(settings->level));
++  if (settings->tor_port && !command_line.HasSwitch(kTorAddressSwitch)) {
++    command_line.AppendSwitchASCII(
++        kTorAddressSwitch,
++        base::StrCat({"127.0.0.1:", base::NumberToString(settings->tor_port)}));
++  }
++}
++
++bool HasUsableSettings(const base::CommandLine& command_line) {
++  return command_line.HasSwitch(kLevelSwitch);
++}
++
++Level GetLevel(const base::CommandLine& command_line) {
++  return LevelFromName(command_line.GetSwitchValueASCII(kLevelSwitch))
++      .value_or(Level::kSafest);
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/relay_settings.h b/chrome/browser/stainless_relay/relay_settings.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c0d81046c5c6df6933f80411c92422210e1c975
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_settings.h
+@@ -0,0 +1,59 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_RELAY_SETTINGS_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_RELAY_SETTINGS_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/files/file_path.h"
++
++namespace base {
++class CommandLine;
++}  // namespace base
++
++namespace stainless_relay {
++
++// How much websites may do. docs/relay-profile.md of the Stainless repository
++// has what each level turns off.
++enum class Level { kStandard, kSafer, kSafest };
++
++std::string_view LevelName(Level level);
++std::optional<Level> LevelFromName(std::string_view name);
++
++// What stays when a Relay profile closes. Nothing about sites.
++struct RelaySettings {
++  Level level = Level::kStandard;
++  // Where a Tor of the user takes connections on this computer. Zero for the
++  // one of the app.
++  int tor_port = 0;
++
++  bool operator==(const RelaySettings&) const = default;
++};
++
++bool IsTorPort(int port);
++
++// Next to the folder where Tor keeps its data, which Tor cannot leave.
++base::FilePath RelaySettingsPath(const base::CommandLine& command_line,
++                                 const base::FilePath& user_data);
++
++// The defaults if there is no file, and nothing if it cannot be used.
++std::optional<RelaySettings> ReadRelaySettings(const base::FilePath& path);
++bool WriteRelaySettings(const base::FilePath& path,
++                        const RelaySettings& settings);
++
++// Applies the settings to this browser, which keeps them until it ends.
++void ApplySettings(base::CommandLine& command_line,
++                   const std::optional<RelaySettings>& settings);
++
++// Without them, the browser stays without a network: the user may have chosen
++// another way to Tor because this one is not safe for them.
++bool HasUsableSettings(const base::CommandLine& command_line);
++
++// The strictest one without usable settings.
++Level GetLevel(const base::CommandLine& command_line);
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_RELAY_SETTINGS_H_
+diff --git a/chrome/browser/stainless_relay/relay_settings_unittest.cc b/chrome/browser/stainless_relay/relay_settings_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6dbac2e0757a9811a0a87cd54a05a9b9e5cbdfd0
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_settings_unittest.cc
+@@ -0,0 +1,87 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/relay_settings.h"
++
++#include <optional>
++
++#include "base/command_line.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "chrome/browser/stainless_relay/relay_switches.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_relay {
++namespace {
++
++class StainlessRelaySettingsTest : public testing::Test {
++ protected:
++  void SetUp() override { ASSERT_TRUE(folder_.CreateUniqueTempDir()); }
++
++  base::FilePath path() {
++    return RelaySettingsPath(nothing_, folder_.GetPath());
++  }
++
++  const base::CommandLine nothing_{base::CommandLine::NO_PROGRAM};
++  base::ScopedTempDir folder_;
++};
++
++TEST_F(StainlessRelaySettingsTest, KeepsTheSettings) {
++  EXPECT_EQ(ReadRelaySettings(path()), RelaySettings());
++  for (const RelaySettings& settings :
++       {RelaySettings{.level = Level::kSafest},
++        RelaySettings{.level = Level::kSafer, .tor_port = 9050},
++        RelaySettings{.level = Level::kStandard}}) {
++    ASSERT_TRUE(WriteRelaySettings(path(), settings));
++    EXPECT_EQ(ReadRelaySettings(path()), settings);
++  }
++  int mode = 0;
++  ASSERT_TRUE(base::GetPosixFilePermissions(path(), &mode));
++  EXPECT_EQ(mode & ~base::FILE_PERMISSION_USER_MASK, 0);
++  EXPECT_FALSE(WriteRelaySettings(path().Append("file"), RelaySettings()));
++}
++
++TEST_F(StainlessRelaySettingsTest, IsOutsideTheFolderOfTor) {
++  base::CommandLine opened(base::CommandLine::NO_PROGRAM);
++  opened.AppendSwitchPath(kTorDataSwitch, folder_.GetPath().Append("tor"));
++  EXPECT_EQ(RelaySettingsPath(opened, base::FilePath("/synthetic")), path());
++}
++
++TEST_F(StainlessRelaySettingsTest, HasNoNetworkAndNoScriptsIfTheFileIsWrong) {
++  for (const char* text :
++       {"", "{", "[]", "{}", R"({"level":"safer"})",
++        R"({"version":2,"level":"safer"})", R"({"version":1,"level":"Safer"})",
++        R"({"version":1,"level":1})", R"({"version":1})",
++        R"({"version":1,"level":"safer","tor_port":0})",
++        R"({"version":1,"level":"safer","tor_port":65536})",
++        R"({"version":1,"level":"safer","tor_port":"9050"})"}) {
++    ASSERT_TRUE(base::WriteFile(path(), text));
++    const std::optional<RelaySettings> settings = ReadRelaySettings(path());
++    EXPECT_FALSE(settings) << text;
++    base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
++    command_line.AppendSwitchASCII("stainless-relay-level", "standard");
++    ApplySettings(command_line, settings);
++    EXPECT_FALSE(HasUsableSettings(command_line));
++    EXPECT_EQ(GetLevel(command_line), Level::kSafest);
++  }
++  EXPECT_EQ(GetLevel(nothing_), Level::kSafest);
++}
++
++TEST_F(StainlessRelaySettingsTest, TheFileDecidesAndNotTheCommandLine) {
++  base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
++  command_line.AppendSwitchASCII("stainless-relay-level", "standard");
++  ApplySettings(command_line, RelaySettings{.level = Level::kSafer});
++  EXPECT_TRUE(HasUsableSettings(command_line));
++  EXPECT_EQ(GetLevel(command_line), Level::kSafer);
++  EXPECT_FALSE(command_line.HasSwitch(kTorAddressSwitch));
++
++  ApplySettings(command_line, RelaySettings{.tor_port = 9150});
++  EXPECT_EQ(command_line.GetSwitchValueASCII(kTorAddressSwitch),
++            "127.0.0.1:9150");
++  // Tests and developers name another one for a single start.
++  ApplySettings(command_line, RelaySettings{.tor_port = 9050});
++  EXPECT_EQ(command_line.GetSwitchValueASCII(kTorAddressSwitch),
++            "127.0.0.1:9150");
++}
++
++}  // namespace
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/relay_switches.h b/chrome/browser/stainless_relay/relay_switches.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9712793697b75141f4be636c5f5520de5b461534
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_switches.h
+@@ -0,0 +1,17 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_RELAY_SWITCHES_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_RELAY_SWITCHES_H_
++
++namespace stainless_relay {
++
++// Where the user's own Tor takes connections on this computer, as
++// "127.0.0.1:port". Without it, a Relay profile starts the Tor of the app.
++inline constexpr char kTorAddressSwitch[] = "stainless-relay-tor";
++// Where the app's own Tor keeps its data. Comes from the program that opens
++// Relay profiles, because the profile itself is in memory only.
++inline constexpr char kTorDataSwitch[] = "stainless-relay-tor-data";
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_RELAY_SWITCHES_H_
+diff --git a/chrome/browser/stainless_relay/relay_ui.cc b/chrome/browser/stainless_relay/relay_ui.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa946a9743c20e9d1f5baeae0efb644a0ea7a2ac
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_ui.cc
+@@ -0,0 +1,135 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/relay_ui.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
++#include "base/path_service.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/values.h"
++#include "chrome/browser/lifetime/application_lifetime.h"
++#include "chrome/browser/stainless_pages/page_source.h"
++#include "chrome/browser/stainless_relay/new_identity.h"
++#include "chrome/browser/stainless_relay/relay_page.h"
++#include "chrome/browser/stainless_relay/relay_settings.h"
++#include "chrome/browser/stainless_relay/relay_switches.h"
++#include "chrome/browser/stainless_relay/relay_url.h"
++#include "chrome/common/chrome_paths.h"
++#include "content/public/browser/web_ui.h"
++#include "content/public/browser/web_ui_message_handler.h"
++#include "content/public/common/url_constants.h"
++#include "net/base/stainless_relay.h"
++
++namespace stainless_relay {
++namespace {
++
++base::FilePath SettingsPath() {
++  return RelaySettingsPath(
++      *base::CommandLine::ForCurrentProcess(),
++      base::PathService::CheckedGet(chrome::DIR_USER_DATA));
++}
++
++// Without the program that opens Relay profiles, nothing opens the next one.
++bool CanStartAnew() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(kTorDataSwitch);
++}
++
++class RelayHandler final : public content::WebUIMessageHandler {
++ public:
++  RelayHandler()
++      : files_(base::ThreadPool::CreateSequencedTaskRunner(
++            {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
++             base::TaskShutdownBehavior::BLOCK_SHUTDOWN})) {}
++
++  void RegisterMessages() override {
++    web_ui()->RegisterMessageCallback(
++        "getSettings", base::BindRepeating(&RelayHandler::GetSettings,
++                                           base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "save",
++        base::BindRepeating(&RelayHandler::Save, base::Unretained(this)));
++  }
++
++  void OnJavascriptDisallowed() override { weak_.InvalidateWeakPtrs(); }
++
++ private:
++  void GetSettings(const base::ListValue& args) {
++    if (args.size() != 1) {
++      return;
++    }
++    AllowJavascript();
++    files_->PostTaskAndReplyWithResult(
++        FROM_HERE, base::BindOnce(&ReadRelaySettings, SettingsPath()),
++        base::BindOnce(&RelayHandler::OnRead, weak_.GetWeakPtr(),
++                       args[0].Clone()));
++  }
++
++  void OnRead(base::Value callback, std::optional<RelaySettings> settings) {
++    auto value = base::DictValue()
++                     .Set("unusable", !settings)
++                     .Set("restarts", CanStartAnew());
++    if (settings) {
++      value.Set("level", LevelName(settings->level));
++      value.Set("torPort", settings->tor_port);
++    }
++    ResolveJavascriptCallback(callback, value);
++  }
++
++  void Save(const base::ListValue& args) {
++    const base::DictValue* const values =
++        args.size() == 2 ? args[1].GetIfDict() : nullptr;
++    const std::string* const name =
++        values ? values->FindString("level") : nullptr;
++    const std::optional<Level> level =
++        name ? LevelFromName(*name) : std::nullopt;
++    const int port = values ? values->FindInt("torPort").value_or(0) : 0;
++    // The page lets nobody send anything else.
++    if (!level || (port && !IsTorPort(port))) {
++      return;
++    }
++    AllowJavascript();
++    files_->PostTaskAndReplyWithResult(
++        FROM_HERE,
++        base::BindOnce(&WriteRelaySettings, SettingsPath(),
++                       RelaySettings{.level = *level, .tor_port = port}),
++        base::BindOnce(&RelayHandler::OnSaved, weak_.GetWeakPtr(),
++                       args[0].Clone()));
++  }
++
++  void OnSaved(base::Value callback, bool saved) {
++    ResolveJavascriptCallback(callback, base::Value(saved));
++    if (saved && CanStartAnew()) {
++      StartNewIdentity(base::PathService::CheckedGet(chrome::DIR_USER_DATA),
++                       base::BindOnce(&chrome::ExitIgnoreUnloadHandlers));
++    }
++  }
++
++  const scoped_refptr<base::SequencedTaskRunner> files_;
++  base::WeakPtrFactory<RelayHandler> weak_{this};
++};
++
++}  // namespace
++
++RelayUI::RelayUI(content::WebUI* web_ui) : content::WebUIController(web_ui) {
++  stainless_pages::AddPageSource(*web_ui, kRelayHost, &RelayPageResource);
++  web_ui->AddMessageHandler(std::make_unique<RelayHandler>());
++}
++
++RelayUI::~RelayUI() = default;
++
++RelayUIConfig::RelayUIConfig()
++    : DefaultWebUIConfig(content::kChromeUIScheme, kRelayHost) {}
++
++bool RelayUIConfig::IsWebUIEnabled(content::BrowserContext* browser_context) {
++  return net::IsStainlessRelay();
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/relay_ui.h b/chrome/browser/stainless_relay/relay_ui.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..944b6f901fc850ef65cd52504c0c6b12986af744
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_ui.h
+@@ -0,0 +1,28 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_RELAY_UI_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_RELAY_UI_H_
++
++#include "content/public/browser/web_ui_controller.h"
++#include "content/public/browser/webui_config.h"
++
++namespace stainless_relay {
++
++// The settings of a Relay profile. There is no such page in other browsers.
++class RelayUI final : public content::WebUIController {
++ public:
++  explicit RelayUI(content::WebUI* web_ui);
++  ~RelayUI() override;
++};
++
++class RelayUIConfig final : public content::DefaultWebUIConfig<RelayUI> {
++ public:
++  RelayUIConfig();
++
++  // content::WebUIConfig:
++  bool IsWebUIEnabled(content::BrowserContext* browser_context) override;
++};
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_RELAY_UI_H_
+diff --git a/chrome/browser/stainless_relay/relay_url.h b/chrome/browser/stainless_relay/relay_url.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0aeede1c65cc404208319cc4bf2c7ccc7f5074fb
+--- /dev/null
++++ b/chrome/browser/stainless_relay/relay_url.h
+@@ -0,0 +1,13 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_RELAY_URL_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_RELAY_URL_H_
++
++namespace stainless_relay {
++
++inline constexpr char kRelayHost[] = "relay";
++inline constexpr char kRelayUrl[] = "chrome://relay/";
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_RELAY_URL_H_
+diff --git a/chrome/browser/ui/views/stainless_relay/relay_button.cc b/chrome/browser/ui/views/stainless_relay/relay_button.cc
+index 19e19a87d21ec70303837e2c4a6ee6b3dfa04fc4..769a08c3439135770e424e82245847fa8783c56b 100644
+--- a/chrome/browser/ui/views/stainless_relay/relay_button.cc
++++ b/chrome/browser/ui/views/stainless_relay/relay_button.cc
+@@ -19,7 +19,7 @@
+ namespace stainless_relay {
+ namespace {
+ 
+-enum Command { kState, kNewCircuit, kNewIdentity };
++enum Command { kState, kNewCircuit, kNewIdentity, kSettings };
+ 
+ struct Sign {
+   std::u16string text;
+@@ -54,6 +54,7 @@ std::unique_ptr<ui::SimpleMenuModel> MakeMenu(
+   menu->AddSeparator(ui::NORMAL_SEPARATOR);
+   menu->AddItemWithStringId(kNewCircuit, IDS_STAINLESS_RELAY_NEW_CIRCUIT);
+   menu->AddItemWithStringId(kNewIdentity, IDS_STAINLESS_RELAY_NEW_IDENTITY);
++  menu->AddItemWithStringId(kSettings, IDS_STAINLESS_RELAY_SETTINGS);
+   return menu;
+ }
+ 
+@@ -61,7 +62,8 @@ std::unique_ptr<ui::SimpleMenuModel> MakeMenu(
+ 
+ RelayButton::RelayButton(RelayConnection* connection,
+                          base::RepeatingClosure new_circuit,
+-                         base::RepeatingClosure new_identity)
++                         base::RepeatingClosure new_identity,
++                         base::RepeatingClosure settings)
+     : ToolbarButton(PressedCallback(),
+                     MakeMenu(this),
+                     /*tab_strip_model=*/nullptr,
+@@ -69,6 +71,7 @@ RelayButton::RelayButton(RelayConnection* connection,
+       connection_(connection),
+       new_circuit_(std::move(new_circuit)),
+       new_identity_(std::move(new_identity)),
++      settings_(std::move(settings)),
+       subscription_(connection
+                         ? connection->AddStateCallback(
+                               base::BindRepeating(&RelayButton::Update,
+@@ -84,7 +87,7 @@ RelayButton::RelayButton(RelayConnection* connection,
+ RelayButton::~RelayButton() = default;
+ 
+ bool RelayButton::IsCommandIdEnabled(int command_id) const {
+-  return command_id == kNewCircuit ||
++  return command_id == kNewCircuit || command_id == kSettings ||
+          (command_id == kNewIdentity && new_identity_);
+ }
+ 
+@@ -101,6 +104,8 @@ void RelayButton::ExecuteCommand(int command_id, int event_flags) {
+     new_circuit_.Run();
+   } else if (command_id == kNewIdentity) {
+     new_identity_.Run();
++  } else if (command_id == kSettings) {
++    settings_.Run();
+   }
+ }
+ 
+diff --git a/chrome/browser/ui/views/stainless_relay/relay_button.h b/chrome/browser/ui/views/stainless_relay/relay_button.h
+index a713d930505b362a08e3e2eb1e7b53c923ded836..57e105d7528a089786e641c0d08d084be57ea700 100644
+--- a/chrome/browser/ui/views/stainless_relay/relay_button.h
++++ b/chrome/browser/ui/views/stainless_relay/relay_button.h
+@@ -24,10 +24,11 @@ class RelayButton final : public ToolbarButton,
+ 
+  public:
+   // `connection` is null if the profile has no network. `new_identity` is null
+-  // if nothing can open a new profile.
++  // if nothing can open a new profile. `settings` shows the page for them.
+   RelayButton(RelayConnection* connection,
+               base::RepeatingClosure new_circuit,
+-              base::RepeatingClosure new_identity);
++              base::RepeatingClosure new_identity,
++              base::RepeatingClosure settings);
+   RelayButton(const RelayButton&) = delete;
+   RelayButton& operator=(const RelayButton&) = delete;
+   ~RelayButton() override;
+@@ -44,6 +45,7 @@ class RelayButton final : public ToolbarButton,
+   const raw_ptr<RelayConnection> connection_;
+   const base::RepeatingClosure new_circuit_;
+   const base::RepeatingClosure new_identity_;
++  const base::RepeatingClosure settings_;
+   std::u16string state_text_;
+   const base::CallbackListSubscription subscription_;
+ };
+diff --git a/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc b/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc
+index 23070b0fb26b0023fc88e1c592a41d4dc3d8379f..ddbf1b0c0476929aefb258a10ebf851a2a881ffd 100644
+--- a/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc
++++ b/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc
+@@ -38,7 +38,8 @@ class StainlessRelayButtonTest : public ChromeViewsTestBase {
+     }
+     button_ = std::make_unique<RelayButton>(
+         connection_.get(), new_circuit_.Get(),
+-        has_connection ? new_identity_.Get() : base::RepeatingClosure());
++        has_connection ? new_identity_.Get() : base::RepeatingClosure(),
++        settings_.Get());
+   }
+ 
+   void TearDown() override {
+@@ -56,6 +57,7 @@ class StainlessRelayButtonTest : public ChromeViewsTestBase {
+ 
+   testing::StrictMock<base::MockRepeatingClosure> new_circuit_;
+   testing::StrictMock<base::MockRepeatingClosure> new_identity_;
++  testing::StrictMock<base::MockRepeatingClosure> settings_;
+   stainless_vpn::VpnEventCallback on_event_;
+   base::OnceClosure on_end_;
+   std::unique_ptr<RelayConnection> connection_;
+@@ -83,10 +85,10 @@ TEST_F(StainlessRelayButtonTest, IsThereWithoutANetwork) {
+   Expect(u"Relay failed", u"Tor is not working. Pages do not load.");
+ }
+ 
+-TEST_F(StainlessRelayButtonTest, AsksForANewCircuitOrIdentity) {
++TEST_F(StainlessRelayButtonTest, HasAMenu) {
+   Show();
+   ui::MenuModel* const menu = button_->menu_model();
+-  ASSERT_EQ(menu->GetItemCount(), 4u);
++  ASSERT_EQ(menu->GetItemCount(), 5u);
+   EXPECT_FALSE(menu->IsEnabledAt(0));
+   EXPECT_EQ(menu->GetLabelAt(2), u"New circuit for this site");
+   EXPECT_CALL(new_circuit_, Run());
+@@ -94,6 +96,9 @@ TEST_F(StainlessRelayButtonTest, AsksForANewCircuitOrIdentity) {
+   EXPECT_EQ(menu->GetLabelAt(3), u"New identity\u2026");
+   EXPECT_CALL(new_identity_, Run());
+   menu->ActivatedAt(3);
++  EXPECT_EQ(menu->GetLabelAt(4), u"Relay settings");
++  EXPECT_CALL(settings_, Run());
++  menu->ActivatedAt(4);
+ }
+ 
+ }  // namespace
+diff --git a/chrome/browser/ui/views/toolbar/BUILD.gn b/chrome/browser/ui/views/toolbar/BUILD.gn
+index c46a2bdee6cfe347017e710a6a638e3bd05ecb61..6fd933add3e7aa49937dba46433ab0768268d5e8 100644
+--- a/chrome/browser/ui/views/toolbar/BUILD.gn
++++ b/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -407,6 +407,7 @@ source_set("impl") {
+   if (is_mac) {
+     deps += [
+       "//chrome/browser/stainless_relay:new_circuit",
++      "//chrome/browser/stainless_relay:url",
+       "//chrome/browser/stainless_vpn",
+       "//chrome/browser/stainless_vpn:url",
+       "//chrome/browser/ui/views/stainless_relay",
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+index 00a48b1f37144743abc4afc8b4d25cbf696d3188..57a145aa0c7ce13ff1831b39aa79876b8a82d26a 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -180,6 +180,7 @@
+ #include "chrome/browser/stainless_relay/new_circuit.h"
+ #include "chrome/browser/stainless_relay/new_identity.h"
+ #include "chrome/browser/stainless_relay/relay_connection.h"
++#include "chrome/browser/stainless_relay/relay_url.h"
+ #include "chrome/browser/stainless_vpn/vpn_service_factory.h"
+ #include "chrome/browser/stainless_vpn/vpn_url.h"
+ #include "chrome/browser/ui/views/stainless_relay/relay_button.h"
+@@ -594,7 +595,13 @@ void ToolbarView::Init() {
+             stainless_relay::kTorDataSwitch)
+             ? base::BindRepeating(&ToolbarView::AskForNewRelayIdentity,
+                                   base::Unretained(this))
+-            : base::RepeatingClosure()));
++            : base::RepeatingClosure(),
++        base::BindRepeating(
++            [](BrowserWindowInterface* browser) {
++              browser->OpenGURL(GURL(stainless_relay::kRelayUrl),
++                                WindowOpenDisposition::kSingletonTab);
++            },
++            browser_)));
+   }
+   if (auto* vpn = stainless_vpn::VpnServiceFactory::GetForProfile(
+           browser_->GetProfile())) {
+diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
+index 9491543f6a99ff0253f258aca7c08f5c7ef3d253..cb8d49aaadc958e187eb619491a4435846ec9756 100644
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -50,14 +50,15 @@ source_set("configs") {
+     ":signin_internals_ui",
+     ":webui",
+     "//chrome/browser/actor/ui:actor_overlay",
+-    "//chrome/browser/stainless_search",
+-    "//chrome/browser/stainless_updates",
+-    "//chrome/browser/stainless_sync:ui",
+-    "//chrome/browser/stainless_vpn:ui",
+-    "//chrome/browser/stainless_vault",
+     "//chrome/browser/browser_actuator/internals",
+     "//chrome/browser/contextual_tasks:ui",
+     "//chrome/browser/glic",
++    "//chrome/browser/stainless_relay:ui",
++    "//chrome/browser/stainless_search",
++    "//chrome/browser/stainless_sync:ui",
++    "//chrome/browser/stainless_updates",
++    "//chrome/browser/stainless_vault",
++    "//chrome/browser/stainless_vpn:ui",
+     "//chrome/browser/ui/webui/about",
+     "//chrome/browser/ui/webui/accessibility",
+     "//chrome/browser/ui/webui/actor_internals",
+diff --git a/chrome/browser/ui/webui/chrome_web_ui_configs.cc b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+index 69e90560de9ff61254ce6b1e1a2d084872efcaf9..732a668997b8876c4b959e29175f555e439f19ee 100644
+--- a/chrome/browser/ui/webui/chrome_web_ui_configs.cc
++++ b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/browser/stainless_updates/whats_new_ui.h"
+ #include "chrome/browser/stainless_sync/sync_ui.h"
+ #include "chrome/browser/stainless_vault/vault_ui.h"
++#include "chrome/browser/stainless_relay/relay_ui.h"
+ #include "chrome/browser/stainless_vpn/vpn_ui.h"
+ #include "chrome/browser/ui/webui/about/about_ui.h"
+ #include "chrome/browser/ui/webui/accessibility/accessibility_ui.h"
+@@ -527,5 +528,6 @@ void RegisterChromeWebUIConfigs() {
+   map.AddWebUIConfig(std::make_unique<stainless_search::SearchUIConfig>());
+   map.AddWebUIConfig(std::make_unique<stainless_sync::SyncUIConfig>());
+   map.AddWebUIConfig(std::make_unique<stainless_vault::VaultUIConfig>());
++  map.AddWebUIConfig(std::make_unique<stainless_relay::RelayUIConfig>());
+   map.AddWebUIConfig(std::make_unique<stainless_vpn::VpnUIConfig>());
+ }
+diff --git a/third_party/blink/renderer/core/html/media/autoplay_policy.cc b/third_party/blink/renderer/core/html/media/autoplay_policy.cc
+index 91db850dad5ee5f77cf51cda810e1f07fd291894..33c0dbfc5e12fbb4675a7c004b8e5cbd51e652e7 100644
+--- a/third_party/blink/renderer/core/html/media/autoplay_policy.cc
++++ b/third_party/blink/renderer/core/html/media/autoplay_policy.cc
+@@ -65,6 +65,10 @@ bool ComputeLockPendingUserGestureRequired(const Document& document) {
+ // static
+ AutoplayPolicy::Type AutoplayPolicy::GetAutoplayPolicyForDocument(
+     const Document& document) {
++  if (RuntimeEnabledFeatures::StainlessMediaOnClickEnabled()) {
++    return Type::kUserGestureRequired;
++  }
++
+   if (!document.GetSettings())
+     return Type::kNoUserGestureRequired;
+ 
+@@ -151,6 +155,9 @@ bool AutoplayPolicy::DocumentHasUserExceptionFlag(const Document& document) {
+ // static
+ bool AutoplayPolicy::DocumentShouldAutoplayMutedVideos(
+     const Document& document) {
++  if (RuntimeEnabledFeatures::StainlessMediaOnClickEnabled()) {
++    return false;
++  }
+   return ShouldBlockForInitialAutoplayRestriction(document) ||
+          GetAutoplayPolicyForDocument(document) !=
+              AutoplayPolicy::Type::kNoUserGestureRequired;
+diff --git a/third_party/blink/renderer/core/html/media/html_media_element.cc b/third_party/blink/renderer/core/html/media/html_media_element.cc
+index 504c6b84767b24f6d661e4ac72493a0fbc06211d..59dce52ef05fd8f7927b0b0235c6df525a66a805 100644
+--- a/third_party/blink/renderer/core/html/media/html_media_element.cc
++++ b/third_party/blink/renderer/core/html/media/html_media_element.cc
+@@ -1660,7 +1660,9 @@ void HTMLMediaElement::LoadResource(const WebMediaPlayerSource& source,
+     // Conditionally defer the load if effective preload is 'none'.
+     // Skip this optional deferral for MediaStream sources or any blob URL,
+     // including MediaSource blob URLs.
+-    if (!source.IsMediaStream() && !url.ProtocolIs("blob") &&
++    if (!source.IsMediaStream() &&
++        (!url.ProtocolIs("blob") ||
++         RuntimeEnabledFeatures::StainlessMediaOnClickEnabled()) &&
+         EffectivePreloadType() == WebMediaPlayer::kPreloadNone) {
+       DVLOG(3) << "loadResource(" << *this
+                << ") : Delaying load because preload == 'none'";
+@@ -3225,6 +3227,11 @@ String HTMLMediaElement::EffectivePreload() const {
+ }
+ 
+ WebMediaPlayer::Preload HTMLMediaElement::EffectivePreloadType() const {
++  if (RuntimeEnabledFeatures::StainlessMediaOnClickEnabled() &&
++      autoplay_policy_->IsGestureNeededForPlayback()) {
++    return WebMediaPlayer::kPreloadNone;
++  }
++
+   if (Autoplay() && !autoplay_policy_->IsGestureNeededForPlayback())
+     return WebMediaPlayer::kPreloadAuto;
+ 
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 95373b9755715bd2b49c1b6cd8cf4d3c73f71b01..98a59ede5f25b2311abf1779871ba1a1f0b8cda1 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -6964,6 +6964,11 @@
+       name: "StackingContextIsNotStacked",
+       status: "stable",
+     },
++    {
++      // Sound and video load and play only once the user starts them. Turned on
++      // in a Relay profile above the standard level.
++      name: "StainlessMediaOnClick",
++    },
+     {
+       // Turned off in a Relay profile, for what cannot use Tor.
+       name: "StainlessOutsideRelay",

@@ -13,8 +13,9 @@ refuses others such as `stainless://flags`. Preview.18 opens the vault only at `
 
 These are pages of Stainless itself: `stainless://search` ([Stainless Search](search-aggregator.md)),
 `stainless://vault` ([vault](vault.md)), `stainless://sync` ([sync](sync-server.md)),
-`stainless://vpn` ([VPN](vpn.md)) and `stainless://whats-new`
-([release notes](install-macos.md#whats-new)). The others come with Chromium. An address does not turn
+`stainless://vpn` ([VPN](vpn.md)), `stainless://whats-new`
+([release notes](install-macos.md#whats-new)) and, only in a Relay profile, `stainless://relay`
+([its settings](relay-profile.md#changing-the-settings)). The others come with Chromium. An address does not turn
 on a page that is off.
 
 Commands work too when you type them: `stainless://restart`, `stainless://quit` and the
@@ -144,7 +145,7 @@ the [release gates](phase-one.md#release-evidence) remain open.
 
 ## Look of the pages
 
-`stainless://search`, `stainless://vault`, `stainless://sync`, `stainless://vpn` and `stainless://whats-new` share one
+`stainless://search`, `stainless://vault`, `stainless://sync`, `stainless://vpn`, `stainless://relay` and `stainless://whats-new` share one
 stylesheet, `chrome/browser/stainless_pages/page_style.cc`: one sheet of glass over the steel and teal ribbons of the logo.
 `AddPageSource` serves it as `stainless.css`. A new page links that first and adds only what is special to it.
 

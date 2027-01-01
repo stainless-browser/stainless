@@ -4736,6 +4736,13 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
         &fixture,
         tls_port,
     )?;
+    relay::check_settings(
+        &driver,
+        app,
+        &temporary.path().join("relay-settings"),
+        &fixture,
+        tls_port,
+    )?;
     relay::check_tor_of_the_app(
         workspace,
         &driver,
