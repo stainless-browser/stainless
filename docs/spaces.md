@@ -1,6 +1,6 @@
 # Spaces
 
-*From preview.17. The button, icons and moving tabs to a space are in source, not in a preview yet.*
+*From preview.17. The button, icons and moving tabs to a space came with preview.20.*
 
 A space is a window with a name, such as Work or Travel. It keeps the tabs of one thing together, so you
 can switch between them instead of searching through windows.

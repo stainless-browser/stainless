@@ -1,6 +1,6 @@
 # Clean search results
 
-*In source, not in a preview yet.*
+*From preview.20.*
 
 Results pages of Google, DuckDuckGo, Bing and Ecosia open without ads, AI answers and
 suggestions, and a result opens without the search engine's tracking link. This is on for every

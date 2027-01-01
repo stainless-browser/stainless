@@ -60,10 +60,9 @@ wanted. So Stainless opens none of them:
   the address works only through Tor.
 - In the address bar, `name.onion` counts as an address, not as words to search for. Search suggestions never include it.
 
-This also holds if your own proxy is a Tor on this Mac. Until preview.19 that worked. Use Tor Browser
-for such pages. [Stainless Search](search-aggregator.md#search-through-tor) can still reach a SearXNG instance at an onion
-address through your own Tor. A profile that uses Tor for all pages is
-[planned](https://github.com/stainless-browser/stainless/issues/14).
+This also holds if your own proxy is a Tor on this Mac. Until preview.19 that worked. Use the [Relay profile](relay-profile.md),
+which is experimental, or Tor Browser for such pages. [Stainless Search](search-aggregator.md#search-through-tor) can still reach a SearXNG instance at an onion
+address through your own Tor.
 
 ## Not there yet
 

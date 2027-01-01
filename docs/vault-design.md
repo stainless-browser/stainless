@@ -1,6 +1,6 @@
 # Vault: design and threat model
 
-*Design reviewed on 25 December 2026. Steps 1 to 4 of the [order of work](#order-of-work) are in the source.
+*Design reviewed on 25 December 2026. In releases from preview.18.
 [Vault](vault.md) says how to use it.* It covers [#11](https://github.com/stainless-browser/stainless/issues/11)
 and follows the [maintainer's decisions](#decisions-from-the-review). The [order of work](#order-of-work) says
 what is built first.
@@ -307,7 +307,8 @@ N = 2^20 are refused.
 - **Breach checks:** the existing opt-in check can also run on unlocked items, and sends the same five characters
   of a hash. The browser process loads the lists, and the worker compares them.
 - **Sync (#12):** each Mac keeps its own vault and keys. Items are encrypted with a separate shared key that only the
-  vaults you let in have. The [sync design](sync-design.md#the-vault) describes it. Not in the source yet.
+  vaults you let in have. The [sync design](sync-design.md#the-vault) describes it. In releases from
+  preview.19, as an experiment.
 - **Agents (#21):** will get handles with a purpose, an origin and an expiry. `reveal`, `copy` and `export` do not
   exist on their interface. A value that is filled into a page can be read by whoever controls that page, so
   an agent must not be able to read a page that the vault filled for it. That rule belongs to #21 and is a
