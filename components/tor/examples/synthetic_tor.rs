@@ -16,6 +16,9 @@ const COOKIE: [u8; 32] = [0x5a; 32];
 
 fn main() -> Result<()> {
     if std::env::args().next().unwrap().ends_with("/lyrebird") {
+        if std::env::var("TOR_PT_CLIENT_TRANSPORTS").is_ok_and(|kinds| kinds == "meek_lite") {
+            return hide_request();
+        }
         let folder = std::env::var("TOR_PT_STATE_LOCATION").unwrap();
         return fs::write(folder + "/transport", allowed().join("\n"));
     }
@@ -66,6 +69,35 @@ fn main() -> Result<()> {
     let followed = follow(control.accept()?.0, data);
     fs::write(data.join("ended"), "")?;
     followed
+}
+
+/// Passes connections on to the server of the test, whose address is next to this program, and tells it
+/// first what the sandbox allows.
+fn hide_request() -> Result<()> {
+    let program = std::env::current_exe()?;
+    let server = fs::read_to_string(program.with_file_name("service"))?;
+    let (report, server) = server.split_once(' ').unwrap();
+    let state = std::env::var("TOR_PT_STATE_LOCATION").unwrap();
+    assert!(fs::write(state + "/file", "").is_ok());
+    TcpStream::connect(report)?.write_all(allowed().join("\n").as_bytes())?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    println!(
+        "VERSION 1\nCMETHOD meek_lite socks5 {}\nCMETHODS DONE",
+        listener.local_addr()?
+    );
+    let server = server.to_owned();
+    spawn(move || {
+        for client in listener.incoming().map_while(Result::ok) {
+            let server = TcpStream::connect(&server).unwrap();
+            let (mut from, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            spawn(move || copy(&mut from, &mut to));
+            spawn(move || copy(&mut &server, &mut &client));
+        }
+    });
+    // As the real one does.
+    stdin().read_to_end(&mut Vec::new())?;
+    println!("STATUS TYPE=end");
+    Ok(())
 }
 
 fn follow(mut control: UnixStream, data: &Path) -> Result<()> {

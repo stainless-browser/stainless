@@ -227,8 +227,9 @@ Open for the current source:
   the [WireGuard server from the docs](vpn-server.md), in Docker on the same Mac, also with a restart of the server. The smoke
   runs a WireGuard server on the same Mac. It covers pages, Incognito, WebRTC, a server that stops answering, a program
   that ends, and a restart. Two profiles at the same time are tested only without windows.
-- The [Relay profile](relay-profile.md) on the real Tor network, with a person: start, a site, an onion site, DuckDuckGo's onion
-  address, a new circuit, a new identity and each kind of bridge. In real windows: the notice, the button and its menu, a new
+- The [Relay profile](relay-profile.md) on the real Tor network, for what the trial on 2026-12-31 left out: a new circuit, a new identity,
+  each level and kind of bridge, and asking the Tor Project for bridges, where the tests use stand-ins. That trial, without windows,
+  opened a site, an onion site and DuckDuckGo's onion address. In real windows: the notice, the button and its menu, a new
   security level, which the smoke saves and then starts by itself, the violet color, the questions
   before a download or another app, the reminder before signing in, moving a window to another display, a display with one pixel
   per point, and VoiceOver. Its values on two different Macs, the same fonts from macOS 13 to 26, and fonts that the user installed.

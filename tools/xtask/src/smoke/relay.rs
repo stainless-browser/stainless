@@ -625,7 +625,14 @@ fn settings_page(driver: &Driver, session: &str, change: &Value) -> Result<Value
                         find('bridges').value = change.bridges;
                         find('bridges').dispatchEvent(new Event('input', {bubbles: true}));
                     }
-                    if (Object.keys(change).length) {
+                    if (change.country !== undefined) {
+                        find('country').value = change.country;
+                        find('ask').click();
+                        await until(() => !find('ask').disabled);
+                        before.push(find('answer').textContent,
+                            [...find('suggestion').options].map(option => option.text));
+                    }
+                    if (Object.keys(change).length && !find('save').disabled) {
                         find('save').click();
                         await until(() => find('status').textContent);
                     }
@@ -760,7 +767,82 @@ pub(super) fn check_tor_of_the_app(
         !data.join("bridges").exists() && helpers(session.browser_pid)?.is_empty(),
         "Tor started without its bridges"
     );
-    session.close()
+    session.close()?;
+    check_asking_for_bridges(driver, &copy, &profile, folder)
+}
+
+/// The stand-ins answer instead of the Tor Project, so nothing leaves this Mac.
+fn check_asking_for_bridges(
+    driver: &Driver,
+    app: &Path,
+    profile: &Path,
+    folder: &Path,
+) -> Result<()> {
+    let settings = profile.join("settings.json");
+    let data = profile.join("Tor");
+    let ask = json!({"tor": "asked", "country": "de"});
+    std::fs::remove_file(&settings)?;
+    // What hides the request does not start here, because it does not know a server.
+    let session = driver.start_session(app, profile, folder, BrowserMode::Relay(None))?;
+    let page = settings_page(driver, &session, &ask)?;
+    ensure!(
+        page[6]
+            .as_str()
+            .is_some_and(|text| text.contains("no usable answer"))
+            && page[7] == json!([])
+            && page[8] == ""
+            && !settings.exists(),
+        "The page does not say that there are no bridges: {page}"
+    );
+    session.close()?;
+    wait_for_end_of_tor(&data)?;
+
+    let helper = app.join("Contents/Helpers/stainless-tor");
+    let real = helper.with_extension("real");
+    std::fs::rename(&helper, &real)?;
+    let bridge = format!("obfs4 192.0.2.7:443 {} cert=suggested", "0B".repeat(20));
+    let answer = json!({"event": "bridges", "needed": true, "suggestions": [
+        {"kind": "snowflake", "public": true, "bridges": ["192.0.2.8:443"]},
+        {"kind": "obfs4", "public": false, "bridges": [bridge]},
+    ]});
+    // The second one is not chosen, so it must not be saved.
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\nread -r line\ncase \"$line\" in\n*'\"country\":\"de\"'*) echo '{answer}' ;;\nesac\n"
+        ),
+    )?;
+    std::fs::set_permissions(&helper, std::fs::metadata(&real)?.permissions())?;
+    let session = driver.start_session(app, profile, folder, BrowserMode::Relay(None))?;
+    let page = settings_page(driver, &session, &ask)?;
+    ensure!(
+        page[6]
+            .as_str()
+            .is_some_and(|text| text.contains("for your country"))
+            && page[7] == json!(["Snowflake: 1 public", "obfs4: 1 private"])
+            && page[8] == "Saved.",
+        "The page did not save a suggestion: {page}"
+    );
+    let text = std::fs::read_to_string(&settings)?;
+    ensure!(
+        text.contains("given_bridges") && !text.contains("192.0.2."),
+        "The suggestion is not encrypted: {text}"
+    );
+    session.close()?;
+
+    std::fs::rename(&real, &helper)?;
+    let session = driver.start_session(app, profile, folder, BrowserMode::Relay(None))?;
+    Page {
+        driver,
+        session: &session,
+    }
+    .wait_for(&format!("https://{SITE}/"))?;
+    ensure!(
+        std::fs::read_to_string(data.join("bridges"))? == "UseBridges 1\nBridge 192.0.2.8:443\n",
+        "Tor does not use the suggested bridge"
+    );
+    session.close()?;
+    wait_for_end_of_tor(&data)
 }
 
 fn wait_for_end_of_tor(data: &Path) -> Result<()> {

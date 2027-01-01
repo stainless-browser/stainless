@@ -4,22 +4,36 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use stainless_local_proxy::helper::{self, MIN_PASSWORD, USER, closed, say};
+use stainless_tor::ask::{self, Ask};
 use stainless_tor::bridges::Bridges;
 use stainless_tor::own::{self, OwnTor};
 use stainless_tor::{Address, Password, State, Tor, sandbox, serve};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::BufReader;
+use std::time::Duration;
+use tokio::io::{BufReader, Stdin};
 use tokio::net::TcpListener;
+use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 const MAX_REQUEST: usize = 128 * 1024;
+const ASK_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Request {
+    /// For bridges, instead of connecting to Tor.
+    Ask {
+        ask: Ask,
+    },
+    Connect(Connect),
+}
 
 /// Has no `Debug`, so that the password does not end up in a log.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+struct Connect {
     /// Where a Tor on this computer takes SOCKS connections. Without it, the helper starts one.
     socks: Option<SocketAddr>,
     tor: Option<Program>,
@@ -54,21 +68,35 @@ enum Event {
 
 fn main() {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    if let Some((first, paths)) = arguments.split_first()
-        && first == own::BECOME
-    {
-        eprintln!("Stainless Tor: {:#}", own::become_tor(paths));
+    if let Some((first, paths)) = arguments.split_first() {
+        let error = match first.to_str() {
+            Some(own::BECOME) => own::become_tor(paths),
+            Some(ask::BECOME) => ask::become_transport(paths),
+            _ => anyhow::anyhow!("The argument is not known"),
+        };
+        eprintln!("Stainless Tor: {error:#}");
         std::process::exit(1);
     }
     helper::main("Stainless Tor", run());
 }
 
 async fn run() -> Result<()> {
+    let mut input = BufReader::new(tokio::io::stdin());
+    match helper::read_request(&mut input, MAX_REQUEST).await? {
+        Request::Ask { ask } => tokio::select! {
+            answer = timeout(ASK_TIMEOUT, ask::ask(&ask)) => {
+                say(&answer.context("The service did not answer in time")??)
+            }
+            () = closed(&mut input) => Ok(()),
+        },
+        Request::Connect(request) => connect(request, input).await,
+    }
+}
+
+async fn connect(request: Connect, mut input: BufReader<Stdin>) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("The proxy cannot listen")?;
-    let mut input = BufReader::new(tokio::io::stdin());
-    let request: Request = helper::read_request(&mut input, MAX_REQUEST).await?;
     ensure!(
         request.password.len() >= MIN_PASSWORD,
         "The password is too short"

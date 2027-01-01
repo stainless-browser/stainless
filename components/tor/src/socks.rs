@@ -40,8 +40,18 @@ pub(crate) async fn connect(
     host: &str,
     port: u16,
 ) -> Result<(), Error> {
-    log_in(tor, isolation).await?;
-    ask(tor, CONNECT, host, port).await.map(drop)
+    open(tor, ISOLATION, isolation.as_bytes(), host, port).await
+}
+
+pub(crate) async fn open(
+    server: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    user: &[u8],
+    password: &[u8],
+    host: &str,
+    port: u16,
+) -> Result<(), Error> {
+    log_in_as(server, user, password).await?;
+    ask(server, CONNECT, host, port).await.map(drop)
 }
 
 /// Whether this is Tor: it can look up names, and gives an address back unchanged. It needs no
@@ -61,6 +71,14 @@ pub(crate) async fn log_in(
     tor: &mut (impl AsyncRead + AsyncWrite + Unpin),
     isolation: &str,
 ) -> Result<(), Error> {
+    log_in_as(tor, ISOLATION, isolation.as_bytes()).await
+}
+
+async fn log_in_as(
+    tor: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    user: &[u8],
+    password: &[u8],
+) -> Result<(), Error> {
     tor.write_all(&[VERSION, 1, WITH_PASSWORD]).await?;
     let mut answer = [0; 2];
     tor.read_exact(&mut answer).await?;
@@ -68,7 +86,7 @@ pub(crate) async fn log_in(
         return Err(Error::NotTor);
     }
     let mut request = vec![PASSWORD_VERSION];
-    for part in [ISOLATION, isolation.as_bytes()] {
+    for part in [user, password] {
         request.push(u8::try_from(part.len()).map_err(|_| Error::NotTor)?);
         request.extend_from_slice(part);
     }
