@@ -1,10 +1,12 @@
 //! Tor as a program of our own: starts it, and follows it through its control socket.
 //! <https://spec.torproject.org/control-spec/>
 
+use crate::bridges::{Access, Bridges};
 use crate::{Address, sandbox};
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ use tokio::time::{Instant, sleep, timeout};
 
 /// The first argument of the helper when it is to become Tor, after it went into the sandbox.
 pub const BECOME: &str = "--become-tor";
+/// The last argument then, if the input has bridges.
+const CONFIGURED: &str = "--configured";
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_millis(20);
 const MAX_LINE: usize = 64 * 1024;
@@ -40,12 +44,16 @@ pub struct OwnTor {
 }
 
 impl OwnTor {
-    /// `data` is where Tor remembers its first relay. It writes no sites there.
-    pub async fn start(program: &Path, data: &Path) -> Result<Self> {
+    /// `data` is where Tor remembers its first relay, which can be a bridge. It writes no sites there.
+    pub async fn start(program: &Path, data: &Path, bridges: Option<&Bridges>) -> Result<Self> {
         ensure!(
             program.is_absolute() && data.is_absolute(),
             "The paths of Tor are not complete"
         );
+        let configuration = bridges.map(Bridges::configure).transpose()?;
+        let access = configuration
+            .as_ref()
+            .map_or(Access::Relays, |(_, access)| *access);
         // The sandbox compares real paths.
         let program = program.canonicalize().context("Tor is missing")?;
         let data = data
@@ -59,12 +67,22 @@ impl OwnTor {
         let mut child = Command::new(std::env::current_exe()?)
             .arg(BECOME)
             .args([program.as_path(), data.as_path(), sockets.path()])
+            .arg(access.name())
+            .args(configuration.as_ref().map(|_| CONFIGURED))
             .env_clear()
             .current_dir("/")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .context("Tor did not start")?;
+        // Other users of the Mac can see the arguments of a program, but not this. It fits in the
+        // pipe, and Tor reads to its end.
+        let mut input = child.stdin.take().context("Tor takes no configuration")?;
+        if let Some((text, _)) = &configuration {
+            // If Tor has ended, the next step says so.
+            let _ = input.write_all(text.as_bytes());
+        }
+        drop(input);
         let control = match timeout(START_TIMEOUT, control(&mut child, sockets.path())).await {
             Ok(Ok(control)) => control,
             result => {
@@ -112,21 +130,31 @@ impl OwnTor {
 
 /// Does not return, except with the reason why it could not.
 pub fn become_tor(arguments: &[OsString]) -> anyhow::Error {
-    let [program, data, sockets] = arguments else {
-        return anyhow::anyhow!("Tor needs three paths");
+    let [program, data, sockets, access, configured @ ..] = arguments else {
+        return anyhow::anyhow!("Tor needs three paths and an access");
     };
+    let Some(access) = access.to_str().and_then(Access::from_name) else {
+        return anyhow::anyhow!("Tor got an unknown access");
+    };
+    let is_configured = configured.first().is_some_and(|word| word == CONFIGURED);
     let [program, data, sockets] = [program, data, sockets].map(Path::new);
-    if let Err(error) = sandbox::enter_for_tor(program, data, sockets) {
+    if let Err(error) = sandbox::enter_for_tor(program, data, sockets, access) {
         return anyhow::Error::new(error).context("The sandbox of Tor did not start");
     }
+    let Some(folder) = program.parent() else {
+        return anyhow::anyhow!("Tor has no folder");
+    };
+    let owner = std::os::unix::process::parent_id();
     let error = Command::new(program)
-        .args(options(data, sockets, std::os::unix::process::parent_id()))
+        .args(options(data, sockets, owner, is_configured))
+        .current_dir(folder)
         .exec();
     anyhow::Error::new(error).context("Tor did not start")
 }
 
-/// Nothing comes from a configuration file. The log goes to the browser's, without names of sites.
-fn options(data: &Path, sockets: &Path, owner: u32) -> Vec<OsString> {
+/// Nothing comes from a configuration file. Only bridges come from the input. The log goes to the
+/// browser's, without names of sites. With bridges there is none, because it has them in it.
+fn options(data: &Path, sockets: &Path, owner: u32, is_configured: bool) -> Vec<OsString> {
     let socket = |path: PathBuf| {
         let mut option = OsString::from("unix:");
         option.push(path);
@@ -134,7 +162,7 @@ fn options(data: &Path, sockets: &Path, owner: u32) -> Vec<OsString> {
     };
     let mut options: Vec<OsString> = [
         "-f",
-        "/dev/null",
+        if is_configured { "-" } else { "/dev/null" },
         "--defaults-torrc",
         "/dev/null",
         "--ignore-missing-torrc",
@@ -147,7 +175,15 @@ fn options(data: &Path, sockets: &Path, owner: u32) -> Vec<OsString> {
         ("CookieAuthentication", "1".into()),
         ("CookieAuthFile", cookie(sockets).into()),
         ("DataDirectory", data.into()),
-        ("Log", "warn stderr".into()),
+        (
+            "Log",
+            if is_configured {
+                "err file /dev/null"
+            } else {
+                "warn stderr"
+            }
+            .into(),
+        ),
         ("SafeLogging", "1".into()),
         ("ClientOnly", "1".into()),
         ("AvoidDiskWrites", "1".into()),

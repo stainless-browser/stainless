@@ -16,7 +16,16 @@ use std::time::Duration;
 const PIN: &str = "components/tor/bundle.json";
 const FOLDER: &str = "Contents/Helpers/Tor";
 const NOTICES: &str = "TOR-NOTICES.txt";
-const PROGRAMS: [&str; 2] = ["libevent-2.1.7.dylib", "tor"];
+/// Their names in the app, and where they are in the archive.
+const PROGRAMS: [(&str, &str); 3] = [
+    ("libevent-2.1.7.dylib", "tor/libevent-2.1.7.dylib"),
+    ("lyrebird", "tor/pluggable_transports/lyrebird"),
+    ("tor", "tor/tor"),
+];
+/// The bridges that the Tor Project gives to everyone.
+const BRIDGES: &str = "tor/pluggable_transports/pt_config.json";
+/// Nothing but programs can be in the folder for them, or the app cannot be signed.
+const APP_BRIDGES: &str = "Contents/Resources/tor-bridges.json";
 const GPL: &str = "components/tor/licenses/gpl-3.0.txt";
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
 
@@ -27,8 +36,18 @@ pub(super) struct Bundle {
     version: String,
     url: String,
     sha256: String,
-    /// Of everything in the programs.
+    /// Hides what Tor sends. All of its licenses are permissive, so a release has no source of it.
+    transport: Transport,
+    /// Of everything else in the programs.
     sources: Vec<Source>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Transport {
+    name: String,
+    version: String,
+    license: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -84,9 +103,10 @@ impl Bundle {
             text += &format!("  {} (from {})\n", source.file(), source.url);
         }
         text + &format!(
-            "\nThe Tor Project builds it with https://gitlab.torproject.org/tpo/applications/tor-browser-build\n\
+            "\nFor bridges, it also contains the program {} {} of the Tor Project ({}).\n\
+             The Tor Project builds both with https://gitlab.torproject.org/tpo/applications/tor-browser-build\n\
              (version {}).\n\n",
-            self.version
+            self.transport.name, self.transport.version, self.transport.license, self.version
         )
     }
 }
@@ -128,13 +148,13 @@ fn fetch(cache: &Path, url: &str, sha: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Puts Tor and its licenses into the app. The bridges and the map of countries stay out until
-/// something uses them.
+/// Puts Tor, its bridges and its licenses into the app. The map of countries and the other program for
+/// bridges stay out until something uses them.
 pub(super) fn stage(workspace: &Workspace, app: &Path) -> Result<()> {
     let bundle = Bundle::load(&workspace.root)?;
     let archive = fetch(&workspace.cache, &bundle.url, &bundle.sha256)?;
     let folder = app.join(FOLDER);
-    let licenses = unpack(&archive, &folder)?;
+    let licenses = unpack(&archive, &folder, &app.join(APP_BRIDGES))?;
     let gpl = fs::read_to_string(workspace.root.join(GPL))?;
     fs::write(
         app.join("Contents/Resources").join(NOTICES),
@@ -144,11 +164,18 @@ pub(super) fn stage(workspace: &Workspace, app: &Path) -> Result<()> {
         ),
     )?;
     // The signatures in the archive are not valid, and macOS runs no program without one.
-    for name in PROGRAMS {
+    for (name, _) in PROGRAMS {
         run(Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-", "--timestamp=none"])
             .arg(folder.join(name)))?;
     }
+    let transport = &bundle.transport;
+    let version = output(Command::new(folder.join(&transport.name)).arg("--version"))?;
+    ensure!(
+        version.trim() == format!("{} {}", transport.name, transport.version),
+        "{PIN} names another version of {} than the program: {version}",
+        transport.name
+    );
     let version = output(Command::new(folder.join("tor")).arg("--version"))?;
     for (name, before, after) in [
         ("tor", "Tor version ", " ("),
@@ -176,15 +203,16 @@ pub(super) fn add_sources(workspace: &Workspace, release: &Path) -> Result<()> {
 }
 
 /// Returns the licenses.
-fn unpack(archive: &Path, folder: &Path) -> Result<String> {
+fn unpack(archive: &Path, folder: &Path, bridges: &Path) -> Result<String> {
     let work = tempfile::tempdir()?;
-    let names = ["tor", "openssl", "libevent"];
+    let names = ["tor", "openssl", "libevent", "lyrebird"];
     run(Command::new("/usr/bin/tar")
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
         .arg(work.path())
-        .args(PROGRAMS.map(|name| format!("tor/{name}")))
+        .args(PROGRAMS.map(|(_, path)| path))
+        .arg(BRIDGES)
         .args(names.map(|name| format!("docs/{name}.txt"))))?;
     let mut licenses = String::new();
     for name in names {
@@ -193,9 +221,10 @@ fn unpack(archive: &Path, folder: &Path) -> Result<String> {
         licenses += &format!("===== {name} =====\n\n{license}\n");
     }
     fs::create_dir_all(folder)?;
-    for name in PROGRAMS {
-        fs::copy(work.path().join("tor").join(name), folder.join(name))?;
+    for (name, path) in PROGRAMS {
+        fs::copy(work.path().join(path), folder.join(name))?;
     }
+    fs::copy(work.path().join(BRIDGES), bridges)?;
     Ok(licenses)
 }
 
@@ -252,11 +281,14 @@ mod tests {
         for file in [
             "tor/tor",
             "tor/libevent-2.1.7.dylib",
+            "tor/pluggable_transports/lyrebird",
             "tor/pluggable_transports/other",
+            BRIDGES,
             "data/geoip",
             "docs/tor.txt",
             "docs/openssl.txt",
             "docs/libevent.txt",
+            "docs/lyrebird.txt",
         ] {
             let path = source.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -274,8 +306,13 @@ mod tests {
         };
         pack();
         let folder = root.path().join("app/Tor");
-        let licenses = unpack(&archive, &folder).unwrap();
-        for name in ["tor", "openssl", "libevent"] {
+        let bridges = root.path().join("bridges.json");
+        let licenses = unpack(&archive, &folder, &bridges).unwrap();
+        assert_eq!(
+            fs::read_to_string(&bridges).unwrap(),
+            format!("synthetic {BRIDGES}")
+        );
+        for name in ["tor", "openssl", "libevent", "lyrebird"] {
             assert!(licenses.contains(&format!("synthetic docs/{name}.txt")));
         }
         let mut names: Vec<_> = fs::read_dir(&folder)
@@ -283,11 +320,11 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, PROGRAMS);
+        assert_eq!(names, PROGRAMS.map(|(name, _)| name));
 
         fs::write(source.join("docs/openssl.txt"), "").unwrap();
         pack();
-        assert!(unpack(&archive, &folder).is_err());
+        assert!(unpack(&archive, &folder, &bridges).is_err());
     }
 
     /// Downloads the pinned archives into the build cache.
@@ -310,6 +347,7 @@ mod tests {
         let bundle = Bundle::load(&root()).unwrap();
         let notice = bundle.notice();
         assert!(notice.contains("General Public License, version 3"));
+        assert!(notice.contains(&bundle.transport.name));
         for source in &bundle.sources {
             assert!(notice.contains(&source.file()) && notice.contains(&source.url));
         }

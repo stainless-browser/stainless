@@ -219,6 +219,20 @@ fn tor(build: &Value) -> Result<Vec<Component>> {
         let license = text(&source["license"], name)?;
         components.push(component(name, source, Some(license))?);
     }
+    // Comes in the archive, and its source is not in a release.
+    if let Some(transport) = bundle.get("transport") {
+        let name = text(&transport["name"], "the program for bridges")?;
+        components.push(Component {
+            kind: Kind::Tor,
+            name: name.into(),
+            version: text(&transport["version"], name)?.into(),
+            location: None,
+            sha256: None,
+            license: Some(text(&transport["license"], name)?.into()),
+            purl: None,
+            shipped: true,
+        });
+    }
     Ok(components)
 }
 
@@ -632,6 +646,7 @@ mod tests {
                     "name": "tor", "version": "0.0.8", "license": "GPL-3.0-only",
                     "url": "https://tor.invalid/tor-0.0.8.tar.gz", "sha256": "9".repeat(64),
                 }],
+                "transport": {"name": "lyrebird", "version": "0.0.9", "license": "BSD-2-Clause"},
             },
             "resolved_dependencies": format!(
                 "src: https://chromium.invalid/src.git@{}\n\
@@ -733,6 +748,7 @@ mod tests {
                 true,
             ),
             ("tor", "0.0.8".into(), Some("9".repeat(64)), true),
+            ("lyrebird", "0.0.9".into(), None, true),
         ];
         let packages = spdx["packages"].as_array().unwrap();
         let listed = cyclonedx["components"].as_array().unwrap();

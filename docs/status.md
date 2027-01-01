@@ -228,11 +228,11 @@ Open for the current source:
   runs a WireGuard server on the same Mac. It covers pages, Incognito, WebRTC, a server that stops answering, a program
   that ends, and a restart. Two profiles at the same time are tested only without windows.
 - The [Relay profile](relay-profile.md) on the real Tor network, with a person: start, a site, an onion site, DuckDuckGo's onion
-  address, a new circuit and a new identity. In real windows: the notice, the button and its menu, a new
+  address, a new circuit, a new identity and each kind of bridge. In real windows: the notice, the button and its menu, a new
   security level, which the smoke saves and then starts by itself, the violet color, the questions
   before a download or another app, the reminder before signing in, moving a window to another display, a display with one pixel
   per point, and VoiceOver. Its values on two different Macs, the same fonts from macOS 13 to 26, and fonts that the user installed.
-  The smoke uses a stand-in for the Tor network and watches every connection of the browser.
+  On 2027-01-01, the real Tor and `lyrebird` reached an obfs4 bridge that ran on the same Mac. The smoke uses a stand-in for the Tor network and watches every connection of the browser.
 - That WebRTC calls stay inside the proxy. A test covers the setting, not a call.
 - Firewall rules with a real call, a WebTransport server, a WebSocket or an extension. The smoke covers
   pages, requests of pages and whether a call finds addresses.

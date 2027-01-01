@@ -1,7 +1,7 @@
 # Browsing through Tor: design
 
 *Design from 31 December 2026, [reviewed](#decisions-from-the-review) the same day. Steps 1 to 6 are built, as the experimental
-[Relay profile](relay-profile.md). Bridges are not.* It covers
+[Relay profile](relay-profile.md). Step 3 of the [bridges](#bridges) is not.* It covers
 [#14](https://github.com/stainless-browser/stainless/issues/14): a mode that sends everything through the Tor network
 and also hides who you are, as far as a browser can.
 
@@ -240,13 +240,20 @@ called "Relay profile", described as "uses the Tor network", with a notice that 
 
 Where Tor is blocked, a bridge is a way in that is not public. Three steps:
 
-1. Paste a bridge that you were given.
-2. Pick a kind that comes with Tor: obfs4, Snowflake or WebTunnel.
+1. Paste a bridge that you were given (done): plain, obfs4, WebTunnel or Snowflake.
+2. Pick a kind that comes with Tor (done): obfs4 or Snowflake. Tor comes with no WebTunnel bridges.
 3. Ask the Tor Project's service for a bridge that works in your country. It has no published rules for other apps, so
    we ask first.
 
 Whoever runs a bridge sees your address and that you use Tor, not the sites. The page says this before one is used. Bridges are secrets:
 encrypted on disk, never in logs, exports or sync.
+
+- The Tor Project's `lyrebird` hides what Tor sends. It is in the Tor Expert Bundle too, and runs in the sandbox of Tor, which opens
+  only as far as the chosen bridges need: starting that program, then name lookups for WebTunnel, then UDP for Snowflake.
+- The helper checks the form of each bridge, because they become lines in the configuration of Tor. Tor gets them through its
+  standard input, not as arguments, which other programs could read. Its log is off, because errors name bridges.
+- Tor writes its bridges into its data folder. With bridges, that folder is on the RAM disk of the profile.
+- The browser encrypts them with its key in the Keychain. If that fails, Tor does not start.
 
 ## Compared with the issue
 
@@ -290,9 +297,8 @@ Each step is a change of its own and useful or harmless alone.
 3. **Closed profile** (done): its own process, with every row of [no way around it](#no-way-around-it) closed.
 4. **The same for everyone** (done): every row of [the table](#the-same-for-everyone) with its test.
 5. **Tor in the app** (done): pin, signature check, sandbox, SBOM, state.
-6. **Opening it** (done): the menu entry, the sign, the notice, new circuit, new identity. Marked as experimental. An own Tor
-   has no setting yet.
-7. **Levels**, then **bridges**, pasted ones first.
+6. **Opening it** (done): the menu entry, the sign, the notice, new circuit, new identity. Marked as experimental.
+7. **Levels**, an own Tor and **bridges** (done). Asking the Tor Project for a bridge is open.
 
 A part of step 3 or 4 that cannot be closed stops step 6. It is not released with a gap that is only written down.
 
