@@ -336,6 +336,58 @@ fn starts_a_tor_of_its_own_in_a_sandbox() {
 }
 
 #[test]
+fn bridges_get_only_what_they_need() {
+    const PRINT: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+    let server = Server::start(Kind::Tor, &[]).unwrap();
+    let app = tempfile::tempdir().unwrap();
+    for name in ["tor", "lyrebird"] {
+        std::fs::copy(program(), app.path().join(name)).unwrap();
+    }
+    for (bridge, allowed) in [
+        (format!("192.0.2.1:443 {PRINT}"), None),
+        (
+            format!("obfs4 192.0.2.1:443 {PRINT} cert=a"),
+            Some("listen"),
+        ),
+        (
+            format!("webtunnel 192.0.2.1:443 {PRINT} url=https://site.example/"),
+            Some("listen\nlook up a name"),
+        ),
+        (
+            format!("snowflake 192.0.2.1:443 {PRINT} ice=stun:site.example:3478"),
+            Some("listen\nlook up a name\nUDP"),
+        ),
+    ] {
+        let data = data(server.address, "recommended");
+        let request = json!({
+            "password": PASSWORD,
+            "tor": {
+                "program": app.path().join("tor"),
+                "data": data.path(),
+                "bridges": {"given": [bridge]},
+            },
+        });
+        let mut helper = Helper::listening(&format!("{request}\n"));
+        let read = |name: &str| std::fs::read_to_string(data.path().join(name));
+        let arguments = Command::new("/bin/ps")
+            .args(["-axww", "-o", "args="])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&arguments.stdout).contains(&bridge));
+        assert!(
+            read("bridges")
+                .unwrap()
+                .starts_with(&format!("UseBridges 1\nBridge {bridge}\n"))
+        );
+        // It has the same sandbox as the program that Tor starts, which can start no other.
+        assert_eq!(read("transport").ok().as_deref(), allowed, "{bridge}");
+        assert_eq!(read("allowed").unwrap(), allowed.unwrap_or_default());
+        drop(helper.input.take());
+        assert_eq!(helper.wait(), (0, String::new()));
+    }
+}
+
+#[test]
 fn tor_ends_when_the_helper_is_killed() {
     let server = Server::start(Kind::Tor, &[]).unwrap();
     let data = data(server.address, "recommended");
@@ -386,6 +438,10 @@ fn refuses_requests_that_are_not_valid_without_quoting_them() {
         format!(
             "{}\n",
             json!({"password": secret, "tor": {"program": "tor", "data": "/"}})
+        ),
+        format!(
+            "{}\n",
+            json!({"password": PASSWORD, "tor": {"program": program(), "data": "/tmp", "bridges": {"given": [secret]}}})
         ),
         format!(
             "{}\n",

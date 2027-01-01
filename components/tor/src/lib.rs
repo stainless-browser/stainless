@@ -3,6 +3,7 @@
 //! [`Tor`] opens them, each website on circuits of its own. The browser uses it as a proxy on this
 //! computer. Nothing here looks up a name or contacts anything except Tor.
 
+pub mod bridges;
 pub mod own;
 pub mod sandbox;
 mod socks;

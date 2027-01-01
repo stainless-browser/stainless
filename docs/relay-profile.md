@@ -44,6 +44,26 @@ A level counts for the whole profile.
 
 In Safer, the page in the address bar decides. An onion page without HTTPS can still load scripts from other sites without HTTPS.
 
+## Bridges
+
+Without a bridge, your network can see that you use Tor, and some networks block it. A bridge is another way in. Choose one in the
+Relay settings:
+
+| Choice | What it is |
+| --- | --- |
+| Public bridges (obfs4) | Come with Tor and make it look like random data. Their addresses are public, so some networks block them |
+| Snowflake | Goes through the browsers of volunteers and looks like a video call. Slower, but hard to block |
+| Bridges that I was given | obfs4, WebTunnel, Snowflake or plain ones, one in each line, for example from [bridges.torproject.org](https://bridges.torproject.org/). Nobody else should get them, or they are blocked too |
+
+**Whoever runs the bridge sees your address and that you use Tor**, but not which websites you visit. A bridge makes Tor harder to
+notice, not impossible.
+
+Bridges that you enter are encrypted on your Mac, and the page shows only how many there are. If they cannot be read, nothing
+connects: Tor without them would show your network what you wanted to hide. Erasing the browser's item in the macOS Keychain has
+this effect. Enter the bridges again then.
+
+With a bridge, Tor's own folder is on the RAM disk too, because Tor writes its bridges there. So each start takes longer.
+
 ## Your own Tor
 
 Stainless has the Tor Project's program in it. If Tor already runs on your Mac, choose **My own Tor on this Mac** in the Relay
@@ -71,6 +91,6 @@ scripts are off, until you save them again on `stainless://relay`.
 ## What stays on your Mac
 
 The profile is on a RAM disk, like [Guest](profile-isolation.md#memory-only-guest). Closing its last window erases it. Three things
-stay: files that you saved, the Relay settings in `settings.json`, and Tor's own folder next to it at `~/Library/Application Support/Stainless Profiles/relay/tor`. It has Tor's
+stay: files that you saved, the Relay settings in `settings.json`, and, without a bridge, Tor's own folder next to it at `~/Library/Application Support/Stainless Profiles/relay/tor`. It has Tor's
 choice of its first computer and a list of the network, but no sites. It does show that you used a Relay profile, and roughly when.
 Without a Relay profile open, you can delete it. Tor then chooses anew, which is less safe if done often.

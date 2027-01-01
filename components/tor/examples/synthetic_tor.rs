@@ -1,11 +1,12 @@
 //! Stands in for the Tor program in tests: takes the same options and follows the control protocol
 //! as far as the helper uses it. The connections go to the server that the test runs, whose address is
-//! in the folder for data. It also writes there what its sandbox lets it do.
+//! in the folder for data. It also writes there what its sandbox lets it do, and its bridges. Under the
+//! name of the program that hides what Tor sends, it stands in for that one.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Result, Write, copy};
-use std::net::{Shutdown, TcpStream, UdpSocket};
+use std::io::{BufRead, BufReader, Read, Result, Write, copy, stdin};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::Command;
@@ -14,10 +15,19 @@ use std::thread::spawn;
 const COOKIE: [u8; 32] = [0x5a; 32];
 
 fn main() -> Result<()> {
+    if std::env::args().next().unwrap().ends_with("/lyrebird") {
+        let folder = std::env::var("TOR_PT_STATE_LOCATION").unwrap();
+        return fs::write(folder + "/transport", allowed().join("\n"));
+    }
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     let position = |name: &str| arguments.iter().position(|argument| argument == name);
-    for name in ["-f", "--defaults-torrc"] {
-        assert_eq!(arguments[position(name).unwrap() + 1], "/dev/null");
+    let value = |name: &str| arguments[position(name).unwrap() + 1].as_str();
+    assert_eq!(value("--defaults-torrc"), "/dev/null");
+    let mut bridges = String::new();
+    if value("-f") == "-" {
+        stdin().read_to_string(&mut bridges)?;
+    } else {
+        assert_eq!(value("-f"), "/dev/null");
     }
     let start = position("--ignore-missing-torrc").unwrap() + 1;
     let options: HashMap<_, _> = arguments[start..]
@@ -35,6 +45,13 @@ fn main() -> Result<()> {
         std::process::exit(3);
     }
     fs::write(data.join("allowed"), allowed().join("\n"))?;
+    fs::write(data.join("bridges"), &bridges)?;
+    if let Some((_, program)) = bridges.trim_end().split_once(" exec ") {
+        let status = Command::new(program)
+            .env("TOR_PT_STATE_LOCATION", data)
+            .status()?;
+        assert!(status.success());
+    }
     fs::write(options["CookieAuthFile"], COOKIE)?;
     let server = fs::read_to_string(data.join("server"))?;
     let socks = UnixListener::bind(socket("SocksPort"))?;
@@ -103,6 +120,7 @@ fn allowed() -> Vec<&'static str> {
         ("read a file", fs::read("/private/etc/hosts").is_ok()),
         ("list a folder", fs::read_dir("/Users").is_ok()),
         ("write a file", fs::write(outside, "").is_ok()),
+        ("listen", TcpListener::bind("127.0.0.1:0").is_ok()),
         (
             "look up a name",
             UnixStream::connect("/private/var/run/mDNSResponder").is_ok(),

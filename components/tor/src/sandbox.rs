@@ -1,6 +1,7 @@
 //! What the Tor helper and Tor itself may still do.
 
 use crate::Address;
+use crate::bridges::{Access, TRANSPORT_PROGRAM};
 use std::ffi::CString;
 use std::io::{Error, Result};
 use std::path::Path;
@@ -37,10 +38,32 @@ pub fn enter(tor: &Address) -> Result<()> {
     ))
 }
 
-/// For the process that becomes Tor. It reaches relays over TCP, looks up no names, and reads and
-/// writes only its own two folders.
-pub fn enter_for_tor(program: &Path, data: &Path, sockets: &Path) -> Result<()> {
+/// For the process that becomes Tor. It reaches relays over TCP, and reads and writes only its own two
+/// folders. It looks up no names, except for bridges that need it: what Tor starts for them is in the
+/// same sandbox.
+pub fn enter_for_tor(program: &Path, data: &Path, sockets: &Path, access: Access) -> Result<()> {
     let folder = program.parent().ok_or_else(|| Error::other("no folder"))?;
+    let mut bridges = String::new();
+    if access >= Access::Program {
+        bridges += &format!(
+            "(allow process-fork)
+(allow process-exec (literal {}))
+(allow network-bind network-inbound (local tcp \"localhost:*\"))
+",
+            quoted(&folder.join(TRANSPORT_PROGRAM))?
+        );
+    }
+    if access >= Access::Names {
+        // The second is for the certificates of websites.
+        bridges += "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))
+(allow mach-lookup (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.trustd\"))
+";
+    }
+    if access >= Access::Udp {
+        bridges += "(allow network-bind network-inbound (local udp))
+(allow network-outbound (remote udp))
+";
+    }
     start(format!(
         "(version 1)
 (deny default)
@@ -54,7 +77,7 @@ pub fn enter_for_tor(program: &Path, data: &Path, sockets: &Path) -> Result<()> 
 (allow network-outbound (remote tcp))
 (allow sysctl-read)
 (allow system-socket)
-",
+{bridges}",
         program = quoted(program)?,
         folder = quoted(folder)?,
         data = quoted(data)?,

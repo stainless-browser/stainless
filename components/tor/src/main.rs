@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use stainless_local_proxy::helper::{self, MIN_PASSWORD, USER, closed, say};
+use stainless_tor::bridges::Bridges;
 use stainless_tor::own::{self, OwnTor};
 use stainless_tor::{Address, Password, State, Tor, sandbox, serve};
 use std::net::SocketAddr;
@@ -13,7 +14,7 @@ use tokio::io::BufReader;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
-const MAX_REQUEST: usize = 8 * 1024;
+const MAX_REQUEST: usize = 128 * 1024;
 
 /// Has no `Debug`, so that the password does not end up in a log.
 #[derive(Deserialize)]
@@ -32,6 +33,7 @@ struct Program {
     program: PathBuf,
     /// Only for this profile and only for Tor.
     data: PathBuf,
+    bridges: Option<Bridges>,
 }
 
 #[derive(Serialize)]
@@ -80,7 +82,7 @@ async fn run() -> Result<()> {
             (Address::Port(socks), None)
         }
         (None, Some(tor)) => {
-            let own = OwnTor::start(&tor.program, &tor.data).await?;
+            let own = OwnTor::start(&tor.program, &tor.data, tor.bridges.as_ref()).await?;
             (own.address(), Some(own))
         }
         _ => bail!("The request has to name one Tor"),

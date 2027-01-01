@@ -1,0 +1,1122 @@
+diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_process_impl.cc
+index bbf50f310cba947746e11dc1924cb77506ba2f93..d20e9c2222c5f97d9961cc149d9e436ca5d3eadc 100644
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -1722,6 +1722,9 @@ void BrowserProcessImpl::PreMainMessageLoopRun() {
+       std::make_unique<os_crypt_async::OSCryptAsync>(std::move(providers));
+   // Stainless: from here on, the history is encrypted.
+   sqlite_encrypted_vfs::DatabaseKeyManager::Init(*os_crypt_async_);
++#if BUILDFLAG(IS_MAC)
++  system_network_context_manager()->SetStainlessRelayBridges();
++#endif
+ 
+   // Trigger async initialization of OSCrypt key providers.
+   os_crypt_async_->GetInstance(base::BindOnce(
+diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
+index 57e78302f7bedb523e26396da93f37d6156d39d8..f3c908ecd1079c5e960a7f9bbab89eec4ff5b2a2 100644
+--- a/chrome/browser/net/BUILD.gn
++++ b/chrome/browser/net/BUILD.gn
+@@ -286,10 +286,11 @@ source_set("impl") {
+   if (is_mac) {
+     sources += [ "chrome_mojo_proxy_resolver_mac.cc" ]
+     deps += [
++      "//chrome/browser/stainless_relay",
++      "//chrome/browser/stainless_relay:bridges",
+       "//chrome/browser/stainless_vault:client_certs",
+       "//chrome/browser/stainless_vault:core",
+       "//chrome/browser/stainless_vault:factory",
+-      "//chrome/browser/stainless_relay",
+       "//chrome/browser/stainless_vpn",
+     ]
+   }
+diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/browser/net/system_network_context_manager.cc
+index 10493277d8f958ef991989cdf2f266ce2a5ab8d6..380f19e2d92eab526b0bc641539e489055ad1f6d 100644
+--- a/chrome/browser/net/system_network_context_manager.cc
++++ b/chrome/browser/net/system_network_context_manager.cc
+@@ -54,6 +54,8 @@
+ #include "components/enterprise/encryption/cache/utils.h"
+ #include "components/net_log/net_export_file_writer.h"
+ #include "components/net_log/net_log_proxy_source.h"
++#include "components/os_crypt/async/browser/os_crypt_async.h"
++#include "components/os_crypt/async/common/encryptor.h"
+ #include "components/policy/core/common/policy_namespace.h"
+ #include "components/policy/core/common/policy_service.h"
+ #include "components/policy/policy_constants.h"
+@@ -111,6 +113,7 @@
+ #include "chrome/browser/net/chrome_mojo_proxy_resolver_win.h"
+ #elif BUILDFLAG(IS_MAC)
+ #include "chrome/browser/net/chrome_mojo_proxy_resolver_mac.h"
++#include "chrome/browser/stainless_relay/bridges.h"
+ #include "chrome/browser/stainless_relay/relay_connection.h"
+ #include "chrome/browser/stainless_relay/relay_settings.h"
+ #include "chrome/browser/stainless_vpn/vpn_helper.h"
+@@ -852,6 +855,26 @@ void SystemNetworkContextManager::OnNetworkServiceCreated(
+ void SystemNetworkContextManager::UpdateStainlessRelay() {
+   content::GetNetworkService()->SetStainlessRelay(stainless_relay_->GetRoute());
+ }
++
++void SystemNetworkContextManager::SetStainlessRelayBridges() {
++  const std::string bridges = stainless_relay::GetGivenBridges(
++      *base::CommandLine::ForCurrentProcess());
++  os_crypt_async::OSCryptAsync* const os_crypt =
++      g_browser_process ? g_browser_process->os_crypt_async() : nullptr;
++  if (bridges.empty() || !stainless_relay_ || !os_crypt) {
++    return;
++  }
++  os_crypt->GetInstance(base::BindOnce(
++      [](base::WeakPtr<stainless_relay::RelayConnection> connection,
++         const std::string& bridges,
++         scoped_refptr<os_crypt_async::Encryptor> encryptor) {
++        if (connection) {
++          connection->SetBridges(
++              stainless_relay::DecryptBridges(*encryptor, bridges));
++        }
++      },
++      stainless_relay_->GetWeakPtr(), bridges));
++}
+ #endif
+ 
+ void SystemNetworkContextManager::OnNetworkServiceCreatedInternal(
+@@ -937,11 +960,16 @@ void SystemNetworkContextManager::OnNetworkServiceCreatedInternal(
+           stainless_relay::TorForHelper(
+               *base::CommandLine::ForCurrentProcess(),
+               base::PathService::CheckedGet(chrome::DIR_USER_DATA)),
++          /*needs_bridges=*/
++          !stainless_relay::GetGivenBridges(
++               *base::CommandLine::ForCurrentProcess())
++               .empty(),
+           base::BindRepeating(&stainless_vpn::StartVpnHelper,
+                               stainless_relay::RelayHelperPath()),
+           base::BindRepeating(
+               &SystemNetworkContextManager::UpdateStainlessRelay,
+               base::Unretained(this)));
++      SetStainlessRelayBridges();
+     } else {
+       network_service->SetStainlessRelay(stainless_relay_->GetRoute());
+     }
+diff --git a/chrome/browser/net/system_network_context_manager.h b/chrome/browser/net/system_network_context_manager.h
+index 52c57bab19019eb742f9099ec1f945dff35a8c5f..eaeb5719a2f87532f410fe0642a2d3691bb184c8 100644
+--- a/chrome/browser/net/system_network_context_manager.h
++++ b/chrome/browser/net/system_network_context_manager.h
+@@ -96,6 +96,10 @@ class SystemNetworkContextManager {
+   stainless_relay::RelayConnection* stainless_relay() {
+     return stainless_relay_.get();
+   }
++
++  // Gives the connection of a Relay profile the bridges that the user was
++  // given, as soon as both it and the key for them are there.
++  void SetStainlessRelayBridges();
+ #endif
+ 
+   // Creates the global instance of SystemNetworkContextManager. If an
+diff --git a/chrome/browser/stainless_relay/BUILD.gn b/chrome/browser/stainless_relay/BUILD.gn
+index b47c6f65afc3796e08b9a7791b9ca61a16a1b382..30a3fa1d436e1756c769069aef35190e61ab3ce4 100644
+--- a/chrome/browser/stainless_relay/BUILD.gn
++++ b/chrome/browser/stainless_relay/BUILD.gn
+@@ -29,6 +29,18 @@ source_set("page_area") {
+   ]
+ }
+ 
++source_set("bridges") {
++  sources = [
++    "bridges.cc",
++    "bridges.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    "//components/os_crypt/async/common",
++    "//net",
++  ]
++}
++
+ source_set("settings") {
+   sources = [
+     "relay_settings.cc",
+@@ -51,13 +63,17 @@ source_set("ui") {
+   ]
+   public_deps = [ "//content/public/browser" ]
+   deps = [
++    ":bridges",
+     ":new_circuit",
+     ":settings",
+     ":url",
+     "//base",
++    "//chrome/browser:browser_process",
+     "//chrome/browser/lifetime",
+     "//chrome/browser/stainless_pages:source",
+     "//chrome/common:constants",
++    "//components/os_crypt/async/browser",
++    "//components/os_crypt/async/common",
+     "//content/public/common",
+     "//net",
+   ]
+@@ -84,18 +100,22 @@ source_set("stainless_relay") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "bridges_unittest.cc",
+     "new_identity_unittest.cc",
+     "page_area_unittest.cc",
+     "relay_connection_unittest.cc",
+     "relay_settings_unittest.cc",
+   ]
+   deps = [
++    ":bridges",
+     ":new_circuit",
+     ":page_area",
+     ":settings",
+     ":stainless_relay",
+     "//base",
+     "//base/test:test_support",
++    "//components/os_crypt/async/browser:test_support",
++    "//components/os_crypt/async/common",
+     "//content/public/common",
+     "//net",
+     "//testing/gtest",
+diff --git a/chrome/browser/stainless_relay/bridges.cc b/chrome/browser/stainless_relay/bridges.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..322395057fa492e75ca8a84b51238c1fc467c77a
+--- /dev/null
++++ b/chrome/browser/stainless_relay/bridges.cc
+@@ -0,0 +1,122 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/bridges.h"
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/containers/fixed_flat_set.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "components/os_crypt/async/common/encryptor.h"
++#include "net/base/ip_address.h"
++
++namespace stainless_relay {
++namespace {
++
++constexpr size_t kMaxBridges = 30;
++constexpr size_t kMaxLine = 2048;
++constexpr size_t kFingerprint = 40;
++
++constexpr auto kTransports = base::MakeFixedFlatSet<std::string_view>(
++    {"obfs4", "snowflake", "webtunnel"});
++
++bool IsPlain(char character) {
++  return base::IsAsciiPrintable(character) && character != '"' &&
++         character != '#' && character != '\\';
++}
++
++// Exactly one way to write a port and an IPv4 address.
++bool IsAddress(std::string_view text) {
++  const auto parts = base::RSplitStringOnce(text, ':');
++  unsigned port = 0;
++  if (!parts || !base::StringToUint(parts->second, &port) || port == 0 ||
++      port > 65535 || base::NumberToString(port) != parts->second) {
++    return false;
++  }
++  const std::string_view host = parts->first;
++  net::IPAddress address;
++  if (host.starts_with('[')) {
++    return host.ends_with(']') &&
++           address.AssignFromIPLiteral(host.substr(1, host.size() - 2)) &&
++           address.IsIPv6();
++  }
++  return address.AssignFromIPLiteral(host) && address.IsIPv4() &&
++         address.ToString() == host;
++}
++
++bool IsFingerprint(std::string_view word) {
++  return word.size() == kFingerprint &&
++         std::ranges::all_of(word, base::IsHexDigit<char>);
++}
++
++bool IsBridge(std::string_view line) {
++  if (line.size() > kMaxLine || !std::ranges::all_of(line, IsPlain)) {
++    return false;
++  }
++  const std::vector<std::string_view> words = base::SplitStringPiece(
++      line, " ", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (!kTransports.contains(words[0])) {
++    return IsAddress(words[0]) &&
++           (words.size() == 1 ||
++            (words.size() == 2 && IsFingerprint(words[1])));
++  }
++  return words.size() >= 3 && IsAddress(words[1]) && IsFingerprint(words[2]) &&
++         std::all_of(words.begin() + 3, words.end(), [](std::string_view word) {
++           const size_t equals = word.find('=');
++           return equals != std::string_view::npos && equals > 0 &&
++                  equals + 1 < word.size();
++         });
++}
++
++}  // namespace
++
++std::optional<base::ListValue> ParseBridges(std::string_view text) {
++  base::ListValue bridges;
++  for (std::string_view line : base::SplitStringPiece(
++           text, "\r\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    // As in the configuration of Tor.
++    line = base::RemovePrefix(line, "Bridge ").value_or(line);
++    if (!IsBridge(line) || bridges.size() == kMaxBridges) {
++      return std::nullopt;
++    }
++    bridges.Append(line);
++  }
++  if (bridges.empty()) {
++    return std::nullopt;
++  }
++  return bridges;
++}
++
++std::string EncryptBridges(const os_crypt_async::Encryptor& encryptor,
++                           const base::ListValue& bridges) {
++  std::string text;
++  for (const base::Value& bridge : bridges) {
++    base::StrAppend(&text, {bridge.GetString(), "\n"});
++  }
++  std::string encrypted;
++  return encryptor.EncryptString(text, &encrypted)
++             ? base::Base64Encode(encrypted)
++             : std::string();
++}
++
++std::optional<base::ListValue> DecryptBridges(
++    const os_crypt_async::Encryptor& encryptor,
++    std::string_view encrypted) {
++  std::string data;
++  std::string text;
++  if (!base::Base64Decode(encrypted, &data) ||
++      !encryptor.DecryptString(data, &text)) {
++    return std::nullopt;
++  }
++  return ParseBridges(text);
++}
++
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/bridges.h b/chrome/browser/stainless_relay/bridges.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d267ae23e8d0a192afc4e93add2fb2d16033290
+--- /dev/null
++++ b/chrome/browser/stainless_relay/bridges.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_RELAY_BRIDGES_H_
++#define CHROME_BROWSER_STAINLESS_RELAY_BRIDGES_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/values.h"
++
++namespace os_crypt_async {
++class Encryptor;
++}  // namespace os_crypt_async
++
++namespace stainless_relay {
++
++// The bridges that the user was given, one in each line, as the helper takes
++// them: components/tor of the Stainless repository checks the same. Nothing if
++// any of them is wrong.
++std::optional<base::ListValue> ParseBridges(std::string_view text);
++
++// How the settings keep them. Empty or nothing if that does not work.
++std::string EncryptBridges(const os_crypt_async::Encryptor& encryptor,
++                           const base::ListValue& bridges);
++std::optional<base::ListValue> DecryptBridges(
++    const os_crypt_async::Encryptor& encryptor,
++    std::string_view encrypted);
++
++}  // namespace stainless_relay
++
++#endif  // CHROME_BROWSER_STAINLESS_RELAY_BRIDGES_H_
+diff --git a/chrome/browser/stainless_relay/bridges_unittest.cc b/chrome/browser/stainless_relay/bridges_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..29c05d3f174dbe3a666896e9c4f907ee85be4dd5
+--- /dev/null
++++ b/chrome/browser/stainless_relay/bridges_unittest.cc
+@@ -0,0 +1,79 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_relay/bridges.h"
++
++#include <string>
++
++#include "base/base64.h"
++#include "base/strings/strcat.h"
++#include "base/values.h"
++#include "components/os_crypt/async/browser/test_utils.h"
++#include "components/os_crypt/async/common/encryptor.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_relay {
++namespace {
++
++constexpr char kPrint[] = "0123456789ABCDEF0123456789ABCDEF01234567";
++
++TEST(StainlessRelayBridgesTest, TakesWhatTheHelperTakes) {
++  for (const std::string& line :
++       {std::string("192.0.2.1:443"), base::StrCat({"192.0.2.1:443 ", kPrint}),
++        base::StrCat({"[2001:db8::1]:443 ", kPrint}),
++        base::StrCat(
++            {"obfs4 192.0.2.1:443 ", kPrint, " cert=a+b/c== iat-mode=0"}),
++        base::StrCat({"webtunnel [2001:db8::1]:443 ", kPrint,
++                      " url=https://site.example/path"}),
++        base::StrCat(
++            {"snowflake 192.0.2.3:80 ", kPrint,
++             " fronts=a.example,b.example ice=stun:c.example:3478"})}) {
++    EXPECT_EQ(ParseBridges(line), base::ListValue().Append(line)) << line;
++  }
++  for (const std::string& line :
++       {std::string(), std::string(" \n"), std::string("192.0.2.1"),
++        std::string("192.0.2.1:0"), std::string("192.0.2.1:0443"),
++        std::string("192.0.2:443"), std::string("2001:db8::1:443"),
++        std::string("site.example:443"), std::string("192.0.2.1:443 0123"),
++        base::StrCat({"192.0.2.1:443 ", kPrint, " cert=a"}),
++        base::StrCat({"obfs4 192.0.2.1:443 cert=a ", kPrint}),
++        base::StrCat({"obfs4 192.0.2.1:443 ", kPrint, " cert"}),
++        base::StrCat({"obfs4 192.0.2.1:443 ", kPrint, " cert="}),
++        base::StrCat({"obfs4  192.0.2.1:443 ", kPrint, " cert=a"}),
++        base::StrCat({"obfs4 192.0.2.1:443 ", kPrint, " cert=a#b"}),
++        base::StrCat({"obfs4 192.0.2.1:443 ", kPrint, " cert=a\tb"}),
++        base::StrCat(
++            {"meek_lite 192.0.2.1:443 ", kPrint, " url=https://site.example/"}),
++        base::StrCat(
++            {"obfs4 192.0.2.1:443 ", kPrint, " cert=a\nControlPort 1"}),
++        base::StrCat({"obfs4 192.0.2.1:443 ", kPrint,
++                      " cert=", std::string(2048, 'a')})}) {
++    EXPECT_FALSE(ParseBridges(line)) << line;
++  }
++}
++
++TEST(StainlessRelayBridgesTest, ReadsWhatPeopleCopy) {
++  EXPECT_EQ(ParseBridges(" Bridge 192.0.2.1:443\r\n\n192.0.2.2:443 \n"),
++            base::ListValue().Append("192.0.2.1:443").Append("192.0.2.2:443"));
++  std::string many;
++  for (int i = 0; i < 30; ++i) {
++    many += "192.0.2.1:443\n";
++  }
++  EXPECT_TRUE(ParseBridges(many));
++  EXPECT_FALSE(ParseBridges(many + "192.0.2.1:443"));
++}
++
++TEST(StainlessRelayBridgesTest, KeepsThemEncrypted) {
++  const auto encryptor = os_crypt_async::GetTestEncryptorForTesting();
++  const auto bridges =
++      base::ListValue().Append("192.0.2.1:443").Append("192.0.2.2:443");
++  const std::string encrypted = EncryptBridges(*encryptor, bridges);
++  std::string data;
++  ASSERT_TRUE(base::Base64Decode(encrypted, &data));
++  EXPECT_EQ(data.find("192.0.2"), std::string::npos);
++  EXPECT_EQ(DecryptBridges(*encryptor, encrypted), bridges);
++  EXPECT_FALSE(DecryptBridges(*encryptor, "c3ludGhldGlj"));
++  EXPECT_FALSE(DecryptBridges(*encryptor, "?"));
++}
++
++}  // namespace
++}  // namespace stainless_relay
+diff --git a/chrome/browser/stainless_relay/relay_connection.cc b/chrome/browser/stainless_relay/relay_connection.cc
+index 26f412f80c1fb62898ae59e3887442bcaa384187..4fbf67b8932f0c4c199cb54782fccf1decb674e3 100644
+--- a/chrome/browser/stainless_relay/relay_connection.cc
++++ b/chrome/browser/stainless_relay/relay_connection.cc
+@@ -88,8 +88,12 @@ base::DictValue TorForHelper(const base::CommandLine& command_line,
+   if (!address.empty()) {
+     return base::DictValue().Set("socks", address);
+   }
++  const std::string public_bridges = GetPublicBridges(command_line);
++  // Tor writes its bridges there, so with them the folder is the one that goes
++  // away with the profile.
+   const base::FilePath data =
+-      command_line.HasSwitch(kTorDataSwitch)
++      command_line.HasSwitch(kTorDataSwitch) && public_bridges.empty() &&
++              GetGivenBridges(command_line).empty()
+           ? command_line.GetSwitchValuePath(kTorDataSwitch)
+           : user_data.Append("Tor");
+   if (!base::CreateDirectory(data) ||
+@@ -97,26 +101,55 @@ base::DictValue TorForHelper(const base::CommandLine& command_line,
+     PLOG(ERROR) << "Tor gets no place for its data";
+     return {};
+   }
+-  return base::DictValue().Set(
+-      "tor", base::DictValue()
++  auto tor = base::DictValue()
+                  .Set("program", base::apple::OuterBundlePath()
+                                      .Append("Contents/Helpers/Tor/tor")
+                                      .value())
+-                 .Set("data", data.value()));
++                 .Set("data", data.value());
++  if (!public_bridges.empty()) {
++    tor.SetByDottedPath(
++        "bridges.public",
++        base::DictValue()
++            .Set("kind", public_bridges)
++            .Set("file", base::apple::OuterBundlePath()
++                             .Append("Contents/Resources/tor-bridges.json")
++                             .value()));
++  }
++  return base::DictValue().Set("tor", std::move(tor));
+ }
+ 
+ RelayConnection::RelayConnection(base::DictValue tor,
++                                 bool needs_bridges,
+                                  StartHelper start_helper,
+                                  base::RepeatingClosure on_route)
+     : tor_(std::move(tor)),
+       start_helper_(std::move(start_helper)),
+       on_route_(std::move(on_route)),
+       retry_delay_(kFirstRetry) {
+-  Start();
++  if (!needs_bridges) {
++    Start();
++  }
+ }
+ 
+ RelayConnection::~RelayConnection() = default;
+ 
++void RelayConnection::SetBridges(std::optional<base::ListValue> bridges) {
++  CHECK(!helper_);
++  base::DictValue* const tor = tor_.FindDict("tor");
++  if (!tor || !bridges) {
++    // Without them, the network would see a connection to Tor.
++    LOG(ERROR) << "This Relay profile cannot use its bridges";
++    SetState({.kind = RelayState::Kind::kNotWorking});
++    return;
++  }
++  tor->SetByDottedPath("bridges.given", std::move(*bridges));
++  Start();
++}
++
++base::WeakPtr<RelayConnection> RelayConnection::GetWeakPtr() {
++  return weak_factory_.GetWeakPtr();
++}
++
+ network::mojom::StainlessVpnPtr RelayConnection::GetRoute() const {
+   return port_ ? network::mojom::StainlessVpn::New(port_, password_) : nullptr;
+ }
+diff --git a/chrome/browser/stainless_relay/relay_connection.h b/chrome/browser/stainless_relay/relay_connection.h
+index 2846c48338088c892508f668e0f6d1e59310a554..244c5b0f670af7fe4a4e3adb83de05a35a87403c 100644
+--- a/chrome/browser/stainless_relay/relay_connection.h
++++ b/chrome/browser/stainless_relay/relay_connection.h
+@@ -38,7 +38,8 @@ base::FilePath RelayHelperPath();
+ 
+ // What the helper has to know to reach Tor: the user's own at `address`, or the
+ // one of this app if that is empty. Tor then keeps its data in the profile, so
+-// that it goes away with it. Empty if there is no place for the data.
++// that it goes away with it. Empty if there is no place for the data. Bridges
++// that the user was given are missing, because they are encrypted.
+ base::DictValue TorForHelper(const base::CommandLine& command_line,
+                              const base::FilePath& user_data);
+ 
+@@ -66,14 +67,22 @@ class RelayConnection {
+           base::OnceClosure on_end)>;
+ 
+   // `on_route` runs whenever the route changes, and not before this returns.
+-  // `tor` is from `TorForHelper`.
++  // `tor` is from `TorForHelper`. If it `needs_bridges`, nothing starts before
++  // `SetBridges`.
+   RelayConnection(base::DictValue tor,
++                  bool needs_bridges,
+                   StartHelper start_helper,
+                   base::RepeatingClosure on_route);
+   RelayConnection(const RelayConnection&) = delete;
+   RelayConnection& operator=(const RelayConnection&) = delete;
+   ~RelayConnection();
+ 
++  // Once, with what `ParseBridges` allows. Without them, this never connects.
++  void SetBridges(std::optional<base::ListValue> bridges);
++
++  // Until the program first ends.
++  base::WeakPtr<RelayConnection> GetWeakPtr();
++
+   // Leads nowhere while the program does not run.
+   network::mojom::StainlessVpnPtr GetRoute() const;
+ 
+@@ -89,7 +98,7 @@ class RelayConnection {
+   void ShowProgress();
+   void OnEnd();
+ 
+-  const base::DictValue tor_;
++  base::DictValue tor_;
+   const StartHelper start_helper_;
+   const base::RepeatingClosure on_route_;
+ 
+diff --git a/chrome/browser/stainless_relay/relay_connection_unittest.cc b/chrome/browser/stainless_relay/relay_connection_unittest.cc
+index 15b1e7840b5bb43e39bf614604fcbedf642da904..573e729ebcf6408212781a4044024753e08fe016 100644
+--- a/chrome/browser/stainless_relay/relay_connection_unittest.cc
++++ b/chrome/browser/stainless_relay/relay_connection_unittest.cc
+@@ -18,6 +18,7 @@
+ #include "base/test/task_environment.h"
+ #include "base/time/time.h"
+ #include "base/values.h"
++#include "chrome/browser/stainless_relay/relay_settings.h"
+ #include "content/public/common/content_switches.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -36,9 +37,10 @@ class StainlessRelayConnectionTest : public testing::Test {
+  protected:
+   std::unique_ptr<RelayConnection> Connect(
+       base::DictValue tor = TorForHelper(With(kTorAddressSwitch, kTor),
+-                                         base::FilePath())) {
++                                         base::FilePath()),
++      bool needs_bridges = false) {
+     return std::make_unique<RelayConnection>(
+-        std::move(tor),
++        std::move(tor), needs_bridges,
+         base::BindLambdaForTesting([&](std::string request,
+                                        stainless_vpn::VpnEventCallback on_event,
+                                        base::OnceClosure on_end) {
+@@ -109,6 +111,48 @@ TEST_F(StainlessRelayConnectionTest, StartsTheTorOfTheApp) {
+   EXPECT_EQ(*other.FindStringByDottedPath("tor.data"), kept.value());
+ }
+ 
++TEST_F(StainlessRelayConnectionTest, KeepsBridgesOnlyInTheProfile) {
++  base::ScopedTempDir profile;
++  ASSERT_TRUE(profile.CreateUniqueTempDir());
++  base::CommandLine command_line =
++      With(kTorDataSwitch, profile.GetPath().Append("kept").value());
++  const std::string data = profile.GetPath().Append("Tor").value();
++
++  ApplySettings(command_line, RelaySettings{.given_bridges = "YQ=="});
++  base::DictValue tor = TorForHelper(command_line, profile.GetPath());
++  EXPECT_EQ(*tor.FindStringByDottedPath("tor.data"), data);
++
++  ApplySettings(command_line, RelaySettings{.public_bridges = "snowflake"});
++  tor = TorForHelper(command_line, profile.GetPath());
++  EXPECT_EQ(*tor.FindStringByDottedPath("tor.data"), data);
++  EXPECT_EQ(*tor.FindStringByDottedPath("tor.bridges.public.kind"),
++            "snowflake");
++  EXPECT_TRUE(tor.FindStringByDottedPath("tor.bridges.public.file")
++                  ->ends_with("/Contents/Resources/tor-bridges.json"));
++}
++
++TEST_F(StainlessRelayConnectionTest, NeverConnectsWithoutItsBridges) {
++  const auto tor = [] {
++    return base::DictValue().Set("tor", base::DictValue());
++  };
++  auto connection = Connect(tor(), /*needs_bridges=*/true);
++  environment_.FastForwardBy(base::Minutes(5));
++  EXPECT_EQ(starts_, 0);
++  EXPECT_EQ(connection->state(), RelayState());
++  connection->SetBridges(std::nullopt);
++  environment_.FastForwardBy(base::Minutes(5));
++  EXPECT_EQ(starts_, 0);
++  EXPECT_EQ(connection->state(),
++            RelayState{.kind = RelayState::Kind::kNotWorking});
++
++  connection = Connect(tor(), /*needs_bridges=*/true);
++  connection->SetBridges(base::ListValue().Append("synthetic"));
++  EXPECT_EQ(starts_, 1);
++  EXPECT_EQ(*base::JSONReader::ReadDict(request_, base::JSON_PARSE_RFC)
++                 ->FindListByDottedPath("tor.bridges.given"),
++            base::ListValue().Append("synthetic"));
++}
++
+ TEST_F(StainlessRelayConnectionTest, KeepsOtherFeaturesOfTheCommandLine) {
+   base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
+   command_line.AppendSwitchASCII(switches::kEnableFeatures, "Synthetic");
+diff --git a/chrome/browser/stainless_relay/relay_page.cc b/chrome/browser/stainless_relay/relay_page.cc
+index e0c4eb3f841fa527c9f98a1c6792e7600b0284e7..76210a800e6eefe46d9e8b4a850963efb1f61f30 100644
+--- a/chrome/browser/stainless_relay/relay_page.cc
++++ b/chrome/browser/stainless_relay/relay_page.cc
+@@ -44,10 +44,29 @@ you choose and save them again, no page loads and scripts are off.</p>
+   </fieldset>
+   <fieldset>
+     <legend>Connection</legend>
++    <p>If your network blocks Tor, or should not see that you use it, use a
++    bridge. Whoever runs the bridge sees your address and that you use Tor, but
++    not which websites you visit.</p>
+     <label class="choice"><input type="radio" name="tor" value="app">
+-      <span><strong>The Tor in Stainless</strong>
+-      <small>It comes from the Tor Project and gets updates with
+-      Stainless.</small></span></label>
++      <span><strong>Without a bridge</strong>
++      <small>Fastest. Your network can see that you use Tor.</small></span>
++      </label>
++    <label class="choice"><input type="radio" name="tor" value="obfs4">
++      <span><strong>Public bridges (obfs4)</strong>
++      <small>They make Tor look like random data. Their addresses are public, so
++      some networks block them.</small></span></label>
++    <label class="choice"><input type="radio" name="tor" value="snowflake">
++      <span><strong>Snowflake</strong>
++      <small>It goes through the browsers of volunteers and looks like a video
++      call. Slower, but hard to block.</small></span></label>
++    <label class="choice"><input type="radio" name="tor" value="given">
++      <span><strong>Bridges that I was given</strong>
++      <small>obfs4, WebTunnel, Snowflake or plain bridges, for example from
++      bridges.torproject.org.</small></span></label>
++    <p id="given" hidden><label for="bridges">Bridges, one in each line</label>
++      <textarea id="bridges" rows="4" spellcheck="false" autocomplete="off"
++      aria-describedby="kept"></textarea>
++      <small id="kept"></small></p>
+     <label class="choice"><input type="radio" name="tor" value="own">
+       <span><strong>My own Tor on this Mac</strong>
+       <small>Stainless cannot tell whether that Tor is up to date or how far
+@@ -79,6 +98,8 @@ p.question { padding: 1rem 1.3rem; }
+   box-shadow: inset 0 0 0 1px var(--accent); }
+ .choice input { flex: none; margin-top: .2rem; }
+ .choice small { display: block; }
++textarea { display: block; width: 100%; box-sizing: border-box;
++  font-family: ui-monospace, monospace; font-size: .85rem; }
+ )CSS";
+ 
+ constexpr char kScript[] = R"JS(
+@@ -88,32 +109,47 @@ const $ = id => document.getElementById(id);
+ const form = $('settings');
+ let saved;
+ 
++const ERRORS = {
++  bridges: 'One of the bridges has a form that Stainless does not know. ' +
++      'Nothing was saved.',
++  disk: 'The settings were not saved. Is the disk full?',
++  key: 'Stainless could not encrypt the bridges. Nothing was saved.',
++};
++
+ const chosen = () => {
+   const {level, tor} = form.elements;
+-  return {
+-    level: level.value,
+-    tor: tor.value,
+-    // Zero for the Tor in Stainless.
+-    torPort: tor.value === 'own' ? $('port').valueAsNumber || 0 : 0,
+-  };
++  const choice = {level: level.value, tor: tor.value};
++  if (choice.tor === 'own') choice.torPort = $('port').valueAsNumber || 0;
++  // Without new ones, the saved bridges stay.
++  const bridges = $('bridges').value.trim();
++  if (choice.tor === 'given' && bridges) choice.bridges = bridges;
++  return choice;
+ };
+ function update() {
+   const now = chosen();
+-  const isOwn = now.tor === 'own';
+-  $('own').hidden = !isOwn;
+-  $('port').disabled = !isOwn;
++  $('own').hidden = $('port').disabled = now.tor !== 'own';
++  $('given').hidden = now.tor !== 'given';
+   const isSame = !saved.unusable && now.level === saved.level &&
+-      isOwn === (saved.torPort !== 0) && now.torPort === saved.torPort;
+-  $('save').disabled = !now.level || !now.tor || isSame;
++      now.tor === saved.tor && !now.bridges &&
++      (now.torPort ?? 0) === saved.torPort;
++  const hasNoBridges =
++      now.tor === 'given' && !now.bridges && !saved.bridges;
++  $('save').disabled = !now.level || !now.tor || isSame || hasNoBridges;
+ }
+ 
+ async function load() {
+   saved = await sendWithPromise('getSettings');
+   $('unusable').hidden = !saved.unusable;
+   $('port').value = saved.torPort || 9050;
++  $('bridges').value = '';
++  $('kept').textContent = saved.bridges ?
++      `Saved and encrypted: ${saved.bridges}. New ones replace them.` :
++      saved.tor === 'given' ?
++      'The saved bridges cannot be read, so nothing connects. Enter them again.' :
++      'They are saved encrypted. Share them with nobody, or they get blocked.';
+   if (!saved.unusable) {
+     form.elements.level.value = saved.level;
+-    form.elements.tor.value = saved.torPort ? 'own' : 'app';
++    form.elements.tor.value = saved.tor;
+   }
+   if (!saved.restarts) {
+     $('restart').textContent = 'A change counts from the next start.';
+@@ -126,9 +162,9 @@ form.addEventListener('input', update);
+ form.addEventListener('submit', async event => {
+   event.preventDefault();
+   $('save').disabled = true;
+-  const wasSaved = await sendWithPromise('save', chosen());
+-  if (!wasSaved) {
+-    $('status').textContent = 'The settings were not saved. Is the disk full?';
++  const error = await sendWithPromise('save', chosen());
++  if (error) {
++    $('status').textContent = ERRORS[error];
+     update();
+   } else if (saved.restarts) {
+     $('status').textContent = 'Closing this profile.';
+diff --git a/chrome/browser/stainless_relay/relay_settings.cc b/chrome/browser/stainless_relay/relay_settings.cc
+index 4805927705b2531f7acd7f456dfbb580ab40695c..ae1868574b1b61586e9e9b0218175f87bcd8ab38 100644
+--- a/chrome/browser/stainless_relay/relay_settings.cc
++++ b/chrome/browser/stainless_relay/relay_settings.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "chrome/browser/stainless_relay/relay_settings.h"
+ 
++#include <algorithm>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -21,8 +22,10 @@ namespace stainless_relay {
+ namespace {
+ 
+ constexpr char kLevelSwitch[] = "stainless-relay-level";
++constexpr char kPublicBridgesSwitch[] = "stainless-relay-public-bridges";
++constexpr char kGivenBridgesSwitch[] = "stainless-relay-given-bridges";
+ constexpr int kVersion = 1;
+-constexpr size_t kMaxBytes = 64 * 1024;
++constexpr size_t kMaxBytes = 256 * 1024;
+ 
+ std::optional<RelaySettings> Parse(const base::DictValue& file) {
+   const std::string* const level = file.FindString("level");
+@@ -38,6 +41,24 @@ std::optional<RelaySettings> Parse(const base::DictValue& file) {
+     }
+     settings.tor_port = port->GetInt();
+   }
++  if (const base::Value* const kind = file.Find("public_bridges")) {
++    if (!kind->is_string() || !IsPublicBridges(kind->GetString())) {
++      return std::nullopt;
++    }
++    settings.public_bridges = kind->GetString();
++  }
++  if (const base::Value* const given = file.Find("given_bridges")) {
++    if (!given->is_string() || given->GetString().empty()) {
++      return std::nullopt;
++    }
++    settings.given_bridges = given->GetString();
++  }
++  // Only one way to Tor.
++  if ((settings.tor_port != 0) + !settings.public_bridges.empty() +
++          !settings.given_bridges.empty() >
++      1) {
++    return std::nullopt;
++  }
+   return settings;
+ }
+ 
+@@ -47,6 +68,10 @@ bool IsTorPort(int port) {
+   return port > 0 && port <= 65535;
+ }
+ 
++bool IsPublicBridges(std::string_view kind) {
++  return std::ranges::contains(kPublicBridges, kind);
++}
++
+ std::string_view LevelName(Level level) {
+   switch (level) {
+     case Level::kStandard:
+@@ -101,6 +126,12 @@ bool WriteRelaySettings(const base::FilePath& path,
+   if (settings.tor_port) {
+     file.Set("tor_port", settings.tor_port);
+   }
++  if (!settings.public_bridges.empty()) {
++    file.Set("public_bridges", settings.public_bridges);
++  }
++  if (!settings.given_bridges.empty()) {
++    file.Set("given_bridges", settings.given_bridges);
++  }
+   const std::optional<std::string> text = base::WriteJson(file);
+   // The new file is only for this user, as all that this writes.
+   if (!text || !base::ImportantFileWriter::WriteFileAtomically(path, *text)) {
+@@ -112,11 +143,22 @@ bool WriteRelaySettings(const base::FilePath& path,
+ 
+ void ApplySettings(base::CommandLine& command_line,
+                    const std::optional<RelaySettings>& settings) {
+-  command_line.RemoveSwitch(kLevelSwitch);
++  for (const char* name :
++       {kLevelSwitch, kPublicBridgesSwitch, kGivenBridgesSwitch}) {
++    command_line.RemoveSwitch(name);
++  }
+   if (!settings) {
+     return;
+   }
+   command_line.AppendSwitchASCII(kLevelSwitch, LevelName(settings->level));
++  if (!settings->public_bridges.empty()) {
++    command_line.AppendSwitchASCII(kPublicBridgesSwitch,
++                                   settings->public_bridges);
++  }
++  if (!settings->given_bridges.empty()) {
++    command_line.AppendSwitchASCII(kGivenBridgesSwitch,
++                                   settings->given_bridges);
++  }
+   if (settings->tor_port && !command_line.HasSwitch(kTorAddressSwitch)) {
+     command_line.AppendSwitchASCII(
+         kTorAddressSwitch,
+@@ -128,6 +170,14 @@ bool HasUsableSettings(const base::CommandLine& command_line) {
+   return command_line.HasSwitch(kLevelSwitch);
+ }
+ 
++std::string GetPublicBridges(const base::CommandLine& command_line) {
++  return command_line.GetSwitchValueASCII(kPublicBridgesSwitch);
++}
++
++std::string GetGivenBridges(const base::CommandLine& command_line) {
++  return command_line.GetSwitchValueASCII(kGivenBridgesSwitch);
++}
++
+ Level GetLevel(const base::CommandLine& command_line) {
+   return LevelFromName(command_line.GetSwitchValueASCII(kLevelSwitch))
+       .value_or(Level::kSafest);
+diff --git a/chrome/browser/stainless_relay/relay_settings.h b/chrome/browser/stainless_relay/relay_settings.h
+index 8c0d81046c5c6df6933f80411c92422210e1c975..dc42682ce53598f982ef77350873682251e30867 100644
+--- a/chrome/browser/stainless_relay/relay_settings.h
++++ b/chrome/browser/stainless_relay/relay_settings.h
+@@ -28,11 +28,20 @@ struct RelaySettings {
+   // Where a Tor of the user takes connections on this computer. Zero for the
+   // one of the app.
+   int tor_port = 0;
++  // One of `kPublicBridges`, for the Tor of the app.
++  std::string public_bridges;
++  // Those that the user was given, encrypted and then in Base64. Who reads them
++  // can block them.
++  std::string given_bridges;
+ 
+   bool operator==(const RelaySettings&) const = default;
+ };
+ 
++// The kinds that come with Tor for everyone.
++inline constexpr std::string_view kPublicBridges[] = {"obfs4", "snowflake"};
++
+ bool IsTorPort(int port);
++bool IsPublicBridges(std::string_view kind);
+ 
+ // Next to the folder where Tor keeps its data, which Tor cannot leave.
+ base::FilePath RelaySettingsPath(const base::CommandLine& command_line,
+@@ -51,6 +60,10 @@ void ApplySettings(base::CommandLine& command_line,
+ // another way to Tor because this one is not safe for them.
+ bool HasUsableSettings(const base::CommandLine& command_line);
+ 
++// Empty for none.
++std::string GetPublicBridges(const base::CommandLine& command_line);
++std::string GetGivenBridges(const base::CommandLine& command_line);
++
+ // The strictest one without usable settings.
+ Level GetLevel(const base::CommandLine& command_line);
+ 
+diff --git a/chrome/browser/stainless_relay/relay_settings_unittest.cc b/chrome/browser/stainless_relay/relay_settings_unittest.cc
+index 6dbac2e0757a9811a0a87cd54a05a9b9e5cbdfd0..ab4e418f5cfe7255dea653995bff5ec9415435d2 100644
+--- a/chrome/browser/stainless_relay/relay_settings_unittest.cc
++++ b/chrome/browser/stainless_relay/relay_settings_unittest.cc
+@@ -30,6 +30,8 @@ TEST_F(StainlessRelaySettingsTest, KeepsTheSettings) {
+   for (const RelaySettings& settings :
+        {RelaySettings{.level = Level::kSafest},
+         RelaySettings{.level = Level::kSafer, .tor_port = 9050},
++        RelaySettings{.public_bridges = "snowflake"},
++        RelaySettings{.given_bridges = "c3ludGhldGlj"},
+         RelaySettings{.level = Level::kStandard}}) {
+     ASSERT_TRUE(WriteRelaySettings(path(), settings));
+     EXPECT_EQ(ReadRelaySettings(path()), settings);
+@@ -47,13 +49,17 @@ TEST_F(StainlessRelaySettingsTest, IsOutsideTheFolderOfTor) {
+ }
+ 
+ TEST_F(StainlessRelaySettingsTest, HasNoNetworkAndNoScriptsIfTheFileIsWrong) {
+-  for (const char* text :
+-       {"", "{", "[]", "{}", R"({"level":"safer"})",
+-        R"({"version":2,"level":"safer"})", R"({"version":1,"level":"Safer"})",
+-        R"({"version":1,"level":1})", R"({"version":1})",
+-        R"({"version":1,"level":"safer","tor_port":0})",
+-        R"({"version":1,"level":"safer","tor_port":65536})",
+-        R"({"version":1,"level":"safer","tor_port":"9050"})"}) {
++  for (
++      const char* text :
++      {"", "{", "[]", "{}", R"({"level":"safer"})",
++       R"({"version":2,"level":"safer"})", R"({"version":1,"level":"Safer"})",
++       R"({"version":1,"level":1})", R"({"version":1})",
++       R"({"version":1,"level":"safer","tor_port":0})",
++       R"({"version":1,"level":"safer","tor_port":65536})",
++       R"({"version":1,"level":"safer","tor_port":"9050"})",
++       R"({"version":1,"level":"safer","public_bridges":"other"})",
++       R"({"version":1,"level":"safer","given_bridges":""})",
++       R"({"version":1,"level":"safer","given_bridges":"YQ==","tor_port":9050})"}) {
+     ASSERT_TRUE(base::WriteFile(path(), text));
+     const std::optional<RelaySettings> settings = ReadRelaySettings(path());
+     EXPECT_FALSE(settings) << text;
+@@ -81,6 +87,14 @@ TEST_F(StainlessRelaySettingsTest, TheFileDecidesAndNotTheCommandLine) {
+   ApplySettings(command_line, RelaySettings{.tor_port = 9050});
+   EXPECT_EQ(command_line.GetSwitchValueASCII(kTorAddressSwitch),
+             "127.0.0.1:9150");
++
++  ApplySettings(command_line, RelaySettings{.public_bridges = "obfs4"});
++  EXPECT_EQ(GetPublicBridges(command_line), "obfs4");
++  ApplySettings(command_line, RelaySettings{.given_bridges = "YQ=="});
++  EXPECT_EQ(GetPublicBridges(command_line), "");
++  EXPECT_EQ(GetGivenBridges(command_line), "YQ==");
++  ApplySettings(command_line, std::nullopt);
++  EXPECT_EQ(GetGivenBridges(command_line), "");
+ }
+ 
+ }  // namespace
+diff --git a/chrome/browser/stainless_relay/relay_ui.cc b/chrome/browser/stainless_relay/relay_ui.cc
+index fa946a9743c20e9d1f5baeae0efb644a0ea7a2ac..77e6e94fa6b92387910f66718920b2ad9f3e40e6 100644
+--- a/chrome/browser/stainless_relay/relay_ui.cc
++++ b/chrome/browser/stainless_relay/relay_ui.cc
+@@ -10,19 +10,25 @@
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/path_service.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/values.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/lifetime/application_lifetime.h"
+ #include "chrome/browser/stainless_pages/page_source.h"
++#include "chrome/browser/stainless_relay/bridges.h"
+ #include "chrome/browser/stainless_relay/new_identity.h"
+ #include "chrome/browser/stainless_relay/relay_page.h"
+ #include "chrome/browser/stainless_relay/relay_settings.h"
+ #include "chrome/browser/stainless_relay/relay_switches.h"
+ #include "chrome/browser/stainless_relay/relay_url.h"
+ #include "chrome/common/chrome_paths.h"
++#include "components/os_crypt/async/browser/os_crypt_async.h"
++#include "components/os_crypt/async/common/encryptor.h"
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_message_handler.h"
+ #include "content/public/common/url_constants.h"
+@@ -31,6 +37,11 @@
+ namespace stainless_relay {
+ namespace {
+ 
++// What the page calls the ways to Tor, next to the names in `kPublicBridges`.
++constexpr char kTorOfTheApp[] = "app";
++constexpr char kOwnTor[] = "own";
++constexpr char kGivenBridges[] = "given";
++
+ base::FilePath SettingsPath() {
+   return RelaySettingsPath(
+       *base::CommandLine::ForCurrentProcess(),
+@@ -76,10 +87,33 @@ class RelayHandler final : public content::WebUIMessageHandler {
+     auto value = base::DictValue()
+                      .Set("unusable", !settings)
+                      .Set("restarts", CanStartAnew());
+-    if (settings) {
+-      value.Set("level", LevelName(settings->level));
+-      value.Set("torPort", settings->tor_port);
++    if (!settings) {
++      ResolveJavascriptCallback(callback, value);
++      return;
++    }
++    value.Set("level", LevelName(settings->level));
++    value.Set("torPort", settings->tor_port);
++    value.Set("tor", settings->tor_port                 ? kOwnTor
++                     : !settings->given_bridges.empty() ? kGivenBridges
++                     : !settings->public_bridges.empty()
++                         ? settings->public_bridges
++                         : kTorOfTheApp);
++    if (settings->given_bridges.empty()) {
++      ResolveJavascriptCallback(callback, value);
++      return;
+     }
++    g_browser_process->os_crypt_async()->GetInstance(base::BindOnce(
++        &RelayHandler::OnReadWithBridges, weak_.GetWeakPtr(),
++        std::move(callback), std::move(value), settings->given_bridges));
++  }
++
++  // The page gets only their number.
++  void OnReadWithBridges(base::Value callback,
++                         base::DictValue value,
++                         std::string encrypted,
++                         scoped_refptr<os_crypt_async::Encryptor> encryptor) {
++    const auto bridges = DecryptBridges(*encryptor, encrypted);
++    value.Set("bridges", bridges ? static_cast<int>(bridges->size()) : 0);
+     ResolveJavascriptCallback(callback, value);
+   }
+ 
+@@ -88,24 +122,78 @@ class RelayHandler final : public content::WebUIMessageHandler {
+         args.size() == 2 ? args[1].GetIfDict() : nullptr;
+     const std::string* const name =
+         values ? values->FindString("level") : nullptr;
++    const std::string* const tor = values ? values->FindString("tor") : nullptr;
+     const std::optional<Level> level =
+         name ? LevelFromName(*name) : std::nullopt;
+-    const int port = values ? values->FindInt("torPort").value_or(0) : 0;
+-    // The page lets nobody send anything else.
+-    if (!level || (port && !IsTorPort(port))) {
++    if (!level || !tor) {
+       return;
+     }
+     AllowJavascript();
++    RelaySettings settings{.level = *level};
++    if (*tor == kOwnTor) {
++      settings.tor_port = values->FindInt("torPort").value_or(0);
++      if (!IsTorPort(settings.tor_port)) {
++        return;
++      }
++    } else if (IsPublicBridges(*tor)) {
++      settings.public_bridges = *tor;
++    } else if (*tor == kGivenBridges) {
++      const std::string* const text = values->FindString("bridges");
++      if (!text) {
++        // Those of before stay.
++        Write(args[0].Clone(), std::move(settings), /*keep_bridges=*/true);
++        return;
++      }
++      std::optional<base::ListValue> bridges = ParseBridges(*text);
++      if (!bridges) {
++        ResolveJavascriptCallback(args[0], base::Value("bridges"));
++        return;
++      }
++      g_browser_process->os_crypt_async()->GetInstance(base::BindOnce(
++          &RelayHandler::OnEncryptor, weak_.GetWeakPtr(), args[0].Clone(),
++          std::move(settings), std::move(*bridges)));
++      return;
++    } else if (*tor != kTorOfTheApp) {
++      return;
++    }
++    Write(args[0].Clone(), std::move(settings), /*keep_bridges=*/false);
++  }
++
++  void OnEncryptor(base::Value callback,
++                   RelaySettings settings,
++                   base::ListValue bridges,
++                   scoped_refptr<os_crypt_async::Encryptor> encryptor) {
++    settings.given_bridges = EncryptBridges(*encryptor, bridges);
++    if (settings.given_bridges.empty()) {
++      LOG(ERROR) << "Cannot encrypt the bridges of the Relay profile";
++      ResolveJavascriptCallback(callback, base::Value("key"));
++      return;
++    }
++    Write(std::move(callback), std::move(settings), /*keep_bridges=*/false);
++  }
++
++  void Write(base::Value callback, RelaySettings settings, bool keep_bridges) {
+     files_->PostTaskAndReplyWithResult(
+         FROM_HERE,
+-        base::BindOnce(&WriteRelaySettings, SettingsPath(),
+-                       RelaySettings{.level = *level, .tor_port = port}),
++        base::BindOnce(
++            [](const base::FilePath& path, RelaySettings settings,
++               bool keep_bridges) {
++              if (keep_bridges) {
++                const auto before = ReadRelaySettings(path);
++                if (!before || before->given_bridges.empty()) {
++                  return false;
++                }
++                settings.given_bridges = before->given_bridges;
++              }
++              return WriteRelaySettings(path, settings);
++            },
++            SettingsPath(), std::move(settings), keep_bridges),
+         base::BindOnce(&RelayHandler::OnSaved, weak_.GetWeakPtr(),
+-                       args[0].Clone()));
++                       std::move(callback)));
+   }
+ 
+   void OnSaved(base::Value callback, bool saved) {
+-    ResolveJavascriptCallback(callback, base::Value(saved));
++    ResolveJavascriptCallback(callback, base::Value(saved ? "" : "disk"));
+     if (saved && CanStartAnew()) {
+       StartNewIdentity(base::PathService::CheckedGet(chrome::DIR_USER_DATA),
+                        base::BindOnce(&chrome::ExitIgnoreUnloadHandlers));
+diff --git a/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc b/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc
+index ddbf1b0c0476929aefb258a10ebf851a2a881ffd..143a7f9e6f08a062e828a59e8a60a9c9ec628e7d 100644
+--- a/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc
++++ b/chrome/browser/ui/views/stainless_relay/relay_button_unittest.cc
+@@ -27,6 +27,7 @@ class StainlessRelayButtonTest : public ChromeViewsTestBase {
+     if (has_connection) {
+       connection_ = std::make_unique<RelayConnection>(
+           base::DictValue().Set("tor", base::DictValue()),
++          /*needs_bridges=*/false,
+           base::BindLambdaForTesting(
+               [&](std::string, stainless_vpn::VpnEventCallback on_event,
+                   base::OnceClosure on_end) {

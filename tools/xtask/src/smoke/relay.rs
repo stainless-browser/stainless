@@ -480,7 +480,7 @@ pub(super) fn check_settings(
             ONION,
         )?;
         if let Some(next) = next {
-            let page = settings_page(driver, &session, Some(next))?;
+            let page = settings_page(driver, &session, &json!({"level": next}))?;
             ensure!(
                 page == json!([level, "own", port.to_string(), true, true, false, "Saved."]),
                 "The page of the Relay profile did not save {next}: {page}"
@@ -515,7 +515,7 @@ pub(super) fn check_settings(
             && helpers(session.browser_pid)?.is_empty(),
         "A Relay profile without its settings connected: {text}"
     );
-    let page = settings_page(driver, &session, None)?;
+    let page = settings_page(driver, &session, &json!({}))?;
     ensure!(
         page == json!(["", "", "9050", true, true, true, ""]),
         "The page does not ask for the settings again: {page}"
@@ -594,15 +594,15 @@ fn check_level(page: &Page, level: &str, onion: &str) -> Result<()> {
     Ok(())
 }
 
-/// What the page shows, and what it says after the change to another level.
-fn settings_page(driver: &Driver, session: &str, next: Option<&str>) -> Result<Value> {
+/// What the page shows, and what it says after a change.
+fn settings_page(driver: &Driver, session: &str, change: &Value) -> Result<Value> {
     driver.post(session, "/url", json!({"url": "stainless://relay/"}))?;
     driver.post(
         session,
         "/execute/async",
         json!({
             "script": r#"
-                const [next, done] = arguments;
+                const [change, done] = arguments;
                 const find = id => document.getElementById(id);
                 const until = condition => new Promise((resolve, reject) => {
                     const start = Date.now();
@@ -618,15 +618,21 @@ fn settings_page(driver: &Driver, session: &str, next: Option<&str>) -> Result<V
                     const before = [level.value, tor.value, find('port').value, find('save').disabled,
                         getComputedStyle(document.querySelector('main')).backdropFilter !== 'none',
                         !find('unusable').hidden];
-                    if (next) {
-                        document.querySelector(`[value=${next}]`).click();
+                    for (const choice of [change.level, change.tor]) {
+                        if (choice) document.querySelector(`[value=${choice}]`).click();
+                    }
+                    if (change.bridges) {
+                        find('bridges').value = change.bridges;
+                        find('bridges').dispatchEvent(new Event('input', {bubbles: true}));
+                    }
+                    if (Object.keys(change).length) {
                         find('save').click();
                         await until(() => find('status').textContent);
                     }
                     done([...before, find('status').textContent]);
                 })().catch(error => done(String(error)));
             "#,
-            "args": [next]
+            "args": [change]
         }),
     )
 }
@@ -643,8 +649,10 @@ pub(super) fn check_tor_of_the_app(
     std::fs::create_dir(folder)?;
     let copy = folder.join("Stainless.app");
     run(Command::new("/bin/cp").arg("-Rc").arg(app).arg(&copy))?;
-    let program = copy.join("Contents/Helpers/Tor/tor");
-    ensure!(program.is_file(), "The app has no Tor");
+    let programs = ["tor", "lyrebird"].map(|name| copy.join("Contents/Helpers/Tor").join(name));
+    for program in &programs {
+        ensure!(program.is_file(), "The app has no {}", program.display());
+    }
     run(workspace
         .command("cargo")
         .current_dir(&workspace.root)
@@ -654,12 +662,14 @@ pub(super) fn check_tor_of_the_app(
             "--package=stainless-tor",
             "--example=synthetic_tor",
         ]))?;
-    // A program that ran before keeps its old signature at the same file.
-    std::fs::remove_file(&program)?;
-    std::fs::copy(
-        workspace.root.join("target/debug/examples/synthetic_tor"),
-        &program,
-    )?;
+    for program in &programs {
+        // A program that ran before keeps its old signature at the same file.
+        std::fs::remove_file(program)?;
+        std::fs::copy(
+            workspace.root.join("target/debug/examples/synthetic_tor"),
+            program,
+        )?;
+    }
 
     let site = format!("{SITE}:443");
     let tls = SocketAddr::from(([127, 0, 0, 1], tls_port));
@@ -675,18 +685,95 @@ pub(super) fn check_tor_of_the_app(
         session: &session,
     }
     .wait_for(&format!("https://{SITE}/"))?;
-    let allowed = std::fs::read_to_string(data.join("allowed"))?;
+    let read = |name: &str| std::fs::read_to_string(data.join(name));
+    let allowed = read("allowed")?;
     ensure!(allowed.is_empty(), "The sandbox lets Tor {allowed}");
+    ensure!(read("bridges")?.is_empty(), "Tor got bridges");
+
+    // The page takes bridges, and no other text for the configuration of Tor.
+    let bridge = format!("obfs4 192.0.2.1:443 {} cert=synthetic", "0A".repeat(20));
+    let save = |bridges: &str| {
+        settings_page(
+            driver,
+            &session,
+            &json!({"tor": "given", "bridges": bridges}),
+        )
+    };
+    let page = save(&format!("{bridge}\nControlPort 9051"))?;
+    ensure!(
+        page[6]
+            .as_str()
+            .is_some_and(|text| text.contains("Nothing was saved")),
+        "The page took what is no bridge: {page}"
+    );
+    let page = save(&bridge)?;
+    ensure!(
+        page[6] == "Saved.",
+        "The page did not save a bridge: {page}"
+    );
+    let settings = profile.join("settings.json");
+    let saved = std::fs::read_to_string(&settings)?;
+    ensure!(
+        saved.contains("given_bridges") && !saved.contains("192.0.2.1"),
+        "The bridge is not encrypted: {saved}"
+    );
     session.close()?;
+    wait_for_end_of_tor(&data)?;
+
+    for (settings_text, expected) in [
+        (saved, bridge.as_str()),
+        (
+            json!({"version": 1, "level": "standard", "public_bridges": "obfs4"}).to_string(),
+            "obfs4 ",
+        ),
+    ] {
+        std::fs::write(&settings, settings_text)?;
+        std::fs::remove_file(data.join("bridges"))?;
+        let session = driver.start_session(&copy, &profile, folder, BrowserMode::Relay(None))?;
+        Page {
+            driver,
+            session: &session,
+        }
+        .wait_for(&format!("https://{SITE}/"))?;
+        let used = read("bridges")?;
+        ensure!(
+            used.starts_with(&format!("UseBridges 1\nBridge {expected}")),
+            "Tor does not use the bridge that starts with {expected}"
+        );
+        session.close()?;
+        wait_for_end_of_tor(&data)?;
+    }
+
+    // Without the key for it, Tor must not start: the network would see it.
+    std::fs::write(
+        &settings,
+        json!({"version": 1, "level": "standard", "given_bridges": "c3ludGhldGlj"}).to_string(),
+    )?;
+    std::fs::remove_file(data.join("bridges"))?;
+    let session = driver.start_session(&copy, &profile, folder, BrowserMode::Relay(None))?;
+    let page = settings_page(driver, &session, &json!({"tor": "app"}))?;
+    ensure!(
+        page[1] == "given" && page[6] == "Saved.",
+        "The page does not show that the bridges are missing: {page}"
+    );
+    ensure!(
+        !data.join("bridges").exists() && helpers(session.browser_pid)?.is_empty(),
+        "Tor started without its bridges"
+    );
+    session.close()
+}
+
+fn wait_for_end_of_tor(data: &Path) -> Result<()> {
+    let ended = data.join("ended");
     let start = Instant::now();
-    while !data.join("ended").exists() {
+    while !ended.exists() {
         ensure!(
             start.elapsed() < Duration::from_secs(10),
             "Tor outlives the browser"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
+    Ok(std::fs::remove_file(ended)?)
 }
 
 /// What a page can read about this Mac is the same for every user.

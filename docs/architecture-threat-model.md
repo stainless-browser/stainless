@@ -112,7 +112,7 @@ only; this whole-system map has its own version.
 | `Stainless Updater.app` (Swift/AppKit) | Unsandboxed menu-bar app with no App Sandbox entitlements and no privilege escalation. Started by the default-root browser. Hosts the update menu and managed-profile chooser. | [`components/updater/macos/`](../components/updater/macos/), `tools/xtask/src/package.rs` |
 | `stainless-update` (Rust) | Unsandboxed and trusted. Short-lived update operations; a foreground supervisor per managed launch; cold backup, restore and rollback with file access to every root. [Listing and creating profiles](profile-isolation.md#listing-profiles-without-reading-them) runs in a sandbox without the data of any profile. Runs `hdiutil` and `diskutil` for Guest. | [`components/updater/src/`](../components/updater/src/), [`components/profiles/src/`](../components/profiles/src/) |
 | `stainless-vpn` (Rust) | One for each connected profile, started by its browser. Puts itself in a Seatbelt sandbox before it reads anything: UDP to the VPN server, connections from this computer, name lookups, no files, no other programs, no outgoing TCP. Ends when the browser closes its input. | [`components/vpn/`](../components/vpn/) |
-| `stainless-tor` (Rust) | Only for a [Relay profile](tor-design.md), which cannot be opened yet. Connects it to a Tor on this Mac. In a Seatbelt sandbox before it contacts anything: only TCP to the port of that Tor and connections from this computer. No name lookups, no files, no other programs. It can also start a Tor of its own, which gets a separate sandbox: outgoing TCP and its own two folders. The app does not contain that Tor yet. | [`components/tor/`](../components/tor/) |
+| `stainless-tor` (Rust) | Only for a [Relay profile](tor-design.md). Connects it to a Tor on this Mac. In a Seatbelt sandbox before it contacts anything: only TCP to the port of that Tor and connections from this computer. No name lookups, no files, no other programs. It can also start a Tor of its own, which gets a separate sandbox: outgoing TCP and its own two folders. Only with bridges, that sandbox also opens for the `lyrebird` program of the Tor Project, for name lookups (WebTunnel) and for UDP (Snowflake). | [`components/tor/`](../components/tor/) |
 | Developer `./tools/stainless profiles` | The same Rust profile runtime from a checkout, for developers only. | `tools/xtask/src/profiles.rs` |
 
 ### IPC boundaries
@@ -232,7 +232,7 @@ These actors have no runtime surface in current source. Nothing below is a mitig
 | Cloud AI providers and AI context sharing | Not implemented; gated by #23 and #24. Only the consented local models above exist. |
 | Extension capability runtime and package verification | Not implemented; gated by #16, with MV3 review in #15. |
 | Credential vault and scoped secret handles | Started in #11: a [vault](vault.md) for notes with its own sandboxed worker process, following the reviewed [design](vault-design.md). No passwords, filling or agent access yet. |
-| Relay profile through Tor | Not implemented. Reviewed [design](tor-design.md); gated by #14. |
+| [Relay profile](relay-profile.md) through Tor | Built, as experimental. Open are a review by someone from outside and some months in previews without a leak ([design](tor-design.md), #14). |
 
 ## Out of scope
 
