@@ -23,6 +23,14 @@ Pinned tabs are large tiles on top of the sidebar, four in a row. They are the p
 with **Pin** in the menu of a tab, drag them to another place, and get them back with the session. They belong to the
 window, so each space has its own.
 
+## Folders
+
+A tab group looks like a folder: a row with its name and a folder icon in the color of the group. Click it to fold or
+unfold it. A folded one shows the icons of its first three tabs and the number of tabs. Make one with **Add Tab to New
+Group** in the menu of a tab.
+
+Chromium cannot put a pinned tab in a group, so the folders are below the favorites, among the open tabs.
+
 ## The bottom row
 
 On the left is a button for the downloads page. On the right is a dot for each open space of the profile, in its color.
@@ -50,5 +58,5 @@ they are always easy to tell apart.
 
 ## What is not there yet
 
-[Issue 285](https://github.com/stainless-browser/stainless/issues/285) has the whole plan. Still missing are folders for
-pinned tabs. In full screen the page has no frame.
+In full screen the page has no frame. Each space is a window of its own:
+[issue 308](https://github.com/stainless-browser/stainless/issues/308) is about switching between them inside one window.
