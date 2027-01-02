@@ -19,6 +19,8 @@ lists all spaces, also closed ones, and can:
   spaces;
 - change the name and icon of the window. Without a name, it is an ordinary window again.
 
+In the [sidebar layout](sidebar-layout.md), a space also has a color.
+
 An icon is an emoji in front of the name, chosen from a list or typed. It makes no other space: `Work` with and without an icon is
 the same one.
 

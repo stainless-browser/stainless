@@ -129,6 +129,7 @@ bookmark_manager    history             downloads
 settings            command_palette     new_space
 switch_space        next_space          vault
 lock_vault          screen_privacy      yt_tv
+sidebar_layout
 ```
 
 These are a bounded allowlist, not arbitrary Chromium command IDs. Defaults are
