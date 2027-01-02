@@ -175,6 +175,8 @@ impl Fixture {
                 };
                 let (body, content_type, extra) = if path.ends_with("/config") && path.starts_with("/searxng") {
                     (SEARXNG_CONFIG, "application/json", "")
+                } else if path == "/api/v1/identity" {
+                    (r#"{"app":"yt-tv","version":"9.8.7"}"#, "application/json", "")
                 } else if path.starts_with("/searxng/search?safesearch=2&engines=alpha%2Cmissing&q=") {
                     (SEARXNG_RESULTS, "application/json", "")
                 } else if path.starts_with("/search?q=results") {
@@ -1886,6 +1888,7 @@ fn check_settings_marks(driver: &Driver, session: &str) -> Result<()> {
         ("proxy", "Proxy and VPN", json!([])),
         ("firewall", "Firewall", json!([])),
         ("macros", "Macros", json!([])),
+        ("ytTv", "yt-tv", json!([])),
         (
             "appearance",
             "Appearance",
@@ -1937,13 +1940,106 @@ fn check_settings_marks(driver: &Driver, session: &str) -> Result<()> {
                         "Proxy and VPN",
                         "Firewall",
                         "Local Services",
-                        "Macros"
+                        "Macros",
+                        "yt-tv"
                     ])
                 && found["marked"] == marked
                 && found["text"] == usize::from(["proxy", "firewall", "macros"].contains(&page)),
             "Settings of Stainless on the page {page}: {found}"
         );
     }
+    Ok(())
+}
+
+/// yt-tv is off at first. Its settings refuse unsafe addresses and ask whether yt-tv is there, and the
+/// new tab page can then search in it.
+fn check_yt_tv(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()> {
+    driver.post(session, "/url", json!({"url": "chrome://settings/ytTv"}))?;
+    let settings = driver.post(
+        session,
+        "/execute/async",
+        json!({"script": r#"
+            const [address, done] = arguments;
+            const deadline = Date.now() + 15000;
+            const until = async (what, check) => {
+                for (;;) {
+                    const value = check();
+                    if (value) return value;
+                    if (Date.now() > deadline) throw new Error('Never happened: ' + what);
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                }
+            };
+            const find = (root, name) => root.querySelector(name) ?? Array.from(root.querySelectorAll('*'))
+                .filter(e => e.shadowRoot).map(e => find(e.shadowRoot, name)).find(Boolean);
+            (async () => {
+                const root = (await until('the settings', () => find(document, 'stainless-yt-tv-settings'))).shadowRoot;
+                const $ = selector => root.querySelector(selector);
+                await until('the address', () => $('#address')?.value);
+                const before = {on: $('#on').checked, address: $('#address').value, locked: $('#save').disabled};
+                const status = async text => {
+                    await until(text, () => $('#status').textContent.includes(text));
+                    return $('#status').hasAttribute('invalid');
+                };
+                const save = async value => {
+                    $('#address').value = value;
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                    $('#save').click();
+                };
+                $('#address').value = address;
+                await new Promise(resolve => setTimeout(resolve, 100));
+                $('#on').click();
+                const found = await status('yt-tv 9.8.7 answers');
+                await save('http://tv.example.test');
+                const unsafe = await status('Not saved');
+                await save(address);
+                const again = await status('yt-tv 9.8.7 answers');
+                return {before, found, unsafe, again};
+            })().then(done, error => done({error: String(error)}));
+        "#, "args": [fixture.url("")]}),
+    )?;
+    ensure!(
+        settings
+            == json!({
+                "before": {"on": false, "address": "http://127.0.0.1:21020/", "locked": true},
+                "found": false, "unsafe": true, "again": false,
+            }),
+        "The settings of yt-tv are wrong: {settings}"
+    );
+    driver.post(session, "/url", json!({"url": "chrome://newtab/"}))?;
+    let sites = driver.post(
+        session,
+        "/execute/async",
+        json!({"script": r#"
+            const done = arguments[0];
+            const $ = selector => document.querySelector(selector);
+            const deadline = Date.now() + 15000;
+            (function check() {
+                const change = Array.from(document.querySelectorAll('button'))
+                    .find(b => b.ariaLabel === 'Change the sites for YouTube');
+                if (!change) {
+                    if (Date.now() > deadline) return done('no quick search');
+                    if (!check.opened && $('#customize')) { check.opened = true; $('#customize').click(); }
+                    return setTimeout(check, 100);
+                }
+                const item = change.id.replace('-change', '');
+                change.click();
+                done(Array.from(document.querySelectorAll(`input[type=checkbox][id^="${item}-http"]`))
+                    .map(input => [input.closest('label').textContent, input.id.slice(item.length + 1), input.checked]));
+            })();
+        "#, "args": []}),
+    )?;
+    ensure!(
+        sites
+            == json!([
+                [
+                    "YouTube",
+                    "https://www.youtube.com/results?search_query=%s",
+                    false
+                ],
+                ["yt-tv", fixture.url("/search?q=%s"), false],
+            ]),
+        "The new tab page does not offer yt-tv: {sites}"
+    );
     Ok(())
 }
 
@@ -4703,6 +4799,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_settings_ui(&driver, &session)?;
     check_new_tab_page(&driver, &session, &fixture)?;
     check_settings_marks(&driver, &session)?;
+    check_yt_tv(&driver, &session, &fixture)?;
     check_resources_page(&driver, &session)?;
     check_page_style(&driver, &session)?;
     check_internal_addresses(&driver, &session)?;

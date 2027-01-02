@@ -1,0 +1,1898 @@
+diff --git a/chrome/app/chrome_command_ids.h b/chrome/app/chrome_command_ids.h
+index 35f4ab2bab82058e64b96fc9b39b4abbe7b1d577..348defca4ddca2aaa3b045df87dfdc13e4010006 100644
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -49,6 +49,7 @@
+ #define IDC_STAINLESS_VAULT              33025
+ #define IDC_STAINLESS_LOCK_VAULT         33026
+ #define IDC_STAINLESS_SCREEN_PRIVACY     33027
++#define IDC_STAINLESS_YT_TV              33028
+ 
+ // Window management commands
+ #define IDC_NEW_WINDOW                  34000
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index c76a4fb0e5dae2e843dd3faf753c887aec7ae203..de789085f6564612bf5d287a5b1cb3304430acb2 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3573,6 +3573,36 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_MACROS_KIND" desc="Macros of the profile, in the settings and in the command palette." translateable="false">
+         Macro
+       </message>
++      <message name="IDS_STAINLESS_YT_TV_TITLE" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        yt-tv
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_LABEL" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Open YouTube in yt-tv
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_DESCRIPTION" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Adds Watch in yt-tv to the menus of YouTube videos, playlists, channels and searches. Nothing is sent to yt-tv before you choose it. Not in Incognito, because yt-tv keeps a history.
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_ADDRESS" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Address of yt-tv
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_ADDRESS_DESCRIPTION" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Another computer needs https, for example an address from Tailscale Serve.
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_SAVE" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Save and check
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_FOUND" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Saved. yt-tv <ph name="VERSION">$1<ex>0.1.1</ex></ph> answers there.
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_NOT_FOUND" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        yt-tv does not answer at this address. Start yt-tv, or change the address.
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_INVALID" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Not saved. Enter an address on this computer, or one that starts with https.
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_MENU" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Watch in yt-tv
++      </message>
+       <message name="IDS_STAINLESS_FIREWALL_LABEL" desc="Firewall rules of the profile in the settings." translateable="false">
+         Firewall
+       </message>
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index ba1baa071682266263ceb59b106245bb199f678c..3b564eaca52456d11ac5f73fb5841460dc79b10f 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -379,6 +379,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kStainlessHoldRiskyDownloads] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kStainlessYtTvOn] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[stainless_search::kCleanResultsPref] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[drive::prefs::kDisableDrive] =
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+index 02a5676e98424c3e06dcd12c87ecfac372a36539..dcf2a008ab326a3055a17cfc21970699b7e3592f 100644
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -480,6 +480,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_updates:core",
+       "//chrome/browser/stainless_vault:core",
+       "//chrome/browser/stainless_vpn:core",
++      "//chrome/browser/stainless_yt_tv:core",
+       "//chrome/browser/ui/cocoa",
+       "//chrome/browser/web_applications",
+     ]
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index eae217adbc2d3662fbf754bed6ced60905c40146..48ebb54e4361c9d6fa0ecf9cda0e7d778b0e8732 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -532,6 +532,7 @@
+ #include "chrome/browser/stainless_sync/settings_bridge.h"
+ #include "chrome/browser/stainless_vault/vault_service.h"
+ #include "chrome/browser/stainless_vpn/vpn_service.h"
++#include "chrome/browser/stainless_yt_tv/yt_tv.h"
+ #include "chrome/browser/stainless_threats/threat_protection_prefs.h"
+ #include "chrome/browser/stainless_updates/whats_new_state.h"
+ #include "chrome/common/stainless_pref_names.h"
+@@ -2176,6 +2177,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   stainless_sync::RegisterSettingsBridgePrefs(*registry);
+   stainless_vault::RegisterVaultPrefs(registry);
+   stainless_vpn::VpnService::RegisterProfilePrefs(*registry);
++  stainless_yt_tv::RegisterProfilePrefs(*registry);
+   stainless::RegisterSiteCompatibilityProfilePrefs(registry);
+ #endif
+   registry->RegisterBooleanPref(prefs::kStainlessLazyTabRestoration, false);
+diff --git a/chrome/browser/renderer_context_menu/BUILD.gn b/chrome/browser/renderer_context_menu/BUILD.gn
+index 6ab89340486140bb14f5b04e40cdbf399e767729..b5cf6a7dbb8bb33db5010031a3b28f58f4258e94 100644
+--- a/chrome/browser/renderer_context_menu/BUILD.gn
++++ b/chrome/browser/renderer_context_menu/BUILD.gn
+@@ -98,6 +98,10 @@ source_set("impl") {
+       "spelling_menu_observer.h",
+     ]
+ 
++    if (is_mac) {
++      deps += [ "//chrome/browser/stainless_yt_tv" ]
++    }
++
+     sources += [
+       "accessibility_labels_bubble_model.cc",
+       "accessibility_labels_menu_observer.cc",
+diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+index 7bc0d198679e1f0f52b3af4543cfc2bb074334bb..7a47301777f7413ca252da89295fb0ffc8a985b7 100644
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -320,6 +320,10 @@
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+         // BUILDFLAG(IS_CHROMEOS)
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/stainless_yt_tv/yt_tv_opener.h"
++#endif
++
+ #if BUILDFLAG(USE_RENDERER_SPELLCHECKER)
+ #include "chrome/browser/renderer_context_menu/spelling_options_submenu_observer.h"
+ #endif
+@@ -1737,7 +1741,7 @@ std::u16string RenderViewContextMenu::GetImageSearchProviderName(
+ 
+ void RenderViewContextMenu::RecordUsedItem(int id) {
+   // Stainless-native actions do not participate in Google's UMA catalog.
+-  if (id == IDC_STAINLESS_IMAGE_OCR) {
++  if (id == IDC_STAINLESS_IMAGE_OCR || id == IDC_STAINLESS_YT_TV) {
+     return;
+   }
+   // Log general ID.
+@@ -1856,7 +1860,8 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
+ 
+ void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {
+   // The "RenderViewContextMenu.Shown" histogram is not recorded for submenus.
+-  if (is_submenu || id == IDC_STAINLESS_IMAGE_OCR) {
++  if (is_submenu || id == IDC_STAINLESS_IMAGE_OCR ||
++      id == IDC_STAINLESS_YT_TV) {
+     return;
+   }
+ 
+@@ -1989,6 +1994,15 @@ void RenderViewContextMenu::AppendDevtoolsForUnpackedExtensions() {
+                                   IDS_CONTENT_CONTEXT_INSPECTBACKGROUNDPAGE);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void RenderViewContextMenu::AppendYtTvItem(const GURL& youtube) {
++  if (stainless_yt_tv::YtTvOpener::CanOpen(*source_web_contents_, youtube)) {
++    menu_model_.AddItemWithStringId(IDC_STAINLESS_YT_TV,
++                                    IDS_STAINLESS_YT_TV_MENU);
++  }
++}
++#endif
++
+ void RenderViewContextMenu::AppendLinkItems() {
+   if (!params_.link_url.is_empty()) {
+     const bool in_app = IsInProgressiveWebApp();
+@@ -2111,6 +2125,10 @@ void RenderViewContextMenu::AppendLinkItems() {
+     }
+ #endif
+ 
++#if BUILDFLAG(IS_MAC)
++    AppendYtTvItem(params_.link_url);
++#endif
++
+     if (params_.link_url.is_valid()) {
+       AppendProtocolHandlerSubMenu();
+     }
+@@ -2700,6 +2718,9 @@ void RenderViewContextMenu::AppendPageItems() {
+     menu_model_.AddItemWithStringId(IDC_BACK, IDS_CONTENT_CONTEXT_BACK);
+     menu_model_.AddItemWithStringId(IDC_FORWARD, IDS_CONTENT_CONTEXT_FORWARD);
+     menu_model_.AddItemWithStringId(IDC_RELOAD, IDS_CONTENT_CONTEXT_RELOAD);
++#if BUILDFLAG(IS_MAC)
++    AppendYtTvItem(params_.page_url);
++#endif
+     menu_model_.AddSeparator(ui::NORMAL_SEPARATOR);
+ 
+     if (!glic_search_above_save_and_print) {
+@@ -2784,6 +2805,9 @@ void RenderViewContextMenu::AppendPageItems() {
+   menu_model_.AddItemWithStringId(IDC_BACK, IDS_CONTENT_CONTEXT_BACK);
+   menu_model_.AddItemWithStringId(IDC_FORWARD, IDS_CONTENT_CONTEXT_FORWARD);
+   menu_model_.AddItemWithStringId(IDC_RELOAD, IDS_CONTENT_CONTEXT_RELOAD);
++#if BUILDFLAG(IS_MAC)
++  AppendYtTvItem(params_.page_url);
++#endif
+   menu_model_.AddSeparator(ui::NORMAL_SEPARATOR);
+   if (!glic_below_search) {
+     MaybeAppendOpenGlicItem();
+@@ -3742,6 +3766,8 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
+     case IDC_STAINLESS_IMAGE_OCR:
+       return params_.has_image_contents &&
+              chrome::CanExtractLocalImageOcr(GetRenderFrameHost());
++    case IDC_STAINLESS_YT_TV:
++      return true;
+ #endif
+ 
+     // Loop command should be disabled if the player is in an error state.
+@@ -4197,6 +4223,11 @@ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
+     case IDC_STAINLESS_IMAGE_OCR:
+       chrome::ShowLocalImageOcr(GetRenderFrameHost());
+       break;
++    case IDC_STAINLESS_YT_TV:
++      stainless_yt_tv::YtTvOpener::Open(
++          *source_web_contents_,
++          params_.link_url.is_empty() ? params_.page_url : params_.link_url);
++      break;
+ #endif
+ 
+     case IDC_CONTENT_CONTEXT_GLICSHAREIMAGE:
+diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.h b/chrome/browser/renderer_context_menu/render_view_context_menu.h
+index 0eb0f5d64c8ef0efd32c34361addc212fcd2bd0c..32098d38b89d4c28a636b78e7afd68305308d600 100644
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.h
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.h
+@@ -338,6 +338,10 @@ class RenderViewContextMenu
+ 
+   void AppendDeveloperItems();
+   void AppendDevtoolsForUnpackedExtensions();
++#if BUILDFLAG(IS_MAC)
++  // Offers the page that the user's yt-tv has for a YouTube address, if any.
++  void AppendYtTvItem(const GURL& youtube);
++#endif
+   void AppendLinkItems();
+   void AppendCopyLinkLocationItem();
+   void AppendOpenWithLinkItems();
+diff --git a/chrome/browser/resources/settings/BUILD.gn b/chrome/browser/resources/settings/BUILD.gn
+index 302a62ec7466ae4ed716f2f7df487e4280aeaaac..2e2174f72e641ebefaaa3a47791f1dba514e5bff 100644
+--- a/chrome/browser/resources/settings/BUILD.gn
++++ b/chrome/browser/resources/settings/BUILD.gn
+@@ -91,6 +91,7 @@ build_webui("build") {
+     "site_settings/permission_list_page.ts",
+     "system_page/stainless_firewall_settings.ts",
+     "system_page/stainless_macros_settings.ts",
++    "system_page/stainless_yt_tv_settings.ts",
+     "system_page/stainless_proxy_settings.ts",
+     "site_settings/pdf_documents_page.ts",
+     "site_settings/popups_page.ts",
+@@ -620,7 +621,9 @@ build_webui("build") {
+       "system_page/stainless_firewall_page.html.ts",
+       "system_page/stainless_firewall_page.ts",
+       "system_page/stainless_macros_page.html.ts",
++      "system_page/stainless_yt_tv_page.html.ts",
+       "system_page/stainless_macros_page.ts",
++      "system_page/stainless_yt_tv_page.ts",
+       "system_page/stainless_proxy_page.html.ts",
+       "system_page/stainless_proxy_page.ts",
+     ]
+@@ -832,6 +835,7 @@ build_webui("build") {
+     "site_settings/zoom_levels.css",
+     "system_page/stainless_firewall_settings.css",
+     "system_page/stainless_macros_settings.css",
++    "system_page/stainless_yt_tv_settings.css",
+     "system_page/stainless_proxy_settings.css",
+     "system_page/system_page.css",
+   ]
+diff --git a/chrome/browser/resources/settings/route.ts b/chrome/browser/resources/settings/route.ts
+index d2c85f1d00c4e149c9fd75da46f0b52e8b65f403..2a09f963a0f8053db998f9911459e88973dbf5a0 100644
+--- a/chrome/browser/resources/settings/route.ts
++++ b/chrome/browser/resources/settings/route.ts
+@@ -229,6 +229,9 @@ function createRoutes(): SettingsRoutes {
+       '/macros', 'stainlessMacros',
+       loadTimeData.getString('stainlessMacrosLabel'),
+       'settings20:flash-on-filled');
++  r.STAINLESS_YT_TV = r.BASIC.createSection(
++      '/ytTv', 'stainlessYtTv', loadTimeData.getString('stainlessYtTvTitle'),
++      'cr:videocam');
+   // </if>
+ 
+   if (!loadTimeData.getBoolean('searchSettingsUpdate')) {
+diff --git a/chrome/browser/resources/settings/router.ts b/chrome/browser/resources/settings/router.ts
+index 2aa5783f73390c19e20ab4ef882e15f709d64d41..bcd4c73db461646f88ff9c7ab70b6c2935dc67d4 100644
+--- a/chrome/browser/resources/settings/router.ts
++++ b/chrome/browser/resources/settings/router.ts
+@@ -48,6 +48,7 @@ export interface SettingsRoutes {
+   STAINLESS_PROXY: Route;
+   STAINLESS_FIREWALL: Route;
+   STAINLESS_MACROS: Route;
++  STAINLESS_YT_TV: Route;
+   // </if>
+   MANAGE_PROFILE: Route;
+   OFFERS_AND_LOYALTY_CARDS: Route;
+diff --git a/chrome/browser/resources/settings/settings_main/settings_main.html.ts b/chrome/browser/resources/settings/settings_main/settings_main.html.ts
+index d7810ec6c790392cbc6dd249a9995d2c0e957d6e..9a77db235b93052ce63be59adfc4ed348818e911 100644
+--- a/chrome/browser/resources/settings/settings_main/settings_main.html.ts
++++ b/chrome/browser/resources/settings/settings_main/settings_main.html.ts
+@@ -43,6 +43,11 @@ ${this.showResetProfileBanner_ ? html`
+       <settings-stainless-macros-page></settings-stainless-macros-page>
+     ` : ''}
+   </div>
++  <div slot="view" id="stainlessYtTv">
++    ${this.renderPlugin_(this.routes_.STAINLESS_YT_TV) ? html`
++      <settings-stainless-yt-tv-page></settings-stainless-yt-tv-page>
++    ` : ''}
++  </div>
+ </if>
+   ${this.settingsRefresh2026Enabled_ &&
+           this.showPage_(this.pageVisibility_?.home) ?
+diff --git a/chrome/browser/resources/settings/settings_main/settings_main.ts b/chrome/browser/resources/settings/settings_main/settings_main.ts
+index 238172121f8ee18e5acb108499ed96ec09f2752c..2f232ef80e94b11ea1adbe9959e7cea1c4c5299b 100644
+--- a/chrome/browser/resources/settings/settings_main/settings_main.ts
++++ b/chrome/browser/resources/settings/settings_main/settings_main.ts
+@@ -23,6 +23,7 @@ import '../search_page/search_page_index.js';
+ import '../local_services_page/local_services_page.js';
+ import '../system_page/stainless_firewall_page.js';
+ import '../system_page/stainless_macros_page.js';
++import '../system_page/stainless_yt_tv_page.js';
+ import '../system_page/stainless_proxy_page.js';
+ // </if>
+ // <if expr="not is_chromeos">
+diff --git a/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts b/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
+index 53a7bc00dcdf8b80507372eacbb8410e5743df06..68fedae0133ded5c150d75a8dbd984d2aae158ce 100644
+--- a/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
++++ b/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
+@@ -58,6 +58,12 @@ export function getHtml(this: SettingsMenuElement) {
+       <span class="menu-label">$i18n{stainlessMacrosLabel}</span>
+       <cr-ripple></cr-ripple>
+     </a>
++    <a role="menuitem" id="stainlessYtTv" href="/ytTv"
++        class="cr-nav-menu-item menu-item">
++      <cr-icon icon="${this.getRouteIcon_(routes.STAINLESS_YT_TV)}"></cr-icon>
++      <span class="menu-label">$i18n{stainlessYtTvTitle}</span>
++      <cr-ripple></cr-ripple>
++    </a>
+     <div class="menu-separator"></div>
+ </if>
+     ${this.settingsRefresh2026Enabled_ ? html`
+diff --git a/chrome/browser/resources/settings/system_page/stainless_yt_tv_page.html.ts b/chrome/browser/resources/settings/system_page/stainless_yt_tv_page.html.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec28efb24839c60d42e03d37d4b706a35292bec5
+--- /dev/null
++++ b/chrome/browser/resources/settings/system_page/stainless_yt_tv_page.html.ts
+@@ -0,0 +1,14 @@
++// Copyright 2026 Synctune Open
++
++import {html} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import {loadTimeData} from '../i18n_setup.js';
++import type {SettingsStainlessYtTvPageElement} from './stainless_yt_tv_page.js';
++
++export function getHtml(this: SettingsStainlessYtTvPageElement) {
++  return html`
++    <settings-section class="cr-centered-card-container"
++        page-title="${loadTimeData.getString('stainlessYtTvTitle')}">
++      <stainless-yt-tv-settings></stainless-yt-tv-settings>
++    </settings-section>`;
++}
+diff --git a/chrome/browser/resources/settings/system_page/stainless_yt_tv_page.ts b/chrome/browser/resources/settings/system_page/stainless_yt_tv_page.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c14be8899a7f5eeecb011fcebe4802a9bffad42b
+--- /dev/null
++++ b/chrome/browser/resources/settings/system_page/stainless_yt_tv_page.ts
+@@ -0,0 +1,42 @@
++// Copyright 2026 Synctune Open
++
++import '../settings_page/settings_section.js';
++import './stainless_yt_tv_settings.js';
++
++import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import {getSearchManager} from '../search_settings.js';
++import type {SettingsPlugin} from '../settings_main/settings_plugin.js';
++import {getCss as getSettingsSharedCss} from '../settings_shared_lit.css.js';
++
++import {getHtml} from './stainless_yt_tv_page.html.js';
++
++export class SettingsStainlessYtTvPageElement extends CrLitElement implements
++    SettingsPlugin {
++  static get is() {
++    return 'settings-stainless-yt-tv-page';
++  }
++
++  static override get styles() {
++    return getSettingsSharedCss();
++  }
++
++  override render() {
++    return getHtml.bind(this)();
++  }
++
++  // SettingsPlugin implementation
++  async searchContents(query: string) {
++    const searchRequest = await getSearchManager().search(query, this);
++    return searchRequest.getSearchResult();
++  }
++}
++
++declare global {
++  interface HTMLElementTagNameMap {
++    'settings-stainless-yt-tv-page': SettingsStainlessYtTvPageElement;
++  }
++}
++
++customElements.define(
++    SettingsStainlessYtTvPageElement.is, SettingsStainlessYtTvPageElement);
+diff --git a/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.css b/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9dc78b670ef3e3d6fabb50508d109c4663c3deb
+--- /dev/null
++++ b/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.css
+@@ -0,0 +1,24 @@
++/* Copyright 2026 Synctune Open */
++
++/* #css_wrapper_metadata_start
++ * #type=style-lit
++ * #import=../settings_shared_lit.css.js
++ * #import=chrome://resources/cr_elements/cr_shared_style_lit.css.js
++ * #include=cr-shared-style-lit settings-shared-lit
++ * #css_wrapper_metadata_end */
++
++#where {
++  border-top: var(--cr-separator-line);
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 16px var(--cr-section-padding);
++}
++
++#save {
++  align-self: flex-start;
++}
++
++#status[invalid] {
++  color: var(--cr-fallback-color-error);
++}
+diff --git a/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.html b/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..409671bbbbd384a6db72952e127cf41a3330d74c
+--- /dev/null
++++ b/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.html
+@@ -0,0 +1,18 @@
++<settings-toggle-button id="on" pref-key="stainless.yt_tv.on"
++    label="$i18n{stainlessYtTvLabel}"
++    sub-label="$i18n{stainlessYtTvDescription}"
++    @settings-boolean-control-change="${this.onOnSettingsBooleanControlChange_}">
++</settings-toggle-button>
++<div id="where">
++  <cr-input id="address" label="$i18n{stainlessYtTvAddress}" spellcheck="false"
++      .value="${this.address_}" ?disabled="${!this.on_}"
++      @value-changed="${this.onAddressValueChanged_}">
++  </cr-input>
++  <div class="secondary">$i18n{stainlessYtTvAddressDescription}</div>
++  <cr-button id="save" ?disabled="${!this.on_ || this.checking_}"
++      @click="${this.onSaveClick_}">
++    $i18n{stainlessYtTvSave}
++  </cr-button>
++  <div id="status" class="secondary" role="status"
++      ?invalid="${this.invalid_}">${this.status_}</div>
++</div>
+diff --git a/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.ts b/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cee17eaa4da010c6066231e45ec5203508d778b
+--- /dev/null
++++ b/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.ts
+@@ -0,0 +1,118 @@
++// Copyright 2026 Synctune Open
++
++import 'chrome://resources/cr_elements/cr_button/cr_button.js';
++import 'chrome://resources/cr_elements/cr_input/cr_input.js';
++import '../controls/settings_toggle_button.js';
++
++import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
++import {sendWithPromise} from 'chrome://resources/js/cr.js';
++import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import type {SettingsToggleButtonElement} from '../controls/settings_toggle_button.js';
++
++import {getCss} from './stainless_yt_tv_settings.css.js';
++import {getHtml} from './stainless_yt_tv_settings.html.js';
++
++interface YtTvChoice {
++  on: boolean;
++  address: string;
++}
++
++interface YtTvAnswer {
++  // Whether the address can be used and was saved.
++  valid: boolean;
++  // Whether yt-tv answered there.
++  found: boolean;
++  version: string;
++}
++
++const StainlessYtTvSettingsElementBase = I18nMixinLit(CrLitElement);
++
++export class StainlessYtTvSettingsElement extends
++    StainlessYtTvSettingsElementBase {
++  static get is() {
++    return 'stainless-yt-tv-settings';
++  }
++
++  static override get styles() {
++    return getCss();
++  }
++
++  override render() {
++    return getHtml.bind(this)();
++  }
++
++  static override get properties() {
++    return {
++      on_: {type: Boolean},
++      address_: {type: String},
++      checking_: {type: Boolean},
++      invalid_: {type: Boolean},
++      status_: {type: String},
++    };
++  }
++
++  protected accessor on_: boolean = false;
++  protected accessor address_: string = '';
++  protected accessor checking_: boolean = false;
++  protected accessor invalid_: boolean = false;
++  protected accessor status_: string = '';
++
++  override connectedCallback() {
++    super.connectedCallback();
++    this.load_();
++  }
++
++  private async load_() {
++    const choice = await sendWithPromise<YtTvChoice>('stainlessGetYtTv');
++    this.on_ = choice.on;
++    this.address_ = choice.address;
++    if (choice.on && new URLSearchParams(location.search).has('unreachable')) {
++      this.showStatus_('stainlessYtTvNotFound', true);
++    }
++  }
++
++  protected onAddressValueChanged_(e: CustomEvent<{value: string}>) {
++    if (e.detail.value !== this.address_) {
++      this.address_ = e.detail.value;
++      this.status_ = '';
++    }
++  }
++
++  protected async onOnSettingsBooleanControlChange_(e: Event) {
++    this.on_ = (e.target as SettingsToggleButtonElement).checked;
++    this.status_ = '';
++    if (this.on_) {
++      await this.onSaveClick_();
++    }
++  }
++
++  protected async onSaveClick_() {
++    this.checking_ = true;
++    this.status_ = '';
++    const answer = await sendWithPromise<YtTvAnswer>(
++        'stainlessSetYtTvAddress', this.address_);
++    this.checking_ = false;
++    if (!answer.valid) {
++      this.showStatus_('stainlessYtTvInvalid', true);
++    } else if (!answer.found) {
++      this.showStatus_('stainlessYtTvNotFound', true);
++    } else {
++      this.showStatus_('stainlessYtTvFound', false, answer.version);
++    }
++  }
++
++  private showStatus_(id: string, invalid: boolean, ...values: string[]) {
++    this.invalid_ = invalid;
++    this.status_ = this.i18n(id, ...values);
++  }
++}
++
++declare global {
++  interface HTMLElementTagNameMap {
++    'stainless-yt-tv-settings': StainlessYtTvSettingsElement;
++  }
++}
++
++customElements.define(
++    StainlessYtTvSettingsElement.is, StainlessYtTvSettingsElement);
+diff --git a/chrome/browser/stainless_new_tab/search_choices.cc b/chrome/browser/stainless_new_tab/search_choices.cc
+index f98f1dc3f603e9f40dc1df2536ef7a3d1aede195..b0672e30bf6b0a9c8b43eb08690a5355bc711287 100644
+--- a/chrome/browser/stainless_new_tab/search_choices.cc
++++ b/chrome/browser/stainless_new_tab/search_choices.cc
+@@ -176,7 +176,7 @@ void SetSearchChoices(PrefService& prefs,
+ }
+ 
+ bool HasOwnSites(QuickSearchKind kind) {
+-  return kind != QuickSearchKind::kWeb && kind != QuickSearchKind::kYouTube;
++  return kind != QuickSearchKind::kWeb;
+ }
+ 
+ std::optional<SearchSite> ParseSite(std::string_view text) {
+@@ -236,8 +236,9 @@ std::vector<SearchSite> SuggestedSites(QuickSearchKind kind,
+       }
+       return sites;
+     }
+-    case QuickSearchKind::kWeb:
+     case QuickSearchKind::kYouTube:
++      return {{"YouTube", "https://www.youtube.com/results?search_query=%s"}};
++    case QuickSearchKind::kWeb:
+       return {};
+   }
+ }
+diff --git a/chrome/browser/stainless_yt_tv/BUILD.gn b/chrome/browser/stainless_yt_tv/BUILD.gn
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa217b17b943b14cd2eb13612d841b442cb98260
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/BUILD.gn
+@@ -0,0 +1,71 @@
++# Copyright 2026 Synctune Open
++
++assert(is_mac)
++
++source_set("core") {
++  sources = [
++    "yt_tv.cc",
++    "yt_tv.h",
++    "yt_tv_check.cc",
++    "yt_tv_check.h",
++  ]
++  public_deps = [
++    "//base",
++    "//url",
++  ]
++  deps = [
++    "//chrome/browser/stainless_search:core",
++    "//chrome/common:non_code_constants",
++    "//components/prefs",
++    "//net",
++    "//net/traffic_annotation",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
++  ]
++}
++
++source_set("stainless_yt_tv") {
++  sources = [
++    "yt_tv_opener.cc",
++    "yt_tv_opener.h",
++  ]
++  public_deps = [
++    ":core",
++    "//base",
++    "//content/public/browser",
++    "//url",
++  ]
++  deps = [
++    "//chrome/browser/profiles:profile",
++    "//components/prefs",
++    "//services/network/public/cpp",
++    "//ui/base",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [
++    "yt_tv_opener_unittest.cc",
++    "yt_tv_unittest.cc",
++  ]
++  deps = [
++    ":core",
++    ":stainless_yt_tv",
++    "//base/test:test_support",
++    "//chrome/app:command_ids",
++    "//chrome/browser/autocomplete",
++    "//chrome/browser/renderer_context_menu:test_support",
++    "//chrome/browser/search_engines",
++    "//chrome/common:non_code_constants",
++    "//chrome/test:test_support",
++    "//components/custom_handlers",
++    "//components/prefs",
++    "//components/prefs:test_support",
++    "//content/test:test_support",
++    "//net",
++    "//services/network:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv.cc b/chrome/browser/stainless_yt_tv/yt_tv.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..23dad84d0f98c398ed41bf3288f2b9bfae2279b7
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/yt_tv.cc
+@@ -0,0 +1,138 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_yt_tv/yt_tv.h"
++
++#include <algorithm>
++#include <vector>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++#include "net/base/stainless_relay.h"
++#include "net/base/url_util.h"
++
++namespace stainless_yt_tv {
++namespace {
++
++constexpr size_t kMaxAddressLength = 2048;
++constexpr size_t kMaxIdLength = 100;
++constexpr size_t kVideoIdLength = 11;
++
++bool IsId(std::string_view text) {
++  return !text.empty() && text.size() <= kMaxIdLength &&
++         std::ranges::all_of(text, [](char c) {
++           return base::IsAsciiAlphaNumeric(c) || c == '-' || c == '_';
++         });
++}
++
++std::string Query(const GURL& url, std::string_view key) {
++  std::string value;
++  return net::GetValueForKeyInQuery(url, key, &value) ? value : std::string();
++}
++
++GURL Page(const GURL& address, std::string_view kind, std::string_view id) {
++  return IsId(id) ? address.Resolve(base::StrCat({kind, id})) : GURL();
++}
++
++GURL Video(const GURL& address, std::string_view id) {
++  return id.size() == kVideoIdLength ? Page(address, "/watch/", id) : GURL();
++}
++
++GURL Search(const GURL& address,
++            std::string_view page,
++            const std::string& words) {
++  return words.empty()
++             ? GURL()
++             : net::AppendQueryParameter(address.Resolve(page), "q", words);
++}
++
++}  // namespace
++
++void RegisterProfilePrefs(PrefRegistrySimple& registry) {
++  registry.RegisterBooleanPref(prefs::kStainlessYtTvOn, false);
++  registry.RegisterStringPref(prefs::kStainlessYtTvAddress, kDefaultAddress);
++}
++
++std::optional<GURL> ParseAddress(std::string_view text) {
++  std::string address(base::TrimWhitespaceASCII(text, base::TRIM_ALL));
++  if (address.empty() || address.size() > kMaxAddressLength) {
++    return std::nullopt;
++  }
++  if (!address.contains("://")) {
++    const bool local =
++        net::IsLocalhost(GURL(base::StrCat({"http://", address})));
++    address = base::StrCat({local ? "http://" : "https://", address});
++  }
++  const GURL url(address);
++  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS() || url.has_username() ||
++      url.has_password() || url.has_query() || url.has_ref() ||
++      (url.SchemeIs("http") && !net::IsLocalhost(url))) {
++    return std::nullopt;
++  }
++  // yt-tv is always at the top of its address.
++  return url.GetWithEmptyPath();
++}
++
++GURL Address(const PrefService& prefs) {
++  // A Relay profile reaches nothing but Tor.
++  if (!prefs.GetBoolean(prefs::kStainlessYtTvOn) || net::IsStainlessRelay()) {
++    return GURL();
++  }
++  return ParseAddress(prefs.GetString(prefs::kStainlessYtTvAddress))
++      .value_or(GURL());
++}
++
++GURL PageFor(const GURL& youtube, const GURL& address) {
++  if (!address.is_valid() || !youtube.is_valid() ||
++      !youtube.SchemeIsHTTPOrHTTPS()) {
++    return GURL();
++  }
++  const std::string_view host = youtube.host();
++  const std::vector<std::string_view> path = base::SplitStringPiece(
++      youtube.path(), "/", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  if (path.empty()) {
++    return GURL();
++  }
++  if (host == "youtu.be") {
++    return Video(address, path[0]);
++  }
++  const bool music = host == "music.youtube.com";
++  if (!music && host != "youtube.com" && host != "www.youtube.com" &&
++      host != "m.youtube.com" && host != "www.youtube-nocookie.com") {
++    return GURL();
++  }
++  if (path.size() == 1) {
++    if (path[0] == "watch") {
++      return Video(address, Query(youtube, "v"));
++    }
++    if (path[0] == "playlist") {
++      return Page(address, music ? "/music/playlist/" : "/playlist/",
++                  Query(youtube, "list"));
++    }
++    if (path[0] == "results" && !music) {
++      return Search(address, "/search", Query(youtube, "search_query"));
++    }
++    if (path[0] == "search" && music) {
++      return Search(address, "/music/search", Query(youtube, "q"));
++    }
++    return GURL();
++  }
++  if (path[0] == "shorts" || path[0] == "live" || path[0] == "embed") {
++    return Video(address, path[1]);
++  }
++  if (path[0] == "channel" && !music) {
++    return Page(address, "/channel/", path[1]);
++  }
++  return GURL();
++}
++
++std::string SearchAddress(const GURL& address) {
++  return address.is_valid()
++             ? base::StrCat({address.Resolve("/search").spec(), "?q=%s"})
++             : std::string();
++}
++
++}  // namespace stainless_yt_tv
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv.h b/chrome/browser/stainless_yt_tv/yt_tv.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..237e7fa8770f6670106cb73062aaa10c215454a3
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/yt_tv.h
+@@ -0,0 +1,40 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_YT_TV_YT_TV_H_
++#define CHROME_BROWSER_STAINLESS_YT_TV_YT_TV_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "url/gurl.h"
++
++class PrefRegistrySimple;
++class PrefService;
++
++// yt-tv is a program that the user runs to watch YouTube without its website.
++namespace stainless_yt_tv {
++
++// Where yt-tv listens unless it was changed.
++inline constexpr char kDefaultAddress[] = "http://127.0.0.1:21020/";
++
++void RegisterProfilePrefs(PrefRegistrySimple& registry);
++
++// The start page of yt-tv for an address that the user typed, or nullopt if it
++// cannot be used. What is watched must not cross a network in the clear, so
++// http: is only for this computer.
++std::optional<GURL> ParseAddress(std::string_view text);
++
++// The start page of the user's yt-tv. Empty while the user has it off.
++GURL Address(const PrefService& prefs);
++
++// The page of yt-tv at `address` for a video, playlist, channel or search on
++// YouTube or YouTube Music. Empty if there is none.
++GURL PageFor(const GURL& youtube, const GURL& address);
++
++// Where a search in yt-tv goes, with %s for the words.
++std::string SearchAddress(const GURL& address);
++
++}  // namespace stainless_yt_tv
++
++#endif  // CHROME_BROWSER_STAINLESS_YT_TV_YT_TV_H_
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv_check.cc b/chrome/browser/stainless_yt_tv/yt_tv_check.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..adc62fc15999fc5c8f049d384ef7e6731d911cfc
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/yt_tv_check.cc
+@@ -0,0 +1,84 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_yt_tv/yt_tv_check.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/browser/stainless_search/search_request.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/fetch_api.mojom-shared.h"
++#include "url/gurl.h"
++
++namespace stainless_yt_tv {
++namespace {
++
++constexpr base::TimeDelta kTimeout = base::Seconds(5);
++constexpr size_t kMaximumAnswerBytes = 16 * 1024;
++constexpr size_t kMaximumVersionLength = 30;
++
++constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
++    net::DefineNetworkTrafficAnnotation("stainless_yt_tv_check", R"(
++      semantics {
++        sender: "yt-tv"
++        description:
++          "Checks whether the program at the address that the user set is "
++          "yt-tv, before a video is opened in it."
++        trigger:
++          "The user opens a YouTube page in yt-tv, or chooses Check in the "
++          "settings."
++        data: "A fixed request without cookies, credentials or referrer."
++        destination: OTHER
++        destination_other:
++          "The address that the user set. By default this computer."
++        internal { contacts { email: "security@stainless.invalid" } }
++        user_data { type: NONE }
++        last_reviewed: "2027-01-02"
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Off until the user turns on yt-tv in the settings."
++        policy_exception_justification: "Not implemented."
++      })");
++
++}  // namespace
++
++YtTvCheck::YtTvCheck(scoped_refptr<network::SharedURLLoaderFactory> factory,
++                     const GURL& address,
++                     Callback callback)
++    : factory_(std::move(factory)), callback_(std::move(callback)) {
++  auto request =
++      stainless_search::BareRequest(address.Resolve("/api/v1/identity"));
++  request->redirect_mode = network::mojom::RedirectMode::kError;
++  loader_ =
++      network::SimpleURLLoader::Create(std::move(request), kTrafficAnnotation);
++  loader_->SetTimeoutDuration(kTimeout);
++  loader_->DownloadToString(
++      factory_.get(),
++      base::BindOnce(&YtTvCheck::OnAnswer, base::Unretained(this)),
++      kMaximumAnswerBytes);
++}
++
++YtTvCheck::~YtTvCheck() = default;
++
++void YtTvCheck::OnAnswer(std::optional<std::string> body) {
++  const auto answer =
++      body ? base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC)
++           : std::nullopt;
++  const std::string* app = answer ? answer->FindString("app") : nullptr;
++  std::optional<std::string> version;
++  if (app && *app == "yt-tv") {
++    const std::string* found = answer->FindString("version");
++    version = found && found->size() <= kMaximumVersionLength ? *found
++                                                              : std::string();
++  }
++  std::move(callback_).Run(std::move(version));
++}
++
++}  // namespace stainless_yt_tv
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv_check.h b/chrome/browser/stainless_yt_tv/yt_tv_check.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..698d19ed6640322c4dce3e6492871330c21e7b83
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/yt_tv_check.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_YT_TV_YT_TV_CHECK_H_
++#define CHROME_BROWSER_STAINLESS_YT_TV_YT_TV_CHECK_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/memory/scoped_refptr.h"
++
++class GURL;
++
++namespace network {
++class SharedURLLoaderFactory;
++class SimpleURLLoader;
++}  // namespace network
++
++namespace stainless_yt_tv {
++
++// Asks the program at an address whether it is yt-tv. Another program could use
++// the same port, and must not learn what the user wants to watch. Destroying
++// the object cancels it.
++class YtTvCheck {
++ public:
++  // Runs with the version of yt-tv, or nullopt if something else or nothing
++  // answered. It may destroy the object.
++  using Callback = base::OnceCallback<void(std::optional<std::string>)>;
++
++  // `address` comes from ParseAddress().
++  YtTvCheck(scoped_refptr<network::SharedURLLoaderFactory> factory,
++            const GURL& address,
++            Callback callback);
++  YtTvCheck(const YtTvCheck&) = delete;
++  YtTvCheck& operator=(const YtTvCheck&) = delete;
++  ~YtTvCheck();
++
++ private:
++  void OnAnswer(std::optional<std::string> body);
++
++  const scoped_refptr<network::SharedURLLoaderFactory> factory_;
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++  Callback callback_;
++};
++
++}  // namespace stainless_yt_tv
++
++#endif  // CHROME_BROWSER_STAINLESS_YT_TV_YT_TV_CHECK_H_
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv_opener.cc b/chrome/browser/stainless_yt_tv/yt_tv_opener.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc9214aef2b9e8dba5396f92f8f64f1357e2b6b3
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/yt_tv_opener.cc
+@@ -0,0 +1,92 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_yt_tv/yt_tv_opener.h"
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_yt_tv/yt_tv.h"
++#include "chrome/browser/stainless_yt_tv/yt_tv_check.h"
++#include "content/public/browser/media_session.h"
++#include "content/public/browser/page_navigator.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/referrer.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++
++namespace stainless_yt_tv {
++namespace {
++
++constexpr char kSettingsUrl[] = "chrome://settings/ytTv";
++// Says that yt-tv did not answer.
++constexpr char kUnreachableUrl[] = "chrome://settings/ytTv?unreachable=1";
++
++void OpenTab(content::WebContents& contents, const GURL& url) {
++  contents.OpenURL(
++      content::OpenURLParams(url, content::Referrer(),
++                             WindowOpenDisposition::kNewForegroundTab,
++                             ui::PAGE_TRANSITION_AUTO_BOOKMARK,
++                             /*is_renderer_initiated=*/false),
++      /*navigation_handle_callback=*/{});
++}
++
++}  // namespace
++
++YtTvOpener::YtTvOpener(content::WebContents* contents)
++    : content::WebContentsUserData<YtTvOpener>(*contents) {}
++
++YtTvOpener::~YtTvOpener() = default;
++
++// static
++bool YtTvOpener::CanOpen(content::WebContents& contents, const GURL& youtube) {
++  const Profile* profile =
++      Profile::FromBrowserContext(contents.GetBrowserContext());
++  return !profile->IsOffTheRecord() &&
++         PageFor(youtube, Address(*profile->GetPrefs())).is_valid();
++}
++
++// static
++void YtTvOpener::Open(content::WebContents& contents, const GURL& youtube) {
++  const Profile* profile =
++      Profile::FromBrowserContext(contents.GetBrowserContext());
++  if (profile->IsOffTheRecord()) {
++    return;
++  }
++  const GURL address = Address(*profile->GetPrefs());
++  if (!address.is_valid()) {
++    OpenTab(contents, GURL(kSettingsUrl));
++    return;
++  }
++  YtTvOpener* opener = GetOrCreateForWebContents(&contents);
++  opener->check_ = std::make_unique<YtTvCheck>(
++      contents.GetBrowserContext()
++          ->GetDefaultStoragePartition()
++          ->GetURLLoaderFactoryForBrowserProcess(),
++      address,
++      base::BindOnce(&YtTvOpener::OnChecked, base::Unretained(opener), address,
++                     PageFor(youtube, address)));
++}
++
++void YtTvOpener::OnChecked(const GURL& address,
++                           const GURL& page,
++                           std::optional<std::string> version) {
++  check_.reset();
++  content::WebContents& contents = GetWebContents();
++  if (!version) {
++    LOG(WARNING) << "yt-tv does not answer at its address";
++    OpenTab(contents, GURL(kUnreachableUrl));
++    return;
++  }
++  if (page.is_valid()) {
++    if (auto* media = content::MediaSession::GetIfExists(&contents)) {
++      media->Suspend(content::MediaSession::SuspendType::kUI);
++    }
++  }
++  OpenTab(contents, page.is_valid() ? page : address);
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(YtTvOpener);
++
++}  // namespace stainless_yt_tv
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv_opener.h b/chrome/browser/stainless_yt_tv/yt_tv_opener.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c579ff96b20793c519bde144518820bb03b4e786
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/yt_tv_opener.h
+@@ -0,0 +1,47 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_YT_TV_YT_TV_OPENER_H_
++#define CHROME_BROWSER_STAINLESS_YT_TV_YT_TV_OPENER_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "content/public/browser/web_contents_user_data.h"
++#include "url/gurl.h"
++
++namespace stainless_yt_tv {
++
++class YtTvCheck;
++
++// Opens YouTube pages of a tab in yt-tv.
++class YtTvOpener : public content::WebContentsUserData<YtTvOpener> {
++ public:
++  ~YtTvOpener() override;
++
++  // Whether `youtube` has a page in the yt-tv of the tab's profile. Never in
++  // private windows: yt-tv remembers what was watched.
++  static bool CanOpen(content::WebContents& contents, const GURL& youtube);
++
++  // Opens that page in a new tab once yt-tv has answered, and pauses what plays
++  // in this one. Opens the start page of yt-tv if there is no such page, and
++  // the settings if yt-tv is off or does not answer.
++  static void Open(content::WebContents& contents, const GURL& youtube);
++
++ private:
++  friend class content::WebContentsUserData<YtTvOpener>;
++
++  explicit YtTvOpener(content::WebContents* contents);
++
++  void OnChecked(const GURL& address,
++                 const GURL& page,
++                 std::optional<std::string> version);
++
++  std::unique_ptr<YtTvCheck> check_;
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++}  // namespace stainless_yt_tv
++
++#endif  // CHROME_BROWSER_STAINLESS_YT_TV_YT_TV_OPENER_H_
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv_opener_unittest.cc b/chrome/browser/stainless_yt_tv/yt_tv_opener_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..641c7777ce4257f489a829be8607ed305406b009
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/yt_tv_opener_unittest.cc
+@@ -0,0 +1,183 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_yt_tv/yt_tv_opener.h"
++
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/run_loop.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
++#include "chrome/browser/renderer_context_menu/render_view_context_menu_test_util.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "chrome/test/base/chrome_render_view_host_test_harness.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/custom_handlers/protocol_handler_registry.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/context_menu_params.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_delegate.h"
++#include "content/public/test/url_loader_interceptor.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_yt_tv {
++namespace {
++
++using testing::ElementsAre;
++using testing::IsEmpty;
++
++constexpr char kVideo[] = "https://www.youtube.com/watch?v=abcDEF_-123";
++constexpr char kVideoInYtTv[] = "http://127.0.0.1:21020/watch/abcDEF_-123";
++constexpr char kHeaders[] =
++    "HTTP/1.1 200 OK\nContent-Type: application/json\n\n";
++
++class StainlessYtTvOpenerTest : public ChromeRenderViewHostTestHarness,
++                                public content::WebContentsDelegate {
++ protected:
++  void SetUp() override {
++    ChromeRenderViewHostTestHarness::SetUp();
++    web_contents()->SetDelegate(this);
++    interceptor_ =
++        std::make_unique<content::URLLoaderInterceptor>(base::BindRepeating(
++            &StainlessYtTvOpenerTest::Answer, base::Unretained(this)));
++  }
++
++  void TearDown() override {
++    interceptor_.reset();
++    web_contents()->SetDelegate(nullptr);
++    ChromeRenderViewHostTestHarness::TearDown();
++  }
++
++  TestingProfile::TestingFactories GetTestingFactories() const override {
++    return {
++        TestingProfile::TestingFactory{
++            TemplateURLServiceFactory::GetInstance(),
++            base::BindRepeating(&TemplateURLServiceFactory::BuildInstanceFor)},
++        TestingProfile::TestingFactory{
++            AutocompleteClassifierFactory::GetInstance(),
++            base::BindRepeating(
++                &AutocompleteClassifierFactory::BuildInstanceFor)}};
++  }
++
++  // content::WebContentsDelegate:
++  content::WebContents* OpenURLFromTab(
++      content::WebContents* source,
++      const content::OpenURLParams& params,
++      base::OnceCallback<void(content::NavigationHandle&)>) override {
++    opened_.push_back(params.url.spec());
++    if (quit_) {
++      std::move(quit_).Run();
++    }
++    return nullptr;
++  }
++
++  void TurnOn() {
++    profile()->GetPrefs()->SetBoolean(prefs::kStainlessYtTvOn, true);
++  }
++
++  void OpenAndWait(const GURL& url) {
++    base::RunLoop loop;
++    quit_ = loop.QuitClosure();
++    YtTvOpener::Open(*web_contents(), url);
++    if (!opened_.empty()) {
++      return;
++    }
++    loop.Run();
++  }
++
++  std::string answer_ = R"({"app":"yt-tv","version":"0.1.1"})";
++  std::vector<std::string> asked_;
++  std::vector<std::string> opened_;
++  base::OnceClosure quit_;
++
++ private:
++  bool Answer(content::URLLoaderInterceptor::RequestParams* params) {
++    asked_.push_back(params->url_request.url.spec());
++    content::URLLoaderInterceptor::WriteResponse(kHeaders, answer_,
++                                                 params->client.get());
++    return true;
++  }
++
++  std::unique_ptr<content::URLLoaderInterceptor> interceptor_;
++};
++
++TEST_F(StainlessYtTvOpenerTest, OffAsksNobodyAndOpensTheSettings) {
++  EXPECT_FALSE(YtTvOpener::CanOpen(*web_contents(), GURL(kVideo)));
++  OpenAndWait(GURL(kVideo));
++  EXPECT_THAT(opened_, ElementsAre("chrome://settings/ytTv"));
++  EXPECT_THAT(asked_, IsEmpty());
++}
++
++TEST_F(StainlessYtTvOpenerTest, OpensTheVideo) {
++  TurnOn();
++  EXPECT_TRUE(YtTvOpener::CanOpen(*web_contents(), GURL(kVideo)));
++  OpenAndWait(GURL(kVideo));
++  EXPECT_THAT(opened_, ElementsAre(kVideoInYtTv));
++  // The check doesn't say what is about to be watched.
++  EXPECT_THAT(asked_, ElementsAre("http://127.0.0.1:21020/api/v1/identity"));
++}
++
++TEST_F(StainlessYtTvOpenerTest, AnotherProgramDoesNotLearnTheVideo) {
++  TurnOn();
++  answer_ = R"({"app":"other"})";
++  OpenAndWait(GURL(kVideo));
++  EXPECT_THAT(opened_, ElementsAre("chrome://settings/ytTv?unreachable=1"));
++}
++
++TEST_F(StainlessYtTvOpenerTest, OpensTheStartPageForOtherPages) {
++  TurnOn();
++  EXPECT_FALSE(
++      YtTvOpener::CanOpen(*web_contents(), GURL("https://site.example/")));
++  OpenAndWait(GURL("https://site.example/"));
++  EXPECT_THAT(opened_, ElementsAre("http://127.0.0.1:21020/"));
++}
++
++TEST_F(StainlessYtTvOpenerTest, NeverInIncognito) {
++  TurnOn();
++  auto contents = content::WebContents::Create(
++      content::WebContents::CreateParams(profile()->GetPrimaryOTRProfile(
++          /*create_if_needed=*/true)));
++  contents->SetDelegate(this);
++  EXPECT_FALSE(YtTvOpener::CanOpen(*contents, GURL(kVideo)));
++  YtTvOpener::Open(*contents, GURL(kVideo));
++  EXPECT_THAT(asked_, IsEmpty());
++  EXPECT_THAT(opened_, IsEmpty());
++}
++
++TEST_F(StainlessYtTvOpenerTest, InTheMenusOfYouTubePagesAndLinks) {
++  const GURL page("https://site.example/");
++  custom_handlers::ProtocolHandlerRegistry registry(profile()->GetPrefs(),
++                                                    nullptr);
++  const auto menu = [&](const GURL& frame, const GURL& link) {
++    content::ContextMenuParams params;
++    params.page_url = params.frame_url = frame;
++    params.link_url = params.unfiltered_link_url = link;
++    auto created = std::make_unique<TestRenderViewContextMenu>(
++        *web_contents()->GetPrimaryMainFrame(), params);
++    created->set_protocol_handler_registry(&registry);
++    created->Init();
++    return created;
++  };
++  const auto shown = [&](const GURL& frame, const GURL& link) {
++    return menu(frame, link)->IsItemPresent(IDC_STAINLESS_YT_TV);
++  };
++  EXPECT_FALSE(shown(page, GURL(kVideo)));
++  TurnOn();
++  EXPECT_TRUE(shown(page, GURL(kVideo)));
++  EXPECT_TRUE(shown(GURL(kVideo), GURL()));
++  EXPECT_FALSE(shown(page, GURL()));
++  EXPECT_FALSE(shown(page, page));
++
++  base::RunLoop loop;
++  quit_ = loop.QuitClosure();
++  menu(page, GURL(kVideo))
++      ->ExecuteCommand(IDC_STAINLESS_YT_TV, /*event_flags=*/0);
++  loop.Run();
++  EXPECT_THAT(opened_, ElementsAre(kVideoInYtTv));
++}
++
++}  // namespace
++}  // namespace stainless_yt_tv
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv_unittest.cc b/chrome/browser/stainless_yt_tv/yt_tv_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e33295e3e1d86a7ce1ce2b5442d48b000bdc1790
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/yt_tv_unittest.cc
+@@ -0,0 +1,128 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_yt_tv/yt_tv.h"
++
++#include "base/test/task_environment.h"
++#include "base/test/test_future.h"
++#include "chrome/browser/stainless_yt_tv/yt_tv_check.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "components/prefs/testing_pref_service.h"
++#include "net/http/http_status_code.h"
++#include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
++#include "services/network/test/test_url_loader_factory.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_yt_tv {
++namespace {
++
++std::string Parsed(std::string_view text) {
++  const auto address = ParseAddress(text);
++  return address ? address->spec() : "";
++}
++
++std::string PageOf(std::string_view youtube) {
++  return PageFor(GURL(youtube), GURL(kDefaultAddress)).spec();
++}
++
++TEST(StainlessYtTvTest, AddressIsLocalOrEncrypted) {
++  EXPECT_EQ(kDefaultAddress, Parsed(" http://127.0.0.1:21020 "));
++  EXPECT_EQ(kDefaultAddress, Parsed("127.0.0.1:21020"));
++  EXPECT_EQ("http://localhost:3000/", Parsed("localhost:3000/watch/x"));
++  EXPECT_EQ("https://tv.example:8447/", Parsed("tv.example:8447"));
++  EXPECT_EQ("https://tv.example/", Parsed("https://tv.example/"));
++  for (const char* bad :
++       {"", " ", "http://tv.example", "http://192.168.0.2:21020",
++        "file:///tmp/a", "javascript://a", "https://me:pw@tv.example",
++        "https://tv.example/?a=b", "https://tv.example/#a", "http://"}) {
++    EXPECT_EQ("", Parsed(bad)) << bad;
++  }
++}
++
++TEST(StainlessYtTvTest, OffUntilTurnedOn) {
++  TestingPrefServiceSimple prefs;
++  RegisterProfilePrefs(*prefs.registry());
++  EXPECT_TRUE(Address(prefs).is_empty());
++  prefs.SetBoolean(prefs::kStainlessYtTvOn, true);
++  EXPECT_EQ(GURL(kDefaultAddress), Address(prefs));
++  prefs.SetString(prefs::kStainlessYtTvAddress, "http://tv.example");
++  EXPECT_TRUE(Address(prefs).is_empty());
++}
++
++TEST(StainlessYtTvTest, PagesOfYouTube) {
++  const std::string base(kDefaultAddress);
++  const std::string video = base + "watch/abcDEF_-123";
++  for (const char* address :
++       {"https://www.youtube.com/watch?v=abcDEF_-123",
++        "https://www.youtube.com/watch?app=x&v=abcDEF_-123&list=PL1&t=5",
++        "https://m.youtube.com/watch?v=abcDEF_-123",
++        "https://music.youtube.com/watch?v=abcDEF_-123",
++        "https://youtu.be/abcDEF_-123?t=5",
++        "https://www.youtube.com/shorts/abcDEF_-123",
++        "https://www.youtube.com/live/abcDEF_-123",
++        "https://www.youtube-nocookie.com/embed/abcDEF_-123"}) {
++    EXPECT_EQ(video, PageOf(address)) << address;
++  }
++  EXPECT_EQ(base + "playlist/PL_1",
++            PageOf("https://www.youtube.com/playlist?list=PL_1"));
++  EXPECT_EQ(base + "music/playlist/PL_1",
++            PageOf("https://music.youtube.com/playlist?list=PL_1"));
++  EXPECT_EQ(base + "channel/UC_1",
++            PageOf("https://www.youtube.com/channel/UC_1/videos"));
++  EXPECT_EQ(base + "search?q=two+words+%26+more",
++            PageOf("https://www.youtube.com/"
++                   "results?search_query=two+words+%26+more"));
++  EXPECT_EQ(base + "music/search?q=song",
++            PageOf("https://music.youtube.com/search?q=song"));
++}
++
++TEST(StainlessYtTvTest, NothingElseIsAPage) {
++  for (const char* address :
++       {"https://www.youtube.com/", "https://www.youtube.com/watch",
++        "https://www.youtube.com/watch?v=short",
++        "https://www.youtube.com/watch?v=..%2F..%2Fapi12",
++        "https://www.youtube.com/playlist?list=a%2Fb",
++        "https://www.youtube.com/results?search_query=",
++        "https://www.youtube.com/@name", "https://www.youtube.com/feed/history",
++        "https://youtube.com.evil.example/watch?v=abcDEF_-123",
++        "https://evil.example/watch?v=abcDEF_-123",
++        "https://accounts.youtube.com/watch?v=abcDEF_-123", "about:blank"}) {
++    EXPECT_EQ("", PageOf(address)) << address;
++  }
++  EXPECT_TRUE(PageFor(GURL("https://youtu.be/abcDEF_-123"), GURL()).is_empty());
++}
++
++TEST(StainlessYtTvTest, SearchAddress) {
++  EXPECT_EQ("http://127.0.0.1:21020/search?q=%s",
++            SearchAddress(GURL(kDefaultAddress)));
++  EXPECT_EQ("", SearchAddress(GURL()));
++}
++
++class StainlessYtTvCheckTest : public testing::Test {
++ protected:
++  std::optional<std::string> Check(const std::string& answer,
++                                   net::HttpStatusCode status = net::HTTP_OK) {
++    network::TestURLLoaderFactory factory;
++    factory.AddResponse("http://127.0.0.1:21020/api/v1/identity", answer,
++                        status);
++    base::test::TestFuture<std::optional<std::string>> version;
++    YtTvCheck check(
++        base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
++            &factory),
++        GURL(kDefaultAddress), version.GetCallback());
++    return version.Take();
++  }
++
++  base::test::TaskEnvironment environment_;
++};
++
++TEST_F(StainlessYtTvCheckTest, OnlyYtTvIsYtTv) {
++  EXPECT_EQ("0.1.1", Check(R"({"app":"yt-tv","version":"0.1.1","id":"x"})"));
++  EXPECT_EQ("", Check(R"({"app":"yt-tv"})"));
++  EXPECT_FALSE(Check(R"({"app":"other","version":"0.1.1"})"));
++  EXPECT_FALSE(Check(R"({"version":"0.1.1"})"));
++  EXPECT_FALSE(Check("<title>yt-tv</title>"));
++  EXPECT_FALSE(Check(R"({"app":"yt-tv"})", net::HTTP_NOT_FOUND));
++}
++
++}  // namespace
++}  // namespace stainless_yt_tv
+diff --git a/chrome/browser/ui/actions/chrome_action_id.h b/chrome/browser/ui/actions/chrome_action_id.h
+index ca3874c13445b410ab0b2e4364ee9cbc9477aafb..e9051d77f329a6b159aacf243a5a548f670b7524 100644
+--- a/chrome/browser/ui/actions/chrome_action_id.h
++++ b/chrome/browser/ui/actions/chrome_action_id.h
+@@ -46,6 +46,7 @@
+   E(kActionStainlessVault, IDC_STAINLESS_VAULT) \
+   E(kActionStainlessLockVault, IDC_STAINLESS_LOCK_VAULT) \
+   E(kActionStainlessScreenPrivacy, IDC_STAINLESS_SCREEN_PRIVACY) \
++  E(kActionStainlessYtTv, IDC_STAINLESS_YT_TV) \
+   /* Window management commands */ \
+   E(kActionNewWindow, IDC_NEW_WINDOW) \
+   E(kActionCloseWindow, IDC_CLOSE_WINDOW) \
+diff --git a/chrome/browser/ui/browser_actions.cc b/chrome/browser/ui/browser_actions.cc
+index 9e3a2f8591a4236a2958a8818cb3957baa2762f7..3e294ed7d1ce6c10b24e1ccf55b6272b31d03637 100644
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -2451,7 +2451,9 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+                       &chrome::LockStainlessVault},
+            std::tuple{kActionStainlessScreenPrivacy,
+                       IDS_STAINLESS_SCREEN_PRIVACY_MENU,
+-                      &chrome::ToggleStainlessScreenPrivacy}}) {
++                      &chrome::ToggleStainlessScreenPrivacy},
++           std::tuple{kActionStainlessYtTv, IDS_STAINLESS_YT_TV_MENU,
++                      &chrome::WatchInYtTv}}) {
+     const auto& [id, label, callback] = entry;
+     root_action_item_->AddChild(
+         actions::ActionItem::Builder(base::BindRepeating(
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+index 5c2d0cf38d5fd14094d411a7b436b07cb3ddae20..f06051e5824f9d232288effe98417085cdb1a42f 100644
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -795,6 +795,8 @@ void BrowserCommandController::InitCommandState() {
+                                          normal_window);
+   command_updater_->UpdateCommandEnabled(IDC_STAINLESS_SCREEN_PRIVACY,
+                                          normal_window);
++  command_updater_->UpdateCommandEnabled(
++      IDC_STAINLESS_YT_TV, normal_window && !profile()->IsOffTheRecord());
+   for (int command : {IDC_STAINLESS_NEW_SPACE, IDC_STAINLESS_SWITCH_SPACE,
+                       IDC_STAINLESS_NEXT_SPACE, IDC_STAINLESS_VAULT,
+                       IDC_STAINLESS_LOCK_VAULT}) {
+diff --git a/chrome/browser/ui/browser_commands.h b/chrome/browser/ui/browser_commands.h
+index 5ff868c56c124ad243d7ad5791c95999f9d0a805..57241d7e8d707e1c8e8b8cbbe9892f7764ab492f 100644
+--- a/chrome/browser/ui/browser_commands.h
++++ b/chrome/browser/ui/browser_commands.h
+@@ -333,6 +333,9 @@ void ShowStainlessSpaceSwitcher(BrowserWindowInterface* browser);
+ void SwitchToNextStainlessSpace(BrowserWindowInterface* browser);
+ void ShowStainlessVault(BrowserWindowInterface* browser);
+ void LockStainlessVault(BrowserWindowInterface* browser);
++// Whether the page of the tab has a page in the user's yt-tv.
++bool CanWatchInYtTv(BrowserWindowInterface* browser);
++void WatchInYtTv(BrowserWindowInterface* browser);
+ void ToggleStainlessScreenPrivacy(BrowserWindowInterface* browser);
+ void ShowStainlessOnboarding(BrowserWindowInterface* browser);
+ bool CanOpenStainlessLocalControls(BrowserWindowInterface* browser);
+diff --git a/chrome/browser/ui/stainless_browser_actions.h b/chrome/browser/ui/stainless_browser_actions.h
+index a203758b759aa3e7f1d41806e8641d4d5f59138e..7a3dba6c352a10cac329dcf47d1f80938ee6d187 100644
+--- a/chrome/browser/ui/stainless_browser_actions.h
++++ b/chrome/browser/ui/stainless_browser_actions.h
+@@ -45,6 +45,7 @@ inline constexpr std::array kShortcutActions = {
+     BrowserAction{IDC_STAINLESS_VAULT, "vault"},
+     BrowserAction{IDC_STAINLESS_LOCK_VAULT, "lock_vault"},
+     BrowserAction{IDC_STAINLESS_SCREEN_PRIVACY, "screen_privacy"},
++    BrowserAction{IDC_STAINLESS_YT_TV, "yt_tv"},
+     BrowserAction{IDC_SHOW_COMMAND_PALETTE, "command_palette"},
+ };
+ 
+diff --git a/chrome/browser/ui/toolbar/app_menu_model.cc b/chrome/browser/ui/toolbar/app_menu_model.cc
+index 1362351f248e2b470f612b724b4423caa8ddc839..b3e7404bba82153ead1261ab859b50cec4e48047 100644
+--- a/chrome/browser/ui/toolbar/app_menu_model.cc
++++ b/chrome/browser/ui/toolbar/app_menu_model.cc
+@@ -2233,6 +2233,9 @@ void AppMenuModel::Build() {
+     }
+     AddCheckItemWithStringId(IDC_STAINLESS_SCREEN_PRIVACY,
+                              IDS_STAINLESS_SCREEN_PRIVACY_MENU);
++    if (chrome::CanWatchInYtTv(browser())) {
++      AddItemWithStringId(IDC_STAINLESS_YT_TV, IDS_STAINLESS_YT_TV_MENU);
++    }
+     AddItemWithStringId(IDC_STAINLESS_TRANSLATE_PAGE,
+                         IDS_STAINLESS_TRANSLATION_PAGE);
+     AddItemWithStringId(IDC_STAINLESS_TRANSLATE_SELECTION,
+diff --git a/chrome/browser/ui/views/BUILD.gn b/chrome/browser/ui/views/BUILD.gn
+index 5391bd3ae66ae94b122409476d5b2260c5219c05..5aeb3c61c8ff2c7e0444a1e4cb3073df79738df3 100644
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -178,6 +178,7 @@ source_set("browser_commands_views") {
+       "stainless_translation_view.h",
+       "stainless_screen_privacy_commands.cc",
+       "stainless_vault_commands.cc",
++      "stainless_yt_tv_commands.cc",
+     ]
+     deps += [
+       "//base:i18n",
+@@ -196,6 +197,7 @@ source_set("browser_commands_views") {
+       "//chrome/browser/ui/dialogs:browser_dialogs",
+       "//chrome/browser/ui/views/stainless_spaces",
+       "//chrome/browser/ui/webui/stainless_usage:url",
++      "//chrome/browser/stainless_yt_tv",
+       "//chrome/browser/ui/window_metadata",
+       "//chrome/browser/stainless_settings",
+       "//chrome/browser/stainless_threats:prefs",
+diff --git a/chrome/browser/ui/views/stainless_yt_tv_commands.cc b/chrome/browser/ui/views/stainless_yt_tv_commands.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..321195511d8ff9d76958e15ef6f21588c151f5f1
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_yt_tv_commands.cc
+@@ -0,0 +1,24 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_yt_tv/yt_tv_opener.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "content/public/browser/web_contents.h"
++
++namespace chrome {
++
++bool CanWatchInYtTv(BrowserWindowInterface* browser) {
++  auto* contents = browser->GetTabStripModel()->GetActiveWebContents();
++  return contents && stainless_yt_tv::YtTvOpener::CanOpen(
++                         *contents, contents->GetLastCommittedURL());
++}
++
++void WatchInYtTv(BrowserWindowInterface* browser) {
++  if (auto* contents = browser->GetTabStripModel()->GetActiveWebContents()) {
++    stainless_yt_tv::YtTvOpener::Open(*contents,
++                                      contents->GetLastCommittedURL());
++  }
++}
++
++}  // namespace chrome
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+index e96bed9b162f3a2bcf6c943c99cf5b494e1f8eb7..3d60d24eb806fa876f7e16ac8c76b589f5a185ea 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+@@ -95,6 +95,7 @@ source_set("impl") {
+   if (is_mac) {
+     deps += [
+       "//chrome/browser/stainless_spaces",
++      "//chrome/browser/stainless_yt_tv:core",
+       "//chrome/browser/ui/views/stainless_spaces",
+     ]
+   }
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+index be39e2d17cfe3f2b695962ae956ebcc9c5a15647..7dc3578cb6ea980b7f7428d43f4e90816e9b66ac 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+@@ -55,6 +55,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/stainless_spaces/spaces.h"
++#include "chrome/browser/stainless_yt_tv/yt_tv.h"
+ #include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
+ #endif
+ 
+@@ -122,13 +123,20 @@ void NewTabPageThirdPartyHandler::GetNewTabState(
+   auto state = mojom::NewTabState::New();
+   const std::string country = base::CountryCodeForCurrentTimezone();
+   for (const auto& choice : stainless_new_tab::SearchChoices(prefs)) {
++    auto suggestions = stainless_new_tab::SuggestedSites(
++        choice.kind, country, g_browser_process->GetApplicationLocale());
++#if BUILDFLAG(IS_MAC)
++    const GURL yt_tv = stainless_yt_tv::Address(prefs);
++    if (choice.kind == mojom::QuickSearchKind::kYouTube && yt_tv.is_valid()) {
++      suggestions.emplace_back("yt-tv", stainless_yt_tv::SearchAddress(yt_tv));
++    }
++#endif
+     state->searches.push_back(mojom::QuickSearch::New(
+         mojom::SearchChoice::New(choice.kind, choice.shown,
+                                  ToMojom(choice.sites)),
+         ToMojom(DefaultSite(choice.kind)),
+         stainless_new_tab::HasOwnSites(choice.kind),
+-        ToMojom(stainless_new_tab::SuggestedSites(
+-            choice.kind, country, g_browser_process->GetApplicationLocale()))));
++        ToMojom(suggestions)));
+   }
+   state->sections = stainless_new_tab::Sections(prefs);
+   // Who starts with this page has nothing to go back to.
+diff --git a/chrome/browser/ui/webui/settings/BUILD.gn b/chrome/browser/ui/webui/settings/BUILD.gn
+index 7a6da8f778c253efb07b3336e09b4ad371114e44..ed09603589057054f0ffb342eff3442ff52adf91 100644
+--- a/chrome/browser/ui/webui/settings/BUILD.gn
++++ b/chrome/browser/ui/webui/settings/BUILD.gn
+@@ -73,6 +73,7 @@ source_set("settings") {
+       "stainless_permission_list_handler.h",
+       "stainless_firewall_handler.h",
+       "stainless_macros_handler.h",
++      "stainless_yt_tv_handler.h",
+       "stainless_proxy_handler.h",
+       "stainless_threat_protection_handler.h",
+     ]
+@@ -416,6 +417,7 @@ source_set("impl") {
+       "stainless_permission_list_handler.cc",
+       "stainless_firewall_handler.cc",
+       "stainless_macros_handler.cc",
++      "stainless_yt_tv_handler.cc",
+       "stainless_proxy_handler.cc",
+       "stainless_threat_protection_handler.cc",
+     ]
+@@ -424,6 +426,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_blocker:custom_rules",
+       "//chrome/browser/stainless_incognito:prefs",
+       "//chrome/browser/stainless_macros",
++      "//chrome/browser/stainless_yt_tv:core",
+       "//components/subresource_filter/content/regional",
+       "//chrome/browser/stainless_local",
+       "//chrome/browser/stainless_permissions",
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index a1592372587f34c03f886378c409a5c2a7d5c402..c0cc63830dcbda88e3ad9d04bf81595ac9236ac7 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -189,6 +189,7 @@ void AddCommonStrings(content::WebUIDataSource* html_source, Profile* profile) {
+       {"stainlessProxyTitle", IDS_STAINLESS_PROXY_TITLE},
+       {"stainlessFirewallLabel", IDS_STAINLESS_FIREWALL_LABEL},
+       {"stainlessMacrosLabel", IDS_STAINLESS_MACROS_LABEL},
++      {"stainlessYtTvTitle", IDS_STAINLESS_YT_TV_TITLE},
+       {"stainlessLocalServicesTitle", IDS_STAINLESS_LOCAL_SERVICES_TITLE},
+       {"stainlessLocalServicesDescription",
+        IDS_STAINLESS_LOCAL_SERVICES_DESCRIPTION},
+@@ -4453,6 +4454,14 @@ void AddSystemStrings(content::WebUIDataSource* html_source) {
+       {"stainlessMacrosSave", IDS_STAINLESS_MACROS_SAVE},
+       {"stainlessMacrosSaved", IDS_STAINLESS_MACROS_SAVED},
+       {"stainlessMacrosInvalid", IDS_STAINLESS_MACROS_INVALID},
++      {"stainlessYtTvLabel", IDS_STAINLESS_YT_TV_LABEL},
++      {"stainlessYtTvDescription", IDS_STAINLESS_YT_TV_DESCRIPTION},
++      {"stainlessYtTvAddress", IDS_STAINLESS_YT_TV_ADDRESS},
++      {"stainlessYtTvAddressDescription", IDS_STAINLESS_YT_TV_ADDRESS_DESCRIPTION},
++      {"stainlessYtTvSave", IDS_STAINLESS_YT_TV_SAVE},
++      {"stainlessYtTvFound", IDS_STAINLESS_YT_TV_FOUND},
++      {"stainlessYtTvNotFound", IDS_STAINLESS_YT_TV_NOT_FOUND},
++      {"stainlessYtTvInvalid", IDS_STAINLESS_YT_TV_INVALID},
+       {"stainlessFirewallDescription", IDS_STAINLESS_FIREWALL_DESCRIPTION},
+       {"stainlessFirewallExamples", IDS_STAINLESS_FIREWALL_EXAMPLES},
+       {"stainlessFirewallSave", IDS_STAINLESS_FIREWALL_SAVE},
+diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
+index 49aea6e8d3cb320800ce1b353fa52865bc332636..3cf004f973acc4ed3f7e057d13c153c3ddb1fb2a 100644
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -216,6 +216,7 @@
+ #include "chrome/browser/ui/webui/settings/stainless_permission_list_handler.h"
+ #include "chrome/browser/ui/webui/settings/stainless_firewall_handler.h"
+ #include "chrome/browser/ui/webui/settings/stainless_macros_handler.h"
++#include "chrome/browser/ui/webui/settings/stainless_yt_tv_handler.h"
+ #include "chrome/browser/ui/webui/settings/stainless_proxy_handler.h"
+ #include "chrome/browser/ui/webui/settings/stainless_threat_protection_handler.h"
+ #include "chrome/browser/ui/webui/settings/mac_system_settings_handler.h"
+@@ -343,6 +344,7 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
+   AddSettingsPageUIHandler(std::make_unique<StainlessPermissionListHandler>());
+   AddSettingsPageUIHandler(std::make_unique<StainlessFirewallHandler>());
+   AddSettingsPageUIHandler(std::make_unique<StainlessMacrosHandler>());
++  AddSettingsPageUIHandler(std::make_unique<StainlessYtTvHandler>());
+   AddSettingsPageUIHandler(std::make_unique<StainlessProxyHandler>());
+   AddSettingsPageUIHandler(
+       std::make_unique<StainlessThreatProtectionHandler>());
+diff --git a/chrome/browser/ui/webui/settings/stainless_yt_tv_handler.cc b/chrome/browser/ui/webui/settings/stainless_yt_tv_handler.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8d5f49d4eaf70d70574d6dec00da05b4de33085
+--- /dev/null
++++ b/chrome/browser/ui/webui/settings/stainless_yt_tv_handler.cc
+@@ -0,0 +1,77 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/webui/settings/stainless_yt_tv_handler.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_yt_tv/yt_tv.h"
++#include "chrome/browser/stainless_yt_tv/yt_tv_check.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_ui.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "url/gurl.h"
++
++namespace settings {
++
++StainlessYtTvHandler::StainlessYtTvHandler() = default;
++StainlessYtTvHandler::~StainlessYtTvHandler() = default;
++
++void StainlessYtTvHandler::RegisterMessages() {
++  web_ui()->RegisterMessageCallback(
++      "stainlessGetYtTv", base::BindRepeating(&StainlessYtTvHandler::HandleGet,
++                                              base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "stainlessSetYtTvAddress",
++      base::BindRepeating(&StainlessYtTvHandler::HandleSetAddress,
++                          base::Unretained(this)));
++}
++
++void StainlessYtTvHandler::OnJavascriptDisallowed() {
++  check_.reset();
++}
++
++void StainlessYtTvHandler::HandleGet(const base::ListValue& args) {
++  CHECK_EQ(1U, args.size());
++  AllowJavascript();
++  const PrefService& prefs = *Profile::FromWebUI(web_ui())->GetPrefs();
++  ResolveJavascriptCallback(
++      args[0],
++      base::DictValue()
++          .Set("on", prefs.GetBoolean(prefs::kStainlessYtTvOn))
++          .Set("address", prefs.GetString(prefs::kStainlessYtTvAddress)));
++}
++
++// Resolves with whether the address was saved, and whether yt-tv is there.
++void StainlessYtTvHandler::HandleSetAddress(const base::ListValue& args) {
++  CHECK_EQ(2U, args.size());
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  const auto address = stainless_yt_tv::ParseAddress(args[1].GetString());
++  if (!address) {
++    ResolveJavascriptCallback(args[0], base::DictValue().Set("valid", false));
++    return;
++  }
++  profile->GetPrefs()->SetString(prefs::kStainlessYtTvAddress, address->spec());
++  check_ = std::make_unique<stainless_yt_tv::YtTvCheck>(
++      profile->GetDefaultStoragePartition()
++          ->GetURLLoaderFactoryForBrowserProcess(),
++      *address,
++      base::BindOnce(&StainlessYtTvHandler::OnChecked, base::Unretained(this),
++                     args[0].Clone()));
++}
++
++void StainlessYtTvHandler::OnChecked(base::Value callback_id,
++                                     std::optional<std::string> version) {
++  check_.reset();
++  ResolveJavascriptCallback(callback_id,
++                            base::DictValue()
++                                .Set("valid", true)
++                                .Set("found", version.has_value())
++                                .Set("version", version.value_or("")));
++}
++
++}  // namespace settings
+diff --git a/chrome/browser/ui/webui/settings/stainless_yt_tv_handler.h b/chrome/browser/ui/webui/settings/stainless_yt_tv_handler.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0877147dd05520d199849a74502ef57c3a280be
+--- /dev/null
++++ b/chrome/browser/ui/webui/settings/stainless_yt_tv_handler.h
+@@ -0,0 +1,42 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_UI_WEBUI_SETTINGS_STAINLESS_YT_TV_HANDLER_H_
++#define CHROME_BROWSER_UI_WEBUI_SETTINGS_STAINLESS_YT_TV_HANDLER_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/values.h"
++#include "chrome/browser/ui/webui/settings/settings_page_ui_handler.h"
++
++namespace stainless_yt_tv {
++class YtTvCheck;
++}
++
++namespace settings {
++
++// Reads, saves and checks where the user's yt-tv is.
++class StainlessYtTvHandler : public SettingsPageUIHandler {
++ public:
++  StainlessYtTvHandler();
++  StainlessYtTvHandler(const StainlessYtTvHandler&) = delete;
++  StainlessYtTvHandler& operator=(const StainlessYtTvHandler&) = delete;
++  ~StainlessYtTvHandler() override;
++
++  // SettingsPageUIHandler:
++  void RegisterMessages() override;
++  void OnJavascriptAllowed() override {}
++  void OnJavascriptDisallowed() override;
++
++ private:
++  void HandleGet(const base::ListValue& args);
++  void HandleSetAddress(const base::ListValue& args);
++  void OnChecked(base::Value callback_id, std::optional<std::string> version);
++
++  std::unique_ptr<stainless_yt_tv::YtTvCheck> check_;
++};
++
++}  // namespace settings
++
++#endif  // CHROME_BROWSER_UI_WEBUI_SETTINGS_STAINLESS_YT_TV_HANDLER_H_
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index 32de21af4df96fcaa6f796380459da28c801e7e5..b14c7d1b5d9b24236ab50f70dae0206d33a30bff 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -71,6 +71,11 @@ inline constexpr char kStainlessFirewallRules[] = "stainless.firewall_rules";
+ inline constexpr char kStainlessVpnOn[] = "stainless.vpn.on";
+ inline constexpr char kStainlessVpnFile[] = "stainless.vpn.file";
+ 
++// Profile, unsynced. Whether YouTube pages can be opened in the user's yt-tv,
++// and where it is. See chrome/browser/stainless_yt_tv/yt_tv.h.
++inline constexpr char kStainlessYtTvOn[] = "stainless.yt_tv.on";
++inline constexpr char kStainlessYtTvAddress[] = "stainless.yt_tv.address";
++
+ }  // namespace prefs
+ 
+ #endif  // CHROME_COMMON_STAINLESS_PREF_NAMES_H_
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 9f571e8804dd0d9beae159a842c659a8230e7e0a..2d8b628050f323a2d1d5166fe22b70a0a10f194d 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1485,6 +1485,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_page_keys:unit_tests",
+         "//chrome/browser/stainless_screen_privacy:profile_unit_tests",
+         "//chrome/browser/stainless_tab_tree:unit_tests",
++        "//chrome/browser/stainless_yt_tv:unit_tests",
+         "//chrome/browser/ui/content_settings:unit_tests",
+         "//chrome/browser/download:target_determiner_unit_tests",
+         "//chrome/browser/stainless_vault:autofill_unit_tests",

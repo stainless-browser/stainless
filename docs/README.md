@@ -44,6 +44,7 @@ from which preview a newer feature is available.
 | [Portable keymaps](keymaps.md) | Keyboard shortcut export, import and format |
 | [Vim keys](page-keys.md) | Scroll, follow links and change tabs with single keys. Off by default |
 | [Macros](macros.md) | Several steps under one name, from the command palette |
+| [yt-tv](yt-tv.md) | Opening YouTube videos, playlists, channels and searches in your own yt-tv. Off by default |
 | [File format schemas](schemas/README.md) | JSON Schemas, conformance cases and compatibility rules for keymaps, settings files and the update feed |
 | [Self-hosted Web Push](web-push-self-hosting.md) | Optional, user-controlled push server fixture (*experimental*) |
 | [Accessibility](../ACCESSIBILITY.md) | Guidelines, known limitations and how to report barriers |

@@ -32,7 +32,7 @@ arrow keys change the choice.
 ### Your own sites
 
 **Customize > Quick searches** shows, hides and reorders the choices. At least one stays. **Change** next to
-Shopping, Wikipedia, Images, Maps or News picks other sites. Web follows the search engine in Settings.
+Shopping, Wikipedia, YouTube, Images, Maps or News picks other sites. Web follows the search engine in Settings.
 
 - Pick from a short list, or add any site: search on it, copy the address, and put `%s` in place of your words, as
   in `https://shop.example/find?q=%s`.
@@ -41,6 +41,7 @@ Shopping, Wikipedia, Images, Maps or News picks other sites. Web follows the sea
 - With several sites, the first one you chose is used on Enter and the others are buttons below the box. A search
   never opens more than one site.
 - With none chosen, the default in the table is used again.
+- YouTube also offers your [yt-tv](yt-tv.md) once that is on.
 
 The lists of shops and newspapers follow the country of the Mac's time zone. Nothing in them is chosen in
 advance and nobody pays to be there.
