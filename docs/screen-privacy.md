@@ -11,7 +11,7 @@ Turn it on yourself before you share there.
 
 | Hidden | Instead |
 | --- | --- |
-| Titles, icons and previews of tabs, and the title of the window | "Hidden" and a neutral icon |
+| Titles, icons and previews of tabs, also in the card of a tab group, and the title of the window | "Hidden" and a neutral icon |
 | Everything after the website in the address | The website. The full address shows while you edit it |
 | The bookmarks bar | Nothing |
 | Suggestions from history, bookmarks and tabs in the address bar | What you typed, and suggestions of the search engine |

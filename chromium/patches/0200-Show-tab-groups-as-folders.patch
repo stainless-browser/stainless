@@ -1,0 +1,578 @@
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+index 6a12e6466b70d7d356539ed6f6186be8b4f63f6b..296b308575e10e67323e2d49b25914b9fa21d663 100644
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -249,6 +249,7 @@ if (!is_android) {
+       "//chrome/browser/favicon",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/signin",
++      "//chrome/browser/stainless_screen_privacy",
+       "//chrome/browser/tab_group_sync:factories",
+       "//chrome/browser/themes",
+       "//chrome/browser/ui:browser_element_identifiers",
+@@ -1093,12 +1094,17 @@ if (!is_android) {
+ 
+   source_set("stainless_unit_tests") {
+     testonly = true
+-    sources = [ "vertical_tab_strip_state_controller_unittest.cc" ]
++    sources = [
++      "stainless_tab_group_data_unittest.cc",
++      "vertical_tab_strip_state_controller_unittest.cc",
++    ]
+     deps = [
+       ":tab_strip",
+       ":tabs",
+       ":test_support",
+       "//base/test:test_support",
++      "//chrome/app:branded_strings",
++      "//chrome/browser/stainless_screen_privacy",
+       "//chrome/browser/ui/browser_window",
+       "//chrome/browser/ui/browser_window/test:test_support",
+       "//chrome/browser/ui/toasts",
+diff --git a/chrome/browser/ui/tabs/stainless_tab_group_data_unittest.cc b/chrome/browser/ui/tabs/stainless_tab_group_data_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3af2ebc7c5b7af56d4810a6385861501185f2ec1
+--- /dev/null
++++ b/chrome/browser/ui/tabs/stainless_tab_group_data_unittest.cc
+@@ -0,0 +1,32 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
++#include "chrome/browser/ui/tabs/tab_group_data.h"
++#include "chrome/grit/branded_strings.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "url/gurl.h"
++
++namespace tabs {
++namespace {
++
++// The card of a group lists its tabs.
++TEST(StainlessTabGroupDataTest, HidesPrivateDetails) {
++  TabGroupTabData data;
++  data.title = u"Hotel booking";
++  data.visible_url = data.last_committed_url = GURL("https://hotel.test/");
++  const TabGroupTabData shown = data;
++  data.HidePrivateDetails();
++  EXPECT_EQ(data, shown);
++
++  stainless_screen_privacy::SetScreenShared(true);
++  data.HidePrivateDetails();
++  stainless_screen_privacy::SetScreenShared(false);
++  EXPECT_EQ(data.title, l10n_util::GetStringUTF16(IDS_STAINLESS_SCREEN_TAB));
++  EXPECT_TRUE(data.visible_url.is_empty());
++  EXPECT_TRUE(data.last_committed_url.is_empty());
++  EXPECT_FALSE(data.should_display_url);
++}
++
++}  // namespace
++}  // namespace tabs
+diff --git a/chrome/browser/ui/tabs/tab_group_data.cc b/chrome/browser/ui/tabs/tab_group_data.cc
+index 6af92fe77a4dda5558da524312e07ce3bac8de6a..f935a440aa2edc71b90b647f5376088b98562dff 100644
+--- a/chrome/browser/ui/tabs/tab_group_data.cc
++++ b/chrome/browser/ui/tabs/tab_group_data.cc
+@@ -11,17 +11,21 @@
+ 
+ #include "base/check_op.h"
+ #include "base/functional/callback_forward.h"
++#include "chrome/browser/favicon/favicon_utils.h"
++#include "chrome/browser/stainless_screen_privacy/screen_privacy.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/tab_group_features.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/grit/branded_strings.h"
+ #include "components/saved_tab_groups/public/saved_tab_group.h"
+ #include "components/saved_tab_groups/public/tab_group_sync_service.h"
+ #include "components/tab_groups/tab_group_id.h"
+ #include "components/tabs/public/tab_group.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "ui/base/l10n/l10n_util.h"
+ 
+ namespace {
+ tabs::TabGroupTabData GetTabData(tabs::TabInterface* tab_interface) {
+@@ -32,6 +36,8 @@ tabs::TabGroupTabData GetTabData(tabs::TabInterface* tab_interface) {
+   tab_group_tab_data.should_display_url = tab_ui_helper->ShouldDisplayURL();
+   tab_group_tab_data.is_crashed = tab_ui_helper->IsCrashed();
+   tab_group_tab_data.title = tab_ui_helper->GetTitle();
++  tab_group_tab_data.favicon = tab_ui_helper->GetFavicon();
++  tab_group_tab_data.HidePrivateDetails();
+   return tab_group_tab_data;
+ }
+ }  // namespace
+@@ -47,6 +53,17 @@ TabGroupTabData& TabGroupTabData::operator=(TabGroupTabData&& other) = default;
+ TabGroupTabData::~TabGroupTabData() = default;
+ bool TabGroupTabData::operator==(const TabGroupTabData& other) const = default;
+ 
++void TabGroupTabData::HidePrivateDetails() {
++  if (!stainless_screen_privacy::IsActive()) {
++    return;
++  }
++  last_committed_url = GURL();
++  visible_url = GURL();
++  should_display_url = false;
++  title = l10n_util::GetStringUTF16(IDS_STAINLESS_SCREEN_TAB);
++  favicon = favicon::GetDefaultFaviconModel();
++}
++
+ TabGroupData::TabGroupData() = default;
+ TabGroupData::~TabGroupData() = default;
+ TabGroupData::TabGroupData(const TabGroupData&) = default;
+@@ -64,6 +81,9 @@ class TabGroupDataObserver::TabDataObserver {
+         TabUIHelper::From(tab_interface)
+             ->AddTabUIChangeCallback(base::BindRepeating(
+                 &TabDataObserver::OnTabDataUpdated, base::Unretained(this)));
++    screen_privacy_subscription_ =
++        stainless_screen_privacy::AddCallback(base::BindRepeating(
++            &TabDataObserver::OnTabDataUpdated, base::Unretained(this)));
+     tab_group_tab_data_ = GetTabData(tab_interface_);
+   }
+ 
+@@ -86,6 +106,7 @@ class TabGroupDataObserver::TabDataObserver {
+   TabGroupTabData tab_group_tab_data_;
+   raw_ptr<TabInterface> tab_interface_;
+   base::CallbackListSubscription tab_ui_change_subscription_;
++  base::CallbackListSubscription screen_privacy_subscription_;
+   base::RepeatingClosure on_data_change_callback_;
+ };
+ 
+diff --git a/chrome/browser/ui/tabs/tab_group_data.h b/chrome/browser/ui/tabs/tab_group_data.h
+index a9aa75a1731d30a5a7348d44e5e025e2f5d69468..34973de8e1af58e30f8ed6d3064c431de5b5ff56 100644
+--- a/chrome/browser/ui/tabs/tab_group_data.h
++++ b/chrome/browser/ui/tabs/tab_group_data.h
+@@ -19,6 +19,7 @@
+ #include "components/tab_groups/tab_group_id.h"
+ #include "components/tab_groups/tab_group_visual_data.h"
+ #include "components/tabs/public/tab_group.h"
++#include "ui/base/models/image_model.h"
+ #include "url/gurl.h"
+ 
+ namespace tabs {
+@@ -40,6 +41,10 @@ struct TabGroupTabData {
+   bool should_display_url = true;
+   bool is_crashed = false;
+   std::u16string title;
++  ui::ImageModel favicon;
++
++  // Keeps nothing about the page if private details are hidden now.
++  void HidePrivateDetails();
+ };
+ 
+ // Holds the data for a tab group that is used by the tab group hover card.
+diff --git a/chrome/browser/ui/views/tabs/common/BUILD.gn b/chrome/browser/ui/views/tabs/common/BUILD.gn
+index 6a7c53b7850fd50bc8b69d560c3dc8b7c85a5f90..3e7502e0939d27413d44ffa576968cdb1c0b4d47 100644
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -245,12 +245,43 @@ source_set("browser_tests") {
+   }
+ }
+ 
++# Apart from the other tests, so that it can be built without them.
++source_set("stainless_unit_tests") {
++  testonly = true
++  sources = [ "tab_group_header_view_unittest.cc" ]
++  deps = [
++    ":common",
++    ":impl",
++    "//base/i18n:language_tag",
++    "//base/i18n:test_support",
++    "//base/test:test_support",
++    "//chrome/browser/ui:ui_features",
++    "//chrome/browser/ui/browser_window/test:test_support",
++    "//chrome/browser/ui/tabs",
++    "//chrome/browser/ui/tabs:features",
++    "//chrome/browser/ui/views/tabs/hovercard",
++    "//chrome/browser/ui/views/tabs/shared",
++    "//chrome/test:test_support",
++    "//components/tab_groups",
++    "//components/tabs:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//ui/base:features",
++    "//ui/base/l10n/test:test_support",
++    "//ui/base/mojom:ui_base_types",
++    "//ui/base/unowned_user_data",
++    "//ui/events:test_support",
++    "//ui/views",
++    "//ui/views:test_support",
++    "//url",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+     "tab_collection_animating_layout_manager_unittest.cc",
+     "tab_collection_z_order_manager_unittest.cc",
+-    "tab_group_header_view_unittest.cc",
+     "tab_group_style_unittest.cc",
+     "tab_strip_layout_unittest.cc",
+     "tab_strip_utils_unittest.cc",
+@@ -258,6 +289,7 @@ source_set("unit_tests") {
+   deps = [
+     ":common",
+     ":impl",
++    ":stainless_unit_tests",
+     "//base/i18n:language_tag",
+     "//base/i18n:test_support",
+     "//base/test:test_support",
+diff --git a/chrome/browser/ui/views/tabs/common/tab_group_header_view.cc b/chrome/browser/ui/views/tabs/common/tab_group_header_view.cc
+index a8c35cd852eb63b21d4c60ab4c0e72b53e9a702d..1521dfe6c6a168beeae3d51ceccd2bba9ffe5655 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_group_header_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_header_view.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_group_header_view.h"
+ 
++#include "base/i18n/number_formatting.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "build/build_config.h"
+@@ -15,6 +16,7 @@
+ #include "chrome/browser/ui/tabs/tab_group_strings.h"
+ #include "chrome/browser/ui/tabs/tab_group_theme.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
++#include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/event_utils.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_style.h"
+@@ -34,6 +36,7 @@
+ #include "ui/base/models/image_model.h"
+ #include "ui/base/mojom/menu_source_type.mojom-shared.h"
+ #include "ui/base/ui_base_features.h"
++#include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/color_utils.h"
+@@ -67,6 +70,11 @@ constexpr int kAttentionIndicatorWidth = 8;
+ // The amount of padding between the label and any sync icon.
+ constexpr int kSyncIconLabelPadding = 2;
+ 
++constexpr int kFolderIconPadding = 6;
++constexpr size_t kMaxTabIcons = 3;
++constexpr int kTabIconSize = 14;
++constexpr int kTabIconPadding = 3;
++
+ #if BUILDFLAG(IS_MAC)
+ // Returns true if `text` renders with Apple Color Emoji on macOS.
+ // This intentionally uses a conservative heuristic: only default
+@@ -218,6 +226,7 @@ TabGroupHeaderView::TabGroupHeaderView(
+       collapse_icon_(orientation == TabStripOrientation::kVertical
+                          ? AddChildView(std::make_unique<views::ImageView>())
+                          : nullptr),
++      state_controller_(state_controller),
+       editor_bubble_tracker_(state_controller) {
+   SetProperty(views::kElementIdentifierKey, kTabGroupHeaderElementId);
+   attention_indicator_->SetProperty(views::kElementIdentifierKey,
+@@ -279,6 +288,28 @@ TabGroupHeaderView::TabGroupHeaderView(
+   attention_indicator_->SetProperty(
+       views::kMarginsKey, gfx::Insets::TLBR(0, kSyncIconLabelPadding, 0, 0));
+ 
++  if (orientation_ == TabStripOrientation::kVertical) {
++    folder_icon_ = AddChildViewAt(std::make_unique<views::ImageView>(), 0);
++    folder_icon_->SetProperty(views::kMarginsKey,
++                              gfx::Insets::TLBR(0, 0, 0, kFolderIconPadding));
++    const size_t index = *GetIndexOf(attention_indicator_);
++    tab_icons_ =
++        AddChildViewAt(std::make_unique<views::FlexLayoutView>(), index);
++    tab_count_ = AddChildViewAt(std::make_unique<views::Label>(), index + 1);
++    tab_count_->SetAutoColorReadabilityEnabled(false);
++    tab_count_->SetProperty(
++        views::kMarginsKey,
++        gfx::Insets::TLBR(0, kTabIconPadding, 0, kTabIconPadding));
++    for (views::View* const view : {static_cast<views::View*>(folder_icon_),
++                                    static_cast<views::View*>(tab_icons_),
++                                    static_cast<views::View*>(tab_count_)}) {
++      view->SetCanProcessEventsWithinSubtree(false);
++      view->SetVisible(false);
++      // The name of the group says it already.
++      view->GetViewAccessibility().SetIsIgnored(true);
++    }
++  }
++
+   // Add accessibility and focus ring for the header.
+   SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
+   GetViewAccessibility().SetRole(ax::mojom::Role::kTabList);
+@@ -634,6 +665,7 @@ void TabGroupHeaderView::OnDataChanged(
+     group_header_label_->SetText(tab_group_visual_data_.title());
+   }
+ 
++  UpdateFolder(tab_group_data);
+   SetInteriorMargin(GetHeaderInsets());
+   UpdateColors();
+   if (GetColorProvider()) {
+@@ -647,6 +679,41 @@ void TabGroupHeaderView::OnDataChanged(
+   SetHoverCardDataFrom(tab_group_data);
+ }
+ 
++bool TabGroupHeaderView::IsFolder() const {
++  return state_controller_ && state_controller_->IsSidebarLayout() &&
++         !IsEphemeralGroup() && !delegate_->ShouldUseFocusedHeaderStyle();
++}
++
++void TabGroupHeaderView::UpdateFolder(const tabs::TabGroupData& data) {
++  if (!folder_icon_) {
++    return;
++  }
++  const bool folder = IsFolder();
++  const bool folded = folder && data.visual_data.is_collapsed();
++  const bool has_name = !data.visual_data.title().empty();
++  folder_icon_->SetVisible(folder);
++  if (folder && !has_name) {
++    group_header_label_->SetText(l10n_util::GetPluralStringFUTF16(
++        IDS_TAB_GROUP_HEADER_EPHEMERAL_TAB_COUNT, data.num_tabs_in_group));
++  }
++  tab_count_->SetText(base::FormatNumber(data.num_tabs_in_group));
++  tab_count_->SetVisible(folded && has_name);
++
++  tab_icons_->RemoveAllChildViews();
++  tab_icons_->SetVisible(folded);
++  if (!folded) {
++    return;
++  }
++  for (size_t i = 0; i < std::min(kMaxTabIcons, data.tab_data.size()); ++i) {
++    auto* const icon =
++        tab_icons_->AddChildView(std::make_unique<views::ImageView>());
++    icon->SetImage(data.tab_data[i].favicon);
++    icon->SetImageSize(gfx::Size(kTabIconSize, kTabIconSize));
++    icon->SetProperty(views::kMarginsKey,
++                      gfx::Insets::TLBR(0, kTabIconPadding, 0, 0));
++  }
++}
++
+ void TabGroupHeaderView::OnTabCountChanged() {
+   if (IsEphemeralGroup()) {
+     const int tab_count = delegate_->GetTabGroup().tab_count();
+@@ -759,6 +826,12 @@ SkColor TabGroupHeaderView::GetForegroundColor() const {
+         frame_active ? kColorTabGroupEphemeralHeaderForegroundFrameActive
+                      : kColorTabGroupEphemeralHeaderForegroundFrameInactive);
+   }
++  if (IsFolder()) {
++    return GetColorProvider()->GetColor(
++        GetWidget() && GetWidget()->ShouldPaintAsActive()
++            ? kColorTabForegroundInactiveFrameActive
++            : kColorTabForegroundInactiveFrameInactive);
++  }
+   return color_utils::GetColorWithMaxContrast(GetBackgroundColor());
+ }
+ 
+@@ -784,6 +857,21 @@ void TabGroupHeaderView::UpdateColors() {
+   // Update label.
+   group_header_label_->SetEnabledColor(content_color);
+ 
++  if (IsFolder()) {
++    tab_count_->SetEnabledColor(content_color);
++    // The sidebar has a color too, so the one of the group can need another
++    // shade to be visible on it.
++    const SkColor frame = GetColorProvider()->GetColor(ui::kColorFrameActive);
++    folder_icon_->SetImage(ui::ImageModel::FromVectorIcon(
++        tab_group_visual_data_.is_collapsed() ? vector_icons::kFolderFilledIcon
++                                              : vector_icons::kFolderOpenIcon,
++        color_utils::BlendForMinContrast(
++            GetBackgroundColor(), frame, content_color,
++            color_utils::kMinimumVisibleContrastRatio)
++            .color,
++        kIconSize));
++  }
++
+   // Update save tab group related items, the sync icon and attention
+   // indicator.
+   sync_icon_->SetVisible(is_shared_);
+@@ -831,6 +919,10 @@ void TabGroupHeaderView::UpdateBackground() {
+   if (!GetColorProvider()) {
+     return;
+   }
++  if (IsFolder()) {
++    SetBackground(nullptr);
++    return;
++  }
+   const float focus_progress = focus_animation_state_.progress.value_or(
+       delegate_->ShouldUseFocusedHeaderStyle() ? 1.0f : 0.0f);
+   SetBackground(views::CreateRoundedRectBackground(
+diff --git a/chrome/browser/ui/views/tabs/common/tab_group_header_view.h b/chrome/browser/ui/views/tabs/common/tab_group_header_view.h
+index bcd619a68cc0ce421c90afc72d3461ef6a29e720..b87697c6c3a1776353dbd5c6fb264ed71662247c 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_group_header_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_group_header_view.h
+@@ -146,6 +146,9 @@ class TabGroupHeaderView : public views::FlexLayoutView,
+   }
+   views::ImageView* sync_icon_for_testing() { return sync_icon_; }
+   views::Label* title_label_for_testing() { return group_header_label_; }
++  views::ImageView* folder_icon_for_testing() { return folder_icon_; }
++  views::Label* tab_count_for_testing() { return tab_count_; }
++  views::View* tab_icons_for_testing() { return tab_icons_; }
+   TabGroupEditorBubbleTracker* editor_bubble_tracker_for_testing() {
+     return &editor_bubble_tracker_;
+   }
+@@ -160,6 +163,12 @@ class TabGroupHeaderView : public views::FlexLayoutView,
+   void UpdateIsCollapsed();
+   void UpdateAttentionState(bool needs_attention);
+ 
++  // In the sidebar layout of Stainless a group looks like a folder: a plain row
++  // with an icon in the color of the group and, when it is folded, the icons
++  // and the number of its tabs.
++  bool IsFolder() const;
++  void UpdateFolder(const tabs::TabGroupData& data);
++
+   gfx::Insets ApplyTitleVisualCenteringOffset(gfx::Insets insets) const;
+   gfx::Insets GetTargetHeaderInsets() const;
+   gfx::Insets GetHeaderInsets() const;
+@@ -189,6 +198,12 @@ class TabGroupHeaderView : public views::FlexLayoutView,
+   const raw_ptr<views::LabelButton> editor_bubble_button_ = nullptr;
+   const raw_ptr<views::ImageView> collapse_icon_ = nullptr;
+ 
++  // Only in vertical tabs.
++  const raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
++  raw_ptr<views::ImageView> folder_icon_ = nullptr;
++  raw_ptr<views::FlexLayoutView> tab_icons_ = nullptr;
++  raw_ptr<views::Label> tab_count_ = nullptr;
++
+   std::unique_ptr<ExpandOnHoverLock> expand_on_hover_lock_;
+   std::unique_ptr<TabHoverCardController::ScopedHideHoverCardLock>
+       hover_card_hide_lock_;
+diff --git a/chrome/browser/ui/views/tabs/common/tab_group_header_view_unittest.cc b/chrome/browser/ui/views/tabs/common/tab_group_header_view_unittest.cc
+index 98ad8a2ddfbb18b1eae39163fa1098f33bb05323..8718623e1a1f49835c3ad51d7f3550303165e0fb 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_group_header_view_unittest.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_header_view_unittest.cc
+@@ -19,9 +19,11 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
+ #include "build/buildflag.h"
++#include "chrome/browser/ui/browser_window/test/mock_browser_window_interface.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tabs/tab_group_data.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
++#include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_style.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_unfocus_button.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+@@ -35,6 +37,7 @@
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/l10n/test/scoped_application_locale.h"
+ #include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/base/unowned_user_data/unowned_user_data_host.h"
+ #include "ui/events/test/event_generator.h"
+ #include "ui/events/types/event_type.h"
+ #include "ui/gfx/text_elider.h"
+@@ -113,6 +116,39 @@ class MockDelegate : public TabGroupHeaderView::Delegate,
+                                         tab_groups::TabGroupVisualData()};
+ };
+ 
++class FakeStateController : public tabs::VerticalTabStripStateController {
++ public:
++  explicit FakeStateController(BrowserWindowInterface& browser)
++      : VerticalTabStripStateController(browser) {}
++
++  bool IsSidebarLayout() const override { return sidebar_layout; }
++  void SetDelegate(Delegate*) override {}
++  bool ShouldDisplayVerticalTabs() const override { return true; }
++  void SetVerticalTabsEnabled(bool) override {}
++  std::unique_ptr<ScopedEnableStateLock> GetEnableStateLock() override {
++    return nullptr;
++  }
++  bool IsCollapsed() const override { return false; }
++  tabs::VerticalTabStripCollapseState GetCollapseState() const override {
++    return tabs::VerticalTabStripCollapseState::kExpanded;
++  }
++  void RequestCollapse(bool) override {}
++  int GetUncollapsedWidth() const override { return 240; }
++  void SetUncollapsedWidth(int) override {}
++  bool IsExpandOnHoverEnabled() const override { return false; }
++  void SetExpandOnHoverEnabled(bool) override {}
++  bool IsResizing() const override { return false; }
++  void SetIsResizing(bool) override {}
++  const tabs::VerticalTabStripState& GetState() const override {
++    return state_;
++  }
++
++  bool sidebar_layout = true;
++
++ private:
++  tabs::VerticalTabStripState state_;
++};
++
+ int GetPlatformDependentAccelerator() {
+ #if BUILDFLAG(IS_MAC)
+   return ui::EF_COMMAND_DOWN;
+@@ -191,6 +227,54 @@ TEST_F(TabGroupHeaderViewTest, HeaderViewTooltipTextIsEmpty) {
+   EXPECT_EQ(header->GetTooltipText(), u"");
+ }
+ 
++TEST_F(TabGroupHeaderViewTest, LooksLikeFolderInSidebarLayout) {
++  testing::NiceMock<MockDelegate> delegate;
++  testing::NiceMock<MockBrowserWindowInterface> browser;
++  ui::UnownedUserDataHost host;
++  ON_CALL(browser, GetUnownedUserDataHost())
++      .WillByDefault(testing::ReturnRef(host));
++  ON_CALL(testing::Const(browser), GetUnownedUserDataHost())
++      .WillByDefault(testing::ReturnRef(host));
++  FakeStateController controller(browser);
++
++  tabs::TabGroupData& data = delegate.default_tab_group_data_;
++  data.num_tabs_in_group = 4;
++  data.tab_data.resize(4);
++  const auto set = [&](const std::u16string& title, bool collapsed) {
++    data.visual_data = tab_groups::TabGroupVisualData(
++        title, tab_groups::TabGroupColorId::kBlue, collapsed);
++  };
++  set(u"Trip", false);
++  auto widget = CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
++  auto* const header =
++      widget->SetContentsView(std::make_unique<TabGroupHeaderView>(
++          delegate, TabStripOrientation::kVertical, &controller,
++          &data.visual_data));
++  header->OnDataChanged(data);
++  EXPECT_TRUE(header->folder_icon_for_testing()->GetVisible());
++  EXPECT_FALSE(header->tab_count_for_testing()->GetVisible());
++  EXPECT_FALSE(header->GetBackground());
++
++  set(u"Trip", true);
++  header->OnDataChanged(data);
++  EXPECT_TRUE(header->tab_count_for_testing()->GetVisible());
++  EXPECT_EQ(header->tab_count_for_testing()->GetText(), u"4");
++  EXPECT_EQ(header->tab_icons_for_testing()->children().size(), 3u);
++
++  // Without a name, the number is the title.
++  set(u"", true);
++  header->OnDataChanged(data);
++  EXPECT_EQ(header->title_label_for_testing()->GetText(), u"4 Tabs");
++  EXPECT_FALSE(header->tab_count_for_testing()->GetVisible());
++
++  controller.sidebar_layout = false;
++  header->OnDataChanged(data);
++  EXPECT_FALSE(header->folder_icon_for_testing()->GetVisible());
++  EXPECT_FALSE(header->tab_icons_for_testing()->GetVisible());
++  EXPECT_TRUE(header->GetBackground());
++  EXPECT_EQ(header->title_label_for_testing()->GetText(), u"");
++}
++
+ TEST_F(TabGroupHeaderViewTest, TitleLabelHeightWhenConstrained) {
+   MockDelegate delegate;
+   tab_groups::TabGroupVisualData visual_data(
+diff --git a/chrome/browser/ui/views/tabs/common/tab_group_view.cc b/chrome/browser/ui/views/tabs/common/tab_group_view.cc
+index d124b3369fb0dd8bd0fc4612ca69fdbb2bcae65b..4a7d905e998a1fbe9c3497aa0d6d4add69208544 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view.cc
+@@ -499,6 +499,9 @@ void TabGroupView::FinishFocusAnimation() {
+ 
+ void TabGroupView::OnCollapseStateChanged(
+     tabs::VerticalTabStripCollapseState state) {
++  // Also comes when the sidebar layout is turned on or off, which changes the
++  // header.
++  OnDataChanged();
+   InvalidateLayout();
+ }
+ 
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index f22f9c4d0ea67fa588c42926214057159d809a0a..8d5b1b0fb912d0ba873571efeb4798cfa054f52d 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1495,6 +1495,7 @@ if (!is_android) {
+         "//chrome/browser/ui/views/stainless_relay:unit_tests",
+         "//chrome/browser/ui/views/stainless_spaces:unit_tests",
+         "//chrome/browser/ui/views/stainless_vpn:unit_tests",
++        "//chrome/browser/ui/views/tabs/common:stainless_unit_tests",
+         "//chrome/browser/webauthn:stainless_unit_tests",
+       ]
+     }
