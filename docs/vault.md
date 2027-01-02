@@ -6,7 +6,7 @@ cards, addresses, SSH keys, client certificates and notes, and fills passwords, 
 The vault is an encrypted store of its own in your profile. You open it with Touch ID, this Mac's password, or
 a passphrase, and it locks by itself. It is optional: browsing works the same without it or while it is locked.
 
-Open it with **Vault** in the app menu or the [command palette](build-macos.md#browser-command-palette), or go to
+Open it with **Vault** in the three-dot menu or the [command palette](build-macos.md#browser-command-palette), or go to
 `stainless://vault` (up to preview.18 only `chrome://vault`). **Lock Vault** is in the same places. Neither has a shortcut until you
 [set one](keymaps.md).
 

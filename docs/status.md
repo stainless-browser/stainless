@@ -52,6 +52,7 @@ truth for published versions; the linked docs hold the detailed evidence.
   - The [network rate per process](resource-overview.md#what-the-page-shows) in the resource overview.
   - An [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after the
     update bar is closed.
+  - The three-dot menu has the commands of Stainless in [one group](build-macos.md#three-dot-menu).
   - Estimated battery use and site storage in the [resource overview](resource-overview.md#what-the-page-shows).
   - A local [new tab page](new-tab-dashboard.md) with quick searches.
   - [Stricter connection rules](connection-details.md#stricter-rules-in-private-modes) in managed Incognito and Guest.

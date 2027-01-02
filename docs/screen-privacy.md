@@ -2,8 +2,8 @@
 
 *From preview.20.*
 
-**Hide Private Details on Screen** is for calls, presentations and recordings. It is in the browser menu and the command
-palette, and you can give it a [shortcut](keymaps.md). It covers all windows and profiles until you choose it again or quit.
+**Hide Private Details on Screen** is for calls, presentations and recordings. In the three-dot menu it is called
+**Hide private details**. It is in the command palette too, and you can give it a [shortcut](keymaps.md). It covers all windows and profiles until you choose it again or quit.
 
 It also turns on by itself while a website in Stainless sees your screen or a window, and off when that ends. If you turn it
 off meanwhile, it stays off until the next time. **Stainless can't notice other apps, such as Zoom, that see your screen.**

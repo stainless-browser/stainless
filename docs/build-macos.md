@@ -432,6 +432,21 @@ still need their exact release packages. Full-browser smoke, fresh Stable proven
 clean-Mac installation and authorized automatic updates remain
 [separate release evidence](phase-one.md#release-evidence), not implied by a green CI run.
 
+## Three-dot menu
+
+The menu shows its commands in groups. **Stainless** is the first one, under **New tab**, **New window** and **Incognito**:
+
+| Row | What is in it |
+| --- | --- |
+| **Review previous session** | Only in Safe Mode |
+| **Vault** | Open and lock. Not in Guest windows |
+| **Spaces** | New, switch and next. Not in Guest windows |
+| **This page** | **Watch in yt-tv** for YouTube, translate, summarize, captions, and site compatibility outside Incognito |
+| **Resources** | Opens the [resource overview](resource-overview.md) |
+| **Command palette** | Opens the palette |
+| **Hide private details** | [Hides titles and addresses](screen-privacy.md) until you choose **Show private details** |
+| **More from Stainless** | Keyboard shortcuts, export or import settings |
+
 ## Browser command palette
 
 Current source adds **View > Command Palette...**, the browser's three-dot menu entry and
@@ -562,7 +577,8 @@ authorized N-to-N+1 update. No installer or browser release is published by this
 
 ## Profile keyboard shortcuts
 
-Current source adds **View > Keyboard Shortcuts...** and the same three-dot menu entry.
+Current source adds **View > Keyboard Shortcuts...** and the same entry under **More from Stainless** in
+the three-dot menu.
 The palette also has a **Keyboard Shortcuts...** button. These menu routes have no
 customizable binding and remain available if palette invocation is removed or changed.
 This is unpublished source functionality, not a feature added to an installed preview.
