@@ -1645,9 +1645,12 @@ fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Resu
         $('#show-section-5-up').focus();
         $('#show-section-5-up').click();
         await until('the new order', () => cards()[0] === 'This window');
+        await until('the use of the window', () => Array.from(document.querySelectorAll('#sections li'))
+            .slice(2, 4).every(row => /[0-9] (MB|GB|%)$/.test(row.innerText)));
         await new Promise(resolve => setTimeout(resolve, 500));
         const focused = document.activeElement.ariaLabel;
-        const rows = Array.from(document.querySelectorAll('#sections li')).map(row => row.innerText.replace(/\s+/g, ' '));
+        const rows = Array.from(document.querySelectorAll('#sections li'))
+            .filter(row => row.checkVisibility()).map(row => row.innerText.replace(/\s+/g, ' '));
         $('#done').click();
         $('#keep').click();
         await new Promise(resolve => setTimeout(resolve, 500));
@@ -1672,7 +1675,7 @@ fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Resu
             && first["before"] == json!([])
             && first["focused"] == "Move This window down"
             && first["rows"][0] == "Open tabs 1"
-            && first["rows"][2] == "Ad and tracker blocking On"
+            && first["rows"][4] == "Ad and tracker blocking On"
             && first["address"]
                 .as_str()
                 .is_some_and(|address| address.starts_with("chrome:"))
@@ -4380,6 +4383,25 @@ fn check_managed_safe_mode(
     ensure!(
         fixture.extension_startups.load(Ordering::Acquire) > 0,
         "Normal extension background startup did not reach the loopback fixture"
+    );
+    driver.post(&session, "/url", json!({"url": "stainless://usage/"}))?;
+    let listed = driver.post(
+        &session,
+        "/execute/async",
+        json!({"script": r#"
+            const done = arguments[0];
+            const deadline = Date.now() + 15000;
+            (function check() {
+                const row = Array.from(document.querySelectorAll('#rows tr'))
+                    .find(row => row.querySelector('.title').textContent === 'Extension: Synthetic Safe Mode extension');
+                if (row || Date.now() > deadline) done(!!row);
+                else setTimeout(check, 100);
+            })();
+        "#, "args": []}),
+    )?;
+    ensure!(
+        listed == true,
+        "The resources page does not list a running extension"
     );
     // Chromium 160 does not keep tracked prefs ChromeDriver writes into Preferences, so set the
     // startup type through Settings, which stores it with its integrity hash.

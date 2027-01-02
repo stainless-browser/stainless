@@ -174,6 +174,8 @@ Not in a published download yet:
   Chromium's.
 - [Your own shortcuts](new-tab-dashboard.md#your-own-shortcuts) on the new tab page.
 - [Resources](resource-overview.md) as a page in the look of the others, instead of a window.
+- Memory and CPU of the window on the [new tab page](new-tab-dashboard.md#customize), and background extensions on the
+  Resources page.
 - [Watch in yt-tv](yt-tv.md): YouTube videos, playlists, channels and searches in your own yt-tv, once you turn it on.
 
 ## Current source

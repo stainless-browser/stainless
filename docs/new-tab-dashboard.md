@@ -58,7 +58,7 @@ only the shortcuts. Someone who had the dashboard on keeps all of them.
 | Bookmarks | The first 8 bookmarks in the bookmarks bar, without folders |
 | Downloads | The names and state of the 5 latest downloads |
 | Privacy | Whether ad blocking, warnings about dangerous and unencrypted sites, and secure DNS are on |
-| This window | How many tabs are open and how many are [asleep](resource-overview.md#automatic-tab-sleep), with a button for the [resources page](resource-overview.md) |
+| This window | How many tabs are open and how many are [asleep](resource-overview.md#automatic-tab-sleep), the memory and CPU of their processes, and which other tab uses the most memory. **Resources** opens the [full list](resource-overview.md). It is measured only while you look at the page |
 | Spaces | Your [spaces](spaces.md), open and closed. Press one to go to it, or to open it again |
 
 A section with nothing to show is hidden. Links open the page again; to get a closed tab back with its

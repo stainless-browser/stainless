@@ -4,8 +4,8 @@
 window use on this Mac, and can put them to sleep, pause them or end their processes. The **Resources** button of the
 [new tab page](new-tab-dashboard.md) opens it too.
 
-It does not cover everything that [#29](https://github.com/stainless-browser/stainless/issues/29) asks for: extensions,
-agents and models are not listed yet.
+It does not cover everything that [#29](https://github.com/stainless-browser/stainless/issues/29) asks for: agents and
+models are not listed yet.
 
 ## What the page shows
 
@@ -15,7 +15,7 @@ has a row of its own and is marked **Asleep**, or **Stopped** after a crash.
 
 | Column | Meaning |
 | --- | --- |
-| Tab or process | The first tab in the process, and which others share it. Or the browser itself, graphics or a helper. |
+| Tab or process | The first tab in the process, and which others share it. Or the browser itself, graphics, a helper or an extension. |
 | CPU | Chromium's last finished sample for the whole process. 100% is one CPU core, so a process can show more. |
 | Memory | The memory that macOS counts for the whole process, with its frames, workers and pages kept for going back. 1 MB here is 1,048,576 bytes. It is not exactly what one tab needs. |
 | Network | Data that the process sent and received per second in the last sample. 1 KB here is 1,024 bytes. |
@@ -28,6 +28,8 @@ Only a tab without a process shows zero. The bars compare the rows with each oth
 - **Shared numbers.** A process is never divided among its tabs. The browser, graphics and helper processes also work
   for other windows and profiles, and the page says so. Processes that the page cannot link to this window are not
   listed, so the sum is not the use of the whole browser.
+- **Extensions.** An extension of this profile has a row while it runs in the background. What its scripts do inside
+  a page counts for that page. Extensions of other profiles are not listed.
 - **Network.** Traffic counts for the tab that asked for it. What Chromium cannot link to a tab counts for the browser.
   The first sample is skipped, because it can contain data from before the page was opened.
 - **Battery.** This is an estimate for comparing rows, not a reading of the battery. The screen is not in it, and macOS
@@ -42,7 +44,7 @@ Only a tab without a process shows zero. The bars compare the rows with each oth
 
 - Only tabs of the page's own window have a title, address or icon there. Other windows, other profiles and Incognito
   are never named. The numbers of shared processes can include them.
-- While [private details are hidden](screen-privacy.md), titles, icons and names of spaces are hidden too.
+- While [private details are hidden](screen-privacy.md), titles, icons and names of spaces and extensions are hidden too.
 - Everything stays on this Mac. Nothing is saved, and there is no export or telemetry.
 - The page measures only while you see it. In the background or closed it measures nothing, except what the
   [memory limit](#background-tab-memory-limit) needs.
