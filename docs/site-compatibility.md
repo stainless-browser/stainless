@@ -22,8 +22,8 @@ still replaces the string completely, as in Chromium.
 
 ## Present as Google Chrome to one site
 
-1. Open the site, then choose **View > Site Compatibility...** or the same item in the
-   browser menu.
+1. Open the site, then choose **View > Site Compatibility...** or the same item under
+   **This page** in the three-dot menu.
 2. Choose **1 day**, **7 days** or **30 days**, then **Present as Google Chrome**. The tab
    reloads with the new identity.
 3. **Use Stainless Identity** removes the override for the open site. **Remove Selected**

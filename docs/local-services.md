@@ -238,7 +238,7 @@ successful label. Broader service/privacy/resource and release gates remain open
 
 ### Local page and search-result summaries
 
-**Summarize Page Locally...** (app menu and View menu) opens a native dialog for the active tab.
+**Summarize Page Locally...** (View menu, and **This page** in the three-dot menu) opens a native dialog for the active tab.
 It offers two explicit actions and never runs on its own:
 
 - **Summarize Page** reads up to 40 passages of text from the first rendered `main`, `article`

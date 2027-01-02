@@ -17,7 +17,7 @@ for example from Tailscale Serve: what you watch must not cross a network in the
 **Watch in yt-tv** is in these places:
 
 - the menu of a link to YouTube, and of a YouTube page
-- the three-dot menu while the tab shows such a page
+- the three-dot menu, under **This page**, while the tab shows such a page
 - the command palette (`Cmd+Shift+P`), and **View > Keyboard Shortcuts...** if you want a key for it
 
 It opens a new tab and pauses what plays in the old one. Links that work are videos, Shorts, live streams, playlists,

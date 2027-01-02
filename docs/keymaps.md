@@ -1,7 +1,7 @@
 # Portable browser keymaps
 
 This unpublished source slice adds **Export keymap...** and **Import keymap...** to
-**View > Keyboard Shortcuts...** on macOS. The three-dot menu and the palette's
+**View > Keyboard Shortcuts...** on macOS. **More from Stainless** in the three-dot menu and the palette's
 **Keyboard Shortcuts...** button keep the same fixed editor access. It is not a
 profile backup, settings migration, cloud sync, macro system or cross-platform
 compatibility promise.

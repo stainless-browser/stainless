@@ -24,7 +24,7 @@ In the [sidebar layout](sidebar-layout.md), a space also has a color.
 An icon is an emoji in front of the name, chosen from a list or typed. It makes no other space: `Work` with and without an icon is
 the same one.
 
-The commands are in the **Window** menu, the app menu (except Next Space) and the
+The commands are in the **Window** menu, under **Spaces** in the three-dot menu and in the
 [command palette](build-macos.md#browser-command-palette). They have no shortcut until you
 [set one](keymaps.md). **Name Window...** in the **Window** menu renames a space. An empty name turns it
 back into an ordinary window.
