@@ -1,0 +1,251 @@
+diff --git a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css
+index f78daab93b305554019e56f602f79ce866a7f895..c8bcfe1eafd23fe6a6c8af288fc0d48ec7a571eb 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css
++++ b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.css
+@@ -334,6 +334,23 @@ main {
+ }
+ 
+ #shortcuts {
++  --add-shortcut-foreground-color: var(--ink);
++  --color-menu-background: var(--solid);
++  --color-menu-item-foreground: var(--ink);
++  --color-toast-background: var(--solid);
++  --color-toast-button: var(--accent);
++  --color-toast-foreground: var(--ink);
++  --cr-active-background-color: var(--hover);
++  --cr-button-background-color: transparent;
++  --cr-dialog-background-color: var(--solid);
++  --cr-dialog-border-radius: 24px;
++  --cr-focus-outline-color: var(--focus);
++  --cr-hover-background-color: var(--hover);
++  --cr-menu-border-radius: 14px;
++  --cr-primary-text-color: var(--ink);
++  --cr-secondary-text-color: var(--muted);
++  --icon-button-color: var(--muted);
++  --icon-button-color-active: var(--ink);
+   --most-visited-focus-shadow: 0 0 0 3px var(--focus);
+   --most-visited-icon-size: 54px;
+   --most-visited-text-color: var(--ink);
+diff --git a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
+index 2fae4c62bea81f6bfa385c64930f59b269e0c269..15b38f6b792a7d71a2cc39be564a4239f61ac0e4 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
++++ b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
+@@ -686,6 +686,17 @@ tiles.replaceSync(`
+         var(--shade);
+     transition: transform .25s cubic-bezier(.3, 1.5, .5, 1); }
+   .tile:hover .tile-icon { transform: translateY(-3px) scale(1.05); }
++  cr-button { --cr-button-border-color: var(--rule);
++    --cr-button-text-color: var(--ink); }
++  cr-input { --cr-input-background-color: var(--field);
++    --cr-input-border-radius: 12px; --cr-input-color: var(--ink);
++    --cr-input-focus-color: var(--focus);
++    --cr-input-hover-background-color: var(--hover);
++    --cr-input-label-color: var(--muted); }
++  .action-button { --cr-button-background-color: var(--accent);
++    --cr-button-text-color: var(--accent-ink); }
++  cr-toast-manager { --cr-button-background-color: transparent;
++    --cr-button-text-color: var(--accent); }
+   @media (prefers-reduced-motion: reduce) {
+     .tile-icon { transition: none; }
+   }`);
+diff --git a/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.cc b/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.cc
+index 34d201b01f01d2f18beecdd22a1ff689c8dac3f4..b066c13607df8ec981f1b3ec86156bf117c159ab 100644
+--- a/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.cc
++++ b/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.cc
+@@ -186,6 +186,8 @@ void MostVisitedHandler::AddMostVisitedTile(
+     const std::string& title,
+     AddMostVisitedTileCallback callback) {
+   DisableShortcutsAutoRemoval(profile_);
++  last_blocklisted_ = GURL();
++  last_removed_custom_link_ = false;
+   if (most_visited_sites_->IsCustomLinksEnabled()) {
+     bool success =
+         most_visited_sites_->AddCustomLink(url, base::UTF8ToUTF16(title));
+@@ -195,6 +197,16 @@ void MostVisitedHandler::AddMostVisitedTile(
+   }
+ }
+ 
++bool MostVisitedHandler::MixesCustomLinksAndVisitedSites() const {
++  return most_visited_sites_->IsCustomLinksEnabled() &&
++         most_visited_sites_->IsTopSitesEnabled();
++}
++
++bool MostVisitedHandler::IsVisitedSiteAmongCustomLinks(const GURL& url) {
++  return MixesCustomLinksAndVisitedSites() &&
++         !most_visited_sites_->HasCustomLink(url);
++}
++
+ void MostVisitedHandler::DeleteMostVisitedTile(
+     most_visited::mojom::MostVisitedTilePtr tile) {
+   DisableShortcutsAutoRemoval(profile_);
+@@ -206,7 +218,13 @@ void MostVisitedHandler::DeleteMostVisitedTile(
+     return;
+   }
+ 
+-  if (most_visited_sites_->IsCustomLinksEnabled()) {
++  if (MixesCustomLinksAndVisitedSites()) {
++    last_removed_custom_link_ =
++        most_visited_sites_->DeleteCustomLink(tile->url);
++    // Otherwise a site that the user also visits comes right back.
++    most_visited_sites_->AddOrRemoveBlockedUrl(tile->url, true);
++    last_blocklisted_ = tile->url;
++  } else if (most_visited_sites_->IsCustomLinksEnabled()) {
+     most_visited_sites_->DeleteCustomLink(tile->url);
+     logger_->LogEvent(NTP_CUSTOMIZE_SHORTCUT_REMOVE,
+                       base::TimeDelta() /* unused */);
+@@ -226,6 +244,12 @@ void MostVisitedHandler::RestoreMostVisitedDefaults(
+     return;
+   }
+ 
++  if (MixesCustomLinksAndVisitedSites()) {
++    most_visited_sites_->ClearBlockedUrls();
++    last_blocklisted_ = GURL();
++    last_removed_custom_link_ = false;
++  }
++
+   if (most_visited_sites_->IsCustomLinksEnabled()) {
+     most_visited_sites_->UninitializeCustomLinks();
+     logger_->LogEvent(NTP_CUSTOMIZE_SHORTCUT_RESTORE_ALL,
+@@ -242,6 +266,21 @@ void MostVisitedHandler::ReorderMostVisitedTile(
+   if (IsFromEnterpriseShortcut(tile->source)) {
+     CHECK(most_visited_sites_->IsEnterpriseShortcutsEnabled());
+     most_visited_sites_->ReorderEnterpriseShortcut(tile->url, new_pos);
++  } else if (MixesCustomLinksAndVisitedSites()) {
++    // The sites that the user added come first, and moving a visited site adds
++    // it to them.
++    const bool moved =
++        IsVisitedSiteAmongCustomLinks(tile->url)
++            ? most_visited_sites_->AddCustomLinkTo(
++                  tile->url, base::UTF8ToUTF16(tile->title), new_pos)
++            : most_visited_sites_->ReorderCustomLink(
++                  tile->url,
++                  std::min<size_t>(
++                      new_pos, most_visited_sites_->GetCustomLinkNum() - 1));
++    if (!moved && last_tiles_) {
++      // The page already shows the new order.
++      page_->SetMostVisitedInfo(last_tiles_.Clone());
++    }
+   } else if (most_visited_sites_->IsCustomLinksEnabled()) {
+     most_visited_sites_->ReorderCustomLink(tile->url, new_pos);
+   }
+@@ -268,7 +307,16 @@ void MostVisitedHandler::UndoMostVisitedTileAction(
+     return;
+   }
+ 
+-  if (most_visited_sites_->IsCustomLinksEnabled()) {
++  if (MixesCustomLinksAndVisitedSites()) {
++    if (last_blocklisted_.is_valid()) {
++      most_visited_sites_->AddOrRemoveBlockedUrl(last_blocklisted_, false);
++    }
++    if (last_removed_custom_link_ || !last_blocklisted_.is_valid()) {
++      most_visited_sites_->UndoCustomLinkAction();
++    }
++    last_blocklisted_ = GURL();
++    last_removed_custom_link_ = false;
++  } else if (most_visited_sites_->IsCustomLinksEnabled()) {
+     most_visited_sites_->UndoCustomLinkAction();
+     logger_->LogEvent(NTP_CUSTOMIZE_SHORTCUT_UNDO,
+                       base::TimeDelta() /* unused */);
+@@ -295,6 +343,15 @@ void MostVisitedHandler::UpdateMostVisitedTile(
+     std::move(callback).Run(success);
+     logger_->LogEvent(NTP_CUSTOMIZE_ENTERPRISE_SHORTCUT_UPDATE,
+                       base::TimeDelta() /* unused */);
++  } else if (IsVisitedSiteAmongCustomLinks(tile->url)) {
++    const bool success = most_visited_sites_->AddCustomLink(
++        new_url.is_valid() ? new_url : tile->url, base::UTF8ToUTF16(new_title));
++    if (success && new_url.is_valid() && new_url != tile->url) {
++      most_visited_sites_->AddOrRemoveBlockedUrl(tile->url, true);
++      last_blocklisted_ = tile->url;
++      last_removed_custom_link_ = true;
++    }
++    std::move(callback).Run(success);
+   } else if (most_visited_sites_->IsCustomLinksEnabled()) {
+     bool success = most_visited_sites_->UpdateCustomLink(
+         tile->url, new_url != tile->url ? new_url : GURL(),
+@@ -507,6 +564,7 @@ void MostVisitedHandler::OnURLsAvailable(
+   result->enterprise_shortcuts_enabled =
+       most_visited_sites_->IsEnterpriseShortcutsEnabled();
+   result->visible = most_visited_sites_->IsShortcutsVisible();
++  last_tiles_ = result.Clone();
+   page_->SetMostVisitedInfo(std::move(result));
+ }
+ 
+diff --git a/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.h b/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.h
+index 24b4d49f836ae417340be0382f49aa88e07a8372..4143d89b48cfd270d61445008559960bda057728 100644
+--- a/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.h
++++ b/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.h
+@@ -45,7 +45,6 @@ enum class MostVisitedShowActions {
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/enums.xml:MostVisitedShowActions)
+ 
+-
+ // Handles bidirectional communication between MV tiles and the browser.
+ class MostVisitedHandler : public most_visited::mojom::MostVisitedPageHandler,
+                            public ntp_tiles::MostVisitedSites::Observer
+@@ -113,6 +112,10 @@ class MostVisitedHandler : public most_visited::mojom::MostVisitedPageHandler,
+   void SetMostVisitedExpandedState(bool is_expanded) override;
+ 
+  private:
++  // Whether the page shows both the sites that the user added and the sites
++  // that they visit, and `url` is one of the latter.
++  bool IsVisitedSiteAmongCustomLinks(const GURL& url);
++  bool MixesCustomLinksAndVisitedSites() const;
+   // ntp_tiles::MostVisitedSites::Observer:
+   void OnURLsAvailable(
+       bool is_user_triggered,
+@@ -136,6 +139,9 @@ class MostVisitedHandler : public most_visited::mojom::MostVisitedPageHandler,
+   raw_ptr<content::WebContents> web_contents_;
+   std::unique_ptr<MostVisitedMetricsLogger> logger_;
+   GURL last_blocklisted_;
++  // Whether undoing the last removal brings back a site the user added.
++  bool last_removed_custom_link_ = false;
++  most_visited::mojom::MostVisitedInfoPtr last_tiles_;
+ 
+   mojo::Receiver<most_visited::mojom::MostVisitedPageHandler> page_handler_;
+   mojo::Remote<most_visited::mojom::MostVisitedPage> page_;
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
+index e25e50606218414a7a5d7e0af4a1d3686ee896b9..1c08c999ff006685a11b993780f3c14023da60ad 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
+@@ -93,6 +93,7 @@ void CreateAndAddNewTabPageThirdPartyUiHtmlSource(Profile* profile,
+   };
+ 
+   source->AddLocalizedStrings(kStrings);
++  source->AddLocalizedStrings(MostVisitedHandler::GetWebUIDataSourceDict());
+ 
+ #if BUILDFLAG(IS_ANDROID)
+   // TODO(crbug.com/572046023): Add support for custom background images.
+@@ -162,23 +163,6 @@ void CreateAndAddNewTabPageThirdPartyUiHtmlSource(Profile* profile,
+                      base::FeatureList::IsEnabled(
+                          ntp_features::kNtpMostVisitedHighDpiFavicons));
+ 
+-  // Needed by <cr-most-visited> but not used in
+-  // chrome://new-tab-page-third-party/.
+-  source->AddString("addLinkTitle", "");
+-  source->AddString("editLinkTitle", "");
+-  source->AddString("invalidUrl", "");
+-  source->AddString("linkAddedMsg", "");
+-  source->AddString("linkCancel", "");
+-  source->AddString("linkCantCreate", "");
+-  source->AddString("linkCantEdit", "");
+-  source->AddString("linkDone", "");
+-  source->AddString("linkEditedMsg", "");
+-  source->AddString("shortcutMoreActions", "");
+-  source->AddString("nameField", "");
+-  source->AddString("restoreDefaultLinks", "");
+-  source->AddString("shortcutAlreadyExists", "");
+-  source->AddString("urlField", "");
+-
+   source->AddString("stainlessTheme",
+                     profile->GetPrefs()->GetString(prefs::kStainlessPageTheme));
+ 
+@@ -270,6 +254,7 @@ void NewTabPageThirdPartyUI::CreatePageHandler(
+       std::make_unique<NTPUserDataLogger>(
+           profile_, GURL(chrome::kChromeUINewTabPageThirdPartyURL)));
+   most_visited_page_handler_->EnableTileTypes(
+-      ntp_tiles::MostVisitedSites::EnableTileTypesOptions().with_top_sites(
+-          true));
++      ntp_tiles::MostVisitedSites::EnableTileTypesOptions()
++          .with_top_sites(true)
++          .with_custom_links(true));
+ }

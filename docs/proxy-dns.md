@@ -4,7 +4,7 @@
 
 ## Proxy
 
-**Settings > System > Proxy for this profile** decides how the pages of a profile reach the internet:
+**Settings > Proxy and VPN** decides how the pages of a profile reach the internet:
 
 | Choice | What happens |
 | --- | --- |

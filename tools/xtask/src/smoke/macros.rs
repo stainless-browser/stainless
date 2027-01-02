@@ -35,7 +35,7 @@ const SAVE: &str = r#"
 pub(super) fn check(driver: &Driver, app: &Path, profile: &Path, downloads: &Path) -> Result<()> {
     let session = driver.start_session(app, profile, downloads, BrowserMode::Standard)?;
     let save = |text: &str| {
-        driver.post(&session, "/url", json!({"url": "chrome://settings/system"}))?;
+        driver.post(&session, "/url", json!({"url": "chrome://settings/macros"}))?;
         driver.post(
             &session,
             "/execute/async",

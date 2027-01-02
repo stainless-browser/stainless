@@ -52,7 +52,7 @@ only the shortcuts. Someone who had the dashboard on keeps all of them.
 
 | Section | Content |
 | --- | --- |
-| Shortcuts | The sites you visit most, always right below the search |
+| Shortcuts | [Sites you add](#your-own-shortcuts) and the sites you visit most, always right below the search |
 | Recently closed | Up to 8 pages from closed tabs and windows, each once |
 | Bookmarks | The first 8 bookmarks in the bookmarks bar, without folders |
 | Downloads | The names and state of the 5 latest downloads |
@@ -62,6 +62,19 @@ only the shortcuts. Someone who had the dashboard on keeps all of them.
 
 A section with nothing to show is hidden. Links open the page again; to get a closed tab back with its
 history, use **History > Reopen Closed Tab**. The names of spaces are visible to anyone who sees the screen.
+
+## Your own shortcuts
+
+**Add shortcut** next to the sites keeps a site handy, with a name you choose. Your sites come first, and the
+sites you visit most fill the remaining places.
+
+- The menu on a site edits or removes it. Drag a site to move it. Editing or moving a site that you only
+  visited keeps it as one of yours.
+- A removed site does not come back by itself. **Undo** is offered right after removing it, and **Restore
+  default shortcuts** brings back all visited sites and removes the ones you added.
+- There is room for 10 sites.
+- The names and addresses that you add are kept in the profile's `Preferences` file. Unlike the history, that
+  file is not encrypted beyond what macOS does for the disk.
 
 ## Background
 

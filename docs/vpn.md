@@ -10,7 +10,7 @@ of its own, sells none and recommends none. It needs no administrator rights and
 
 1. Get a WireGuard configuration file for this Mac from your provider or server. It ends with `.conf`. Use a separate one for
    each device.
-2. Open `stainless://vpn`, or **Settings > System > VPN for this profile**.
+2. Open `stainless://vpn`, or **Settings > Proxy and VPN > VPN for this profile**.
 3. Choose the file and **Add**. Stainless checks it and stores a copy, encrypted.
 4. **Turn on**.
 

@@ -1793,6 +1793,8 @@ fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Resu
         "The picture was not kept, not made readable or not removed: {kept}"
     );
 
+    check_shortcuts(&open, fixture)?;
+
     let off = open(
         "document.querySelector('#panel .use-engine').click(); await until('the answer', () => !$('#status').hidden); return true;",
     )?;
@@ -1807,6 +1809,141 @@ fn check_new_tab_page(driver: &Driver, session: &str, fixture: &Fixture) -> Resu
         again == json!(["This window", "Privacy"]),
         "The sections did not come back: {again}"
     );
+    Ok(())
+}
+
+/// Sites that the user adds come before the visited ones. Both kinds can be changed, moved and
+/// removed, and a removed site does not come back as a visited one.
+fn check_shortcuts(open: &dyn Fn(&str) -> Result<Value>, fixture: &Fixture) -> Result<()> {
+    let shortcuts = r#"
+        const list = $('#shortcuts');
+        const part = selector => list.shadowRoot.querySelector(selector);
+        const names = () => Array.from(list.shadowRoot.querySelectorAll('.tile')).map(tile => tile.title);
+        const fill = async (name, url) => {
+            // The dialog empties its fields when it opens.
+            await until('the dialog', () => part('#dialog')?.open);
+            await list.updateComplete;
+            part('#dialogInputName').value = name;
+            part('#dialogInputUrl').value = url;
+            await until('a complete form', () => !part('#dialog .action-button').disabled);
+            part('#dialog .action-button').click();
+            await until('the dialog to close', () => !part('#dialog')?.open);
+        };
+        const menu = async (name, item) => {
+            const tile = Array.from(list.shadowRoot.querySelectorAll('.tile')).find(tile => tile.title === name);
+            tile.querySelector('#actionMenuButton').click();
+            await until('the menu', () => part('#actionMenu').open);
+            part(item).click();
+        };
+        await until('the button to add a site', () => part('#addShortcut') && !part('#addShortcut').hidden);
+    "#;
+    let added = open(&format!(
+        r#"{shortcuts}
+        const visited = names();
+        for (const [name, path] of [['First', 'first'], ['Second', 'second']]) {{
+            part('#addShortcut').click();
+            await fill(name, '{0}' + path);
+            await until(name, () => names().includes(name));
+        }}
+        await menu('Second', '#actionMenuViewOrEdit');
+        await fill('Changed', '{0}second');
+        await until('the new name', () => names().includes('Changed'));
+        return {{visited: visited.length > 0, first: names().slice(0, 2), more: names().length === visited.length + 2}};
+    "#,
+        fixture.url("/shortcut-")
+    ))?;
+    ensure!(
+        added == json!({"visited": true, "first": ["First", "Changed"], "more": true}),
+        "Sites cannot be added to the new tab page: {added}"
+    );
+    let removed = open(&format!(
+        r#"{shortcuts}
+        await until('the kept sites', () => names().includes('Changed'));
+        const before = names();
+        await menu('First', '#actionMenuRemove');
+        await until('the added site to go', () => !names().includes('First'));
+        const visited = before[2];
+        await menu(visited, '#actionMenuRemove');
+        await until('the visited site to go', () => !names().includes(visited));
+        part('#undo').click();
+        await until('the visited site', () => names().includes(visited));
+        await menu(visited, '#actionMenuViewOrEdit');
+        await fill('Pinned', part('#dialogInputUrl').value);
+        await until('the pinned site', () => names()[1] === 'Pinned');
+        return {{first: names().slice(0, 2), once: !names().includes(visited)}};
+    "#
+    ))?;
+    ensure!(
+        removed == json!({"first": ["Changed", "Pinned"], "once": true}),
+        "Sites on the new tab page cannot be removed or kept: {removed}"
+    );
+    Ok(())
+}
+
+/// The options that Stainless adds are in a group of their own and marked among Chromium's.
+fn check_settings_marks(driver: &Driver, session: &str) -> Result<()> {
+    for (page, heading, marked) in [
+        ("proxy", "Proxy and VPN", json!([])),
+        ("firewall", "Firewall", json!([])),
+        ("macros", "Macros", json!([])),
+        (
+            "appearance",
+            "Appearance",
+            json!(["stainlessNewTabPage", "stainlessTabTree"]),
+        ),
+        ("system", "System", json!([])),
+    ] {
+        driver.post(
+            session,
+            "/url",
+            json!({"url": format!("chrome://settings/{page}")}),
+        )?;
+        let found = driver.post(
+            session,
+            "/execute/async",
+            json!({"script": r#"
+                const [heading, done] = arguments;
+                const deadline = Date.now() + 15000;
+                const roots = root => [root, ...Array.from(root.querySelectorAll('*'))
+                    .filter(e => e.shadowRoot).flatMap(e => roots(e.shadowRoot))];
+                const all = selector => roots(document).flatMap(r => Array.from(r.querySelectorAll(selector)));
+                (function check() {
+                    const titles = all('settings-section').filter(s => s.checkVisibility()).map(s => s.pageTitle);
+                    const menu = all('settings-menu').find(m => m.checkVisibility());
+                    if ((!titles.includes(heading) || !menu) && Date.now() < deadline) {
+                        setTimeout(check, 100);
+                        return;
+                    }
+                    const entries = Array.from(menu?.shadowRoot.querySelectorAll('[role=menuitem]') ?? []);
+                    const separator = menu?.shadowRoot.querySelector('.menu-separator');
+                    done({
+                        titles: titles.includes(heading),
+                        own: entries.filter(e => separator.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_PRECEDING)
+                            .map(e => e.querySelector('.menu-label').textContent.trim()),
+                        marked: all('settings-toggle-button').filter(b => b.stainless &&
+                            b.shadowRoot.querySelector('stainless-mark')?.shadowRoot.querySelector('img').naturalWidth)
+                            .map(b => b.id),
+                        text: all('stainless-proxy-settings, stainless-firewall-settings, stainless-macros-settings').length,
+                    });
+                })();
+            "#, "args": [heading]}),
+        )?;
+        ensure!(
+            found["titles"] == true
+                && found["own"]
+                    == json!([
+                        "Vault",
+                        "Sync",
+                        "Proxy and VPN",
+                        "Firewall",
+                        "Local Services",
+                        "Macros"
+                    ])
+                && found["marked"] == marked
+                && found["text"] == usize::from(["proxy", "firewall", "macros"].contains(&page)),
+            "Settings of Stainless on the page {page}: {found}"
+        );
+    }
     Ok(())
 }
 
@@ -3507,9 +3644,9 @@ fn set_hold_risky_downloads(driver: &Driver, session: &str, on: bool) -> Result<
     Ok(())
 }
 
-/// Chooses a proxy in Settings > System. `own` is the port of an HTTP proxy on this Mac.
+/// Chooses a proxy in Settings > Proxy and VPN. `own` is the port of an HTTP proxy on this Mac.
 fn choose_proxy(driver: &Driver, session: &str, own: Option<u16>) -> Result<()> {
-    driver.post(session, "/url", json!({"url": "chrome://settings/system"}))?;
+    driver.post(session, "/url", json!({"url": "chrome://settings/proxy"}))?;
     let result = driver.post(
         session,
         "/execute/async",
@@ -3590,9 +3727,13 @@ fn check_proxy_choice(driver: &Driver, session: &str, fixture: &Fixture) -> Resu
     Ok(())
 }
 
-/// Saves firewall rules in Settings > System. Returns what trying `url` there says.
+/// Saves firewall rules in Settings > Firewall. Returns what trying `url` there says.
 fn set_firewall(driver: &Driver, session: &str, rules: &str, url: &str) -> Result<String> {
-    driver.post(session, "/url", json!({"url": "chrome://settings/system"}))?;
+    driver.post(
+        session,
+        "/url",
+        json!({"url": "chrome://settings/firewall"}),
+    )?;
     let result = driver.post(
         session,
         "/execute/async",
@@ -4498,6 +4639,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_component_delivery(&driver, &session)?;
     check_settings_ui(&driver, &session)?;
     check_new_tab_page(&driver, &session, &fixture)?;
+    check_settings_marks(&driver, &session)?;
     check_page_style(&driver, &session)?;
     check_internal_addresses(&driver, &session)?;
     check_search(&driver, &session, &fixture, tls_port)?;

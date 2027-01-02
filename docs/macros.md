@@ -1,6 +1,6 @@
 # Macros
 
-A macro runs several steps under one name. Write macros in **Settings > System > Macros**, one per line: a name, a
+A macro runs several steps under one name. Write macros in **Settings > Macros**, one per line: a name, a
 colon, and the steps with commas between them.
 
 ```text
