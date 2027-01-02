@@ -10,8 +10,8 @@ has been performed, and Stainless makes no conformance claim.
 | Surface | Owner | Target |
 | --- | --- | --- |
 | Web engine and ordinary browser UI (pages, tabs, toolbar, settings, DevTools) | Upstream Chromium | Preserve Chromium's accessibility. Stainless follows the latest Mac Stable release, so upstream fixes arrive through [Chromium maintenance](docs/build-macos.md#maintaining-chromium). |
-| Stainless web UI, such as settings changes and `stainless://settings/localServices` | Stainless | [WCAG 2.2](https://www.w3.org/TR/WCAG22/) Level AA as the contribution target |
-| Stainless native UI: command palette, keyboard shortcut editor, keymap import/export, resource overview, profile chooser and recovery, updater menu | Stainless | macOS accessibility conventions and the [Apple accessibility guidelines](https://developer.apple.com/design/human-interface-guidelines/accessibility), with full keyboard operation and VoiceOver support |
+| Stainless web UI, such as settings changes, `stainless://usage` and `stainless://settings/localServices` | Stainless | [WCAG 2.2](https://www.w3.org/TR/WCAG22/) Level AA as the contribution target |
+| Stainless native UI: command palette, keyboard shortcut editor, keymap import/export, profile chooser and recovery, updater menu | Stainless | macOS accessibility conventions and the [Apple accessibility guidelines](https://developer.apple.com/design/human-interface-guidelines/accessibility), with full keyboard operation and VoiceOver support |
 | `./tools/stainless` and other developer tooling | Stainless | Plain-text output and actionable errors that do not rely on color |
 | Docs | Stainless | Descriptive link text, alt text for images and no information conveyed by color alone |
 
@@ -41,12 +41,12 @@ When you add or change UI:
 ## How accessibility is checked today
 
 - **Native fixtures.** The Chromium native test targets for the command palette, shortcut
-  editor, keymaps, resource overview and local services drive real keyboard and focus flows,
+  editor, keymaps and local services drive real keyboard and focus flows,
   and several check accessible names or status announcements. They must run in an
   [isolated macOS GUI environment](docs/build-macos.md#native-macos-gui-test-isolation),
   never on a contributor's everyday desktop. See the evidence in the
   [build guide](docs/build-macos.md#browser-command-palette),
-  [resource overview](docs/resource-overview.md#navigation-and-limits) and
+  [resources page](docs/resource-overview.md#keyboard-and-voiceover) and
   [local services](docs/local-services.md).
 - **Updater fixtures.** The offscreen AppKit checks in `./tools/stainless test` verify the
   updater menu icon's accessible label and help text across its normal and error states
@@ -61,7 +61,7 @@ When you add or change UI:
 - **Physical keyboard and VoiceOver verification is still open.** The fixtures above are
   automated and offscreen. Human-operated checks with physical keyboard layouts and VoiceOver
   on an installed build have not been done for the command palette, shortcut editor, keymaps,
-  resource overview, profile chooser and recovery, updater menu or local services.
+  resources page, profile chooser and recovery, updater menu or local services.
 - **Newer keyboard-first features are unreleased.** The command palette, shortcut editor,
   keymaps and resource overview exist in current source only; published previews do not have
   them ([status](docs/status.md)).
