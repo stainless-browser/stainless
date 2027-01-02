@@ -166,6 +166,14 @@ truth for published versions; the linked docs hold the detailed evidence.
 Install, update and removal steps are in the [macOS install guide](install-macos.md).
 A Homebrew cask is planned but not available yet; install from Releases.
 
+## Only in current source
+
+Not in a published download yet:
+
+- Stainless settings in their own group of the settings menu, and a mark on single Stainless settings between
+  Chromium's.
+- [Your own shortcuts](new-tab-dashboard.md#your-own-shortcuts) on the new tab page.
+
 ## Current source
 
 The default branch is versioned **0.1.0-preview.20, build 20**
