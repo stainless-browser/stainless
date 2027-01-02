@@ -8,6 +8,15 @@ It takes effect at once in every window of the profile, closes no tabs and keeps
 tabs of Chromium, so tab groups, pinned tabs, [tree tabs](tab-tree.md), session restore and extensions work as before.
 Turning it off brings back the tab position that you had. Choosing another tab position turns the layout off too.
 
+## Hiding the sidebar
+
+The first button of the toolbar hides the sidebar and shows it again, and so does `Cmd+Shift+L`. What stays is the thin
+frame around the page. Move the pointer to the frame on that side to get the sidebar back over the page for as long as
+the pointer is on it. The page keeps its size.
+
+The name of the space is at the top of the sidebar, with the menu to switch to another one. In the other layouts it is
+in the toolbar.
+
 ## Colors
 
 **New Space...** and **Edit This Space...** have a **Color**: teal, indigo, rust, green, gold, pink, blue, gray or
@@ -24,6 +33,5 @@ they are always easy to tell apart.
 
 ## What is not there yet
 
-[Issue 285](https://github.com/stainless-browser/stainless/issues/285) has the whole plan. Still missing are hiding the
-sidebar completely, a slimmer bar above the page, favorites as tiles and folders for pinned tabs. In full screen, and
-while the sidebar is collapsed, the page has no frame.
+[Issue 285](https://github.com/stainless-browser/stainless/issues/285) has the whole plan. Still missing are a slimmer bar
+above the page, favorites as tiles and folders for pinned tabs. In full screen the page has no frame.
