@@ -41,7 +41,8 @@ Shopping, Wikipedia, YouTube, Images, Maps or News picks other sites. Web follow
 - With several sites, the first one you chose is used on Enter and the others are buttons below the box. A search
   never opens more than one site.
 - With none chosen, the default in the table is used again.
-- YouTube also offers your [yt-tv](yt-tv.md) once that is on.
+- YouTube also offers your [yt-tv](yt-tv.md) once that is on. Searches on YouTube go there anyway, unless you
+  [turn that off](yt-tv.md#search).
 
 The lists of shops and newspapers follow the country of the Mac's time zone. Nothing in them is chosen in
 advance and nobody pays to be there.

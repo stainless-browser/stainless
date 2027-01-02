@@ -25,14 +25,29 @@ channels (`/channel/...`) and searches, on YouTube, YouTube Music and `youtu.be`
 not say which channel they mean, so they are not offered. From the command palette, any other page opens the start
 page of yt-tv.
 
-On the [new tab page](new-tab-dashboard.md#your-own-sites), **Customize > Quick searches > YouTube > Change** offers
-yt-tv as a place to search.
+## Search
+
+While yt-tv is on, searches for videos on YouTube show their results in yt-tv, which asks YouTube for them. This works
+for what you start yourself: from the address bar, **YouTube** on the [new tab page](new-tab-dashboard.md#your-own-sites)
+and bookmarks. It needs yt-tv 0.1.2, because older versions only search your own library.
+
+To search on YouTube again, turn off **Settings > yt-tv > Search YouTube in yt-tv**. The rest of yt-tv stays on.
+
+These stay on YouTube:
+
+- searches in the search box of YouTube itself, and links to results on other websites
+- YouTube Music
+- results that you go back to or reload
+- every search while yt-tv does not answer within two seconds, or is too old
+
+With the switch off, **Customize > Quick searches > YouTube > Change** on the new tab page still offers yt-tv as a
+place to search.
 
 ## What is sent
 
 Before it opens anything, Stainless asks the address whether yt-tv is there, without cookies and without saying what
-you are about to watch. If another program answers, or nothing does, the settings open and say so, and the other
-program learns nothing. After that the page opens like any other, and yt-tv keeps its own history.
+you are about to watch or search. If another program answers, or nothing does, that program learns nothing: the
+settings open and say so, and a search goes to YouTube. After that the page opens like any other, and yt-tv keeps its own history.
 
 It is not offered in Incognito, Guest and [Relay](relay-profile.md) windows. The choice belongs to one profile and is
 not synced.
