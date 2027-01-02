@@ -49,10 +49,10 @@ truth for published versions; the linked docs hold the detailed evidence.
   - An encrypted [audit log](audit-log.md) of update decisions, profile changes and changed privacy settings,
     with signed export.
   - [Updates from a file](offline-updates.md) for Macs without internet access.
-  - The [network rate per process](resource-overview.md#metrics-and-attribution) in the resource overview.
+  - The [network rate per process](resource-overview.md#what-the-page-shows) in the resource overview.
   - An [update notice](install-macos.md#restart-from-the-browser) on the app menu button that stays after the
     update bar is closed.
-  - Estimated battery use and site storage in the [resource overview](resource-overview.md#metrics-and-attribution).
+  - Estimated battery use and site storage in the [resource overview](resource-overview.md#what-the-page-shows).
   - A local [new tab page](new-tab-dashboard.md) with quick searches.
   - [Stricter connection rules](connection-details.md#stricter-rules-in-private-modes) in managed Incognito and Guest.
   - One [list of what you allowed sites to do](permission-list.md).
@@ -173,6 +173,7 @@ Not in a published download yet:
 - Stainless settings in their own group of the settings menu, and a mark on single Stainless settings between
   Chromium's.
 - [Your own shortcuts](new-tab-dashboard.md#your-own-shortcuts) on the new tab page.
+- [Resources](resource-overview.md) as a page in the look of the others, instead of a window.
 
 ## Current source
 

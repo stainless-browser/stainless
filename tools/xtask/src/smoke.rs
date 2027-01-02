@@ -1947,6 +1947,67 @@ fn check_settings_marks(driver: &Driver, session: &str) -> Result<()> {
     Ok(())
 }
 
+/// The resources page shows real numbers and says why it does not act on a tab.
+fn check_resources_page(driver: &Driver, session: &str) -> Result<()> {
+    driver.post(session, "/url", json!({"url": "stainless://usage/"}))?;
+    let found = driver.post(
+        session,
+        "/execute/async",
+        json!({"script": r#"
+            const done = arguments[0];
+            const deadline = Date.now() + 20000;
+            const until = async (what, check) => {
+                while (!check()) {
+                    if (Date.now() > deadline) throw new Error(`Never happened: ${what}`);
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                }
+            };
+            const rows = () => Array.from(document.querySelectorAll('#rows tr'));
+            const own = () => rows().find(row => row.querySelector('.title').textContent === 'Resources');
+            const value = (row, name) => row.querySelector(`[data-column=${name}] .value`).textContent;
+            const buttons = () => Array.from(document.querySelectorAll('#actions button'))
+                .filter(button => button.checkVisibility()).map(button => button.id);
+            (async () => {
+                await until('numbers', () => own() && ['cpu', 'memory', 'network', 'energy']
+                    .every(name => !value(own(), name).includes('Measuring')));
+                const before = buttons();
+                const shared = rows().find(row => row.querySelector('.title').textContent === 'Browser');
+                shared.querySelector('input').click();
+                const forShared = buttons();
+                own().querySelector('input').click();
+                const forTab = buttons();
+                document.querySelector('#end').click();
+                await until('an answer', () => document.querySelector('#result').textContent);
+                done({
+                    memory: parseFloat(value(own(), 'memory')) > 0,
+                    cpu: /^[0-9.,]+ %$/.test(value(own(), 'cpu')),
+                    before, forShared, forTab,
+                    chosen: own().querySelector('input').checked,
+                    refused: document.querySelector('#result').textContent.includes('it shows this page'),
+                    sleep: document.querySelector('#sleep-minutes').value,
+                    limit: document.querySelector('#memory-limit').value,
+                });
+            })().catch(error => done({error: String(error), text: document.body.innerText}));
+        "#, "args": []}),
+    )?;
+    ensure!(
+        found
+            == json!({
+                "memory": true,
+                "cpu": true,
+                "before": [],
+                "forShared": [],
+                "forTab": ["sleep", "pause", "end"],
+                "chosen": true,
+                "refused": true,
+                "sleep": "60",
+                "limit": "0",
+            }),
+        "The resources page is wrong: {found}"
+    );
+    Ok(())
+}
+
 /// Every page of Stainless has the shared look, its own styles after it, and says what is experimental.
 fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
     for (address, own, experimental) in [
@@ -1954,6 +2015,7 @@ fn check_page_style(driver: &Driver, session: &str) -> Result<()> {
         ("stainless://vault/", "vault.css", true),
         ("stainless://sync/", "sync.css", true),
         ("stainless://vpn/", "vpn.css", true),
+        ("stainless://usage/", "usage.css", false),
         ("stainless://whats-new/", "whats_new.css", false),
     ] {
         driver.post(session, "/url", json!({"url": address}))?;
@@ -2012,6 +2074,7 @@ fn check_internal_addresses(driver: &Driver, session: &str) -> Result<()> {
         "policy",
         "settings",
         "sync",
+        "usage",
         "vault",
         "version",
         "vpn",
@@ -4640,6 +4703,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_settings_ui(&driver, &session)?;
     check_new_tab_page(&driver, &session, &fixture)?;
     check_settings_marks(&driver, &session)?;
+    check_resources_page(&driver, &session)?;
     check_page_style(&driver, &session)?;
     check_internal_addresses(&driver, &session)?;
     check_search(&driver, &session, &fixture, tls_port)?;

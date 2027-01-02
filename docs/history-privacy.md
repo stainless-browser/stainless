@@ -122,7 +122,7 @@ still agree on **158.0.8127.37 /
 Native browser-test logs retain virtual-display fallback, ignored cloud-policy, existing
 actor-metadata `NOTIMPLEMENTED` and occasional child-reaping diagnostics, plus
 expected forced-telemetry and denied-extension warnings. The pre-existing
-[upstream unit-suite gap](resource-overview.md#verification) is unchanged.
+upstream unit-suite gap is unchanged.
 Owned fixture homes, browser processes and loopback/TLS fixtures are cleaned up;
 usable caches and verification logs are retained.
 

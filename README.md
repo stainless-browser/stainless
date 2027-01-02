@@ -217,7 +217,7 @@ The [build guide](docs/build-macos.md) covers caches, CI, Chromium maintenance a
   failed startups) that can [review the previous session](docs/session-restore.md).
 - Optional [first-run setup](docs/first-run-setup.md), [settings transfer](docs/settings-transfer.md)
   and per-site [compatibility overrides](docs/site-compatibility.md).
-- A [resource overview](docs/resource-overview.md) with safe hibernate, pause and end-process
+- A [resources page](docs/resource-overview.md) with safe sleep, pause and end-process
   controls, automatic sleep for long-hidden tabs and an opt-in background tab memory limit,
   [local-only saved history](docs/history-privacy.md) and
   [`stainless://` addresses](docs/internal-urls.md).

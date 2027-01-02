@@ -229,19 +229,19 @@ CI workflow, telemetry, source checkout, or developer tools are prerequisites fo
 4. Add local tab/process attribution and safe manual resource controls in #29. Do not silently
    lose unsaved state or impose ordinary-browsing hard limits by default. Later extension,
    agent, and model owners add their metrics when those runtimes exist.
-   The [resource overview](resource-overview.md) shows native, local
+   The [resources page](resource-overview.md) shows local
    CPU, memory footprint and network visibility using Chromium's task providers.
    One row represents one process; only the owning window/profile's tab details
    are shown. Shared totals and unavailable samples are explicitly labeled.
-   Its [manual controls](resource-overview.md#manual-controls) hibernate, wake and end
+   Its [manual controls](resource-overview.md#manual-controls) put to sleep, wake and end
    only the owning window's tabs and renderers. Chromium's urgent-discard protections and a
    "Leave site?" check refuse anything that could lose unsaved input, media, capture or
    device state; ending also refuses processes shared outside the window.
    [Pause](resource-overview.md#pause-and-resume) freezes background tabs through Chromium's
    freezing votes, and an opt-in, per-profile
    [background tab memory limit](resource-overview.md#background-tab-memory-limit), off by
-   default, hibernates only background tabs that lose nothing. A
-   [network rate](resource-overview.md#metrics-and-attribution) and estimated battery use are shown per process,
+   default, puts only background tabs to sleep that lose nothing. A
+   [network rate](resource-overview.md#what-the-page-shows) and estimated battery use are shown per process,
    and site storage for the sites of the tabs. The use of each open space is shown too. Extensions, agents and
    models add theirs when they exist.
 

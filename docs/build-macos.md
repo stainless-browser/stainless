@@ -750,18 +750,10 @@ clean-Mac installation, authorized N-to-N+1 updates, licensing/disclosure and co
 Phase 1/#4/#6/#7/#8 gates remain open. No installer, browser publication or installed-preview
 update is produced.
 
-## Local resource overview
+## Resources page
 
-Current source adds **View > Resource Overview...** and the same three-dot menu
-entry. It uses Chromium's real task providers for process CPU and memory footprint,
-with owned-window/profile tab details, explicit shared totals and unavailable samples.
-Its [manual controls](resource-overview.md#manual-controls) hibernate, wake or end
-only this window's tabs and renderers, refusing cases that could lose page state.
-Chromium Task Manager stays separately available; the fixed shortcut/keymap catalogue
-is not expanded.
-See [metrics, privacy, lifecycle, usage and actual browser evidence](resource-overview.md).
-The existing `stainless_command_palette_tests` target also runs the
-resource journeys. This does not publish an installed feature or complete #29.
+`stainless://usage` is described in [Resources](resource-overview.md), with its
+[checks](resource-overview.md#checks). The tests are part of `stainless_command_palette_tests`.
 
 ## Sources, caches and pins
 
