@@ -1,6 +1,6 @@
 # Sidebar layout
 
-All tabs in one sidebar that has the color of the [space](spaces.md), and the page next to it in a rounded frame. It
+*From preview.21.* All tabs in one sidebar that has the color of the [space](spaces.md), and the page next to it in a rounded frame. It
 is off until you turn it on in **Settings > Appearance > Sidebar layout**, or with **Turn Sidebar Layout On or Off** in
 the command palette (`Cmd+Shift+P`).
 

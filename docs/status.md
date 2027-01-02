@@ -182,13 +182,13 @@ Not in a published download yet:
 
 ## Current source
 
-The default branch is versioned **0.1.0-preview.20, build 20**
-([`chromium/manifest.json`](../chromium/manifest.json)), the same as the newest preview.
+The default branch is versioned **0.1.0-preview.21, build 21**
+([`chromium/manifest.json`](../chromium/manifest.json)), prepared for release.
 It pins Chromium **160.0.8195.45**
 ([record](build-macos.md#move-to-1600819545)).
 
 The unpackaged build of the current source passed the headless browser smoke on the maintainer's Mac on
-1 January 2027, and unlocking the vault with Touch ID was checked by hand. What was not run is
+2 January 2027, and unlocking the vault with Touch ID was checked by hand. What was not run is
 listed under [tests not run](#tests-not-run).
 
 Developers can opt in to a loopback [compile cache](compile-cache.md). Speech, PDF OCR and
@@ -243,6 +243,10 @@ Open for the current source:
 - Spaces on the new tab page in a real window. The smoke test shows one there, closes it and opens it again.
 - The spaces button in the toolbar of a real window, its menu, and moving tabs to a space. Tests cover what it says and lists; the
   native browser test for moving tabs compiles.
+- The [sidebar layout](sidebar-layout.md) in a real window: a real pointer at the edge, dragging favorites and tabs into folders, switching
+  between several spaces with the dots, full screen, split view, the side panel and VoiceOver. Tests and pictures without
+  windows cover the look, the colors, hiding and the folders.
+- [yt-tv](yt-tv.md) itself with real results, and a search typed in the address bar. Tests use a stand-in.
 - The VPN's sign in the toolbar of a real window. Tests cover when it shows and what it says.
 - The [VPN](vpn.md) with a real provider, a change of network, sleep, and in real windows. The program was tried by hand with
   the [WireGuard server from the docs](vpn-server.md), in Docker on the same Mac, also with a restart of the server. The smoke
