@@ -31,7 +31,8 @@ This first version has limits:
 
 ## What was blocked on a page
 
-An icon in the address bar shows that something was blocked. Click it for the list: each site that
+An icon in the address bar shows that something was blocked, with the number of blocked requests next to
+it. It stops at 99+: point at the icon for the exact number. Click it for the list: each site that
 the page tried to reach, with the number of blocked requests. The sites with the most requests come
 first. After 200 sites, the rest are counted together as **Other sites**.
 

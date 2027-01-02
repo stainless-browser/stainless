@@ -1,0 +1,491 @@
+diff --git a/chrome/browser/ui/content_settings/content_setting_bubble_model_unittest.cc b/chrome/browser/ui/content_settings/content_setting_bubble_model_unittest.cc
+index 5df77604320aef57c6038543bd2d9b4f6e06199c..0167f9922ba631c10066f3eb55310407e19124d7 100644
+--- a/chrome/browser/ui/content_settings/content_setting_bubble_model_unittest.cc
++++ b/chrome/browser/ui/content_settings/content_setting_bubble_model_unittest.cc
+@@ -30,6 +30,7 @@
+ #include "chrome/browser/subresource_filter/subresource_filter_profile_context_factory.h"
+ #include "chrome/browser/ui/blocked_content/blocked_window_params.h"
+ #include "chrome/browser/ui/blocked_content/chrome_popup_navigation_delegate.h"
++#include "chrome/browser/ui/content_settings/content_setting_image_model.h"
+ #include "chrome/browser/ui/content_settings/fake_owner.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -1194,6 +1195,29 @@ TEST_F(ContentSettingBubbleModelTest, SubresourceFilterListsBlockedHosts) {
+   EXPECT_EQ(items[0].description, u"3 requests");
+   EXPECT_EQ(items[1].title, u"ads.example");
+   EXPECT_EQ(items[1].description, u"1 request");
++
++  // The icon has the sum.
++  PageSpecificContentSettings::CreateForWebContents(
++      web_contents(),
++      std::make_unique<PageSpecificContentSettingsDelegate>(web_contents()));
++  auto* settings = PageSpecificContentSettings::GetForFrame(
++      web_contents()->GetPrimaryMainFrame());
++  ASSERT_TRUE(settings);
++  settings->OnContentBlocked(ContentSettingsType::ADS);
++  auto icon = ContentSettingImageModel::CreateForContentType(
++      ContentSettingImageModel::ImageType::kAds);
++  icon->Update(web_contents());
++  EXPECT_TRUE(icon->is_visible());
++  EXPECT_EQ(icon->count_text(), u"4");
++  EXPECT_EQ(icon->get_tooltip(), u"Ads and trackers blocked: 4 requests");
++
++  hosts.clear();
++  hosts.push_back(
++      subresource_filter::mojom::BlockedHost::New("ads.example", 96));
++  static_cast<subresource_filter::mojom::SubresourceFilterHost*>(manager)
++      ->DidBlockRequests(std::move(hosts));
++  icon->Update(web_contents());
++  EXPECT_EQ(icon->count_text(), u"99+");
+ }
+ 
+ TEST_F(ContentSettingBubbleModelTest, SubresourceFilterNavigated) {
+diff --git a/chrome/browser/ui/content_settings/content_setting_image_model.cc b/chrome/browser/ui/content_settings/content_setting_image_model.cc
+index 2dd48797c714d7d740931692fde53c783e9d6993..0f16eed8a5fcbfdf9d4cf4a2dcbb207d6fd74fb1 100644
+--- a/chrome/browser/ui/content_settings/content_setting_image_model.cc
++++ b/chrome/browser/ui/content_settings/content_setting_image_model.cc
+@@ -10,9 +10,11 @@
+ #include <utility>
+ 
+ #include "base/feature_list.h"
++#include "base/i18n/number_formatting.h"
+ #include "base/metrics/field_trial_params.h"
+ #include "base/metrics/user_metrics.h"
+ #include "base/metrics/user_metrics_action.h"
++#include "base/numerics/safe_conversions.h"
+ #include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/browser_process.h"
+@@ -46,6 +48,7 @@
+ #include "components/permissions/permission_request_manager.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/strings/grit/components_strings.h"
++#include "components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/page.h"
+@@ -822,6 +825,21 @@ ContentSettingBlockedImageModel::ContentSettingBlockedImageModel(
+     ContentSettingsType content_type)
+     : ContentSettingSimpleImageModel(image_type, content_type) {}
+ 
++namespace {
++
++// A larger number would take too much of the address bar.
++constexpr int kMaxCount = 99;
++
++int GetBlockedCount(WebContents* web_contents) {
++  const auto* const manager =
++      subresource_filter::ContentSubresourceFilterThrottleManager::FromPage(
++          web_contents->GetPrimaryPage());
++  return manager ? base::saturated_cast<int>(manager->blocked_hosts().total())
++                 : 0;
++}
++
++}  // namespace
++
+ bool ContentSettingBlockedImageModel::UpdateAndGetVisibility(
+     WebContents* web_contents) {
+   const ContentSettingsType type = content_type();
+@@ -881,6 +899,16 @@ bool ContentSettingBlockedImageModel::UpdateAndGetVisibility(
+   set_explanatory_string_id(explanation_id);
+   CHECK(tooltip_id, base::NotFatalUntil::M162);
+   set_tooltip(l10n_util::GetStringUTF16(tooltip_id));
++  if (type == ContentSettingsType::ADS) {
++    const int count = is_blocked ? GetBlockedCount(web_contents) : 0;
++    set_count_text(count > kMaxCount ? base::FormatNumber(kMaxCount) + u"+"
++                   : count > 0       ? base::FormatNumber(count)
++                                     : std::u16string());
++    if (count > 0) {
++      set_tooltip(
++          l10n_util::GetPluralStringFUTF16(IDS_STAINLESS_BLOCKED_COUNT, count));
++    }
++  }
+   return true;
+ }
+ 
+diff --git a/chrome/browser/ui/content_settings/content_setting_image_model.h b/chrome/browser/ui/content_settings/content_setting_image_model.h
+index 71d8c1d5c7c0c94efae595754209197eb6b1d11d..296a8c561ab7f8d8189c6eae06a621f021d066f3 100644
+--- a/chrome/browser/ui/content_settings/content_setting_image_model.h
++++ b/chrome/browser/ui/content_settings/content_setting_image_model.h
+@@ -140,6 +140,8 @@ class ContentSettingImageModel {
+   int explanatory_string_id() const { return explanatory_string_id_; }
+   int AccessibilityAnnouncementStringId() const;
+   const std::u16string& get_tooltip() const { return tooltip_; }
++  // A number to show next to the icon. Empty if there is none.
++  const std::u16string& count_text() const { return count_text_; }
+   const gfx::VectorIcon* get_icon_badge() const { return icon_badge_; }
+ 
+   ImageType image_type() const { return image_type_; }
+@@ -189,6 +191,7 @@ class ContentSettingImageModel {
+   void set_accessibility_string_id(int id) { accessibility_string_id_ = id; }
+ 
+   void set_tooltip(const std::u16string& tooltip) { tooltip_ = tooltip; }
++  void set_count_text(const std::u16string& text) { count_text_ = text; }
+   void set_should_auto_open_bubble(const bool should_auto_open_bubble) {
+     should_auto_open_bubble_ = should_auto_open_bubble;
+   }
+@@ -223,6 +226,7 @@ class ContentSettingImageModel {
+   int explanatory_string_id_ = 0;
+   int accessibility_string_id_ = 0;
+   std::u16string tooltip_;
++  std::u16string count_text_;
+   const ImageType image_type_;
+   const bool image_type_should_notify_accessibility_;
+   bool should_auto_open_bubble_ = false;
+diff --git a/chrome/browser/ui/views/location_bar/BUILD.gn b/chrome/browser/ui/views/location_bar/BUILD.gn
+index 3868c81ddb6935097ff47f663cfb9534fc4c3e48..d923b51b1e06a01a69dc69ee10cd56e7bcca9f90 100644
+--- a/chrome/browser/ui/views/location_bar/BUILD.gn
++++ b/chrome/browser/ui/views/location_bar/BUILD.gn
+@@ -334,10 +334,32 @@ source_set("browser_tests") {
+   }
+ }
+ 
++# Apart from the other tests, so that it can be built without them.
++source_set("stainless_unit_tests") {
++  testonly = true
++  sources = [ "content_setting_image_view_unittest.cc" ]
++  deps = [
++    ":icon_label_bubble",
++    ":location_bar",
++    "//chrome/app:generated_resources",
++    "//chrome/browser/ui:test_support",
++    "//chrome/browser/ui/content_settings",
++    "//chrome/test:test_support",
++    "//chrome/test/user_education:impl",
++    "//components/content_settings/core/common",
++    "//components/feature_engagement/public",
++    "//components/strings:components_strings",
++    "//components/user_education/common",
++    "//content/test:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//ui/views:test_support",
++  ]
++}
++
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
+-    "content_setting_image_view_unittest.cc",
+     "icon_label_bubble_view_unittest.cc",
+     "location_icon_state_helper_unittest.cc",
+     "location_icon_view_unittest.cc",
+@@ -348,6 +370,7 @@ source_set("unit_tests") {
+   deps = [
+     ":icon_label_bubble",
+     ":location_bar",
++    ":stainless_unit_tests",
+     "//chrome/app:generated_resources",
+     "//chrome/browser/ui:test_support",
+     "//chrome/browser/ui/content_settings",
+diff --git a/chrome/browser/ui/views/location_bar/content_setting_image_view.cc b/chrome/browser/ui/views/location_bar/content_setting_image_view.cc
+index a853248d23a268c55996e46e849540c300b1cf17..03358798554237c30dc7a2cdac87913e8bb720f5 100644
+--- a/chrome/browser/ui/views/location_bar/content_setting_image_view.cc
++++ b/chrome/browser/ui/views/location_bar/content_setting_image_view.cc
+@@ -152,6 +152,7 @@ void ContentSettingImageView::Update() {
+   if (!content_setting_image_model_->is_visible()) {
+     keep_label_expanded_ = false;
+     label_expanded_web_contents_ = nullptr;
++    showing_count_ = false;
+     ResetSlideAnimation(false);
+     SetVisible(false);
+     GetViewAccessibility().SetIsIgnored(true);
+@@ -236,6 +237,28 @@ void ContentSettingImageView::Update() {
+       (should_run_animation && !is_animating_label())) {
+     MaybeShowPromo(web_contents);
+   }
++  UpdateCount();
++}
++
++void ContentSettingImageView::UpdateCount() {
++  // An open bubble points at the icon, which must not move then.
++  if (is_animating_label() || keep_label_expanded_ || bubble_view_) {
++    return;
++  }
++  const std::u16string& count = content_setting_image_model_->count_text();
++  if (count.empty()) {
++    if (showing_count_) {
++      showing_count_ = false;
++      ResetSlideAnimation(false);
++      PreferredSizeChanged();
++    }
++    return;
++  }
++  showing_count_ = true;
++  SetLabel(count, content_setting_image_model_->get_tooltip());
++  ResetSlideAnimation(true);
++  UpdateBackground();
++  PreferredSizeChanged();
+ }
+ 
+ void ContentSettingImageView::UpdateElementIdentifier() {
+@@ -401,6 +424,9 @@ void ContentSettingImageView::OnWidgetDestroying(views::Widget* widget) {
+     return;
+   }
+   UnpauseAnimation();
++  if (content_setting_image_model_->is_visible()) {
++    UpdateCount();
++  }
+ }
+ 
+ void ContentSettingImageView::CollapseKeptExpandedLabel(bool animate) {
+@@ -427,6 +453,10 @@ void ContentSettingImageView::UpdateImage() {
+ 
+ void ContentSettingImageView::AnimationEnded(const gfx::Animation* animation) {
+   IconLabelBubbleView::AnimationEnded(animation);
++  if (animation == &slide_animation_ &&
++      content_setting_image_model_->is_visible()) {
++    UpdateCount();
++  }
+ 
+   content::WebContents* web_contents =
+       delegate_->GetContentSettingWebContents();
+diff --git a/chrome/browser/ui/views/location_bar/content_setting_image_view.h b/chrome/browser/ui/views/location_bar/content_setting_image_view.h
+index 433a24bda31c78a470cda11d9ab712997f3439cc..29cc53c80f47c032639fc6256005291e0ed8e8ac 100644
+--- a/chrome/browser/ui/views/location_bar/content_setting_image_view.h
++++ b/chrome/browser/ui/views/location_bar/content_setting_image_view.h
+@@ -130,6 +130,10 @@ class ContentSettingImageView : public IconLabelBubbleView,
+ 
+   void UpdateElementIdentifier();
+ 
++  // Shows the number of the model next to the icon, when no other label is
++  // there.
++  void UpdateCount();
++
+   // Shows the in-product help promo associated with this icon, if any.
+   void MaybeShowPromo(content::WebContents* web_contents);
+ 
+@@ -147,6 +151,9 @@ class ContentSettingImageView : public IconLabelBubbleView,
+       this};
+   bool can_animate_ = true;
+ 
++  // True while the label is the number of the model.
++  bool showing_count_ = false;
++
+   // True while the explanatory label should stay expanded until the user has
+   // opened and closed the bubble, rather than animating back out on its own.
+   // See ContentSettingImageModel::should_keep_label_expanded.
+diff --git a/chrome/browser/ui/views/location_bar/content_setting_image_view_unittest.cc b/chrome/browser/ui/views/location_bar/content_setting_image_view_unittest.cc
+index 17ab15bea15a8d8490d0a59644afcb45b2ef7915..2d1c006339d41d8d6d3951210b8b1e7db1c233cb 100644
+--- a/chrome/browser/ui/views/location_bar/content_setting_image_view_unittest.cc
++++ b/chrome/browser/ui/views/location_bar/content_setting_image_view_unittest.cc
+@@ -92,6 +92,8 @@ class FakeContentSettingImageModel : public ContentSettingSimpleImageModel {
+     set_accessibility_string_id(IDS_NOTIFICATIONS_OFF_EXPLANATORY_TEXT);
+   }
+ 
++  using ContentSettingImageModel::set_count_text;
++
+   void set_visible(bool visible) { visible_ = visible; }
+   void set_label_string_id(int string_id) { label_string_id_ = string_id; }
+   void set_promo_key(std::optional<std::string> promo_key) {
+@@ -267,6 +269,54 @@ TEST_F(ContentSettingImageViewTest,
+   EXPECT_FALSE(view->ShouldShowLabel());
+ }
+ 
++TEST_F(ContentSettingImageViewTest, ShowsCount) {
++  auto [view, model] = AddContentSettingImageView();
++  model->set_visible(true);
++  view->Update();
++  const int icon_width = view->GetPreferredSize().width();
++
++  model->set_count_text(u"7");
++  view->Update();
++  EXPECT_TRUE(view->ShouldShowLabel());
++  EXPECT_EQ(view->GetText(), u"7");
++  EXPECT_GT(view->GetPreferredSize().width(), icon_width);
++
++  model->set_count_text(u"12");
++  view->Update();
++  EXPECT_EQ(view->GetText(), u"12");
++
++  // A tab where nothing was counted.
++  model->set_count_text(u"");
++  view->Update();
++  EXPECT_FALSE(view->ShouldShowLabel());
++  EXPECT_EQ(view->GetPreferredSize().width(), icon_width);
++}
++
++TEST_F(ContentSettingImageViewTest, ShowsCountAfterAnimation) {
++  gfx::ScopedAnimationDurationScaleMode normal_duration(
++      gfx::ScopedAnimationDurationScaleMode::NORMAL_DURATION);
++  auto animation_mode_reset = gfx::AnimationTestApi::SetRichAnimationRenderMode(
++      gfx::Animation::RichAnimationRenderMode::FORCE_ENABLED);
++  auto reduced_motion_reset =
++      gfx::AnimationTestApi::SetPrefersReducedMotionForTesting(false);
++
++  auto [view, model] = AddContentSettingImageView();
++  model->set_visible(true);
++  model->set_label_string_id(IDS_NOTIFICATIONS_OFF_EXPLANATORY_TEXT);
++  model->set_count_text(u"7");
++  view->Update();
++  ASSERT_TRUE(view->is_animating_label());
++  EXPECT_NE(view->GetText(), u"7");
++
++  gfx::AnimationTestApi animation(&view->slide_animation_for_testing());
++  const base::TimeTicks now = base::TimeTicks::Now();
++  animation.SetStartTime(now);
++  animation.Step(now + base::Seconds(5));
++  EXPECT_FALSE(view->is_animating_label());
++  EXPECT_TRUE(view->ShouldShowLabel());
++  EXPECT_EQ(view->GetText(), u"7");
++}
++
+ TEST_F(ContentSettingImageViewTest, SetIconColorWithColorVariant) {
+   auto [view, model] = AddContentSettingImageView();
+   model->set_visible(true);
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 0b6e086ee08b9f71a6cc3a79e8c7af97ea88a80b..f22f9c4d0ea67fa588c42926214057159d809a0a 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -1491,6 +1491,7 @@ if (!is_android) {
+         "//chrome/browser/stainless_vault:autofill_unit_tests",
+         "//chrome/browser/ui/tabs:stainless_unit_tests",
+         "//chrome/browser/ui/views/app_menu:stainless_unit_tests",
++        "//chrome/browser/ui/views/location_bar:stainless_unit_tests",
+         "//chrome/browser/ui/views/stainless_relay:unit_tests",
+         "//chrome/browser/ui/views/stainless_spaces:unit_tests",
+         "//chrome/browser/ui/views/stainless_vpn:unit_tests",
+diff --git a/components/content_settings/browser/page_specific_content_settings.cc b/components/content_settings/browser/page_specific_content_settings.cc
+index f78d045586f562b0e30954ed19bdae785a9600de..1ab93474cd48e06030eb9d5bef31f093cb62ff8a 100644
+--- a/components/content_settings/browser/page_specific_content_settings.cc
++++ b/components/content_settings/browser/page_specific_content_settings.cc
+@@ -1001,6 +1001,12 @@ void PageSpecificContentSettings::OnContentBlocked(ContentSettingsType type) {
+   }
+ }
+ 
++void PageSpecificContentSettings::OnBlockedCountChanged() {
++  if (IsContentBlocked(ContentSettingsType::ADS)) {
++    MaybeUpdateLocationBar();
++  }
++}
++
+ void PageSpecificContentSettings::OnContentAllowed(ContentSettingsType type) {
+   DCHECK(type != ContentSettingsType::MEDIASTREAM_MIC &&
+          type != ContentSettingsType::MEDIASTREAM_CAMERA)
+diff --git a/components/content_settings/browser/page_specific_content_settings.h b/components/content_settings/browser/page_specific_content_settings.h
+index e5f8392d56612d0bc9cde0c66a089eee5ae2a806..457d05759be8089ef3b0188939887611d67f2dea 100644
+--- a/components/content_settings/browser/page_specific_content_settings.h
++++ b/components/content_settings/browser/page_specific_content_settings.h
+@@ -400,6 +400,9 @@ class PageSpecificContentSettings
+   void OnContentBlocked(ContentSettingsType type);
+   void OnContentAllowed(ContentSettingsType type);
+ 
++  // Call when more ads and trackers were blocked on this page.
++  void OnBlockedCountChanged();
++
+   // Call when a two-site permission was prompted or modified in order to
+   // display a ContentSettingsImageModel icon.
+   void OnTwoSitePermissionChanged(ContentSettingsType type,
+diff --git a/components/subresource_filter/content/browser/blocked_hosts.cc b/components/subresource_filter/content/browser/blocked_hosts.cc
+index ea582184fc46abcc4b13c04e1c1d6b48bb7a9dbf..114ff143fd7ff24888edbf593be06caa0af6cff3 100644
+--- a/components/subresource_filter/content/browser/blocked_hosts.cc
++++ b/components/subresource_filter/content/browser/blocked_hosts.cc
+@@ -29,6 +29,7 @@ void BlockedHosts::Add(std::string_view host, uint32_t count) {
+   if (count == 0 || !IsHost(host)) {
+     return;
+   }
++  total_ = base::ClampAdd(total_, count);
+   auto it = counts_.find(host);
+   if (it == counts_.end()) {
+     if (counts_.size() == kMaxHosts) {
+diff --git a/components/subresource_filter/content/browser/blocked_hosts.h b/components/subresource_filter/content/browser/blocked_hosts.h
+index ab240147e05ca3df6436851e20c4eb2be6ac8c78..9ec95b1a7659f587531ced8dc31d5420f58559b4 100644
+--- a/components/subresource_filter/content/browser/blocked_hosts.h
++++ b/components/subresource_filter/content/browser/blocked_hosts.h
+@@ -39,9 +39,13 @@ class BlockedHosts {
+   // Blocked requests to hosts beyond `kMaxHosts`.
+   uint32_t other_count() const { return other_count_; }
+ 
++  // Blocked requests to all hosts.
++  uint32_t total() const { return total_; }
++
+  private:
+   std::map<std::string, uint32_t, std::less<>> counts_;
+   uint32_t other_count_ = 0;
++  uint32_t total_ = 0;
+ };
+ 
+ }  // namespace subresource_filter
+diff --git a/components/subresource_filter/content/browser/blocked_hosts_unittest.cc b/components/subresource_filter/content/browser/blocked_hosts_unittest.cc
+index ea4362a9c30f1c705bc80885dd18bf57a3b913a0..81eb71538d9d6791adac950e01c70e6081571f03 100644
+--- a/components/subresource_filter/content/browser/blocked_hosts_unittest.cc
++++ b/components/subresource_filter/content/browser/blocked_hosts_unittest.cc
+@@ -52,11 +52,13 @@ TEST(BlockedHostsTest, HasLimits) {
+   }
+   EXPECT_THAT(hosts.Sorted(), SizeIs(BlockedHosts::kMaxHosts));
+   EXPECT_EQ(hosts.other_count(), 6u);
++  EXPECT_EQ(hosts.total(), 2 * (BlockedHosts::kMaxHosts + 3));
+ 
+   // Known hosts still count, without overflow.
+   hosts.Add("h0.example", std::numeric_limits<uint32_t>::max());
+   EXPECT_THAT(hosts.Sorted().front(),
+               FieldsAre("h0.example", std::numeric_limits<uint32_t>::max()));
++  EXPECT_EQ(hosts.total(), std::numeric_limits<uint32_t>::max());
+ }
+ 
+ }  // namespace
+diff --git a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+index e0017bfd42dbcbe0cf93b72bb89e8e705e34aa0b..51f35b8a13ba30601671320474d4c79a5cce073d 100644
+--- a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
++++ b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+@@ -17,6 +17,7 @@
+ #include "base/trace_event/trace_event.h"
+ #include "base/trace_event/traced_value.h"
+ #include "base/tracing/protos/chrome_track_event.pbzero.h"
++#include "components/content_settings/browser/page_specific_content_settings.h"
+ #include "components/subresource_filter/content/browser/activation_state_computing_navigation_throttle.h"
+ #include "components/subresource_filter/content/browser/ad_tagging_utils.h"
+ #include "components/subresource_filter/content/browser/content_subresource_filter_web_contents_helper.h"
+@@ -857,11 +858,24 @@ void ContentSubresourceFilterThrottleManager::DidBlockRequests(
+   for (const auto& blocked : hosts) {
+     blocked_hosts_.Add(blocked->host, blocked->count);
+   }
++  ShowBlockedCount();
+ }
+ 
+ void ContentSubresourceFilterThrottleManager::OnChildFrameBlocked(
+     const GURL& url) {
+   blocked_hosts_.Add(url.host(), 1);
++  ShowBlockedCount();
++}
++
++void ContentSubresourceFilterThrottleManager::ShowBlockedCount() {
++  if (!page_) {
++    return;
++  }
++  if (auto* const settings =
++          content_settings::PageSpecificContentSettings::GetForFrame(
++              &page_->GetMainDocument())) {
++    settings->OnBlockedCountChanged();
++  }
+ }
+ 
+ void ContentSubresourceFilterThrottleManager::FrameIsAd() {
+diff --git a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h
+index b786a68fb497f1e88f7dca9c43f459c5aa092735..67a5c86e13f69940684526d31546344d29fd1051 100644
+--- a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h
++++ b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.h
+@@ -408,6 +408,9 @@ class ContentSubresourceFilterThrottleManager
+   // should only be called at most once per main frame load.
+   bool current_committed_load_has_notified_disallowed_load_ = false;
+ 
++  // Updates the number next to the icon in the address bar.
++  void ShowBlockedCount();
++
+   BlockedHosts blocked_hosts_;
+ 
+   // This member outlives this class.
+diff --git a/components/subresource_filter_strings.grdp b/components/subresource_filter_strings.grdp
+index 4a5be290fba6d19778462830433121379ab3472a..79f28818d475b3ee8fcc9034dcfd23198ec34af6 100644
+--- a/components/subresource_filter_strings.grdp
++++ b/components/subresource_filter_strings.grdp
+@@ -14,6 +14,9 @@
+     <message name="IDS_STAINLESS_BLOCKED_REQUESTS" desc="Under the name of a site, in the list of what was blocked on a page: how many requests to that site were blocked.">
+       {COUNT, plural, =1 {1 request} other {# requests}}
+     </message>
++    <message name="IDS_STAINLESS_BLOCKED_COUNT" desc="Tooltip and screen reader name of an icon in the address bar: how many requests for ads and trackers were blocked on the page.">
++      {COUNT, plural, =1 {Ads and trackers blocked: 1 request} other {Ads and trackers blocked: # requests}}
++    </message>
+     <message name="IDS_STAINLESS_BLOCKED_OTHER_HOSTS" desc="Last entry of the list of sites that were blocked on a page, if there are too many to name.">
+       Other sites
+     </message>
