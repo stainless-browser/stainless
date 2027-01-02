@@ -1,0 +1,689 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 7e800cd9d5ba6d3ff171d7f9705fe8d5d6d1cdec..60e586c96c4b303b6ba7a694c088c13f52b9bf8e 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -3580,7 +3580,13 @@ If this page isn’t working as expected, try allowing optimization.
+         Open YouTube in yt-tv
+       </message>
+       <message name="IDS_STAINLESS_YT_TV_DESCRIPTION" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
+-        Adds Watch in yt-tv to the menus of YouTube videos, playlists, channels and searches. Nothing is sent to yt-tv before you choose it. Not in Incognito, because yt-tv keeps a history.
++        Adds Watch in yt-tv to the menus of YouTube videos, playlists, channels and searches. Not in Incognito, because yt-tv keeps a history.
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_SEARCH" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Search YouTube in yt-tv
++      </message>
++      <message name="IDS_STAINLESS_YT_TV_SEARCH_DESCRIPTION" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
++        Searches for videos from the address bar and the new tab page show their results in yt-tv. Turn it off to search on YouTube. Needs yt-tv 0.1.2. YouTube opens if yt-tv does not answer.
+       </message>
+       <message name="IDS_STAINLESS_YT_TV_ADDRESS" desc="Watching YouTube in yt-tv, a program of the user." translateable="false">
+         Address of yt-tv
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index e203cfa0f740b2831736624b4cf0db7ab517c67c..6f96f057a81babbb37e9a04deebb802635abcd12 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1868,6 +1868,7 @@ source_set("core") {
+       "//chrome/browser/stainless_updates:update_prompt",
+       "//chrome/browser/stainless_vault",
+       "//chrome/browser/stainless_vpn",
++      "//chrome/browser/stainless_yt_tv",
+       "//chrome/browser/ui/webui/version:stainless_version_buildflags",
+       "//chrome/browser/ui:browser_mac",
+       "//chrome/browser/ui/browser_window:create_browser_window",
+diff --git a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+index eb521dbcc3282ec466229f9960561b24cad89b52..cee48637528f004b1b78f1568be838bbd49bf779 100644
+--- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
++++ b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+@@ -173,6 +173,7 @@
+ #include "chrome/browser/stainless_incognito/always_incognito_throttle.h"
+ #include "chrome/browser/stainless_search/clean_page.h"
+ #include "chrome/browser/stainless_threats/threat_navigation_throttle.h"
++#include "chrome/browser/stainless_yt_tv/search_throttle.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+ #if BUILDFLAG(ENABLE_OFFLINE_PAGES)
+@@ -428,6 +429,7 @@ void CreateAndAddChromeThrottlesForNavigation(
+   stainless_incognito::AlwaysIncognitoThrottle::MaybeCreateAndAdd(registry);
+   stainless_search::ResultLinkThrottle::MaybeCreateAndAdd(registry);
+   stainless_threats::ThreatNavigationThrottle::MaybeCreateAndAdd(registry);
++  stainless_yt_tv::SearchThrottle::MaybeCreateAndAdd(registry);
+ #endif
+ 
+   PDFIFrameNavigationThrottle::MaybeCreateAndAdd(registry);
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index 194f3fb7d0835bd360d22e77b08e81c932c9d414..002d7e5da06f58ba2a40a87217eba6d7a5ac8dad 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -383,6 +383,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kStainlessYtTvOn] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kStainlessYtTvSearch] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[stainless_search::kCleanResultsPref] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[drive::prefs::kDisableDrive] =
+diff --git a/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.html b/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.html
+index 409671bbbbd384a6db72952e127cf41a3330d74c..e0e4730c3f2ff25eddb962d1547b788711582201 100644
+--- a/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.html
++++ b/chrome/browser/resources/settings/system_page/stainless_yt_tv_settings.html
+@@ -3,6 +3,11 @@
+     sub-label="$i18n{stainlessYtTvDescription}"
+     @settings-boolean-control-change="${this.onOnSettingsBooleanControlChange_}">
+ </settings-toggle-button>
++<settings-toggle-button id="search" class="hr"
++    pref-key="stainless.yt_tv.search" ?disabled="${!this.on_}"
++    label="$i18n{stainlessYtTvSearch}"
++    sub-label="$i18n{stainlessYtTvSearchDescription}">
++</settings-toggle-button>
+ <div id="where">
+   <cr-input id="address" label="$i18n{stainlessYtTvAddress}" spellcheck="false"
+       .value="${this.address_}" ?disabled="${!this.on_}"
+diff --git a/chrome/browser/stainless_yt_tv/BUILD.gn b/chrome/browser/stainless_yt_tv/BUILD.gn
+index aa217b17b943b14cd2eb13612d841b442cb98260..e05e9d8449d379465e0f8e3f0288b59939d90ea7 100644
+--- a/chrome/browser/stainless_yt_tv/BUILD.gn
++++ b/chrome/browser/stainless_yt_tv/BUILD.gn
+@@ -26,6 +26,8 @@ source_set("core") {
+ 
+ source_set("stainless_yt_tv") {
+   sources = [
++    "search_throttle.cc",
++    "search_throttle.h",
+     "yt_tv_opener.cc",
+     "yt_tv_opener.h",
+   ]
+@@ -46,6 +48,7 @@ source_set("stainless_yt_tv") {
+ source_set("unit_tests") {
+   testonly = true
+   sources = [
++    "search_throttle_unittest.cc",
+     "yt_tv_opener_unittest.cc",
+     "yt_tv_unittest.cc",
+   ]
+@@ -59,6 +62,7 @@ source_set("unit_tests") {
+     "//chrome/browser/search_engines",
+     "//chrome/common:non_code_constants",
+     "//chrome/test:test_support",
++    "//chrome/test/base:chrome_render_view_host_test_harness",
+     "//components/custom_handlers",
+     "//components/prefs",
+     "//components/prefs:test_support",
+diff --git a/chrome/browser/stainless_yt_tv/search_throttle.cc b/chrome/browser/stainless_yt_tv/search_throttle.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4204e8d0365bf7075dd7539724f230b61b8c3c83
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/search_throttle.cc
+@@ -0,0 +1,125 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_yt_tv/search_throttle.h"
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/logging.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/stainless_yt_tv/yt_tv.h"
++#include "chrome/browser/stainless_yt_tv/yt_tv_check.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle_registry.h"
++#include "content/public/browser/page_navigator.h"
++#include "content/public/browser/reload_type.h"
++#include "content/public/browser/restore_type.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/referrer.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "url/gurl.h"
++
++namespace stainless_yt_tv {
++namespace {
++
++// The search waits for the answer.
++constexpr base::TimeDelta kTimeout = base::Seconds(2);
++
++const PrefService& PrefsOf(content::NavigationHandle& handle) {
++  return *Profile::FromBrowserContext(
++              handle.GetWebContents()->GetBrowserContext())
++              ->GetPrefs();
++}
++
++}  // namespace
++
++// static
++void SearchThrottle::MaybeCreateAndAdd(
++    content::NavigationThrottleRegistry& registry) {
++  content::NavigationHandle& handle = registry.GetNavigationHandle();
++  content::WebContents* contents = handle.GetWebContents();
++  if (!contents || handle.IsRendererInitiated() || handle.IsPost() ||
++      !(handle.IsInPrimaryMainFrame() || handle.IsInPrerenderedMainFrame()) ||
++      // Going back to results, or opening them again, is not a new search.
++      handle.GetReloadType() != content::ReloadType::NONE ||
++      handle.GetRestoreType() != content::RestoreType::kNotRestored ||
++      (handle.GetPageTransition() & ui::PAGE_TRANSITION_FORWARD_BACK)) {
++    return;
++  }
++  const Profile* profile =
++      Profile::FromBrowserContext(contents->GetBrowserContext());
++  // yt-tv keeps a history.
++  if (!profile->IsOffTheRecord() && Address(*profile->GetPrefs()).is_valid()) {
++    registry.AddThrottle(std::make_unique<SearchThrottle>(registry));
++  }
++}
++
++SearchThrottle::SearchThrottle(content::NavigationThrottleRegistry& registry)
++    : content::NavigationThrottle(registry) {}
++
++SearchThrottle::~SearchThrottle() = default;
++
++content::NavigationThrottle::ThrottleCheckResult
++SearchThrottle::WillStartRequest() {
++  return Check();
++}
++
++content::NavigationThrottle::ThrottleCheckResult
++SearchThrottle::WillRedirectRequest() {
++  return Check();
++}
++
++const char* SearchThrottle::GetNameForLogging() {
++  return "StainlessYtTvSearchThrottle";
++}
++
++content::NavigationThrottle::ThrottleCheckResult SearchThrottle::Check() {
++  content::NavigationHandle& handle = *navigation_handle();
++  const PrefService& prefs = PrefsOf(handle);
++  if (!SearchInstead(handle.GetURL(), prefs).is_valid()) {
++    return PROCEED;
++  }
++  if (!handle.IsInPrimaryMainFrame()) {
++    // YouTube must not learn the words before the user searches.
++    return CANCEL_AND_IGNORE;
++  }
++  check_ = std::make_unique<YtTvCheck>(
++      handle.GetWebContents()
++          ->GetBrowserContext()
++          ->GetDefaultStoragePartition()
++          ->GetURLLoaderFactoryForBrowserProcess(),
++      Address(prefs),
++      base::BindOnce(&SearchThrottle::OnChecked, base::Unretained(this)),
++      kTimeout);
++  return DEFER;
++}
++
++void SearchThrottle::OnChecked(std::optional<std::string> version) {
++  check_.reset();
++  content::NavigationHandle& handle = *navigation_handle();
++  // Empty if the user turned it off in the meantime.
++  const GURL page = SearchInstead(handle.GetURL(), PrefsOf(handle));
++  if (!version || !SearchesYouTube(*version) || !page.is_valid()) {
++    LOG(WARNING) << "Searching on YouTube, because yt-tv "
++                 << (version ? "is too old or off" : "does not answer");
++    Resume();
++    return;
++  }
++  const content::OpenURLParams params(page, content::Referrer(),
++                                      WindowOpenDisposition::kCurrentTab,
++                                      handle.GetPageTransition(),
++                                      /*is_renderer_initiated=*/false);
++  base::WeakPtr<content::WebContents> contents =
++      handle.GetWebContents()->GetWeakPtr();
++  // Deletes this.
++  CancelDeferredNavigation(CANCEL_AND_IGNORE);
++  if (contents) {
++    contents->OpenURL(params, base::DoNothing());
++  }
++}
++
++}  // namespace stainless_yt_tv
+diff --git a/chrome/browser/stainless_yt_tv/search_throttle.h b/chrome/browser/stainless_yt_tv/search_throttle.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2424821cf62e449263446c9a6a3b12f6a1549ea8
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/search_throttle.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_STAINLESS_YT_TV_SEARCH_THROTTLE_H_
++#define CHROME_BROWSER_STAINLESS_YT_TV_SEARCH_THROTTLE_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "content/public/browser/navigation_throttle.h"
++
++namespace content {
++class NavigationThrottleRegistry;
++}  // namespace content
++
++namespace stainless_yt_tv {
++
++class YtTvCheck;
++
++// Shows the results in yt-tv when the user searches for videos on YouTube, from
++// the address bar, the new tab page or a bookmark. Searches on YouTube's own
++// pages stay there, and no website can start one in yt-tv. YouTube opens as
++// usual if yt-tv does not answer.
++class SearchThrottle : public content::NavigationThrottle {
++ public:
++  static void MaybeCreateAndAdd(content::NavigationThrottleRegistry& registry);
++
++  explicit SearchThrottle(content::NavigationThrottleRegistry& registry);
++  ~SearchThrottle() override;
++
++  // content::NavigationThrottle:
++  ThrottleCheckResult WillStartRequest() override;
++  ThrottleCheckResult WillRedirectRequest() override;
++  const char* GetNameForLogging() override;
++
++ private:
++  ThrottleCheckResult Check();
++  void OnChecked(std::optional<std::string> version);
++
++  std::unique_ptr<YtTvCheck> check_;
++};
++
++}  // namespace stainless_yt_tv
++
++#endif  // CHROME_BROWSER_STAINLESS_YT_TV_SEARCH_THROTTLE_H_
+diff --git a/chrome/browser/stainless_yt_tv/search_throttle_unittest.cc b/chrome/browser/stainless_yt_tv/search_throttle_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a52a99e0b0c2b8c2255ce11ee3f9e9e2fad2a2a
+--- /dev/null
++++ b/chrome/browser/stainless_yt_tv/search_throttle_unittest.cc
+@@ -0,0 +1,185 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/stainless_yt_tv/search_throttle.h"
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/run_loop.h"
++#include "base/test/bind.h"
++#include "chrome/common/stainless_pref_names.h"
++#include "chrome/test/base/chrome_render_view_host_test_harness.h"
++#include "chrome/test/base/testing_profile.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_delegate.h"
++#include "content/public/test/mock_navigation_handle.h"
++#include "content/public/test/mock_navigation_throttle_registry.h"
++#include "content/public/test/url_loader_interceptor.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace stainless_yt_tv {
++namespace {
++
++using testing::ElementsAre;
++using testing::IsEmpty;
++
++constexpr char kSearch[] =
++    "https://www.youtube.com/results?search_query=night+trains";
++constexpr char kHeaders[] =
++    "HTTP/1.1 200 OK\nContent-Type: application/json\n\n";
++
++class StainlessYtTvSearchThrottleTest : public ChromeRenderViewHostTestHarness,
++                                        public content::WebContentsDelegate {
++ protected:
++  void SetUp() override {
++    ChromeRenderViewHostTestHarness::SetUp();
++    web_contents()->SetDelegate(this);
++    profile()->GetPrefs()->SetBoolean(prefs::kStainlessYtTvOn, true);
++    interceptor_ =
++        std::make_unique<content::URLLoaderInterceptor>(base::BindRepeating(
++            &StainlessYtTvSearchThrottleTest::Answer, base::Unretained(this)));
++  }
++
++  void TearDown() override {
++    interceptor_.reset();
++    web_contents()->SetDelegate(nullptr);
++    ChromeRenderViewHostTestHarness::TearDown();
++  }
++
++  // content::WebContentsDelegate:
++  content::WebContents* OpenURLFromTab(
++      content::WebContents* source,
++      const content::OpenURLParams& params,
++      base::OnceCallback<void(content::NavigationHandle&)>) override {
++    opened_.push_back(params.url.spec());
++    return nullptr;
++  }
++
++  // A navigation that the user started.
++  std::unique_ptr<content::MockNavigationHandle> Navigation(
++      const std::string& url = kSearch,
++      content::WebContents* contents = nullptr) {
++    auto handle = std::make_unique<content::MockNavigationHandle>(
++        GURL(url),
++        (contents ? contents : web_contents())->GetPrimaryMainFrame());
++    handle->set_is_in_primary_main_frame(true);
++    handle->set_is_renderer_initiated(false);
++    handle->set_page_transition(ui::PAGE_TRANSITION_GENERATED);
++    return handle;
++  }
++
++  // Whether YouTube opened. Otherwise the navigation was canceled.
++  bool OpensYouTube(content::MockNavigationHandle& handle) {
++    content::MockNavigationThrottleRegistry registry(
++        &handle,
++        content::MockNavigationThrottleRegistry::RegistrationMode::kHold);
++    SearchThrottle::MaybeCreateAndAdd(registry);
++    if (registry.throttles().empty()) {
++      return true;
++    }
++    content::NavigationThrottle& throttle = *registry.throttles()[0];
++    bool resumed = false;
++    base::RunLoop loop;
++    throttle.set_resume_callback_for_testing(base::BindLambdaForTesting([&] {
++      resumed = true;
++      loop.Quit();
++    }));
++    throttle.set_cancel_deferred_navigation_callback_for_testing(
++        base::BindLambdaForTesting(
++            [&](content::NavigationThrottle::ThrottleCheckResult result) {
++              EXPECT_EQ(content::NavigationThrottle::CANCEL_AND_IGNORE,
++                        result.action());
++              loop.Quit();
++            }));
++    const auto action = throttle.WillStartRequest().action();
++    if (action == content::NavigationThrottle::DEFER) {
++      loop.Run();
++      return resumed;
++    }
++    return action == content::NavigationThrottle::PROCEED;
++  }
++
++  std::string answer_ = R"({"app":"yt-tv","version":"0.1.2"})";
++  std::vector<std::string> asked_;
++  std::vector<std::string> opened_;
++
++ private:
++  bool Answer(content::URLLoaderInterceptor::RequestParams* params) {
++    asked_.push_back(params->url_request.url.spec());
++    content::URLLoaderInterceptor::WriteResponse(kHeaders, answer_,
++                                                 params->client.get());
++    return true;
++  }
++
++  std::unique_ptr<content::URLLoaderInterceptor> interceptor_;
++};
++
++TEST_F(StainlessYtTvSearchThrottleTest, SearchesInYtTv) {
++  EXPECT_FALSE(OpensYouTube(*Navigation()));
++  EXPECT_THAT(opened_,
++              ElementsAre("http://127.0.0.1:21020/search?q=night+trains"));
++  // The check doesn't say what is searched.
++  EXPECT_THAT(asked_, ElementsAre("http://127.0.0.1:21020/api/v1/identity"));
++}
++
++TEST_F(StainlessYtTvSearchThrottleTest, OnYouTubeWhenTurnedOff) {
++  profile()->GetPrefs()->SetBoolean(prefs::kStainlessYtTvSearch, false);
++  EXPECT_TRUE(OpensYouTube(*Navigation()));
++  profile()->GetPrefs()->SetBoolean(prefs::kStainlessYtTvSearch, true);
++  profile()->GetPrefs()->SetBoolean(prefs::kStainlessYtTvOn, false);
++  EXPECT_TRUE(OpensYouTube(*Navigation()));
++  EXPECT_THAT(asked_, IsEmpty());
++  EXPECT_THAT(opened_, IsEmpty());
++}
++
++TEST_F(StainlessYtTvSearchThrottleTest, OnYouTubeWithoutAnAnswer) {
++  for (const char* answer :
++       {"", R"({"app":"other","version":"0.1.2"})", R"({"app":"yt-tv"})",
++        R"({"app":"yt-tv","version":"0.1.1"})"}) {
++    answer_ = answer;
++    EXPECT_TRUE(OpensYouTube(*Navigation())) << answer;
++  }
++  EXPECT_THAT(opened_, IsEmpty());
++}
++
++TEST_F(StainlessYtTvSearchThrottleTest, OnlySearchesForVideos) {
++  for (const char* url :
++       {"https://www.youtube.com/", "https://www.youtube.com/results",
++        "https://www.youtube.com/watch?v=abcDEF_-123",
++        "https://music.youtube.com/search?q=song",
++        "https://site.example/results?search_query=a"}) {
++    EXPECT_TRUE(OpensYouTube(*Navigation(url))) << url;
++  }
++  EXPECT_THAT(asked_, IsEmpty());
++}
++
++TEST_F(StainlessYtTvSearchThrottleTest, OnlyNewSearchesOfTheUser) {
++  auto page = Navigation();
++  page->set_is_renderer_initiated(true);
++  EXPECT_TRUE(OpensYouTube(*page));
++
++  auto reload = Navigation();
++  reload->set_reload_type(content::ReloadType::NORMAL);
++  EXPECT_TRUE(OpensYouTube(*reload));
++
++  auto back = Navigation();
++  back->set_page_transition(ui::PageTransitionFromInt(
++      ui::PAGE_TRANSITION_GENERATED | ui::PAGE_TRANSITION_FORWARD_BACK));
++  EXPECT_TRUE(OpensYouTube(*back));
++  EXPECT_THAT(asked_, IsEmpty());
++}
++
++TEST_F(StainlessYtTvSearchThrottleTest, NeverInIncognito) {
++  auto contents = content::WebContents::Create(
++      content::WebContents::CreateParams(profile()->GetPrimaryOTRProfile(
++          /*create_if_needed=*/true)));
++  EXPECT_TRUE(OpensYouTube(*Navigation(kSearch, contents.get())));
++  EXPECT_THAT(asked_, IsEmpty());
++}
++
++}  // namespace
++}  // namespace stainless_yt_tv
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv.cc b/chrome/browser/stainless_yt_tv/yt_tv.cc
+index 23dad84d0f98c398ed41bf3288f2b9bfae2279b7..718db538612c2a2dcffb276318fd96dcda5c1b55 100644
+--- a/chrome/browser/stainless_yt_tv/yt_tv.cc
++++ b/chrome/browser/stainless_yt_tv/yt_tv.cc
+@@ -8,6 +8,7 @@
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
++#include "base/version.h"
+ #include "chrome/common/stainless_pref_names.h"
+ #include "components/prefs/pref_registry_simple.h"
+ #include "components/prefs/pref_service.h"
+@@ -20,6 +21,8 @@ namespace {
+ constexpr size_t kMaxAddressLength = 2048;
+ constexpr size_t kMaxIdLength = 100;
+ constexpr size_t kVideoIdLength = 11;
++constexpr char kSearchPage[] = "/search";
++constexpr char kFirstVersionWithSearch[] = "0.1.2";
+ 
+ bool IsId(std::string_view text) {
+   return !text.empty() && text.size() <= kMaxIdLength &&
+@@ -53,6 +56,7 @@ GURL Search(const GURL& address,
+ 
+ void RegisterProfilePrefs(PrefRegistrySimple& registry) {
+   registry.RegisterBooleanPref(prefs::kStainlessYtTvOn, false);
++  registry.RegisterBooleanPref(prefs::kStainlessYtTvSearch, true);
+   registry.RegisterStringPref(prefs::kStainlessYtTvAddress, kDefaultAddress);
+ }
+ 
+@@ -113,7 +117,7 @@ GURL PageFor(const GURL& youtube, const GURL& address) {
+                   Query(youtube, "list"));
+     }
+     if (path[0] == "results" && !music) {
+-      return Search(address, "/search", Query(youtube, "search_query"));
++      return Search(address, kSearchPage, Query(youtube, "search_query"));
+     }
+     if (path[0] == "search" && music) {
+       return Search(address, "/music/search", Query(youtube, "q"));
+@@ -129,9 +133,23 @@ GURL PageFor(const GURL& youtube, const GURL& address) {
+   return GURL();
+ }
+ 
++GURL SearchInstead(const GURL& youtube, const PrefService& prefs) {
++  if (!prefs.GetBoolean(prefs::kStainlessYtTvSearch)) {
++    return GURL();
++  }
++  const GURL page = PageFor(youtube, Address(prefs));
++  return page.is_valid() && page.path() == kSearchPage ? page : GURL();
++}
++
++bool SearchesYouTube(std::string_view version) {
++  const base::Version found(version);
++  return found.IsValid() &&
++         found >= base::Version(std::string_view(kFirstVersionWithSearch));
++}
++
+ std::string SearchAddress(const GURL& address) {
+   return address.is_valid()
+-             ? base::StrCat({address.Resolve("/search").spec(), "?q=%s"})
++             ? base::StrCat({address.Resolve(kSearchPage).spec(), "?q=%s"})
+              : std::string();
+ }
+ 
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv.h b/chrome/browser/stainless_yt_tv/yt_tv.h
+index 237e7fa8770f6670106cb73062aaa10c215454a3..672064f114846e8ac868074cc6012b16a375f4e0 100644
+--- a/chrome/browser/stainless_yt_tv/yt_tv.h
++++ b/chrome/browser/stainless_yt_tv/yt_tv.h
+@@ -32,6 +32,14 @@ GURL Address(const PrefService& prefs);
+ // YouTube or YouTube Music. Empty if there is none.
+ GURL PageFor(const GURL& youtube, const GURL& address);
+ 
++// The page of the user's yt-tv that replaces a search for videos on YouTube.
++// Empty for any other page, and while the user searches on YouTube itself.
++GURL SearchInstead(const GURL& youtube, const PrefService& prefs);
++
++// Whether this version of yt-tv searches YouTube on its search page. Older ones
++// only look through the videos that the user saved.
++bool SearchesYouTube(std::string_view version);
++
+ // Where a search in yt-tv goes, with %s for the words.
+ std::string SearchAddress(const GURL& address);
+ 
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv_check.cc b/chrome/browser/stainless_yt_tv/yt_tv_check.cc
+index adc62fc15999fc5c8f049d384ef7e6731d911cfc..38e1ffaa3c2f1c2809736306e283e564460040a7 100644
+--- a/chrome/browser/stainless_yt_tv/yt_tv_check.cc
++++ b/chrome/browser/stainless_yt_tv/yt_tv_check.cc
+@@ -6,7 +6,6 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
+-#include "base/time/time.h"
+ #include "base/values.h"
+ #include "chrome/browser/stainless_search/search_request.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+@@ -19,7 +18,6 @@
+ namespace stainless_yt_tv {
+ namespace {
+ 
+-constexpr base::TimeDelta kTimeout = base::Seconds(5);
+ constexpr size_t kMaximumAnswerBytes = 16 * 1024;
+ constexpr size_t kMaximumVersionLength = 30;
+ 
+@@ -29,10 +27,10 @@ constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
+         sender: "yt-tv"
+         description:
+           "Checks whether the program at the address that the user set is "
+-          "yt-tv, before a video is opened in it."
++          "yt-tv, before a video or a search is opened in it."
+         trigger:
+-          "The user opens a YouTube page in yt-tv, or chooses Check in the "
+-          "settings."
++          "The user opens a YouTube page in yt-tv, searches on YouTube while "
++          "searches go to yt-tv, or chooses Check in the settings."
+         data: "A fixed request without cookies, credentials or referrer."
+         destination: OTHER
+         destination_other:
+@@ -51,14 +49,15 @@ constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
+ 
+ YtTvCheck::YtTvCheck(scoped_refptr<network::SharedURLLoaderFactory> factory,
+                      const GURL& address,
+-                     Callback callback)
++                     Callback callback,
++                     base::TimeDelta timeout)
+     : factory_(std::move(factory)), callback_(std::move(callback)) {
+   auto request =
+       stainless_search::BareRequest(address.Resolve("/api/v1/identity"));
+   request->redirect_mode = network::mojom::RedirectMode::kError;
+   loader_ =
+       network::SimpleURLLoader::Create(std::move(request), kTrafficAnnotation);
+-  loader_->SetTimeoutDuration(kTimeout);
++  loader_->SetTimeoutDuration(timeout);
+   loader_->DownloadToString(
+       factory_.get(),
+       base::BindOnce(&YtTvCheck::OnAnswer, base::Unretained(this)),
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv_check.h b/chrome/browser/stainless_yt_tv/yt_tv_check.h
+index 698d19ed6640322c4dce3e6492871330c21e7b83..290b645625b2176396b48219cbcc2bb40c5b746a 100644
+--- a/chrome/browser/stainless_yt_tv/yt_tv_check.h
++++ b/chrome/browser/stainless_yt_tv/yt_tv_check.h
+@@ -9,6 +9,7 @@
+ 
+ #include "base/functional/callback.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/time/time.h"
+ 
+ class GURL;
+ 
+@@ -28,10 +29,13 @@ class YtTvCheck {
+   // answered. It may destroy the object.
+   using Callback = base::OnceCallback<void(std::optional<std::string>)>;
+ 
++  static constexpr base::TimeDelta kTimeout = base::Seconds(5);
++
+   // `address` comes from ParseAddress().
+   YtTvCheck(scoped_refptr<network::SharedURLLoaderFactory> factory,
+             const GURL& address,
+-            Callback callback);
++            Callback callback,
++            base::TimeDelta timeout = kTimeout);
+   YtTvCheck(const YtTvCheck&) = delete;
+   YtTvCheck& operator=(const YtTvCheck&) = delete;
+   ~YtTvCheck();
+diff --git a/chrome/browser/stainless_yt_tv/yt_tv_unittest.cc b/chrome/browser/stainless_yt_tv/yt_tv_unittest.cc
+index e33295e3e1d86a7ce1ce2b5442d48b000bdc1790..03d25975c85c41cb4d6bc5eb974136155f910248 100644
+--- a/chrome/browser/stainless_yt_tv/yt_tv_unittest.cc
++++ b/chrome/browser/stainless_yt_tv/yt_tv_unittest.cc
+@@ -91,6 +91,15 @@ TEST(StainlessYtTvTest, NothingElseIsAPage) {
+   EXPECT_TRUE(PageFor(GURL("https://youtu.be/abcDEF_-123"), GURL()).is_empty());
+ }
+ 
++TEST(StainlessYtTvTest, SearchesYouTubeSinceThisVersion) {
++  for (const char* version : {"0.1.2", "0.1.10", "0.2.0", "1.0"}) {
++    EXPECT_TRUE(SearchesYouTube(version)) << version;
++  }
++  for (const char* version : {"", "0.1.1", "0.1", "new"}) {
++    EXPECT_FALSE(SearchesYouTube(version)) << version;
++  }
++}
++
+ TEST(StainlessYtTvTest, SearchAddress) {
+   EXPECT_EQ("http://127.0.0.1:21020/search?q=%s",
+             SearchAddress(GURL(kDefaultAddress)));
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index a04d4e30ff1506263e1573fb0839e948c0d3d2d3..0e27d24d491d3b4e2b59b5e49978e50dd5a6953e 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -4459,6 +4459,8 @@ void AddSystemStrings(content::WebUIDataSource* html_source) {
+       {"stainlessMacrosInvalid", IDS_STAINLESS_MACROS_INVALID},
+       {"stainlessYtTvLabel", IDS_STAINLESS_YT_TV_LABEL},
+       {"stainlessYtTvDescription", IDS_STAINLESS_YT_TV_DESCRIPTION},
++      {"stainlessYtTvSearch", IDS_STAINLESS_YT_TV_SEARCH},
++      {"stainlessYtTvSearchDescription", IDS_STAINLESS_YT_TV_SEARCH_DESCRIPTION},
+       {"stainlessYtTvAddress", IDS_STAINLESS_YT_TV_ADDRESS},
+       {"stainlessYtTvAddressDescription", IDS_STAINLESS_YT_TV_ADDRESS_DESCRIPTION},
+       {"stainlessYtTvSave", IDS_STAINLESS_YT_TV_SAVE},
+diff --git a/chrome/common/stainless_pref_names.h b/chrome/common/stainless_pref_names.h
+index 1b08dc3ed7ea8e7f7164bc77a00f2c593057c02c..0ce2ca508d6adc301d9df23768cb8914672bc1b5 100644
+--- a/chrome/common/stainless_pref_names.h
++++ b/chrome/common/stainless_pref_names.h
+@@ -74,6 +74,8 @@ inline constexpr char kStainlessVpnFile[] = "stainless.vpn.file";
+ // Profile, unsynced. Whether YouTube pages can be opened in the user's yt-tv,
+ // and where it is. See chrome/browser/stainless_yt_tv/yt_tv.h.
+ inline constexpr char kStainlessYtTvOn[] = "stainless.yt_tv.on";
++// Whether searches on YouTube go there as well.
++inline constexpr char kStainlessYtTvSearch[] = "stainless.yt_tv.search";
+ inline constexpr char kStainlessYtTvAddress[] = "stainless.yt_tv.address";
+ 
+ // Profile, unsynced. Whether windows use the sidebar layout: vertical tabs in

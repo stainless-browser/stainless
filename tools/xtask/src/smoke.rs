@@ -463,7 +463,7 @@ impl Driver {
             ),
             format!("--user-data-dir={}", profile.display()),
             format!(
-                "--host-resolver-rules=MAP {THREAT_TEST_HOST} 127.0.0.1, MAP *.{THREAT_TEST_HOST} 127.0.0.1, MAP {BLOCKER_TEST_HOST} 127.0.0.1, MAP {} 127.0.0.1",
+                "--host-resolver-rules=MAP {THREAT_TEST_HOST} 127.0.0.1, MAP *.{THREAT_TEST_HOST} 127.0.0.1, MAP {BLOCKER_TEST_HOST} 127.0.0.1, MAP {} 127.0.0.1, MAP www.youtube.com ~NOTFOUND",
                 clean_search::HOST
             ),
         ];
@@ -2046,6 +2046,64 @@ fn check_yt_tv(driver: &Driver, session: &str, fixture: &Fixture) -> Result<()> 
                 ["yt-tv", fixture.url("/search?q=%s"), false],
             ]),
         "The new tab page does not offer yt-tv: {sites}"
+    );
+    let search = || {
+        open_warning(
+            driver,
+            session,
+            "https://www.youtube.com/results?search_query=night+trains",
+        )
+    };
+    search()?;
+    let results = fixture.url("/search?q=night+trains");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let address = driver
+            .post(
+                session,
+                "/execute/sync",
+                json!({"script": "return location.href", "args": []}),
+            )
+            // The page may be changing right now.
+            .unwrap_or_default();
+        if address == results.as_str() {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "A search on YouTube opened {address}, not yt-tv"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    driver.post(session, "/url", json!({"url": "chrome://settings/ytTv"}))?;
+    let off = driver.post(
+        session,
+        "/execute/async",
+        json!({"script": r#"
+            const done = arguments[0];
+            const deadline = Date.now() + 15000;
+            const find = (root, name) => root.querySelector(name) ?? Array.from(root.querySelectorAll('*'))
+                .filter(e => e.shadowRoot).map(e => find(e.shadowRoot, name)).find(Boolean);
+            (function check() {
+                const toggle = find(document, 'stainless-yt-tv-settings')?.shadowRoot.querySelector('#search');
+                if (toggle?.checked && !toggle.disabled) {
+                    toggle.click();
+                    return setTimeout(() => done(toggle.checked), 500);
+                }
+                if (Date.now() > deadline) return done('never on');
+                setTimeout(check, 50);
+            })();
+        "#, "args": []}),
+    )?;
+    ensure!(
+        off == false,
+        "Searches in yt-tv cannot be turned off: {off}"
+    );
+    // YouTube has no address in this test.
+    let page = search()?;
+    ensure!(
+        page["address"] == "chrome-error://chromewebdata/",
+        "A search on YouTube opened {page} with yt-tv turned off for searches"
     );
     Ok(())
 }
