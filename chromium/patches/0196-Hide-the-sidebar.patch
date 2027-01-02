@@ -1,0 +1,867 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index 935975d6e4b696418f8300d5b9429c94637b89cf..7e800cd9d5ba6d3ff171d7f9705fe8d5d6d1cdec 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4314,6 +4314,9 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_SPACE_GRAY" desc="Spaces: a color for a window." translateable="false">
+         Gray
+       </message>
++      <message name="IDS_STAINLESS_SIDEBAR_BUTTON" desc="Tooltip and name of the toolbar button for the sidebar with the tabs." translateable="false">
++        Show or hide the sidebar
++      </message>
+       <message name="IDS_STAINLESS_SIDEBAR_LAYOUT_COMMAND" desc="Turns the sidebar layout on or off." translateable="false">
+         Turn Sidebar Layout On or Off
+       </message>
+diff --git a/chrome/browser/ui/tabs/vertical_tab_strip_state.h b/chrome/browser/ui/tabs/vertical_tab_strip_state.h
+index 1cc98a4df8a6f3c2c5b394cfac44d826eb85bc9c..96a7872034771b54794ea29c4df18e3c2d978d36 100644
+--- a/chrome/browser/ui/tabs/vertical_tab_strip_state.h
++++ b/chrome/browser/ui/tabs/vertical_tab_strip_state.h
+@@ -15,6 +15,9 @@ inline constexpr int kVerticalTabStripUncollapsedMinWidth = 126;
+ // view.
+ inline constexpr int kVerticalTabStripUncollapsedMaxWidth = 400;
+ inline constexpr int kVerticalTabStripCollapsedWidth = 56;
++// What is left of a hidden sidebar in the sidebar layout: the frame on that side
++// of the page. It brings the sidebar back when the pointer gets there.
++inline constexpr int kStainlessHiddenSidebarWidth = 8;
+ // TODO(crbug.com/465833741): Determine snapping behavior.
+ inline constexpr int kVerticalTabStripCollapseSnapWidth =
+     (kVerticalTabStripUncollapsedMinWidth + kVerticalTabStripCollapsedWidth) /
+diff --git a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.cc b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.cc
+index a3d68fbf2fa57bfffc990c784ef2e7fcfc81ba21..c10987c0b3903beed29090f137587745deef7f01 100644
+--- a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.cc
++++ b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.cc
+@@ -232,7 +232,9 @@ void VerticalTabStripStateControllerImpl::SetUncollapsedWidth(int width) {
+ }
+ 
+ bool VerticalTabStripStateControllerImpl::IsExpandOnHoverEnabled() const {
+-  return is_expand_on_hover_enabled_;
++  // There is no other way back to a hidden sidebar with the pointer alone.
++  return is_expand_on_hover_enabled_ ||
++         pref_service_->GetBoolean(prefs::kStainlessSidebarLayout);
+ }
+ 
+ void VerticalTabStripStateControllerImpl::SetExpandOnHoverEnabled(
+@@ -278,6 +280,7 @@ void VerticalTabStripStateControllerImpl::OnSidebarLayoutChanged() {
+     pref_service_->ClearPref(prefs::kStainlessSidebarLayoutTabsWereOnTop);
+     SetVerticalTabsEnabled(false);
+   }
++  NotifyExpandOnHoverEnabledChanged(IsExpandOnHoverEnabled());
+ }
+ 
+ void VerticalTabStripStateControllerImpl::OnModeChanged() {
+@@ -317,7 +320,7 @@ void VerticalTabStripStateControllerImpl::OnExpandOnHoverEnabledChanged() {
+     base::RecordAction(
+         base::UserMetricsAction("VerticalTabs_ExpandOnHover_Disabled"));
+   }
+-  NotifyExpandOnHoverEnabledChanged(is_expand_on_hover_enabled_);
++  NotifyExpandOnHoverEnabledChanged(IsExpandOnHoverEnabled());
+ }
+ 
+ void VerticalTabStripStateControllerImpl::SetCollapsed(bool collapsed) {
+diff --git a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_unittest.cc b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_unittest.cc
+index c74bef7c3ceb99ccb82b856015f897480d00122c..2fee836b70c06fad5d15da2118850a9b9376a207 100644
+--- a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_unittest.cc
++++ b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_unittest.cc
+@@ -114,8 +114,18 @@ TEST_F(VerticalTabStripStateControllerTest, SidebarLayoutBringsTabsBackOnTop) {
+ 
+   pref_service()->SetBoolean(prefs::kStainlessSidebarLayout, false);
+   EXPECT_FALSE(controller()->ShouldDisplayVerticalTabs());
+-  EXPECT_FALSE(pref_service()->GetBoolean(
+-      prefs::kStainlessSidebarLayoutTabsWereOnTop));
++  EXPECT_FALSE(
++      pref_service()->GetBoolean(prefs::kStainlessSidebarLayoutTabsWereOnTop));
++}
++
++TEST_F(VerticalTabStripStateControllerTest,
++       PointerBringsHiddenSidebarBackInSidebarLayout) {
++  pref_service()->SetBoolean(prefs::kVerticalTabsExpandOnHoverEnabled, false);
++  EXPECT_FALSE(controller()->IsExpandOnHoverEnabled());
++  pref_service()->SetBoolean(prefs::kStainlessSidebarLayout, true);
++  EXPECT_TRUE(controller()->IsExpandOnHoverEnabled());
++  pref_service()->SetBoolean(prefs::kStainlessSidebarLayout, false);
++  EXPECT_FALSE(controller()->IsExpandOnHoverEnabled());
+ }
+ 
+ TEST_F(VerticalTabStripStateControllerTest, SidebarLayoutKeepsVerticalTabs) {
+diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+index 36fc604c7954ab500fa03b2447de70f7e646fe40..cd9bb4fb31e778cc934084d278382337c5a7c354 100644
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -345,7 +345,9 @@ std::optional<int> BrowserNativeWidgetMac::GetGlassFrameWidth() const {
+   }
+ 
+   const int width =
+-      (controller->IsCollapsed() ? tabs::kVerticalTabStripCollapsedWidth
++      (controller->IsCollapsed() ? (browser_view_->IsSidebarLayout()
++                                        ? tabs::kStainlessHiddenSidebarWidth
++                                        : tabs::kVerticalTabStripCollapsedWidth)
+                                  : controller->GetUncollapsedWidth()) +
+       corner_padding;
+   return std::min(width, max_width);
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+index b88ce5181cf939b1c7e02a9aaa36b19e2f8a43b6..d50d571ce1a4d53d829b5c9d1b022164f1d305b1 100644
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -5787,6 +5787,12 @@ void BrowserView::OnSidebarLayoutChanged() {
+     glass->OnThemeChanged();
+   }
+   OnSpaceColorChanged();
++  if (vertical_tab_strip_region_view_) {
++    vertical_tab_strip_region_view_->OnSidebarLayoutChanged();
++  }
++  if (toolbar_) {
++    toolbar_->OnSidebarLayoutChanged();
++  }
+   InvalidateLayout();
+ }
+ 
+diff --git a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+index b74f61154cd5953edb8afecc57088115030db11a..8885f8bd853c5be613649cfea72419e0c155e19f 100644
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -88,7 +88,7 @@ constexpr double kVerticalTabStripOutlineFadeOnHover = 0.5;
+ constexpr double kGlassExpandOnHoverOpacity = 0.95;
+ 
+ // The frame around the page in the sidebar layout.
+-constexpr int kPageFramePadding = 8;
++constexpr int kPageFramePadding = tabs::kStainlessHiddenSidebarWidth;
+ constexpr int kPageFrameRadius = 12;
+ 
+ // Increases the leading or trailing exclusion padding to `minimum`.
+@@ -722,15 +722,12 @@ BrowserViewTabbedLayoutImpl::CalculateVerticalTabStripAnimation() {
+   if (delegate().IsSidebarLayout() &&
+       layout_data_->tab_strip_type == TabStripType::kVertical &&
+       !is_fullscreen(layout_data_->window_state)) {
+-    // The frame goes away with the sidebar.
+-    animation.page_frame = 1.0 - *controller->GetCurrentValue(
+-                                     TabStripAnimations::kVerticalTabStrip,
+-                                     TabStripAnimations::kTabStripTop);
+-    if (animation.page_frame > 0.0) {
+-      // The page has its own corners.
+-      animation.top_corner = std::min(animation.top_corner, 0.0);
+-      animation.bottom_corner = std::min(animation.bottom_corner, 0.0);
+-    }
++    animation.page_frame = 1.0;
++    // The sidebar comes back over the toolbar too, and the page has its own
++    // corners.
++    animation.top_offset = 0;
++    animation.top_corner = std::min(animation.top_corner, 0.0);
++    animation.bottom_corner = std::min(animation.bottom_corner, 0.0);
+   }
+ 
+   return animation;
+@@ -937,8 +934,12 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+       }
+ 
+       const int vertical_tab_strip_hover_width =
+-          std::max(0, tabs::kVerticalTabStripDefaultUncollapsedWidth -
+-                          horizontal_layout.vertical_tab_strip_width) *
++          std::max(
++              0,
++              (delegate().IsSidebarLayout()
++                   ? views().vertical_tab_strip_region_view->uncollapsed_width()
++                   : tabs::kVerticalTabStripDefaultUncollapsedWidth) -
++                  horizontal_layout.vertical_tab_strip_width) *
+           vertical_tab_strip_animation.expand_on_hover_width;
+ 
+       int vertical_tab_strip_width =
+@@ -1004,8 +1005,9 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+       if (vertical_tab_strip_animation.current_motion) {
+         clip_content_for_animation =
+             vertical_tab_strip_animation.is_expanding_or_collapsing();
+-        unclipped_contents_region.Inset(
+-            gfx::Insets::TLBR(0, tabs::kVerticalTabStripCollapsedWidth, 0, 0));
++        unclipped_contents_region.Inset(gfx::Insets::TLBR(
++            0, views().vertical_tab_strip_region_view->GetCollapsedWidth(), 0,
++            0));
+       } else {
+         unclipped_contents_region.Inset(gfx::Insets::TLBR(
+             0, horizontal_layout.vertical_tab_strip_width, 0, 0));
+diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..59c1f52d300362948cda9aa5b0026cdfc694abb2 100644
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -508,10 +508,22 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
+   const bool blending_with_organizer_tray =
+       !organizer_panel_view_ && organizer_panel_show_percent_ > 0.0;
+   const int blend_target_width = state_controller_->IsCollapsed()
+-                                     ? tabs::kVerticalTabStripCollapsedWidth
++                                     ? GetCollapsedWidth()
+                                      : state_controller_->GetUncollapsedWidth();
+ 
++  // A sidebar that hides or comes back slides, with all of it in its full
++  // width.
++  const bool slides = browser_view()->IsSidebarLayout() &&
++                      size_bounds.width().is_bounded() &&
++                      size_bounds.width().value() < uncollapsed_width() &&
++                      (state_controller_->GetCollapseState() !=
++                           tabs::VerticalTabStripCollapseState::kExpanded ||
++                       IsAnimatingSize());
++
+   views::SizeBounds button_available_size = size_bounds;
++  if (slides) {
++    button_available_size.set_width(uncollapsed_width());
++  }
+   if (blending_with_organizer_tray) {
+     button_available_size.set_width(blend_target_width -
+                                     2 * horizontal_padding);
+@@ -538,6 +550,9 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
+           std::max(tab_strip_size.height(), organizer_panel_size.height()) +
+           vertical_padding));
+   gfx::Rect available(layout.host_size);
++  if (slides) {
++    available.set_width(uncollapsed_width());
++  }
+ 
+   // There's a bit of padding at the bottom of the tabstrip.
+   available.Inset(gfx::Insets::TLBR(0, 0, vertical_padding, 0));
+@@ -577,6 +592,11 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
+          .visible = organizer_panel_show_percent_ > 0.0,
+          .bounds = organizer_bounds});
+   }
++  if (slides) {
++    for (auto& child : layout.child_layouts) {
++      child.bounds.Offset(layout.host_size.width() - uncollapsed_width(), 0);
++    }
++  }
+ 
+   return layout;
+ }
+@@ -599,10 +619,27 @@ void VerticalTabStripRegionView::Layout(PassKey) {
+   }
+ }
+ 
++int VerticalTabStripRegionView::GetCollapsedWidth() const {
++  return browser_view()->IsSidebarLayout()
++             ? tabs::kStainlessHiddenSidebarWidth
++             : tabs::kVerticalTabStripCollapsedWidth;
++}
++
++void VerticalTabStripRegionView::OnSidebarLayoutChanged() {
++  if (tab_strip_view()) {
++    tab_strip_view()->SetCollapsedState(
++        !browser_view()->IsSidebarLayout() &&
++        state_controller_->GetCollapseState() !=
++            tabs::VerticalTabStripCollapseState::kExpanded);
++  }
++  top_button_container_->OnSidebarLayoutChanged();
++  InvalidateLayout();
++}
++
+ gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
+   auto min_size = BaseTabStripRegionView::GetMinimumSize();
+   min_size.set_width((state_controller_->IsCollapsed() || IsAnimatingSize())
+-                         ? tabs::kVerticalTabStripCollapsedWidth
++                         ? GetCollapsedWidth()
+                          : tabs::kVerticalTabStripUncollapsedMinWidth);
+   return min_size;
+ }
+@@ -614,13 +651,12 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
+       BrowserAnimationController::From(browser_view()->browser());
+   const auto motion =
+       controller->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip);
+-  const int expand_amount =
+-      std::max(0, target_collapse_state_.uncollapsed_width -
+-                      tabs::kVerticalTabStripCollapsedWidth);
++  const int expand_amount = std::max(
++      0, target_collapse_state_.uncollapsed_width - GetCollapsedWidth());
+   const double expand_percent =
+       *controller->GetCurrentValue(TabStripAnimations::kVerticalTabStrip,
+                                    TabStripAnimations::kTabStripWidth);
+-  size.set_width(tabs::kVerticalTabStripCollapsedWidth +
++  size.set_width(GetCollapsedWidth() +
+                  (motion == TabStripAnimations::kExpand
+                       ? std::floor<double>
+                       : std::ceil<double>)(expand_amount * expand_percent));
+@@ -897,7 +933,7 @@ void VerticalTabStripRegionView::OnResize(int resize_amount,
+                             : "VerticalTabs_TabStrip_ResizeToUncollapsed"));
+     base::UmaHistogramCounts1000("Tabs.VerticalTabs.TabStripSize",
+                                  new_state.collapsed
+-                                     ? tabs::kVerticalTabStripCollapsedWidth
++                                     ? GetCollapsedWidth()
+                                      : new_state.uncollapsed_width);
+   }
+ 
+@@ -1038,7 +1074,9 @@ void VerticalTabStripRegionView::OnCollapseStateChanged(
+   resize_area_width_ = collapsed ? kCollapsedResizeAreaWidth : kResizeAreaWidth;
+ 
+   if (tab_strip_view()) {
+-    tab_strip_view()->SetCollapsedState(collapsed);
++    // A hidden sidebar slides away as it is.
++    tab_strip_view()->SetCollapsedState(collapsed &&
++                                        !browser_view()->IsSidebarLayout());
+   }
+ 
+   if ((state == tabs::VerticalTabStripCollapseState::kCollapsing) ||
+diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+index b59c97547753d133e0392b613034b009ebadcab1..c8ff19dd05ee8a0bfffd15d269dc45c85d43909e 100644
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -144,6 +144,9 @@ class VerticalTabStripRegionView final
+ 
+   bool is_expanded_on_hover() const { return is_expanded_on_hover_; }
+   ShadowFrameView* shadow_frame() { return shadow_frame_; }
++  // Called when the sidebar layout is turned on or off.
++  void OnSidebarLayoutChanged();
++  int GetCollapsedWidth() const;
+   int uncollapsed_width() const {
+     return target_collapse_state_.uncollapsed_width;
+   }
+diff --git a/chrome/browser/ui/views/stainless_spaces/BUILD.gn b/chrome/browser/ui/views/stainless_spaces/BUILD.gn
+index 42e54607da11cab20c0f2ffc4c718ec3ba081050..68e0413296322bb11e1e897ecdfae0e74e9f41cc 100644
+--- a/chrome/browser/ui/views/stainless_spaces/BUILD.gn
++++ b/chrome/browser/ui/views/stainless_spaces/BUILD.gn
+@@ -14,6 +14,7 @@ source_set("stainless_spaces") {
+     "//chrome/browser/ui/views/toolbar:toolbar_button",
+     "//components/sessions",
+     "//ui/base",
++    "//ui/color",
+     "//ui/menus",
+   ]
+   deps = [
+diff --git a/chrome/browser/ui/views/stainless_spaces/spaces_button.cc b/chrome/browser/ui/views/stainless_spaces/spaces_button.cc
+index a29e2ef3d0394ccfc927d7db595c0868fdcbab29..b48fd24b1a99b7ddf106cec85e469034dd1a8ee2 100644
+--- a/chrome/browser/ui/views/stainless_spaces/spaces_button.cc
++++ b/chrome/browser/ui/views/stainless_spaces/spaces_button.cc
+@@ -73,6 +73,23 @@ void SpacesButton::ExecuteCommand(int command_id, int event_flags) {
+   }
+ }
+ 
++void SpacesButton::SetShown(bool shown) {
++  shown_ = shown;
++  Update();
++}
++
++void SpacesButton::SetTextColorId(ui::ColorId color) {
++  text_color_ = color;
++  UpdateColorsAndInsets();
++}
++
++void SpacesButton::UpdateColorsAndInsets() {
++  ToolbarButton::UpdateColorsAndInsets();
++  if (text_color_) {
++    SetEnabledTextColors(*text_color_);
++  }
++}
++
+ void SpacesButton::UpdateMenu() {
+   spaces_ = get_spaces_.Run();
+   menu_->Clear();
+@@ -99,7 +116,7 @@ void SpacesButton::Update() {
+   const std::vector<Space> spaces = get_spaces_.Run();
+   const auto current = std::ranges::find_if(
+       spaces, [&](const Space& space) { return IsThisWindow(space); });
+-  SetVisible(!spaces.empty());
++  SetVisible(shown_ && !spaces.empty());
+   const std::u16string name = current == spaces.end()
+                                   ? std::u16string()
+                                   : base::UTF8ToUTF16(current->name);
+diff --git a/chrome/browser/ui/views/stainless_spaces/spaces_button.h b/chrome/browser/ui/views/stainless_spaces/spaces_button.h
+index a9287a6cff0b729454a693307badcf65f482ca42..35b34803ab9e5f9ea23c4f7e14db8285438d5d39 100644
+--- a/chrome/browser/ui/views/stainless_spaces/spaces_button.h
++++ b/chrome/browser/ui/views/stainless_spaces/spaces_button.h
+@@ -3,6 +3,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_SPACES_BUTTON_H_
+ #define CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_SPACES_BUTTON_H_
+ 
++#include <optional>
+ #include <vector>
+ 
+ #include "base/callback_list.h"
+@@ -13,6 +14,7 @@
+ #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
+ #include "components/sessions/core/session_id.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/color/color_id.h"
+ #include "ui/menus/simple_menu_model.h"
+ 
+ namespace stainless_spaces {
+@@ -41,12 +43,19 @@ class SpacesButton final : public ToolbarButton,
+   bool IsCommandIdChecked(int command_id) const override;
+   void ExecuteCommand(int command_id, int event_flags) override;
+ 
++  // For the place that is not in use with the current layout.
++  void SetShown(bool shown);
++
++  // For a place that is not in the toolbar.
++  void SetTextColorId(ui::ColorId color);
++
+   // Fills the menu with the spaces there are now.
+   void UpdateMenu();
+ 
+  private:
+   // ToolbarButton:
+   void ShowDropDownMenu(ui::mojom::MenuSourceType source_type) override;
++  void UpdateColorsAndInsets() override;
+ 
+   void Update();
+   bool IsThisWindow(const Space& space) const;
+@@ -56,6 +65,8 @@ class SpacesButton final : public ToolbarButton,
+   const Switch switch_to_;
+   const Prompt prompt_;
+   raw_ptr<ui::SimpleMenuModel> menu_;
++  bool shown_ = true;
++  std::optional<ui::ColorId> text_color_;
+   // The ones in the menu.
+   std::vector<Space> spaces_;
+   const base::CallbackListSubscription subscription_;
+diff --git a/chrome/browser/ui/views/stainless_spaces/spaces_button_unittest.cc b/chrome/browser/ui/views/stainless_spaces/spaces_button_unittest.cc
+index c90d14cabcd3ead5920ab97315f15539abfb2221..bfa9b550efe20e6eb7884dc3aa3f8c2f4f6f3732 100644
+--- a/chrome/browser/ui/views/stainless_spaces/spaces_button_unittest.cc
++++ b/chrome/browser/ui/views/stainless_spaces/spaces_button_unittest.cc
+@@ -65,6 +65,15 @@ TEST_F(StainlessSpacesButtonTest, ShowsTheSpaceOfTheWindow) {
+   }));
+ }
+ 
++TEST_F(StainlessSpacesButtonTest, HidesWhereItIsNotUsed) {
++  spaces_ = {{.name = "Work", .id = kThis}};
++  Show();
++  button_->SetShown(false);
++  EXPECT_FALSE(button_->GetVisible());
++  button_->SetShown(true);
++  EXPECT_TRUE(button_->GetVisible());
++}
++
+ TEST_F(StainlessSpacesButtonTest, SwitchesAndAsks) {
+   spaces_ = {{.name = "Work", .id = kThis},
+              {.name = "Travel", .id = kOther},
+diff --git a/chrome/browser/ui/views/stainless_spaces_prompt.cc b/chrome/browser/ui/views/stainless_spaces_prompt.cc
+index 4027c37cbe7422a46eb409c8068f4f795a3de5d7..d61feac9fd5933e1844d658c49eab1ced260c1ed 100644
+--- a/chrome/browser/ui/views/stainless_spaces_prompt.cc
++++ b/chrome/browser/ui/views/stainless_spaces_prompt.cc
+@@ -26,6 +26,7 @@
+ #include "chrome/browser/ui/dialogs/browser_dialogs.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
++#include "chrome/browser/ui/views/stainless_spaces/spaces_button.h"
+ #include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
+ #include "chrome/common/stainless_pref_names.h"
+ #include "chrome/common/stainless_switches.h"
+@@ -427,6 +428,20 @@ void ShowSpacePrompt(BrowserWindowInterface* browser, SpacePrompt prompt) {
+   chrome::ShowBrowserModal(browser, dialog.Build());
+ }
+ 
++std::unique_ptr<stainless_spaces::SpacesButton> CreateSpacesButton(
++    BrowserWindowInterface* browser) {
++  // The buttons go before the window.
++  const auto window = base::Unretained(browser);
++  return std::make_unique<stainless_spaces::SpacesButton>(
++      browser->GetSessionID(), base::BindRepeating(&GetSpaces, window),
++      base::BindRepeating(
++          [](BrowserWindowInterface* browser, const Space& space) {
++            SwitchToSpace(browser, space);
++          },
++          window),
++      base::BindRepeating(&ShowSpacePrompt, window));
++}
++
+ }  // namespace stainless
+ 
+ namespace chrome {
+diff --git a/chrome/browser/ui/views/tabs/vertical/BUILD.gn b/chrome/browser/ui/views/tabs/vertical/BUILD.gn
+index f641b905614c2616f0abe88450a90aa2c8c333da..b2551cd3d004d24b805205c39d231ea73269cd3a 100644
+--- a/chrome/browser/ui/views/tabs/vertical/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/vertical/BUILD.gn
+@@ -98,6 +98,10 @@ source_set("impl") {
+     "//ui/views",
+   ]
+ 
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/views/stainless_spaces" ]
++  }
++
+   public_deps = [
+     ":vertical",
+     "//chrome/browser/ui/tabs/alert:tab_alert",
+diff --git a/chrome/browser/ui/views/tabs/vertical/top_container_button.cc b/chrome/browser/ui/views/tabs/vertical/top_container_button.cc
+index 1029f4c7295e812797ee0a3c6c84d69f13707b14..428f7077585d036d8cb8d136cd5be6cd816dea7f 100644
+--- a/chrome/browser/ui/views/tabs/vertical/top_container_button.cc
++++ b/chrome/browser/ui/views/tabs/vertical/top_container_button.cc
+@@ -81,6 +81,17 @@ void TopContainerButton::ApplyPendingIcon() {
+   }
+ }
+ 
++void TopContainerButton::SetInToolbar(bool in_toolbar) {
++  if (in_toolbar_ != in_toolbar) {
++    in_toolbar_ = in_toolbar;
++    SetVisible(!in_toolbar);
++  }
++}
++
++void TopContainerButton::SetVisible(bool visible) {
++  views::LabelButton::SetVisible(visible && !in_toolbar_);
++}
++
+ void TopContainerButton::AddedToWidget() {
+   paint_as_active_subscription_ =
+       GetWidget()->RegisterPaintAsActiveChangedCallback(base::BindRepeating(
+diff --git a/chrome/browser/ui/views/tabs/vertical/top_container_button.h b/chrome/browser/ui/views/tabs/vertical/top_container_button.h
+index 87dd1fbb6bcc18831738d5d300f2ac3347041d25..dff55477cd3d1110306f43c1794284b9a893c9f9 100644
+--- a/chrome/browser/ui/views/tabs/vertical/top_container_button.h
++++ b/chrome/browser/ui/views/tabs/vertical/top_container_button.h
+@@ -21,6 +21,11 @@ class TopContainerButton : public views::LabelButton {
+   void SetDelayIconUpdates(bool delay);
+   void ApplyPendingIcon();
+ 
++  // Hides the button for as long as the toolbar has one for the same action.
++  // The action would show it again with each change.
++  void SetInToolbar(bool in_toolbar);
++  void SetVisible(bool visible) override;
++
+   // views::LabelButton:
+   gfx::Size CalculatePreferredSize(
+       const views::SizeBounds& available_size) const override;
+@@ -34,6 +39,7 @@ class TopContainerButton : public views::LabelButton {
+   ui::ColorId GetForegroundColor() const;
+ 
+   bool delay_icon_updates_ = false;
++  bool in_toolbar_ = false;
+   std::optional<ui::ImageModel> pending_icon_image_;
+ 
+   base::CallbackListSubscription paint_as_active_subscription_;
+diff --git a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.cc b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.cc
+index 2574e3a457faf5ff3309f4f854013dcf4db0c32c..b3683a9af32105ece82e014196c743c56539249e 100644
+--- a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.cc
++++ b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.cc
+@@ -5,10 +5,12 @@
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.h"
+ 
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tabs/organizer/organizer_panel_utils.h"
+ #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
+@@ -30,10 +32,16 @@
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/layout/delegating_layout_manager.h"
++#include "ui/views/layout/fill_layout.h"
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/layout/proposed_layout.h"
+ #include "ui/views/view_class_properties.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
++#include "chrome/browser/ui/views/stainless_spaces/spaces_button.h"
++#endif
++
+ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(
+     VerticalTabStripTopContainer,
+     kToggleVerticalTabsExpandOnHoverElementId);
+@@ -55,6 +63,15 @@ VerticalTabStripTopContainer::VerticalTabStripTopContainer(
+   collapse_button_->SetProperty(views::kElementIdentifierKey,
+                                 kVerticalTabStripCollapseButtonElementId);
+ 
++#if BUILDFLAG(IS_MAC)
++  if (browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++    space_name_ = AddChildView(std::make_unique<views::View>());
++    space_name_->SetLayoutManager(std::make_unique<views::FillLayout>());
++    space_name_->AddChildView(stainless::CreateSpacesButton(browser_))
++        ->SetTextColorId(kColorTabForegroundInactiveFrameActive);
++  }
++#endif
++
+   combo_button_ = AddChildView(std::make_unique<TabStripComboButton>(
+       browser_, TabStripComboButton::Context::kVerticalTabStrip));
+   combo_button_->SetPaintToLayer();
+@@ -78,6 +95,8 @@ VerticalTabStripTopContainer::VerticalTabStripTopContainer(
+ VerticalTabStripTopContainer::~VerticalTabStripTopContainer() = default;
+ 
+ void VerticalTabStripTopContainer::Layout(PassKey) {
++  static_cast<TopContainerButton*>(collapse_button_.get())
++      ->SetInToolbar(IsSidebarLayout());
+   LayoutSuperclass<views::View>(this);
+   combo_button_->SetOrientation(combo_button_orientation_);
+   combo_button_->SetClipLayerToVisibleBounds(
+@@ -126,6 +145,10 @@ views::ProposedLayout VerticalTabStripTopContainer::CalculateProposedLayout(
+           ? host_size.width()
+           : parent()->GetAvailableSize(this).width().value_or(0);
+ 
++  if (IsSidebarLayout()) {
++    return CalculateSidebarLayout(available_width);
++  }
++
+   const bool is_collapsed =
+       state_controller_ && state_controller_->IsCollapsed();
+   const bool is_collapsing =
+@@ -317,11 +340,54 @@ views::ProposedLayout VerticalTabStripTopContainer::CalculateProposedLayout(
+     }
+   }
+ 
++  if (space_name_) {
++    layout.child_layouts.emplace_back(space_name_.get(), /*visible=*/false);
++  }
++
+   layout.host_size = host_size;
+ 
+   return layout;
+ }
+ 
++bool VerticalTabStripTopContainer::IsSidebarLayout() const {
++  const auto* const browser_view =
++      BrowserView::GetBrowserViewForBrowser(browser_);
++  return browser_view && browser_view->IsSidebarLayout();
++}
++
++void VerticalTabStripTopContainer::OnSidebarLayoutChanged() {
++  InvalidateLayout();
++}
++
++views::ProposedLayout VerticalTabStripTopContainer::CalculateSidebarLayout(
++    int width) const {
++  combo_button_orientation_ = views::LayoutOrientation::kHorizontal;
++  views::ProposedLayout layout;
++  layout.host_size = gfx::Size(width, GetBaselineMinHeight());
++  layout.child_layouts.emplace_back(collapse_button_.get(), /*visible=*/false);
++
++  const gfx::Size combo = GetComboButtonPreferredSize();
++  const auto y = [&](int height) {
++    return std::max(0, (layout.host_size.height() - height) / 2);
++  };
++  const int combo_x = std::max(0, width - combo.width());
++  layout.child_layouts.emplace_back(
++      combo_button_.get(), /*visible=*/true,
++      gfx::Rect(gfx::Point(combo_x, y(combo.height())), combo));
++  if (space_name_) {
++    const int padding =
++        GetLayoutConstant(LayoutConstant::kVerticalTabStripTopButtonPadding);
++    gfx::Size name = space_name_->GetPreferredSize();
++    name.set_width(std::clamp(combo_x - caption_button_width_ - 2 * padding, 0,
++                              name.width()));
++    layout.child_layouts.emplace_back(
++        space_name_.get(), /*visible=*/name.width() > 0,
++        gfx::Rect(gfx::Point(caption_button_width_ + padding, y(name.height())),
++                  name));
++  }
++  return layout;
++}
++
+ views::LabelButton* VerticalTabStripTopContainer::AddChildButtonFor(
+     actions::ActionId action_id) {
+   std::unique_ptr<TopContainerButton> container_button =
+@@ -355,6 +421,12 @@ bool VerticalTabStripTopContainer::IsPositionInWindowCaption(
+     return false;
+   }
+ 
++  if (space_name_ && space_name_->GetVisible() &&
++      space_name_->children().front()->GetVisible() &&
++      IsHitInView(space_name_, point)) {
++    return false;
++  }
++
+   return true;
+ }
+ 
+@@ -457,7 +529,7 @@ void VerticalTabStripTopContainer::SetIsExitingExpandOnHoverForLayout(
+ 
+ bool VerticalTabStripTopContainer::WillWrapDueToOverflow(
+     int available_width) const {
+-  return caption_button_width_ > 0 &&
++  return !IsSidebarLayout() && caption_button_width_ > 0 &&
+          GetPreferredWidth() + caption_button_width_ >= available_width;
+ }
+ 
+diff --git a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.h b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.h
+index a3e0df8e5f7af72b6bd6ed15725ebf505c933ffd..77bfd96459cbdeac4edd05ceb20db6dd5d287127 100644
+--- a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.h
++++ b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.h
+@@ -55,6 +55,9 @@ class VerticalTabStripTopContainer : public views::View,
+ 
+   void MaybeShowTabGroupsMovedIPH();
+ 
++  // Called when the sidebar layout is turned on or off.
++  void OnSidebarLayoutChanged();
++
+   // LayoutDelegate:
+   views::ProposedLayout CalculateProposedLayout(
+       const views::SizeBounds& size_bounds) const override;
+@@ -91,6 +94,10 @@ class VerticalTabStripTopContainer : public views::View,
+  private:
+   void OnCollapseButtonContextMenuClosed();
+ 
++  bool IsSidebarLayout() const;
++  // The name of the space, and the buttons for tab groups and search.
++  views::ProposedLayout CalculateSidebarLayout(int width) const;
++
+   // Returns the preferred size of `combo_button_` when laid out horizontally.
+   gfx::Size GetComboButtonPreferredSize() const;
+ 
+@@ -107,6 +114,8 @@ class VerticalTabStripTopContainer : public views::View,
+   raw_ptr<BrowserWindowInterface> browser_ = nullptr;
+   raw_ptr<TabStripComboButton> combo_button_ = nullptr;
+   raw_ptr<views::LabelButton> collapse_button_ = nullptr;
++  // Its button hides itself as long as there are no spaces.
++  raw_ptr<views::View> space_name_ = nullptr;
+ 
+   base::CallbackListSubscription expand_on_hover_subscription_;
+ 
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+index 02fc0a0504c88513e13a95578300b683c98edc61..a72df79ec747b926373994c653484be50eb36bbc 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -12,9 +12,6 @@
+ 
+ #include "base/command_line.h"
+ #include "base/containers/fixed_flat_map.h"
+-#include "base/path_service.h"
+-#include "chrome/browser/lifetime/application_lifetime.h"
+-#include "chrome/browser/ui/simple_message_box.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/i18n/number_formatting.h"
+@@ -23,6 +20,7 @@
+ #include "base/metrics/user_metrics.h"
+ #include "base/metrics/user_metrics_action.h"
+ #include "base/notimplemented.h"
++#include "base/path_service.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+@@ -41,6 +39,7 @@
+ #include "chrome/browser/glic/public/glic_keyed_service_factory.h"
+ #include "chrome/browser/glic/public/service/glic_instance_coordinator.h"
+ #include "chrome/browser/glic/public/service/legacy_glic_activity_manager.h"
++#include "chrome/browser/lifetime/application_lifetime.h"
+ #include "chrome/browser/media/router/media_router_feature.h"
+ #include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -66,6 +65,7 @@
+ #include "chrome/browser/ui/omnibox/omnibox_view.h"
+ #include "chrome/browser/ui/page_action/page_action_properties_provider.h"
+ #include "chrome/browser/ui/side_panel/side_panel_entry_id.h"
++#include "chrome/browser/ui/simple_message_box.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_prefs.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+@@ -124,9 +124,9 @@
+ #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
+ #include "chrome/browser/web_applications/link_capturing_features.h"
+ #include "chrome/common/chrome_features.h"
++#include "chrome/common/chrome_paths.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/webui_url_constants.h"
+-#include "chrome/common/chrome_paths.h"
+ #include "chrome/grit/branded_strings.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "chrome/grit/theme_resources.h"
+@@ -570,18 +570,21 @@ void ToolbarView::Init() {
+ 
+ #if BUILDFLAG(IS_MAC)
+   if (browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
+-    // The buttons go before the window.
+-    const auto browser = base::Unretained(browser_.get());
+-    AddChildView(std::make_unique<stainless_spaces::SpacesButton>(
+-        browser_->GetSessionID(),
+-        base::BindRepeating(&stainless::GetSpaces, browser),
+-        base::BindRepeating(
+-            [](BrowserWindowInterface* browser,
+-               const stainless_spaces::Space& space) {
+-              stainless::SwitchToSpace(browser, space);
+-            },
+-            browser),
+-        base::BindRepeating(&stainless::ShowSpacePrompt, browser)));
++    sidebar_button_ =
++        AddChildViewAt(std::make_unique<ToolbarButton>(base::BindRepeating(
++                           [](BrowserWindowInterface* browser) {
++                             chrome::ExecuteCommand(
++                                 browser, IDC_TOGGLE_VERTICAL_TABS_COLLAPSE);
++                           },
++                           browser_)),
++                       0);
++    sidebar_button_->SetVectorIcon(kDockToRightIcon);
++    const std::u16string sidebar =
++        l10n_util::GetStringUTF16(IDS_STAINLESS_SIDEBAR_BUTTON);
++    sidebar_button_->SetTooltipText(sidebar);
++    sidebar_button_->GetViewAccessibility().SetName(sidebar);
++    spaces_button_ = AddChildView(stainless::CreateSpacesButton(browser_));
++    OnSidebarLayoutChanged();
+   }
+   if (net::IsStainlessRelay()) {
+     AddChildView(std::make_unique<stainless_relay::RelayButton>(
+@@ -612,10 +615,10 @@ void ToolbarView::Init() {
+                     using State = stainless_relay::RelayButton::Scripts;
+                     content::WebContents* const contents =
+                         browser->GetTabStripModel()->GetActiveWebContents();
+-                    const auto site =
+-                        contents ? stainless_relay::SiteForScripts(
+-                                       contents->GetLastCommittedURL())
+-                                 : std::nullopt;
++                    const auto site = contents
++                                          ? stainless_relay::SiteForScripts(
++                                                contents->GetLastCommittedURL())
++                                          : std::nullopt;
+                     return !site ? State::kNotPossible
+                            : stainless_relay::SitesWithScripts().contains(*site)
+                                ? State::kAllowed
+@@ -1308,7 +1311,8 @@ void ToolbarView::UpdateGlicButtonVisibility() {
+           features::GlicToolbarButtonLocation::kLeftOfProfileChip;
+   bool is_secondary_button_visible =
+       glic_secondary_button_ && glic_secondary_button_->IsVisible();
+-  glic_button_->UpdateStyle(is_glic_left_of_profile && !is_secondary_button_visible);
++  glic_button_->UpdateStyle(is_glic_left_of_profile &&
++                            !is_secondary_button_visible);
+ }
+ 
+ void ToolbarView::SetGlicSecondaryButtonShowState(bool show) {
+@@ -2259,6 +2263,17 @@ void ToolbarView::LoadImages() {
+   }
+ }
+ 
++void ToolbarView::OnSidebarLayoutChanged() {
++#if BUILDFLAG(IS_MAC)
++  if (sidebar_button_) {
++    // The sidebar has the name of the space on top.
++    const bool sidebar = browser_view_->IsSidebarLayout();
++    sidebar_button_->SetVisible(sidebar);
++    spaces_button_->SetShown(!sidebar);
++  }
++#endif
++}
++
+ void ToolbarView::OnShowForwardButtonChanged() {
+   SetForwardButtonVisibility(show_forward_button_.GetValue());
+   InvalidateLayout();
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.h b/chrome/browser/ui/views/toolbar/toolbar_view.h
+index dfc923462b043e1b1c53eef6ba8ed6c41b315d7b..bdcd5fd8f084bd10b4adeb7c458a2ca5e2628bf6 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -47,9 +47,13 @@
+ #include "chromeos/ash/experiences/arc/mojom/intent_helper.mojom-forward.h"  // nogncheck https://crbug.com/784179
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++namespace stainless_spaces {
++class SpacesButton;
++}  // namespace stainless_spaces
++
+ namespace glic {
+ class GlicActivityListBubble;
+-}
++}  // namespace glic
+ class AvatarToolbarButton;
+ class AvatarToolbarButtonInterface;
+ class BatterySaverButton;
+@@ -127,6 +131,9 @@ class ToolbarView : public views::AccessiblePaneView,
+   ToolbarView& operator=(const ToolbarView&) = delete;
+   ~ToolbarView() override;
+ 
++  // Called when the sidebar layout is turned on or off.
++  void OnSidebarLayoutChanged();
++
+   // Create the contents of the Browser Toolbar.
+   void Init();
+ 
+@@ -348,6 +355,9 @@ class ToolbarView : public views::AccessiblePaneView,
+   void OnChromeLabsPrefChanged();
+ 
+ #if BUILDFLAG(IS_MAC)
++  raw_ptr<ToolbarButton> sidebar_button_ = nullptr;
++  raw_ptr<stainless_spaces::SpacesButton> spaces_button_ = nullptr;
++
+   void AskForNewRelayIdentity();
+   // Asks before it allows them, and not before it takes that back.
+   void ChangeScriptsOfSite();
