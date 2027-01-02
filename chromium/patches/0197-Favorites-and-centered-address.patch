@@ -1,0 +1,439 @@
+diff --git a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller.cc b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller.cc
+index 9b922ad2142bf8113ca4452823177235428431a8..dfd12efcd089a41039f7aa4d9a99dc37206c3c4a 100644
+--- a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller.cc
++++ b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller.cc
+@@ -59,6 +59,16 @@ VerticalTabStripStateController::RegisterOnModeChanged(
+   return on_mode_changed_callback_list_.Add(std::move(callback));
+ }
+ 
++bool VerticalTabStripStateController::IsSidebarLayout() const {
++  return false;
++}
++
++VerticalTabStripCollapseState
++VerticalTabStripStateController::GetTabsCollapseState() const {
++  return IsSidebarLayout() ? VerticalTabStripCollapseState::kExpanded
++                           : GetCollapseState();
++}
++
+ void VerticalTabStripStateController::NotifyResizingChanged(bool is_resizing) {
+   on_resizing_changed_callback_list_.Notify(is_resizing);
+ }
+diff --git a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h
+index 4fcb26f9e68181c6ead71d8cb06283715632e06d..70ff2e10797183b589abeee7d768359b5cd2357a 100644
+--- a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h
++++ b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h
+@@ -77,6 +77,13 @@ class VerticalTabStripStateController {
+   virtual bool IsExpandOnHoverEnabled() const = 0;
+   virtual void SetExpandOnHoverEnabled(bool enabled) = 0;
+ 
++  // In the sidebar layout of Stainless the tabs always have their full width.
++  // When the sidebar is hidden it slides away, and does not get narrow.
++  virtual bool IsSidebarLayout() const;
++
++  // The state that the tabs have to draw.
++  VerticalTabStripCollapseState GetTabsCollapseState() const;
++
+   virtual bool IsResizing() const = 0;
+   virtual void SetIsResizing(bool is_resizing) = 0;
+ 
+diff --git a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.cc b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.cc
+index c10987c0b3903beed29090f137587745deef7f01..82e8d1fb55cd5ea8c2537ef52e610b049509d4a4 100644
+--- a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.cc
++++ b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.cc
+@@ -233,8 +233,7 @@ void VerticalTabStripStateControllerImpl::SetUncollapsedWidth(int width) {
+ 
+ bool VerticalTabStripStateControllerImpl::IsExpandOnHoverEnabled() const {
+   // There is no other way back to a hidden sidebar with the pointer alone.
+-  return is_expand_on_hover_enabled_ ||
+-         pref_service_->GetBoolean(prefs::kStainlessSidebarLayout);
++  return is_expand_on_hover_enabled_ || IsSidebarLayout();
+ }
+ 
+ void VerticalTabStripStateControllerImpl::SetExpandOnHoverEnabled(
+@@ -242,6 +241,10 @@ void VerticalTabStripStateControllerImpl::SetExpandOnHoverEnabled(
+   pref_service_->SetBoolean(prefs::kVerticalTabsExpandOnHoverEnabled, enabled);
+ }
+ 
++bool VerticalTabStripStateControllerImpl::IsSidebarLayout() const {
++  return pref_service_->GetBoolean(prefs::kStainlessSidebarLayout);
++}
++
+ bool VerticalTabStripStateControllerImpl::IsResizing() const {
+   return is_resizing_;
+ }
+@@ -281,6 +284,8 @@ void VerticalTabStripStateControllerImpl::OnSidebarLayoutChanged() {
+     SetVerticalTabsEnabled(false);
+   }
+   NotifyExpandOnHoverEnabledChanged(IsExpandOnHoverEnabled());
++  // The tabs have another size in this layout.
++  VerticalTabStripStateController::NotifyCollapseChanged(GetCollapseState());
+ }
+ 
+ void VerticalTabStripStateControllerImpl::OnModeChanged() {
+diff --git a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.h b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.h
+index 027d42bacb5300bd40b36464c7fe462e5958a09b..dec8d4f418750e19dadf7c171113a83dd9dfeb34 100644
+--- a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.h
++++ b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_impl.h
+@@ -64,6 +64,7 @@ class VerticalTabStripStateControllerImpl
+   bool IsExpandOnHoverEnabled() const override;
+   void SetExpandOnHoverEnabled(bool enabled) override;
+ 
++  bool IsSidebarLayout() const override;
+   bool IsResizing() const override;
+   void SetIsResizing(bool is_resizing) override;
+ 
+diff --git a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_unittest.cc b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_unittest.cc
+index 2fee836b70c06fad5d15da2118850a9b9376a207..c61d9e538da98b837d39a52218f8a83a4c7bb113 100644
+--- a/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_unittest.cc
++++ b/chrome/browser/ui/tabs/vertical_tab_strip_state_controller_unittest.cc
+@@ -4,6 +4,7 @@
+ 
+ #include <optional>
+ 
++#include "base/test/bind.h"
+ #include "base/test/metrics/user_action_tester.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/test/mock_browser_window_interface.h"
+@@ -128,6 +129,22 @@ TEST_F(VerticalTabStripStateControllerTest,
+   EXPECT_FALSE(controller()->IsExpandOnHoverEnabled());
+ }
+ 
++TEST_F(VerticalTabStripStateControllerTest, TabsStayWideInSidebarLayout) {
++  controller()->SetVerticalTabsEnabled(true);
++  controller()->RequestCollapse(true);
++  EXPECT_EQ(controller()->GetTabsCollapseState(),
++            controller()->GetCollapseState());
++
++  int changes = 0;
++  const auto subscription =
++      controller()->RegisterOnCollapseChanged(base::BindLambdaForTesting(
++          [&](VerticalTabStripCollapseState) { ++changes; }));
++  pref_service()->SetBoolean(prefs::kStainlessSidebarLayout, true);
++  EXPECT_GE(changes, 1);
++  EXPECT_EQ(controller()->GetTabsCollapseState(),
++            VerticalTabStripCollapseState::kExpanded);
++}
++
+ TEST_F(VerticalTabStripStateControllerTest, SidebarLayoutKeepsVerticalTabs) {
+   controller()->SetVerticalTabsEnabled(true);
+   pref_service()->SetBoolean(prefs::kStainlessSidebarLayout, true);
+diff --git a/chrome/browser/ui/views/location_bar/location_bar_view.cc b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+index 0bf5b0e521edb4bf56e6eacac405eca784589206..31c2048e87c03f08cf5148c38d4f7cc501a12143 100644
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -998,6 +998,21 @@ void LocationBarView::Layout(PassKey) {
+   // the rounded ends.
+   location_bounds.Intersect(GetLocalBoundsWithoutEndcaps());
+ 
++  if (ShouldCenterAddress()) {
++    const int room = location_bounds.width() - location_needed_width;
++    const int content_width =
++        location_bounds.x() + location_needed_width - icon_left;
++    const int shift = std::min((width() - content_width) / 2 - icon_left, room);
++    if (shift > 0) {
++      for (views::View* view :
++           {static_cast<views::View*>(permission_dashboard_view_.get()),
++            static_cast<views::View*>(location_icon_view_.get())}) {
++        view->SetX(view->x() + shift);
++      }
++      location_bounds.Inset(gfx::Insets::TLBR(0, shift, 0, 0));
++    }
++  }
++
+   if (!ime_inline_autocomplete_view_->GetVisible() &&
+       !omnibox_additional_text_view_->GetVisible()) {
+     // Short circuit the below logic when the additional views aren't visible.
+@@ -1384,8 +1399,8 @@ void LocationBarView::OnTabDraggingStatusChanged(bool is_dragging) {
+ 
+ void LocationBarView::RestoreFocusAfterTabDrag(
+     base::WeakPtr<content::WebContents> web_contents) {
+-  if (!web_contents || GetWebContents() != web_contents.get() ||
+-      !GetWidget() || GetWidget()->IsMinimized() ||
++  if (!web_contents || GetWebContents() != web_contents.get() || !GetWidget() ||
++      GetWidget()->IsMinimized() ||
+       GetOmniboxController()->edit_model()->has_focus()) {
+     return;
+   }
+@@ -1408,6 +1423,15 @@ bool LocationBarView::ShouldUsePopupOpenAppearance() const {
+   return GetOmniboxController()->IsPopupOpen();
+ }
+ 
++bool LocationBarView::ShouldCenterAddress() const {
++  const auto* const browser_view =
++      browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
++  return browser_view && browser_view->IsSidebarLayout() &&
++         !omnibox_view_->HasFocus() && !omnibox_view_->GetText().empty() &&
++         !GetOmniboxController()->edit_model()->user_input_in_progress() &&
++         !GetOmniboxController()->IsPopupOpen() && !ShouldShowKeywordBubble();
++}
++
+ bool LocationBarView::ShouldHidePageActionIcons() const {
+   if (!omnibox_view_) {
+     return false;
+@@ -2334,6 +2358,7 @@ void LocationBarView::OnOmniboxFocused() {
+   // the omnibox is intentional, snapping is better than transitioning here.
+   hover_animation_.Reset();
+   RefreshBackground();
++  InvalidateLayout();
+ 
+   // The AI mode page action should only be visible when the omnibox
+   // is focused, so if there is a change in focus, refresh the icon.
+@@ -2371,6 +2396,7 @@ void LocationBarView::OnOmniboxBlurred() {
+   RefreshAiModePageAction();
+ 
+   location_icon_view_->Update(false, false);
++  InvalidateLayout();
+ }
+ 
+ bool LocationBarView::IsFullWebUiOmniboxReady() const {
+@@ -2702,7 +2728,6 @@ void LocationBarView::OnAppShimChanged(const webapps::AppId& app_id) {
+ }
+ #endif
+ 
+-
+ BEGIN_METADATA(LocationBarView)
+ ADD_READONLY_PROPERTY_METADATA(int, BorderRadius)
+ ADD_READONLY_PROPERTY_METADATA(gfx::Point, OmniboxViewOrigin)
+diff --git a/chrome/browser/ui/views/location_bar/location_bar_view.h b/chrome/browser/ui/views/location_bar/location_bar_view.h
+index ed670840a80e133a218ed12f8172de093c38891b..1bf4c60ba755e6be2dce69faddf8ae7016f802d6 100644
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.h
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.h
+@@ -484,6 +484,10 @@ class LocationBarView
+ 
+   bool ShouldUsePopupOpenAppearance() const;
+ 
++  // In the sidebar layout the address is in the middle, with its icon, until
++  // someone uses it.
++  bool ShouldCenterAddress() const;
++
+   bool ShouldHidePageActionIcons() const;
+ 
+   struct PageActionInfo {
+diff --git a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+index 647040470b210d5d8dbcc4458146dd99252eb383..2bac9b9e5ec994dbe379c33c1105e41d435b1113 100644
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -736,7 +736,14 @@ DraggedTabsContainer::GetTabStripCollapseState() const {
+   if (!controller || !controller->GetStateController()) {
+     return tabs::VerticalTabStripCollapseState::kExpanded;
+   }
+-  return controller->GetStateController()->GetCollapseState();
++  return controller->GetStateController()->GetTabsCollapseState();
++}
++
++bool DraggedTabsContainer::IsSidebarLayout() const {
++  const auto* const controller =
++      collection_node_ ? collection_node_->GetController() : nullptr;
++  return controller && controller->GetStateController() &&
++         controller->GetStateController()->IsSidebarLayout();
+ }
+ 
+ void DraggedTabsContainer::ResetCollectionNode() {
+diff --git a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
+index 8a216b662357ff888ef682bd3562e8fe7777e293..d8e084332f5ae5ee1650647aade1c96a25c4320f 100644
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
+@@ -130,6 +130,7 @@ class DraggedTabsContainer : public TabDragTarget,
+   const TabDragHandler& GetDragHandler() const;
+ 
+   tabs::VerticalTabStripCollapseState GetTabStripCollapseState() const;
++  bool IsSidebarLayout() const;
+ 
+  private:
+   // Returns the scroll view for the container.
+diff --git a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
+index 0764524dec3ad55cc43e4597d24f3a67022f74e2..cb46f099d2c5a445e42bd330d54eebd63c1d7df8 100644
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
+@@ -249,7 +249,8 @@ void PinnedTabContainerView::OnCollapseStateChanged(
+     tabs::VerticalTabStripCollapseState state) {
+   // Collapsed state only exists for the vertical orientation.
+   CHECK_EQ(orientation_, TabStripOrientation::kVertical);
+-  set_drag_axes(state == tabs::VerticalTabStripCollapseState::kCollapsed
++  set_drag_axes(GetTabStripCollapseState() ==
++                        tabs::VerticalTabStripCollapseState::kCollapsed
+                     ? DragAxes::kVerticalOnly
+                     : DragAxes::kBoth);
+   InvalidateLayout();
+diff --git a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc
+index b026f1a7665e855b8b97137e9c427e435b6a9d14..53ddcb9f828992b3614171fc6517e779c1d5d73a 100644
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc
+@@ -17,6 +17,11 @@
+ #include "ui/views/layout/proposed_layout.h"
+ #include "ui/views/view.h"
+ 
++namespace {
++// A single favorite is not stretched: each one keeps its place in the grid.
++constexpr int kFavoritesPerRow = 4;
++}  // namespace
++
+ PinnedTabContainerViewVerticalLayout::PinnedTabContainerViewVerticalLayout() =
+     default;
+ PinnedTabContainerViewVerticalLayout::~PinnedTabContainerViewVerticalLayout() =
+@@ -93,12 +98,14 @@ PinnedTabContainerViewVerticalLayout::CalculateProposedLayout(
+     children_on_row =
+         collapse_state == tabs::VerticalTabStripCollapseState::kCollapsed
+             ? 1
+-            : std::min(children_on_row,
+-                       static_cast<int>(
+-                           std::floor((available_width - child_width) /
+-                                      (child_width +
+-                                       PinnedTabContainerView::kTabPadding)) +
+-                           1));
++            : std::min(
++                  PinnedTabContainerView().IsSidebarLayout() ? kFavoritesPerRow
++                                                             : children_on_row,
++                  static_cast<int>(
++                      std::floor(
++                          (available_width - child_width) /
++                          (child_width + PinnedTabContainerView::kTabPadding)) +
++                      1));
+ 
+     // Allocate extra space to the tabs.
+     available_width -=
+diff --git a/chrome/browser/ui/views/tabs/common/split_tab_view.cc b/chrome/browser/ui/views/tabs/common/split_tab_view.cc
+index 33407152fa37b71c37f9b13ffdc57520077fdbd8..5e32aa5d55146c3ef9a1817c295714f1150b04cd 100644
+--- a/chrome/browser/ui/views/tabs/common/split_tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/split_tab_view.cc
+@@ -408,7 +408,12 @@ views::ProposedLayout SplitTabView::CalculateVerticalLayout(
+ 
+ void SplitTabView::OnCollapseStateChanged(
+     tabs::VerticalTabStripCollapseState state) {
++  const bool sidebar_layout =
++      collection_node_ && collection_node_->GetController()
++                              ->GetStateController()
++                              ->IsSidebarLayout();
+   const bool collapsed =
++      !sidebar_layout &&
+       state == tabs::VerticalTabStripCollapseState::kCollapsed;
+   if (collapsed_ != collapsed) {
+     collapsed_ = collapsed;
+diff --git a/chrome/browser/ui/views/tabs/common/tab_view.cc b/chrome/browser/ui/views/tabs/common/tab_view.cc
+index 4ca301b87ed4379bc33ae5e06814dee826df6b95..b96d95ddde654046674e08be943b801056c7b085 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -279,7 +279,9 @@ class TabStyleViewDelegateImpl : public TabStyleViewDelegate {
+   bool IsPinned() const override { return tab_view_->pinned_; }
+ 
+   bool ShouldPaintTabBackgroundColor() const override {
+-    return tab_view_->should_fill_background_tab_color_;
++    // A favorite has its own background, which this one would cover.
++    return tab_view_->should_fill_background_tab_color_ &&
++           !tab_view_->IsFavorite();
+   }
+ 
+   int GetStrokeThickness() const override {
+@@ -863,6 +865,17 @@ void TabView::OnPaint(gfx::Canvas* canvas) {
+     return;
+   }
+ 
++  if (IsFavorite() && !IsActive()) {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(GetColorProvider()->GetColor(
++        IsFrameActive() ? kColorNewTabButtonCRBackgroundFrameActive
++                        : kColorNewTabButtonCRBackgroundFrameInactive));
++    canvas->DrawRoundRect(
++        GetLocalBounds(),
++        GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius), flags);
++  }
++
+   tab_styling()->PaintTab(canvas);
+ 
+   views::View::OnPaint(canvas);
+@@ -1144,11 +1157,18 @@ void TabView::OnAXNameChanged(ax::mojom::StringAttribute attribute,
+ 
+ void TabView::OnCollapseStateChanged(
+     tabs::VerticalTabStripCollapseState state) {
++  const bool sidebar_layout =
++      collection_node_ && collection_node_->GetController()
++                              ->GetStateController()
++                              ->IsSidebarLayout();
+   const bool collapsed =
++      !sidebar_layout &&
+       state == tabs::VerticalTabStripCollapseState::kCollapsed;
+-  if (collapsed_ != collapsed) {
++  if (collapsed_ != collapsed || sidebar_layout_ != sidebar_layout) {
+     collapsed_ = collapsed;
++    sidebar_layout_ = sidebar_layout;
+     InvalidateLayout();
++    SchedulePaint();
+   }
+ }
+ 
+@@ -1433,6 +1453,10 @@ bool TabView::IsInExpandOnHover(int width) const {
+   return collapsed_ && width > CollapsedWidth();
+ }
+ 
++bool TabView::IsFavorite() const {
++  return pinned_ && sidebar_layout_;
++}
++
+ const tabs::TabInterface* TabView::GetTabInterface() const {
+   if (!collection_node_) {
+     return nullptr;
+diff --git a/chrome/browser/ui/views/tabs/common/tab_view.h b/chrome/browser/ui/views/tabs/common/tab_view.h
+index 1e607a6ca17ee99bbd3de05406e1195ac03f1b37..2451569709939303039eb9510f2e71bcf6fc0bbe 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -213,6 +213,9 @@ class TabView : public views::View,
+ 
+   bool IsInExpandOnHover(int width) const;
+ 
++  // Pinned tabs are large tiles in the sidebar layout.
++  bool IsFavorite() const;
++
+   SkScalar GetCornerRadius() const;
+ 
+   void UpdateClipPathAndRoundedCorners();
+@@ -248,6 +251,7 @@ class TabView : public views::View,
+   bool hovered_ = false;
+   bool split_ = false;
+   bool collapsed_ = false;
++  bool sidebar_layout_ = false;
+   bool pinned_ = false;
+   bool shift_pressed_on_mouse_down_ = false;
+   bool should_fill_background_tab_color_ = false;
+diff --git a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+index c7ce1bb79b8f1eabdde3fc1691f80960a63663d2..c07bd08e3715f47bf823fa39e11537069ed98e3d 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -21,6 +21,7 @@ constexpr int kIconDesignWidth = 16;
+ constexpr int kTitleMinWidth = 10;
+ constexpr int kHorizontalInset = 8;
+ constexpr int kDefaultPadding = 4;
++constexpr int kFavoriteHeight = 48;
+ }  // namespace
+ 
+ TabViewVerticalLayout::TabViewVerticalLayout() = default;
+@@ -56,9 +57,11 @@ gfx::Size TabViewVerticalLayout::GetPreferredSize(
+   return gfx::Size(
+       available_size.width().value_or(
+           tabs::kVerticalTabStripUncollapsedMaxWidth),
+-      GetLayoutConstant(TabView().pinned_
+-                            ? LayoutConstant::kVerticalTabPinnedHeight
+-                            : LayoutConstant::kVerticalTabHeight));
++      TabView().IsFavorite()
++          ? kFavoriteHeight
++          : GetLayoutConstant(TabView().pinned_
++                                  ? LayoutConstant::kVerticalTabPinnedHeight
++                                  : LayoutConstant::kVerticalTabHeight));
+ }
+ 
+ views::ProposedLayout TabViewVerticalLayout::CalculateProposedLayout(
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+index a72df79ec747b926373994c653484be50eb36bbc..854369dae3bb86d725ab35daf3c42e94f344342f 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -2271,6 +2271,9 @@ void ToolbarView::OnSidebarLayoutChanged() {
+     sidebar_button_->SetVisible(sidebar);
+     spaces_button_->SetShown(!sidebar);
+   }
++  if (location_bar_view_) {
++    location_bar_view_->InvalidateLayout();
++  }
+ #endif
+ }
+ 

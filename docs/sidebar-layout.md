@@ -17,6 +17,17 @@ the pointer is on it. The page keeps its size.
 The name of the space is at the top of the sidebar, with the menu to switch to another one. In the other layouts it is
 in the toolbar.
 
+## Favorites
+
+Pinned tabs are large tiles on top of the sidebar, four in a row. They are the pinned tabs of Chromium, so you add one
+with **Pin** in the menu of a tab, drag them to another place, and get them back with the session. They belong to the
+window, so each space has its own.
+
+## The address
+
+The address and its icon are in the middle of the bar. They move to the left when you click the address to change it. A
+long address uses the whole bar, and the icon always shows the real state of the connection.
+
 ## Colors
 
 **New Space...** and **Edit This Space...** have a **Color**: teal, indigo, rust, green, gold, pink, blue, gray or
@@ -33,5 +44,5 @@ they are always easy to tell apart.
 
 ## What is not there yet
 
-[Issue 285](https://github.com/stainless-browser/stainless/issues/285) has the whole plan. Still missing are a slimmer bar
-above the page, favorites as tiles and folders for pinned tabs. In full screen the page has no frame.
+[Issue 285](https://github.com/stainless-browser/stainless/issues/285) has the whole plan. Still missing are folders for
+pinned tabs, and the spaces and downloads at the bottom of the sidebar. In full screen the page has no frame.
