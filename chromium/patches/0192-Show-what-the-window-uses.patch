@@ -1,0 +1,481 @@
+diff --git a/chrome/app/chromium_strings.grd b/chrome/app/chromium_strings.grd
+index de789085f6564612bf5d287a5b1cb3304430acb2..afe708a518943d952a4f5818e709feef0ff2b584 100644
+--- a/chrome/app/chromium_strings.grd
++++ b/chrome/app/chromium_strings.grd
+@@ -4812,6 +4812,9 @@ If this page isn’t working as expected, try allowing optimization.
+       <message name="IDS_STAINLESS_RESOURCES_GPU" desc="Generic shared graphics process, with no other profile details." translateable="false">
+         Graphics
+       </message>
++      <message name="IDS_STAINLESS_RESOURCES_EXTENSION" desc="A process that runs an extension, while private details are hidden." translateable="false">
++        Extension
++      </message>
+       <message name="IDS_STAINLESS_RESOURCES_UTILITY" desc="Generic shared utility process, without its potentially sensitive title." translateable="false">
+         Helper
+       </message>
+diff --git a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
+index 15b38f6b792a7d71a2cc39be564a4239f61ac0e4..fe9dff9a378cb872c77756a98b456a4a5acc60c1 100644
+--- a/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
++++ b/chrome/browser/resources/new_tab_page_third_party/stainless_new_tab.ts
+@@ -5,7 +5,7 @@ import 'chrome://resources/cr_components/most_visited/most_visited.js';
+ import {assert} from 'chrome://resources/js/assert.js';
+ import type {BigBuffer} from 'chrome://resources/mojo/mojo/public/mojom/base/big_buffer.mojom-webui.js';
+ 
+-import type {Dashboard, DashboardLink, NewTabState, QuickSearch, SearchSite} from './new_tab_page_third_party.mojom-webui.js';
++import type {Dashboard, DashboardLink, NewTabState, QuickSearch, SearchSite, WindowUsage} from './new_tab_page_third_party.mojom-webui.js';
+ import {browserProxyFactory, DashboardDownloadState, DashboardSecureDns, NewTabSection, QuickSearchKind} from './new_tab_page_third_party.mojom-webui.js';
+ import {bendEdge} from './stainless_glass.js';
+ import {prepare, veilFor} from './stainless_picture.js';
+@@ -70,6 +70,8 @@ const bar = find<HTMLElement>('#bar');
+ 
+ // Every new tab starts with the web.
+ let chosen = QuickSearchKind.kWeb;
++let usage: WindowUsage|null = null;
++let watching = false;
+ let state: NewTabState = {
+   searches: [],
+   sections: [],
+@@ -197,14 +199,18 @@ function sectionCard(section: NewTabSection, dashboard: Dashboard): HTMLElement|
+       const shown = card(section, null, [
+         ['Open tabs', `${dashboard.openTabs}`],
+         ['Sleeping tabs', `${dashboard.sleepingTabs}`],
++        ['Memory of the tabs', 'Measuring'],
++        ['CPU of the tabs', 'Measuring'],
++        ['', ''],
+       ]);
++      shown.querySelector<HTMLElement>('li:last-child')!.hidden = true;
+       shown.append(create(
+           'button', {
+             type: 'button',
+             id: 'open-resources',
+             onclick: () => handler.openResourceOverview(),
+           },
+-          'Resource overview'));
++          'Resources'));
+       return shown;
+     }
+     case NewTabSection.kSpaces:
+@@ -227,6 +233,39 @@ function sectionCard(section: NewTabSection, dashboard: Dashboard): HTMLElement|
+   }
+ }
+ 
++const number = (value: number, digits: number) => value.toLocaleString(
++    'en', {minimumFractionDigits: digits, maximumFractionDigits: digits});
++const size = (mib: number) => mib < 1024 ? `${number(mib, 0)} MB` :
++                                           `${number(mib / 1024, 1)} GB`;
++
++// Only the numbers change, so that the focus and the other cards stay.
++function renderUsage() {
++  const rows = document.querySelectorAll<HTMLElement>(
++      `#section-${NewTabSection.kThisWindow} li`);
++  const memory = rows[2];
++  const cpu = rows[3];
++  const heaviest = rows[4];
++  if (!usage || !memory || !cpu || !heaviest) {
++    return;
++  }
++  memory.querySelector('small')!.textContent = size(usage.memoryMib);
++  cpu.querySelector('small')!.textContent = `${number(usage.cpu, 0)} %`;
++  heaviest.hidden = !usage.heaviestTitle;
++  const title = heaviest.querySelector('span')!;
++  title.textContent = title.title = `Most memory: ${usage.heaviestTitle}`;
++  heaviest.querySelector('small')!.textContent = size(usage.heaviestMib);
++}
++
++// The window is measured only while someone can see the numbers.
++function watchUsage() {
++  const watch = document.visibilityState === 'visible' &&
++      !!document.querySelector(`#section-${NewTabSection.kThisWindow}`);
++  if (watch !== watching) {
++    watching = watch;
++    handler.watchUsage(watch);
++  }
++}
++
+ async function renderSections() {
+   const asked = state.sections;
+   find<HTMLElement>('#shortcuts').hidden =
+@@ -242,6 +281,8 @@ async function renderSections() {
+   // The user may have changed the sections in the meantime.
+   if (state.sections === asked) {
+     find('#sections').replaceChildren(...cards.filter(card => !!card));
++    renderUsage();
++    watchUsage();
+   }
+ }
+ 
+@@ -708,7 +749,12 @@ new ResizeObserver(() => {
+ }).observe(bar);
+ callbackRouter.newTabStateChanged.addListener(update);
+ callbackRouter.dashboardChanged.addListener(renderSections);
++callbackRouter.usageChanged.addListener((changed: WindowUsage) => {
++  usage = changed;
++  renderUsage();
++});
+ document.addEventListener('visibilitychange', () => {
++  watchUsage();
+   if (document.visibilityState === 'visible') {
+     renderSections();
+   }
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+index 3d60d24eb806fa876f7e16ac8c76b589f5a185ea..b477a23017a4491005992c5558811f287fe342fe 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/BUILD.gn
+@@ -97,6 +97,7 @@ source_set("impl") {
+       "//chrome/browser/stainless_spaces",
+       "//chrome/browser/stainless_yt_tv:core",
+       "//chrome/browser/ui/views/stainless_spaces",
++      "//chrome/browser/ui/webui/stainless_usage",
+     ]
+   }
+ }
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
+index 0a3977b0ae742286d9e46397e88103a74e85b6ed..326d6c48213c3f8a5200af45e9350f36c64d7a36 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party.mojom
+@@ -143,6 +143,16 @@ struct Dashboard {
+   array<DashboardSpace> spaces;
+ };
+ 
++// What the tabs of this window use now.
++struct WindowUsage {
++  // In percent of one core.
++  double cpu;
++  double memory_mib;
++  // The other tab that uses the most memory. Empty without one.
++  string heaviest_title;
++  double heaviest_mib;
++};
++
+ // Used by the WebUI page to bootstrap bidirectional communication.
+ interface PageHandlerFactory {
+   // The WebUI page's |BrowserProxy| singleton calls this method when the page
+@@ -189,6 +199,9 @@ interface PageHandler {
+ 
+   OpenResourceOverview();
+ 
++  // Measures this window until it is called with false or the page is hidden.
++  WatchUsage(bool watch);
++
+   // Goes to a space of the dashboard. Does nothing if it is gone.
+   OpenSpace(string name);
+ };
+@@ -201,6 +214,8 @@ interface Page {
+   // The recently closed tabs changed.
+   DashboardChanged();
+ 
++  UsageChanged(WindowUsage usage);
++
+   // The search engine or the sections changed, also from another tab.
+   NewTabStateChanged();
+ };
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+index 7dc3578cb6ea980b7f7428d43f4e90816e9b66ac..71660c99ab6955ded3d3d7076a61d236469dc1da 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.cc
+@@ -9,6 +9,7 @@
+ #include "base/containers/to_vector.h"
+ #include "base/feature_list.h"
+ #include "base/i18n/timezone.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/task/thread_pool.h"
+ #include "build/build_config.h"
+ #include "chrome/app/chrome_command_ids.h"
+@@ -57,6 +58,7 @@
+ #include "chrome/browser/stainless_spaces/spaces.h"
+ #include "chrome/browser/stainless_yt_tv/yt_tv.h"
+ #include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
++#include "chrome/browser/ui/webui/stainless_usage/usage_monitor.h"
+ #endif
+ 
+ namespace {
+@@ -298,6 +300,35 @@ void NewTabPageThirdPartyHandler::OpenResourceOverview() {
+   }
+ }
+ 
++void NewTabPageThirdPartyHandler::WatchUsage(bool watch) {
++#if BUILDFLAG(IS_MAC)
++  usage_.reset();
++  auto* browser = webui::GetBrowserWindowInterface(web_contents_);
++  // Measuring costs something itself, so only the page in front does it.
++  if (watch && browser &&
++      web_contents_->GetVisibility() != content::Visibility::HIDDEN) {
++    usage_ = std::make_unique<stainless_usage::UsageMonitor>(
++        browser, web_contents_,
++        base::BindRepeating(&NewTabPageThirdPartyHandler::OnUsageChanged,
++                            base::Unretained(this)));
++  }
++#endif
++}
++
++#if BUILDFLAG(IS_MAC)
++void NewTabPageThirdPartyHandler::OnUsageChanged() {
++  if (!usage_) {
++    return;
++  }
++  const auto totals = usage_->GetTotals();
++  if (totals.cpu && totals.memory) {
++    page_->UsageChanged(mojom::WindowUsage::New(
++        *totals.cpu, totals.memory->InMiBF(),
++        base::UTF16ToUTF8(totals.heaviest), totals.heaviest_memory.InMiBF()));
++  }
++}
++#endif
++
+ void NewTabPageThirdPartyHandler::OpenSpace(const std::string& name) {
+ #if BUILDFLAG(IS_MAC)
+   auto* const browser = webui::GetBrowserWindowInterface(web_contents_);
+diff --git a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
+index ea06650d04d9e13452e0c87cbd4baed3f29533aa..b94503dfcbb8f620dd04e35aa276055c1da3a7da 100644
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_handler.h
+@@ -41,6 +41,10 @@ namespace content {
+ class WebContents;
+ }  // namespace content
+ 
++namespace stainless_usage {
++class UsageMonitor;
++}
++
+ class NewTabPageThirdPartyHandler
+     : public new_tab_page_third_party::mojom::PageHandler,
+       public ThemeServiceObserver,
+@@ -87,6 +91,7 @@ class NewTabPageThirdPartyHandler
+   void UseSearchEnginePage() override;
+   void GetDashboard(GetDashboardCallback callback) override;
+   void OpenResourceOverview() override;
++  void WatchUsage(bool watch) override;
+   void OpenSpace(const std::string& name) override;
+ 
+  private:
+@@ -107,6 +112,9 @@ class NewTabPageThirdPartyHandler
+       new_tab_page_third_party::mojom::QuickSearchKind kind) const;
+   void OnPictureWritten(SavePictureCallback callback, bool written);
+   void OnNewTabStateChanged();
++#if BUILDFLAG(IS_MAC)
++  void OnUsageChanged();
++#endif
+ 
+   // ui::NativeThemeObserver:
+   void OnNativeThemeUpdated(ui::NativeTheme* observed_theme) override;
+@@ -144,6 +152,9 @@ class NewTabPageThirdPartyHandler
+   mojo::Remote<new_tab_page_third_party::mojom::Page> page_;
+   mojo::Receiver<new_tab_page_third_party::mojom::PageHandler> receiver_;
+   base::CallbackListSubscription space_names_subscription_;
++#if BUILDFLAG(IS_MAC)
++  std::unique_ptr<stainless_usage::UsageMonitor> usage_;
++#endif
+ 
+   base::WeakPtrFactory<NewTabPageThirdPartyHandler> weak_ptr_factory_{this};
+ 
+diff --git a/chrome/browser/ui/webui/stainless_usage/BUILD.gn b/chrome/browser/ui/webui/stainless_usage/BUILD.gn
+index 771249130eb60a90bc49781a841efeb2ea2bfba8..100bf3dac137a2c75d35f9163b6a92f907b0d19d 100644
+--- a/chrome/browser/ui/webui/stainless_usage/BUILD.gn
++++ b/chrome/browser/ui/webui/stainless_usage/BUILD.gn
+@@ -30,6 +30,7 @@ source_set("stainless_usage") {
+     ":url",
+     "//base:i18n",
+     "//chrome/app:branded_strings",
++    "//chrome/app:generated_resources",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/resource_coordinator",
+     "//chrome/browser/resource_coordinator:mojo_bindings",
+@@ -44,6 +45,8 @@ source_set("stainless_usage") {
+     "//components/favicon_base",
+     "//components/tabs:public",
+     "//content/public/common",
++    "//extensions/browser",
++    "//extensions/common",
+     "//storage/browser",
+     "//third_party/blink/public/common",
+     "//ui/base",
+diff --git a/chrome/browser/ui/webui/stainless_usage/usage_monitor.cc b/chrome/browser/ui/webui/stainless_usage/usage_monitor.cc
+index ac95e45ce95732eaabb97ec801dff1e213f50c01..5b5f15eff867ef27e4ef837730a20a8cf7eaef66 100644
+--- a/chrome/browser/ui/webui/stainless_usage/usage_monitor.cc
++++ b/chrome/browser/ui/webui/stainless_usage/usage_monitor.cc
+@@ -27,6 +27,7 @@
+ #include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
+ #include "chrome/common/stainless_pref_names.h"
+ #include "chrome/grit/branded_strings.h"
++#include "chrome/grit/generated_resources.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/sessions/content/session_tab_helper.h"
+ #include "components/tabs/public/tab_interface.h"
+@@ -36,6 +37,8 @@
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
++#include "extensions/browser/process_map.h"
++#include "extensions/common/extension.h"
+ #include "storage/browser/quota/quota_manager.h"
+ #include "storage/browser/quota/quota_manager_proxy.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+@@ -58,6 +61,24 @@ std::u16string TitleOf(content::WebContents* contents) {
+                                       : contents->GetTitle();
+ }
+ 
++// Empty if no extension of the profile runs in the process.
++std::u16string ExtensionIn(content::RenderProcessHost* host, Profile* profile) {
++  if (!host || !host->IsInitializedAndNotDead() ||
++      host->GetBrowserContext() != profile) {
++    return std::u16string();
++  }
++  const extensions::Extension* extension =
++      extensions::ProcessMap::Get(profile)->GetEnabledExtensionByProcessID(
++          host->GetID());
++  if (!extension) {
++    return std::u16string();
++  }
++  return stainless_screen_privacy::IsActive()
++             ? Text(IDS_STAINLESS_RESOURCES_EXTENSION)
++             : l10n_util::GetStringFUTF16(IDS_TASK_MANAGER_EXTENSION_PREFIX,
++                                          base::UTF8ToUTF16(extension->name()));
++}
++
+ std::u16string TitlesOf(const std::vector<content::WebContents*>& tabs) {
+   std::vector<std::u16string> titles;
+   for (auto* contents : tabs) {
+@@ -302,6 +323,7 @@ void UsageMonitor::Refresh(std::optional<task_manager::TaskId> removing) {
+       continue;
+     }
+     int shared = 0;
++    std::u16string extension;
+     auto tab = owned.end();
+     content::RenderProcessHost* host = nullptr;
+     switch (manager->GetType(id)) {
+@@ -323,6 +345,15 @@ void UsageMonitor::Refresh(std::optional<task_manager::TaskId> removing) {
+           continue;
+         }
+         break;
++      case task_manager::Task::EXTENSION:
++      case task_manager::Task::SERVICE_WORKER:
++        extension = ExtensionIn(content::RenderProcessHost::FromID(
++                                    manager->GetChildProcessUniqueId(id)),
++                                window_->GetProfile());
++        if (extension.empty()) {
++          continue;
++        }
++        break;
+       default:
+         continue;
+     }
+@@ -335,7 +366,8 @@ void UsageMonitor::Refresh(std::optional<task_manager::TaskId> removing) {
+       Row row;
+       row.task_id = id;
+       row.process_id = pid;
+-      row.shared = shared ? Text(shared) : std::u16string();
++      row.shared = shared ? Text(shared) : extension;
++      row.extension = !extension.empty();
+       row.sampled = sampled_tasks_.contains(id);
+       if (row.sampled) {
+         row.cpu = manager->GetPlatformIndependentCPUUsageIfAvailable(id);
+@@ -349,6 +381,11 @@ void UsageMonitor::Refresh(std::optional<task_manager::TaskId> removing) {
+     }
+     if (tab != owned.end()) {
+       Row& row = rows[it->second];
++      if (row.extension) {
++        // A page of the extension, which the tab names better.
++        row.extension = false;
++        row.shared.clear();
++      }
+       if (!std::ranges::contains(row.tabs, tab->first.id, &Tab::id)) {
+         row.tabs.push_back(tab->first);
+         row.tabs.back().embedded =
+@@ -416,6 +453,7 @@ base::DictValue UsageMonitor::ToValue() const {
+                     .Set("key", row.Key())
+                     .Set("asleep", row.IsAsleep())
+                     .Set("shared", row.shared)
++                    .Set("extension", row.extension)
+                     .Set("tabs", std::move(tabs))
+                     .Set("storage", Measured(row.storage));
+     if (!row.IsAsleep()) {
+@@ -438,6 +476,33 @@ base::DictValue UsageMonitor::ToValue() const {
+   return value;
+ }
+ 
++UsageMonitor::Totals UsageMonitor::GetTotals() const {
++  Totals totals;
++  if (!window_ || window_->IsDeleteScheduled()) {
++    return totals;
++  }
++  const SessionID own = sessions::SessionTabHelper::IdForTab(page_);
++  for (const Row& row : rows_) {
++    if (row.tabs.empty() || !row.sampled) {
++      continue;
++    }
++    if (row.cpu) {
++      totals.cpu = totals.cpu.value_or(0) + *row.cpu;
++    }
++    if (!row.memory) {
++      continue;
++    }
++    totals.memory = totals.memory.value_or(base::ByteSize()) + *row.memory;
++    const auto tab = std::ranges::find_if(
++        row.tabs, [&](const Tab& candidate) { return candidate.id != own; });
++    if (tab != row.tabs.end() && *row.memory > totals.heaviest_memory) {
++      totals.heaviest = tab->title;
++      totals.heaviest_memory = *row.memory;
++    }
++  }
++  return totals;
++}
++
+ base::ListValue UsageMonitor::SpacesToValue() const {
+   base::ListValue values;
+   auto* manager = observed_task_manager();
+diff --git a/chrome/browser/ui/webui/stainless_usage/usage_monitor.h b/chrome/browser/ui/webui/stainless_usage/usage_monitor.h
+index f41de08068a6c3df3d113636ec34e27aa36cb109..e358e2f4418e1d715ace00941aaa4863146efcdb 100644
+--- a/chrome/browser/ui/webui/stainless_usage/usage_monitor.h
++++ b/chrome/browser/ui/webui/stainless_usage/usage_monitor.h
+@@ -66,6 +66,8 @@ class UsageMonitor final : public task_manager::TaskManagerObserver,
+     std::optional<base::ProcessId> process_id;
+     // What a shared process is for. Empty for the process of a page.
+     std::u16string shared;
++    // Whether it runs an extension of the profile.
++    bool extension = false;
+     std::vector<Tab> tabs;
+     bool sampled = false;
+     std::optional<double> cpu;
+@@ -77,6 +79,15 @@ class UsageMonitor final : public task_manager::TaskManagerObserver,
+     stainless::SiteStorage::Reading storage;
+   };
+ 
++  // What the tabs of the window use together. Each process counts once.
++  struct Totals {
++    std::optional<double> cpu;
++    std::optional<base::ByteSize> memory;
++    // The tab whose process uses the most memory, other than the page itself.
++    std::u16string heaviest;
++    base::ByteSize heaviest_memory;
++  };
++
+   // What an action did, and the row that its first tab is in afterwards.
+   struct Outcome {
+     std::u16string text;
+@@ -93,6 +104,7 @@ class UsageMonitor final : public task_manager::TaskManagerObserver,
+ 
+   const std::vector<Row>& rows() const { return rows_; }
+   base::DictValue ToValue() const;
++  Totals GetTotals() const;
+ 
+   // Each action refuses, and says why, if it could lose page state or reach
+   // content outside the tabs of the window.
+diff --git a/chrome/browser/ui/webui/stainless_usage/usage_page.cc b/chrome/browser/ui/webui/stainless_usage/usage_page.cc
+index ecb527dbf30cc673a2267290304bee3331cb34e1..8733b93e6d467a64578a88488c9b84aafc003e70 100644
+--- a/chrome/browser/ui/webui/stainless_usage/usage_page.cc
++++ b/chrome/browser/ui/webui/stainless_usage/usage_page.cc
+@@ -251,6 +251,7 @@ function stateOf(row) {
+ }
+ 
+ function aboutOf(row) {
++  if (row.extension) return 'Runs in the background of this profile';
+   if (row.shared) return 'Also works for other windows';
+   if (row.asleep) return 'No process, so it uses nothing';
+   const others = row.tabs.slice(1).map(tab => tab.title);
+@@ -352,6 +353,7 @@ function showActions() {
+   const focused = actions.find(name => $(name) === document.activeElement);
+   for (const name of actions) $(name).hidden = !shown[name];
+   write($('chosen'), !row ? 'Choose a tab to put it to sleep or pause it.' :
++      row.extension ? 'You can turn extensions off in Window > Extensions.' :
+       row.shared ? 'This process belongs to the browser and has to run.' :
+       row.tabs.length > 1 ? `For ${number(row.tabs.length)} tabs` :
+       `For “${row.tabs[0].title}”`);
