@@ -1,6 +1,6 @@
 # Watch YouTube in yt-tv
 
-yt-tv is a program that you run yourself, to watch YouTube without its website. Stainless can open videos in it.
+*From preview.21.* yt-tv is a program that you run yourself, to watch YouTube without its website. Stainless can open videos in it.
 This is off until you turn it on, and Stainless contacts no yt-tv before that.
 
 ## Turn it on
