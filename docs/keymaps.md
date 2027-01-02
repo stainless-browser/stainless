@@ -17,7 +17,7 @@ write reports an error, not success; an existing destination is not deliberately
 truncated before a complete replacement is ready. This is not a guarantee against
 filesystem/hardware failure or a system crash.
 
-The file contains all 23 supported actions' **effective shortcut states**:
+The file contains the **effective shortcut state** of every supported action:
 default, explicitly unbound, or custom. It does not serialize the profile's raw
 preferences, ignored values, native alias inventory or macOS App Shortcuts.
 No profile ID, label, directory, account, browsing record, secret, device key,
@@ -128,7 +128,7 @@ zoom_reset          focus_location      bookmark_tab
 bookmark_manager    history             downloads
 settings            command_palette     new_space
 switch_space        next_space          vault
-lock_vault          screen_privacy
+lock_vault          screen_privacy      yt_tv
 ```
 
 These are a bounded allowlist, not arbitrary Chromium command IDs. Defaults are
