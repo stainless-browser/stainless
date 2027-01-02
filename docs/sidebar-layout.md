@@ -51,4 +51,4 @@ they are always easy to tell apart.
 ## What is not there yet
 
 [Issue 285](https://github.com/stainless-browser/stainless/issues/285) has the whole plan. Still missing are folders for
-pinned tabs, and the number of blocked ads and trackers in the bar. In full screen the page has no frame.
+pinned tabs. In full screen the page has no frame.
