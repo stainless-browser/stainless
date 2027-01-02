@@ -1895,7 +1895,11 @@ fn check_settings_marks(driver: &Driver, session: &str) -> Result<()> {
         (
             "appearance",
             "Appearance",
-            json!(["stainlessNewTabPage", "stainlessTabTree"]),
+            json!([
+                "stainlessNewTabPage",
+                "stainlessSidebarLayout",
+                "stainlessTabTree"
+            ]),
         ),
         ("system", "System", json!([])),
     ] {
@@ -2103,6 +2107,55 @@ fn check_resources_page(driver: &Driver, session: &str) -> Result<()> {
                 "limit": "0",
             }),
         "The resources page is wrong: {found}"
+    );
+    Ok(())
+}
+
+/// The sidebar layout moves the tabs to the side and gives the page a frame. Turning it off brings everything back.
+fn check_sidebar_layout(driver: &Driver, session: &str) -> Result<()> {
+    const LAYOUT: &str = "stainless.sidebar_layout.on";
+    const VERTICAL: &str = "vertical_tabs.enabled";
+    let size = || -> Result<(i64, i64)> {
+        let mut last = (0, 0);
+        // The window takes a moment to lay out again.
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = driver.post(
+                session,
+                "/execute/sync",
+                json!({"script": "return [innerWidth, innerHeight];", "args": []}),
+            )?;
+            let now = (
+                now[0].as_i64().context("The page has no width")?,
+                now[1].as_i64().context("The page has no height")?,
+            );
+            if now == last {
+                return Ok(now);
+            }
+            last = now;
+        }
+        bail!("The page never stopped changing its size")
+    };
+    change_appearance(driver, session, LAYOUT, Value::Null)?;
+    let before = size()?;
+    let on = change_appearance(driver, session, LAYOUT, json!(true))?;
+    let framed = size()?;
+    let vertical = change_appearance(driver, session, VERTICAL, Value::Null)?;
+    let off = change_appearance(driver, session, LAYOUT, json!(false))?;
+    let after = size()?;
+    let horizontal = change_appearance(driver, session, VERTICAL, Value::Null)?;
+    change_appearance(driver, session, LAYOUT, json!(true))?;
+    change_appearance(driver, session, VERTICAL, json!(false))?;
+    let chosen = change_appearance(driver, session, LAYOUT, Value::Null)?;
+    ensure!(
+        on == json!({"before": false, "saved": true})
+            && off == json!({"before": true, "saved": true})
+            && vertical["before"] == true
+            && horizontal["before"] == false
+            && chosen["before"] == false
+            && framed.0 < before.0 - 100
+            && after == before,
+        "The sidebar layout is wrong: {on} {off} {vertical} {horizontal} {chosen} {before:?} {framed:?} {after:?}"
     );
     Ok(())
 }
@@ -4824,6 +4877,7 @@ pub(super) fn check(workspace: &Workspace, app: &Path, report: &Path) -> Result<
     check_yt_tv(&driver, &session, &fixture)?;
     check_resources_page(&driver, &session)?;
     check_page_style(&driver, &session)?;
+    check_sidebar_layout(&driver, &session)?;
     check_internal_addresses(&driver, &session)?;
     check_search(&driver, &session, &fixture, tls_port)?;
     check_permission_list(&driver, &session)?;
