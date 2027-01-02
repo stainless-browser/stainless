@@ -219,7 +219,8 @@ git tag -a stainless-preview-vVERSION -m "release: VERSION" && git push origin s
 ## Homebrew
 
 **Decision (2026-11-18): publish Stainless as a cask in
-[`mbianchidev/homebrew-tap`](https://github.com/mbianchidev/homebrew-tap).** The tap is the
+[`synctune-io/homebrew-tap`](https://github.com/synctune-io/homebrew-tap).** It was
+`mbianchidev/homebrew-tap` at the time of the decision. The tap is the
 only writer: its hourly updater picks the highest published `stainless-preview-v*` prerelease,
 checks the asset against this release's `SHA256SUMS` and opens the bump PR there. This
 repository holds no tap credentials and the release ends at published, checksummed assets.
