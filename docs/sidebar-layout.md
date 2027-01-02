@@ -23,6 +23,12 @@ Pinned tabs are large tiles on top of the sidebar, four in a row. They are the p
 with **Pin** in the menu of a tab, drag them to another place, and get them back with the session. They belong to the
 window, so each space has its own.
 
+## The bottom row
+
+On the left is a button for the downloads page. On the right is a dot for each open space of the profile, in its color.
+The one of this window has a ring. Click another one to switch to its window. In a narrow sidebar some dots can be
+missing: the menu with the name of the space, at the top, has all of them, also the closed ones.
+
 ## The address
 
 The address and its icon are in the middle of the bar. They move to the left when you click the address to change it. A
@@ -45,4 +51,4 @@ they are always easy to tell apart.
 ## What is not there yet
 
 [Issue 285](https://github.com/stainless-browser/stainless/issues/285) has the whole plan. Still missing are folders for
-pinned tabs, and the spaces and downloads at the bottom of the sidebar. In full screen the page has no frame.
+pinned tabs, and the number of blocked ads and trackers in the bar. In full screen the page has no frame.

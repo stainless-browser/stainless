@@ -1,0 +1,533 @@
+diff --git a/chrome/browser/stainless_spaces/spaces.h b/chrome/browser/stainless_spaces/spaces.h
+index edcc8865a55ec63b62a0debf26a0679190e05539..bb63bc02bd3c5fe60eec1800c1e98d371cccf3ec 100644
+--- a/chrome/browser/stainless_spaces/spaces.h
++++ b/chrome/browser/stainless_spaces/spaces.h
+@@ -23,6 +23,8 @@ struct Space {
+   // Of the open window, or of the closed one in the list of closed tabs.
+   SessionID id = SessionID::InvalidValue();
+   bool open = true;
++  // The key of its color. Closed ones have none here.
++  std::string color;
+ 
+   bool operator==(const Space&) const = default;
+ };
+diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+index 59c1f52d300362948cda9aa5b0026cdfc694abb2..56df6585328b142f9f7e2c7d1d13206a1fd9e715 100644
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -26,6 +26,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/omnibox/omnibox_tab_helper.h"
+ #include "chrome/browser/ui/tabs/features.h"
+@@ -87,6 +88,10 @@
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_utils.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
++#endif
++
+ namespace {
+ constexpr int kResizeAreaWidth = 5;
+ constexpr int kCollapsedResizeAreaWidth = 2;
+@@ -232,6 +237,10 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
+       views::FlexSpecification(content_area_view->GetDefaultFlexRule()));
+   content_area_view_ = AddChildView(std::move(content_area_view));
+   content_area_view_->SetPaintToLayer();
++#if BUILDFLAG(IS_MAC)
++  sidebar_footer_ =
++      AddChildView(stainless::CreateSidebarFooter(browser_view->browser()));
++#endif
+   content_area_view_->layer()->SetFillsBoundsOpaquely(false);
+ 
+   // --------------
+@@ -398,6 +407,11 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
+     return top_button_container_->IsPositionInWindowCaption(point_in_child);
+   }
+ 
++  if (sidebar_footer_ && sidebar_footer_->GetVisible() &&
++      IsHitInView(sidebar_footer_, point)) {
++    return false;
++  }
++
+   if (content_area_view_->GetVisible() &&
+       IsHitInView(bottom_button_container_, point)) {
+     gfx::Point point_in_child = point;
+@@ -569,6 +583,21 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
+            button_size.height())});
+   available.Inset(gfx::Insets::TLBR(button_size.height(), 0, 0, 0));
+ 
++  if (sidebar_footer_) {
++    const bool visible =
++        browser_view()->IsSidebarLayout() && !organizer_panel_view_;
++    const int height = sidebar_footer_->GetPreferredSize().height();
++    layout.child_layouts.push_back(
++        {.child_view = sidebar_footer_.get(),
++         .visible = visible,
++         .bounds = gfx::Rect(
++             horizontal_padding, available.bottom() - height,
++             std::max(0, available.width() - 2 * horizontal_padding), height)});
++    if (visible) {
++      available.Inset(gfx::Insets::TLBR(0, 0, height, 0));
++    }
++  }
++
+   // Just so that there's never a zero-size tabstrip.
+   available.set_height(std::max(1, available.height()));
+ 
+diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+index c8ff19dd05ee8a0bfffd15d269dc45c85d43909e..ec411026b934801ef16859d6206e395d287121a6 100644
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -240,6 +240,8 @@ class VerticalTabStripRegionView final
+ 
+   raw_ptr<views::View> content_area_view_ = nullptr;
+   raw_ptr<VerticalTabStripTopContainer> top_button_container_ = nullptr;
++  // Only in the sidebar layout.
++  raw_ptr<views::View> sidebar_footer_ = nullptr;
+   raw_ptr<views::Separator> top_button_separator_ = nullptr;
+   raw_ptr<VerticalTabStripBottomContainer> bottom_button_container_ = nullptr;
+   raw_ptr<views::View> gemini_button_ = nullptr;
+diff --git a/chrome/browser/ui/views/stainless_spaces/BUILD.gn b/chrome/browser/ui/views/stainless_spaces/BUILD.gn
+index 68e0413296322bb11e1e897ecdfae0e74e9f41cc..410e71dfefc1ca32f772e64f6b617139ef0c33c8 100644
+--- a/chrome/browser/ui/views/stainless_spaces/BUILD.gn
++++ b/chrome/browser/ui/views/stainless_spaces/BUILD.gn
+@@ -4,10 +4,14 @@ assert(is_mac)
+ 
+ source_set("stainless_spaces") {
+   public = [
++    "sidebar_footer.h",
+     "space_commands.h",
+     "spaces_button.h",
+   ]
+-  sources = [ "spaces_button.cc" ]
++  sources = [
++    "sidebar_footer.cc",
++    "spaces_button.cc",
++  ]
+   public_deps = [
+     "//base",
+     "//chrome/browser/stainless_spaces",
+@@ -16,22 +20,32 @@ source_set("stainless_spaces") {
+     "//ui/base",
+     "//ui/color",
+     "//ui/menus",
++    "//ui/views",
+   ]
+   deps = [
++    "//cc/paint",
+     "//chrome/app:branded_strings",
++    "//chrome/app:generated_resources",
++    "//chrome/browser/ui/color:color_headers",
++    "//components/vector_icons",
++    "//ui/accessibility",
+     "//ui/gfx",
+-    "//ui/views",
+   ]
+ }
+ 
+ source_set("unit_tests") {
+   testonly = true
+-  sources = [ "spaces_button_unittest.cc" ]
++  sources = [
++    "sidebar_footer_unittest.cc",
++    "spaces_button_unittest.cc",
++  ]
+   deps = [
+     ":stainless_spaces",
+     "//base/test:test_support",
+     "//chrome/test:test_support",
+     "//testing/gmock",
++    "//ui/accessibility",
++    "//ui/events:test_support",
+     "//ui/menus",
+     "//ui/views:test_support",
+   ]
+diff --git a/chrome/browser/ui/views/stainless_spaces/sidebar_footer.cc b/chrome/browser/ui/views/stainless_spaces/sidebar_footer.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c67c23ad3e3e6d01fd4f15ef1d685d9153f6f37
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_spaces/sidebar_footer.cc
+@@ -0,0 +1,161 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/views/stainless_spaces/sidebar_footer.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/strings/utf_string_conversions.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/grit/branded_strings.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/vector_icons/vector_icons.h"
++#include "ui/accessibility/ax_enums.mojom.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/layout/flex_layout_types.h"
++#include "ui/views/view_class_properties.h"
++
++namespace stainless_spaces {
++namespace {
++
++constexpr int kIconSize = 20;
++constexpr int kDotWidth = 26;
++constexpr float kDotRadius = 6;
++constexpr float kRingRadius = 9;
++constexpr float kRingThickness = 2;
++
++class SpaceDot : public views::Button {
++  METADATA_HEADER(SpaceDot, views::Button)
++
++ public:
++  SpaceDot(PressedCallback callback, const Space& space, bool current)
++      : Button(std::move(callback)),
++        color_(FindColor(space.color)),
++        current_(current) {
++    const std::u16string name = base::UTF8ToUTF16(space.name);
++    SetTooltipText(name);
++    GetViewAccessibility().SetRole(ax::mojom::Role::kRadioButton);
++    GetViewAccessibility().SetName(name);
++    GetViewAccessibility().SetCheckedState(
++        current ? ax::mojom::CheckedState::kTrue
++                : ax::mojom::CheckedState::kFalse);
++    SetPreferredSize(gfx::Size(kDotWidth, SidebarFooter::kHeight));
++  }
++
++  // views::Button:
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    const ui::ColorProvider* const colors = GetColorProvider();
++    const SkColor ink =
++        colors->GetColor(kColorTabForegroundInactiveFrameActive);
++    const gfx::PointF center = gfx::RectF(GetLocalBounds()).CenterPoint();
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    // The sidebar has the color of a space too, so a dot can need another shade
++    // to be visible on it.
++    flags.setColor(color_
++                       ? color_utils::BlendForMinContrast(
++                             *color_, colors->GetColor(ui::kColorFrameActive),
++                             ink, color_utils::kMinimumVisibleContrastRatio)
++                             .color
++                       : ink);
++    canvas->DrawCircle(center, kDotRadius, flags);
++    if (current_) {
++      flags.setColor(ink);
++      flags.setStyle(cc::PaintFlags::kStroke_Style);
++      flags.setStrokeWidth(kRingThickness);
++      canvas->DrawCircle(center, kRingRadius, flags);
++    }
++  }
++
++ private:
++  const std::optional<SkColor> color_;
++  const bool current_;
++};
++
++BEGIN_METADATA(SpaceDot)
++END_METADATA
++
++}  // namespace
++
++SidebarFooter::SidebarFooter(SessionID window,
++                             GetSpaces get_spaces,
++                             Switch switch_to,
++                             base::RepeatingClosure show_downloads)
++    : window_(window),
++      get_spaces_(std::move(get_spaces)),
++      switch_to_(std::move(switch_to)),
++      subscription_(
++          AddNamesCallback(base::BindRepeating(&SidebarFooter::Update,
++                                               base::Unretained(this)))) {
++  SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
++
++  auto* const downloads =
++      AddChildView(std::make_unique<views::ImageButton>(show_downloads));
++  const std::u16string name =
++      l10n_util::GetStringUTF16(IDS_TOOLTIP_DOWNLOAD_ICON);
++  downloads->SetImageModel(
++      views::Button::STATE_NORMAL,
++      ui::ImageModel::FromVectorIcon(vector_icons::kDownloadIcon,
++                                     kColorTabForegroundInactiveFrameActive,
++                                     kIconSize));
++  downloads->SetImageHorizontalAlignment(views::ImageButton::ALIGN_CENTER);
++  downloads->SetImageVerticalAlignment(views::ImageButton::ALIGN_MIDDLE);
++  downloads->SetPreferredSize(gfx::Size(kHeight, kHeight));
++  downloads->SetTooltipText(name);
++  downloads->GetViewAccessibility().SetName(name);
++
++  dots_ = AddChildView(std::make_unique<views::FlexLayoutView>());
++  dots_->SetMainAxisAlignment(views::LayoutAlignment::kEnd);
++  dots_->SetProperty(
++      views::kFlexBehaviorKey,
++      views::FlexSpecification(views::MinimumFlexSizeRule::kScaleToZero,
++                               views::MaximumFlexSizeRule::kUnbounded));
++  dots_->GetViewAccessibility().SetRole(ax::mojom::Role::kRadioGroup);
++  dots_->GetViewAccessibility().SetName(
++      l10n_util::GetStringUTF16(IDS_STAINLESS_SPACES_BUTTON));
++  Update();
++}
++
++SidebarFooter::~SidebarFooter() = default;
++
++void SidebarFooter::Update() {
++  std::vector<Space> spaces = get_spaces_.Run();
++  std::erase_if(spaces, [](const Space& space) { return !space.open; });
++  if (spaces == spaces_) {
++    return;
++  }
++  spaces_ = std::move(spaces);
++  dots_->RemoveAllChildViews();
++  for (const Space& space : spaces_) {
++    const bool current = space.id == window_;
++    auto* const dot = dots_->AddChildView(std::make_unique<SpaceDot>(
++        current ? base::RepeatingClosure(base::DoNothing())
++                : base::BindRepeating(switch_to_, space),
++        space, current));
++    // The one of this window is the last to go.
++    dot->SetProperty(views::kFlexBehaviorKey,
++                     views::FlexSpecification(
++                         views::MinimumFlexSizeRule::kPreferredSnapToZero,
++                         views::MaximumFlexSizeRule::kPreferred)
++                         .WithOrder(current ? 1 : 2));
++  }
++}
++
++BEGIN_METADATA(SidebarFooter)
++END_METADATA
++
++}  // namespace stainless_spaces
+diff --git a/chrome/browser/ui/views/stainless_spaces/sidebar_footer.h b/chrome/browser/ui/views/stainless_spaces/sidebar_footer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a18011db0988d7d37c17b8cce36c6133b7771727
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_spaces/sidebar_footer.h
+@@ -0,0 +1,54 @@
++// Copyright 2026 Synctune Open
++
++#ifndef CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_SIDEBAR_FOOTER_H_
++#define CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_SIDEBAR_FOOTER_H_
++
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "chrome/browser/stainless_spaces/spaces.h"
++#include "components/sessions/core/session_id.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/layout/flex_layout_view.h"
++
++namespace stainless_spaces {
++
++// The last row of the sidebar layout: the downloads, and a dot for each open
++// space. Dots that do not fit are left out. All spaces are in the menu on top.
++class SidebarFooter : public views::FlexLayoutView {
++  METADATA_HEADER(SidebarFooter, views::FlexLayoutView)
++
++ public:
++  static constexpr int kHeight = 36;
++
++  using GetSpaces = base::RepeatingCallback<std::vector<Space>()>;
++  using Switch = base::RepeatingCallback<void(const Space&)>;
++
++  // `window` is the one with this row.
++  SidebarFooter(SessionID window,
++                GetSpaces get_spaces,
++                Switch switch_to,
++                base::RepeatingClosure show_downloads);
++  SidebarFooter(const SidebarFooter&) = delete;
++  SidebarFooter& operator=(const SidebarFooter&) = delete;
++  ~SidebarFooter() override;
++
++  views::View* dots() { return dots_; }
++
++ private:
++  void Update();
++
++  const SessionID window_;
++  const GetSpaces get_spaces_;
++  const Switch switch_to_;
++  raw_ptr<views::FlexLayoutView> dots_ = nullptr;
++  // The ones with a dot.
++  std::vector<Space> spaces_;
++  const base::CallbackListSubscription subscription_;
++};
++
++}  // namespace stainless_spaces
++
++#endif  // CHROME_BROWSER_UI_VIEWS_STAINLESS_SPACES_SIDEBAR_FOOTER_H_
+diff --git a/chrome/browser/ui/views/stainless_spaces/sidebar_footer_unittest.cc b/chrome/browser/ui/views/stainless_spaces/sidebar_footer_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8642788356708525f7f2b4866b3e49f2b17f5b2e
+--- /dev/null
++++ b/chrome/browser/ui/views/stainless_spaces/sidebar_footer_unittest.cc
+@@ -0,0 +1,97 @@
++// Copyright 2026 Synctune Open
++
++#include "chrome/browser/ui/views/stainless_spaces/sidebar_footer.h"
++
++#include <memory>
++#include <vector>
++
++#include "base/test/bind.h"
++#include "base/test/mock_callback.h"
++#include "base/test/run_until.h"
++#include "chrome/test/views/chrome_views_test_base.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "ui/accessibility/ax_enums.mojom.h"
++#include "ui/accessibility/ax_node_data.h"
++#include "ui/events/test/event_generator.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/test/button_test_api.h"
++
++namespace stainless_spaces {
++namespace {
++
++const SessionID kThis = SessionID::FromSerializedValue(1);
++const SessionID kOther = SessionID::FromSerializedValue(2);
++const SessionID kClosed = SessionID::FromSerializedValue(3);
++
++// The row is in no window, so these tests show none.
++class StainlessSidebarFooterTest : public ChromeViewsTestBase {
++ protected:
++  void Show() {
++    footer_ = std::make_unique<SidebarFooter>(
++        kThis, base::BindLambdaForTesting([&] { return spaces_; }),
++        switch_to_.Get(), downloads_.Get());
++  }
++
++  void TearDown() override {
++    footer_.reset();
++    ChromeViewsTestBase::TearDown();
++  }
++
++  void Press(views::View* view) {
++    views::test::ButtonTestApi(static_cast<views::Button*>(view))
++        .NotifyClick(ui::KeyEvent(ui::EventType::kKeyPressed, ui::VKEY_SPACE,
++                                  ui::EF_NONE));
++  }
++
++  std::vector<Space> spaces_;
++  testing::StrictMock<base::MockRepeatingCallback<void(const Space&)>>
++      switch_to_;
++  testing::StrictMock<base::MockRepeatingClosure> downloads_;
++  std::unique_ptr<SidebarFooter> footer_;
++};
++
++TEST_F(StainlessSidebarFooterTest, HasDotForEachOpenSpace) {
++  spaces_ = {{.name = "Work", .id = kThis, .color = "teal"},
++             {.name = "Travel", .id = kOther},
++             {.name = "Old", .id = kClosed, .open = false}};
++  Show();
++  const auto& dots = footer_->dots()->children();
++  ASSERT_EQ(dots.size(), 2u);
++  EXPECT_EQ(dots[0]->GetViewAccessibility().GetCachedName(), u"Work");
++  EXPECT_EQ(dots[1]->GetViewAccessibility().GetCachedName(), u"Travel");
++
++  // Nothing to do for the space that is already there.
++  Press(dots[0]);
++  EXPECT_CALL(switch_to_, Run(spaces_[1]));
++  Press(dots[1]);
++
++  spaces_.erase(spaces_.begin() + 1);
++  NotifyNamesChanged();
++  EXPECT_TRUE(base::test::RunUntil(
++      [&] { return footer_->dots()->children().size() == 1u; }));
++}
++
++TEST_F(StainlessSidebarFooterTest, KeepsOwnDotWhenThereIsNoRoom) {
++  for (int i = 0; i < 9; ++i) {
++    spaces_.push_back(
++        {.name = "Space", .id = SessionID::FromSerializedValue(10 + i)});
++  }
++  spaces_.push_back({.name = "Work", .id = kThis});
++  Show();
++  footer_->SetBounds(0, 0, 120, SidebarFooter::kHeight);
++  footer_->DeprecatedLayoutImmediately();
++  const auto& dots = footer_->dots()->children();
++  EXPECT_TRUE(dots.back()->GetVisible());
++  EXPECT_GT(dots.back()->width(), 0);
++  EXPECT_FALSE(dots[8]->GetVisible());
++}
++
++TEST_F(StainlessSidebarFooterTest, OpensDownloads) {
++  Show();
++  EXPECT_CALL(downloads_, Run());
++  Press(footer_->children()[0]);
++}
++
++}  // namespace
++}  // namespace stainless_spaces
+diff --git a/chrome/browser/ui/views/stainless_spaces_prompt.cc b/chrome/browser/ui/views/stainless_spaces_prompt.cc
+index d61feac9fd5933e1844d658c49eab1ced260c1ed..652bd91e9927ffe14d9955952a8bcf9178864cdf 100644
+--- a/chrome/browser/ui/views/stainless_spaces_prompt.cc
++++ b/chrome/browser/ui/views/stainless_spaces_prompt.cc
+@@ -17,6 +17,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/tab_restore_service_factory.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -25,6 +26,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/dialogs/browser_dialogs.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/stainless_spaces/sidebar_footer.h"
+ #include "chrome/browser/ui/views/stainless_spaces/space_commands.h"
+ #include "chrome/browser/ui/views/stainless_spaces/spaces_button.h"
+ #include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
+@@ -272,7 +274,8 @@ std::vector<Space> GetSpaces(BrowserWindowInterface* browser) {
+         !window->IsDeleteScheduled()) {
+       open.push_back(
+           {.name = WindowMetadataController::From(window)->user_title(),
+-           .id = window->GetSessionID()});
++           .id = window->GetSessionID(),
++           .color = WindowMetadataController::From(window)->space_color()});
+     }
+   }
+   auto* closed = GetClosedWindows(browser);
+@@ -442,6 +445,23 @@ std::unique_ptr<stainless_spaces::SpacesButton> CreateSpacesButton(
+       base::BindRepeating(&ShowSpacePrompt, window));
+ }
+ 
++std::unique_ptr<views::View> CreateSidebarFooter(
++    BrowserWindowInterface* browser) {
++  const auto window = base::Unretained(browser);
++  return std::make_unique<stainless_spaces::SidebarFooter>(
++      browser->GetSessionID(), base::BindRepeating(&GetSpaces, window),
++      base::BindRepeating(
++          [](BrowserWindowInterface* browser, const Space& space) {
++            SwitchToSpace(browser, space);
++          },
++          window),
++      base::BindRepeating(
++          [](BrowserWindowInterface* browser) {
++            chrome::ExecuteCommand(browser, IDC_SHOW_DOWNLOADS);
++          },
++          window));
++}
++
+ }  // namespace stainless
+ 
+ namespace chrome {
